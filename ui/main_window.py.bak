@@ -1,0 +1,698 @@
+"""
+ARIA — Main Application Window
+The primary UI that brings everything together.
+"""
+
+import threading
+import customtkinter as ctk
+from pathlib import Path
+
+import sys
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from config import (
+    APP_NAME, APP_VERSION, WINDOW_WIDTH, WINDOW_HEIGHT,
+    SUPPORTED_PROVIDERS, WORKSPACE_DIR,
+)
+from memory.key_store import save_api_key, load_api_key, has_api_key, get_configured_providers
+from memory.logger import logger
+from memory.history import CommandHistory, ConversationMemory
+from models.router import ModelRouter
+from core.interpreter import TaskInterpreterPlanner
+from core.executor import Executor, ExecutionResult
+from core.feedback import FeedbackLoop
+from tools.registry import ToolRegistry
+from tools.file_manager import FileManagerTool
+from tools.content_generator import ContentGeneratorTool
+from tools.app_launcher import AppLauncherTool
+from tools.office_suite import OfficeSuiteTool
+from tools.code_runner import CodeRunnerTool
+from tools.browser_control import BrowserControlTool
+from tools.system_info import SystemInfoTool
+from safety.permissions import PermissionManager
+from ui.hitl_dialog import HITLDialog
+
+
+class AriaApp(ctk.CTk):
+    """Main ARIA application window."""
+
+    def __init__(self):
+        super().__init__()
+
+        # Window setup
+        self.title(APP_NAME)
+        self.geometry(f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}")
+        self.minsize(800, 600)
+
+        # Theme
+        ctk.set_appearance_mode("dark")
+        ctk.set_default_color_theme("blue")
+
+        # Initialize components
+        self._init_backend()
+        self._build_ui()
+        self._connect_logger()
+        self._load_saved_settings()
+
+        logger.info(f"ARIA v{APP_VERSION} started", "SYSTEM")
+        logger.info(f"Workspace: {WORKSPACE_DIR}", "SYSTEM")
+
+    # ─── Backend Initialization ────────────────────────────
+
+    def _init_backend(self):
+        """Initialize all backend components."""
+        self.permissions = PermissionManager()
+        self.router = ModelRouter()
+        self.brain = TaskInterpreterPlanner(self.router)
+        self.feedback = FeedbackLoop(self.router)
+        self.history = CommandHistory()
+        self.memory = ConversationMemory()
+
+        # Tool registry
+        self.tools = ToolRegistry()
+        self.tools.register("file_manager", FileManagerTool(self.permissions.sandbox))
+        self.tools.register("content_generator", ContentGeneratorTool(self.router))
+        self.tools.register("app_launcher", AppLauncherTool())
+        self.tools.register("office_suite", OfficeSuiteTool(self.permissions.sandbox))
+        self.tools.register("code_runner", CodeRunnerTool(self.permissions.sandbox))
+        self.tools.register("browser_control", BrowserControlTool())
+        self.tools.register("system_info", SystemInfoTool())
+
+        # Executor
+        self.executor = Executor(self.tools, self.permissions, self.feedback)
+        self.executor.set_hitl_callbacks(
+            ask_permission=self._hitl_ask_permission,
+            ask_input=self._hitl_ask_input,
+            show_info=self._hitl_show_info,
+        )
+
+        self._is_executing = False
+
+    # ─── UI Construction ───────────────────────────────────
+
+    def _build_ui(self):
+        """Build the complete UI."""
+        # Configure grid
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(2, weight=1)  # Chat area expands
+        self.grid_rowconfigure(3, weight=0)  # Input
+        self.grid_rowconfigure(4, weight=0)  # Logs
+
+        self._build_header()
+        self._build_settings()
+        self._build_chat()
+        self._build_input()
+        self._build_logs()
+        self._build_status_bar()
+
+    def _build_header(self):
+        """Build the header bar."""
+        header = ctk.CTkFrame(self, height=50, corner_radius=0, fg_color="#1a1b26")
+        header.grid(row=0, column=0, sticky="ew", padx=0, pady=0)
+        header.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            header, text="🤖 ARIA",
+            font=ctk.CTkFont(size=22, weight="bold"),
+            text_color="#7aa2f7",
+        ).grid(row=0, column=0, padx=15, pady=10)
+
+        ctk.CTkLabel(
+            header, text="Autonomous Responsive Intelligent Agent",
+            font=ctk.CTkFont(size=12),
+            text_color="#565f89",
+        ).grid(row=0, column=1, padx=5, pady=10, sticky="w")
+
+        ctk.CTkLabel(
+            header, text=f"v{APP_VERSION}",
+            font=ctk.CTkFont(size=11),
+            text_color="#565f89",
+        ).grid(row=0, column=2, padx=15, pady=10)
+
+    def _build_settings(self):
+        """Build the settings panel with per-provider key status."""
+        settings = ctk.CTkFrame(self, corner_radius=8, fg_color="#1e1f2e")
+        settings.grid(row=1, column=0, sticky="ew", padx=10, pady=(5, 2))
+        settings.grid_columnconfigure(4, weight=1)
+
+        # ── Row 0: Provider + Model selection ──
+        ctk.CTkLabel(settings, text="Provider:", font=ctk.CTkFont(size=12)).grid(
+            row=0, column=0, padx=(10, 5), pady=(8, 2)
+        )
+        self.provider_var = ctk.StringVar(value="gemini")
+        self.provider_dropdown = ctk.CTkComboBox(
+            settings, values=list(SUPPORTED_PROVIDERS.keys()),
+            variable=self.provider_var, width=120,
+            command=self._on_provider_change, state="readonly",
+        )
+        self.provider_dropdown.grid(row=0, column=1, padx=5, pady=(8, 2))
+
+        ctk.CTkLabel(settings, text="Model:", font=ctk.CTkFont(size=12)).grid(
+            row=0, column=2, padx=(15, 5), pady=(8, 2)
+        )
+        self.model_var = ctk.StringVar()
+        self.model_dropdown = ctk.CTkComboBox(
+            settings, variable=self.model_var, width=180, state="readonly",
+        )
+        self.model_dropdown.grid(row=0, column=3, padx=5, pady=(8, 2), sticky="w")
+
+        # Per-provider key status indicators (always visible)
+        keys_frame = ctk.CTkFrame(settings, fg_color="transparent")
+        keys_frame.grid(row=0, column=4, columnspan=4, padx=(15, 10), pady=(8, 2), sticky="e")
+
+        self.provider_status_labels = {}
+        for i, (prov, info) in enumerate(SUPPORTED_PROVIDERS.items()):
+            indicator = ctk.CTkLabel(
+                keys_frame, text=f"⚪ {info['name']}",
+                font=ctk.CTkFont(size=11),
+                text_color="#565f89",
+            )
+            indicator.grid(row=0, column=i, padx=8)
+            self.provider_status_labels[prov] = indicator
+
+        # ── Row 1: API Key input for selected provider ──
+        self.key_provider_label = ctk.CTkLabel(
+            settings, text="🔑 Gemini API Key:",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color="#7aa2f7",
+        )
+        self.key_provider_label.grid(row=1, column=0, columnspan=2, padx=(10, 5), pady=(2, 8), sticky="w")
+
+        self.api_key_entry = ctk.CTkEntry(
+            settings, width=280, show="•", placeholder_text="Enter API key for this provider..."
+        )
+        self.api_key_entry.grid(row=1, column=2, columnspan=2, padx=5, pady=(2, 8), sticky="ew")
+
+        # Save button
+        self.save_key_btn = ctk.CTkButton(
+            settings, text="💾 Save Key", width=90, height=28,
+            command=self._save_api_key,
+            fg_color="#2ea043", hover_color="#3fb950",
+        )
+        self.save_key_btn.grid(row=1, column=5, padx=5, pady=(2, 8))
+
+        # Test connection button
+        self.test_btn = ctk.CTkButton(
+            settings, text="🔌 Test", width=70, height=28,
+            command=self._test_connection,
+            fg_color="#7aa2f7", hover_color="#89b4fa",
+        )
+        self.test_btn.grid(row=1, column=6, padx=3, pady=(2, 8))
+
+        # Delete key button
+        self.delete_key_btn = ctk.CTkButton(
+            settings, text="🗑️", width=40, height=28,
+            command=self._delete_api_key,
+            fg_color="#6e7681", hover_color="#8b949e",
+        )
+        self.delete_key_btn.grid(row=1, column=7, padx=3, pady=(2, 8))
+
+        # Current key status
+        self.key_status = ctk.CTkLabel(
+            settings, text="⚪ No key", font=ctk.CTkFont(size=12), width=80,
+            text_color="#565f89",
+        )
+        self.key_status.grid(row=1, column=7, padx=(5, 10), pady=(2, 8))
+
+    def _build_chat(self):
+        """Build the chat display area."""
+        self.chat_frame = ctk.CTkFrame(self, corner_radius=8, fg_color="#16161e")
+        self.chat_frame.grid(row=2, column=0, sticky="nsew", padx=10, pady=2)
+        self.chat_frame.grid_columnconfigure(0, weight=1)
+        self.chat_frame.grid_rowconfigure(0, weight=1)
+
+        self.chat_text = ctk.CTkTextbox(
+            self.chat_frame,
+            font=ctk.CTkFont(family="Consolas", size=13),
+            fg_color="#16161e",
+            text_color="#a9b1d6",
+            wrap="word",
+            state="disabled",
+        )
+        self.chat_text.grid(row=0, column=0, sticky="nsew", padx=5, pady=5)
+
+        # Welcome message
+        self._chat_append(
+            "🤖 ARIA",
+            "Hello! I'm your desktop AI agent. I can:\n"
+            "  • Create documents (Word, Excel, PowerPoint)\n"
+            "  • Generate content (notes, essays, code)\n"
+            "  • Open applications and files\n"
+            "  • Run Python scripts (even for apps like Spotify, Slack, etc.)\n"
+            "  • Search the web\n"
+            "  • Get system information\n\n"
+            "Set up your API key above, then type a command below!\n",
+            color="#7aa2f7",
+        )
+
+    def _build_input(self):
+        """Build the command input area."""
+        input_frame = ctk.CTkFrame(self, corner_radius=8, fg_color="#1e1f2e")
+        input_frame.grid(row=3, column=0, sticky="ew", padx=10, pady=2)
+        input_frame.grid_columnconfigure(0, weight=1)
+
+        self.command_entry = ctk.CTkEntry(
+            input_frame,
+            placeholder_text="Type your command... (e.g., 'Write notes on quantum physics in Word')",
+            font=ctk.CTkFont(size=14),
+            height=45,
+        )
+        self.command_entry.grid(row=0, column=0, sticky="ew", padx=(10, 5), pady=8)
+        self.command_entry.bind("<Return>", self._on_submit)
+
+        self.send_btn = ctk.CTkButton(
+            input_frame, text="🚀 Send", width=100, height=45,
+            command=self._on_submit,
+            font=ctk.CTkFont(size=14, weight="bold"),
+            fg_color="#7aa2f7", hover_color="#89b4fa",
+        )
+        self.send_btn.grid(row=0, column=1, padx=(5, 10), pady=8)
+
+        self.cancel_btn = ctk.CTkButton(
+            input_frame, text="⏹ Stop", width=80, height=45,
+            command=self._on_cancel,
+            fg_color="#da3633", hover_color="#f85149",
+        )
+        self.cancel_btn.grid(row=0, column=2, padx=(0, 10), pady=8)
+        self.cancel_btn.configure(state="disabled")
+
+        # ── Controls row ──
+        controls_frame = ctk.CTkFrame(input_frame, fg_color="transparent")
+        controls_frame.grid(row=1, column=0, columnspan=3, sticky="ew", padx=10, pady=(0, 8))
+
+        self.planning_mode_var = ctk.BooleanVar(value=False)
+        self.planning_mode_switch = ctk.CTkSwitch(
+            controls_frame, text="🧠 Planning Mode (for complex tasks)",
+            variable=self.planning_mode_var,
+            font=ctk.CTkFont(size=12),
+        )
+        self.planning_mode_switch.pack(side="left", padx=5)
+
+        self.clear_mem_btn = ctk.CTkButton(
+            controls_frame, text="🧹 Clear Memory", width=100, height=24,
+            command=self._clear_memory,
+            fg_color="#3b4261", hover_color="#565f89", font=ctk.CTkFont(size=11),
+        )
+        self.clear_mem_btn.pack(side="right", padx=5)
+
+    def _build_logs(self):
+        """Build the logs viewer."""
+        log_frame = ctk.CTkFrame(self, corner_radius=8, fg_color="#1a1b26")
+        log_frame.grid(row=4, column=0, sticky="ew", padx=10, pady=(2, 5))
+        log_frame.grid_columnconfigure(0, weight=1)
+
+        # Log header with toggle
+        log_header = ctk.CTkFrame(log_frame, fg_color="transparent")
+        log_header.grid(row=0, column=0, sticky="ew")
+        log_header.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            log_header, text="📋 Logs",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color="#565f89",
+        ).grid(row=0, column=0, padx=10, pady=3, sticky="w")
+
+        self.log_text = ctk.CTkTextbox(
+            log_frame,
+            height=100,
+            font=ctk.CTkFont(family="Consolas", size=11),
+            fg_color="#13131a",
+            text_color="#565f89",
+            state="disabled",
+        )
+        self.log_text.grid(row=1, column=0, sticky="ew", padx=5, pady=(0, 5))
+
+    def _build_status_bar(self):
+        """Build the bottom status bar."""
+        status = ctk.CTkFrame(self, height=25, corner_radius=0, fg_color="#1a1b26")
+        status.grid(row=5, column=0, sticky="ew")
+        status.grid_columnconfigure(1, weight=1)
+
+        self.status_label = ctk.CTkLabel(
+            status, text="🟢 Ready",
+            font=ctk.CTkFont(size=11), text_color="#565f89",
+        )
+        self.status_label.grid(row=0, column=0, padx=10)
+
+        ctk.CTkLabel(
+            status, text=f"Workspace: {WORKSPACE_DIR}",
+            font=ctk.CTkFont(size=11), text_color="#414868",
+        ).grid(row=0, column=1, padx=10)
+
+        self.tools_label = ctk.CTkLabel(
+            status, text=f"Tools: {len(self.tools.list_tools())}",
+            font=ctk.CTkFont(size=11), text_color="#414868",
+        )
+        self.tools_label.grid(row=0, column=2, padx=10)
+
+    # ─── Settings Logic ────────────────────────────────────
+
+    def _load_saved_settings(self):
+        """Load saved API keys and update UI."""
+        self._update_model_dropdown()
+        self._update_key_status()
+        self._update_all_provider_indicators()
+
+        # Auto-select first configured provider
+        configured = get_configured_providers()
+        if configured:
+            self.provider_var.set(configured[0])
+            self._on_provider_change(configured[0])
+
+    def _on_provider_change(self, provider: str):
+        """Handle provider dropdown change."""
+        self._update_model_dropdown()
+        self._update_key_status()
+        self._update_all_provider_indicators()
+
+        # Update the key input label to show which provider
+        provider_name = SUPPORTED_PROVIDERS.get(provider, {}).get("name", provider)
+        self.key_provider_label.configure(text=f"🔑 {provider_name} API Key:")
+
+        # Clear the key input field
+        self.api_key_entry.delete(0, "end")
+
+        # Load key into the router if available
+        if has_api_key(provider):
+            self.router.clear_clients()  # Force new client with correct model
+            info = SUPPORTED_PROVIDERS.get(provider, {})
+            model = self.model_var.get() or info.get("default_model", "")
+            self.router.set_preferred(provider, model)
+
+    def _update_model_dropdown(self):
+        """Update model dropdown based on selected provider."""
+        provider = self.provider_var.get()
+        info = SUPPORTED_PROVIDERS.get(provider, {})
+        models = info.get("models", [])
+        default = info.get("default_model", "")
+
+        self.model_dropdown.configure(values=models)
+        self.model_var.set(default)
+
+    def _update_key_status(self):
+        """Update the key status indicator for the current provider."""
+        provider = self.provider_var.get()
+        if has_api_key(provider):
+            self.key_status.configure(text="🟢 Saved", text_color="#9ece6a")
+            self.api_key_entry.configure(placeholder_text="Key saved ✓ (enter new to replace)")
+        else:
+            self.key_status.configure(text="⚪ No key", text_color="#565f89")
+            self.api_key_entry.configure(placeholder_text="Enter API key for this provider...")
+
+    def _update_all_provider_indicators(self):
+        """Update the status dots for ALL providers (top-right indicators)."""
+        for prov, label in self.provider_status_labels.items():
+            name = SUPPORTED_PROVIDERS[prov]["name"]
+            if has_api_key(prov):
+                label.configure(text=f"🟢 {name}", text_color="#9ece6a")
+            else:
+                label.configure(text=f"⚪ {name}", text_color="#565f89")
+
+    def _save_api_key(self):
+        """Save the API key for the CURRENTLY SELECTED provider."""
+        provider = self.provider_var.get()
+        key = self.api_key_entry.get().strip()
+
+        if not key:
+            self._chat_append("❌ Error", "Please enter an API key.", color="#f7768e")
+            return
+
+        provider_name = SUPPORTED_PROVIDERS[provider]["name"]
+        save_api_key(provider, key)
+        self.router.clear_clients()
+
+        # Set the router preference
+        model = self.model_var.get()
+        self.router.set_preferred(provider, model)
+
+        # Clear input and update all indicators
+        self.api_key_entry.delete(0, "end")
+        self._update_key_status()
+        self._update_all_provider_indicators()
+
+        self._chat_append(
+            "✅ Saved",
+            f"API key for {provider_name} saved securely.\n"
+            f"   You can now switch to another provider and add its key too — they're stored separately!",
+            color="#9ece6a",
+        )
+        logger.info(f"API key saved for {provider}", "SETTINGS")
+
+    def _delete_api_key(self):
+        """Delete the API key for the currently selected provider."""
+        from memory.key_store import delete_api_key as delete_key
+        provider = self.provider_var.get()
+        provider_name = SUPPORTED_PROVIDERS[provider]["name"]
+
+        if not has_api_key(provider):
+            self._chat_append("ℹ️ Info", f"No key stored for {provider_name}.", color="#7dcfff")
+            return
+
+        deleted = delete_key(provider)
+        if deleted:
+            self.router.clear_clients()
+            self.api_key_entry.delete(0, "end")
+            self._update_key_status()
+            self._update_all_provider_indicators()
+            self._chat_append("🗑️ Removed", f"API key for {provider_name} has been deleted.", color="#e0af68")
+            logger.info(f"API key deleted for {provider}", "SETTINGS")
+
+    def _test_connection(self):
+        """Test the API connection with a minimal request."""
+        provider = self.provider_var.get()
+        model = self.model_var.get()
+
+        if not has_api_key(provider):
+            self._chat_append("❌ Test", f"No API key saved for {provider}. Save one first.", color="#f7768e")
+            return
+
+        provider_name = SUPPORTED_PROVIDERS[provider]["name"]
+        self._chat_append("🔌 Test", f"Testing {provider_name} with model '{model}'...", color="#7aa2f7")
+
+        # Clear cached clients to force using the current model selection
+        self.router.clear_clients()
+        self.router.set_preferred(provider, model)
+
+        def run_test():
+            response = self.router.generate(
+                prompt="Say exactly: 'ARIA connection OK'",
+                system_prompt="Respond with exactly: 'ARIA connection OK'. Nothing else.",
+                task_type="general",
+            )
+
+            if response.success:
+                self._safe_chat_append(
+                    "✅ Test",
+                    f"Connection works!\n"
+                    f"   Provider: {response.provider}\n"
+                    f"   Model: {response.model}\n"
+                    f"   Response: {response.text[:100]}",
+                    "#9ece6a",
+                )
+            else:
+                self._safe_chat_append(
+                    "❌ Test",
+                    f"Connection FAILED\n"
+                    f"   Provider: {provider}\n"
+                    f"   Model: {model}\n"
+                    f"   Error: {response.error}",
+                    "#f7768e",
+                )
+
+        import threading
+        threading.Thread(target=run_test, daemon=True).start()
+
+    # ─── Chat Logic ────────────────────────────────────────
+
+    def _chat_append(self, sender: str, message: str, color: str = "#a9b1d6"):
+        """Append a message to the chat display."""
+        self.chat_text.configure(state="normal")
+        self.chat_text.insert("end", f"\n{sender}: ", "sender")
+        self.chat_text.insert("end", f"{message}\n")
+        self.chat_text.configure(state="disabled")
+        self.chat_text.see("end")
+
+    def _on_submit(self, event=None):
+        """Handle command submission."""
+        command = self.command_entry.get().strip()
+        if not command or self._is_executing:
+            return
+
+        self.command_entry.delete(0, "end")
+        self._chat_append("👤 You", command, color="#c0caf5")
+
+        # Check if API key is configured
+        if not self.router.get_available_providers():
+            self._chat_append(
+                "❌ ARIA",
+                "No API key configured! Please enter your API key in the settings above.",
+                color="#f7768e",
+            )
+            return
+
+        # Execute in a thread to keep UI responsive
+        self._set_executing(True)
+        thread = threading.Thread(target=self._execute_command, args=(command,), daemon=True)
+        thread.start()
+
+    def _on_cancel(self):
+        """Cancel current execution."""
+        if self._is_executing:
+            self.executor.cancel()
+            self._chat_append("⏹ ARIA", "Cancelling...", color="#e0af68")
+
+    def _set_executing(self, executing: bool):
+        """Update UI state for execution."""
+        self._is_executing = executing
+        self.send_btn.configure(state="disabled" if executing else "normal")
+        self.cancel_btn.configure(state="normal" if executing else "disabled")
+        self.command_entry.configure(state="disabled" if executing else "normal")
+        status = "🟡 Working..." if executing else "🟢 Ready"
+        self.status_label.configure(text=status)
+
+    def _execute_command(self, command: str):
+        """Execute a command (runs in a background thread)."""
+        try:
+            # Step 1: Interpret AND Plan
+            mode = "planning" if self.planning_mode_var.get() else "fast"
+            context = self.memory.get_context_string()
+
+            self._safe_chat_append("🧠 ARIA", f"Thinking ({mode.title()} Mode)...", "#7aa2f7")
+            plan = self.brain.interpret_and_plan(command, mode=mode, context=context)
+
+            if not plan.success:
+                self._safe_chat_append("❌ ARIA", f"Failed: {plan.error}", "#f7768e")
+                self._safe_set_executing(False)
+                return
+
+            if plan.needs_clarification:
+                self._safe_chat_append(
+                    "❓ ARIA",
+                    f"I need more information: {plan.clarification_question}",
+                    "#e0af68",
+                )
+                self.memory.add_interaction(command, plan.clarification_question)
+                self._safe_set_executing(False)
+                return
+
+            if plan.direct_response:
+                self._safe_chat_append("🗨️ ARIA", plan.direct_response, "#a9b1d6")
+                self.history.add(command=command, result="Direct Response", status="success")
+                self.memory.add_interaction(command, plan.direct_response)
+                self._safe_set_executing(False)
+                return
+
+            # Show plan if in planning mode
+            if mode == "planning":
+                plan_text = f"📋 Plan: {plan.summary}\n"
+                for step in plan.steps:
+                    plan_text += f"  ⬚ Step {step.step_number}: {step.description}\n"
+                self._safe_chat_append("🤖 ARIA", plan_text, "#bb9af7")
+
+            # Step 2: Execute the plan
+            def status_cb(step_num, total, emoji, desc):
+                self._safe_chat_append("", f"  {emoji} Step {step_num}/{total}: {desc}", "#565f89")
+
+            result = self.executor.execute_plan(plan, status_callback=status_cb)
+
+            # Show result
+            final_text = ""
+            if result.success:
+                self._safe_chat_append("✅ ARIA", result.summary, "#9ece6a")
+                final_text += result.summary + "\n"
+                for sr in result.step_results:
+                    if sr.success:
+                        if hasattr(sr, "data") and isinstance(sr.data, dict) and "file_path" in sr.data:
+                            self._safe_chat_append("📄 File", str(sr.data["file_path"]), "#7dcfff")
+                        elif sr.output and ("file_path" in str(sr.output) or WORKSPACE_DIR.name in str(sr.output)):
+                            self._safe_chat_append("📄", str(sr.output)[:300], "#7dcfff")
+                        elif sr.output and sr.tool_name in ["content_generator", "system_info", "browser_control", "code_runner"]:
+                            out_text = str(sr.output).strip()
+                            if len(out_text) > 5000:
+                                out_text = out_text[:5000] + "...\n[Output truncated]"
+                            self._safe_chat_append("Output", out_text, "#a9b1d6")
+                            final_text += out_text + "\n"
+            else:
+                self._safe_chat_append("❌ ARIA", result.summary, "#f7768e")
+                final_text += result.summary + "\n"
+                for sr in result.step_results:
+                    if not sr.success and sr.error:
+                        self._safe_chat_append("", f"  Error: {sr.error}", "#f7768e")
+                        final_text += f"  Error: {sr.error}\n"
+
+            # Save to history & memory
+            self.history.add(
+                command=command,
+                result=result.summary,
+                status="success" if result.success else "failed",
+            )
+            self.memory.add_interaction(command, final_text.strip())
+
+        except Exception as e:
+            self._safe_chat_append("💥 ARIA", f"Unexpected error: {str(e)}", "#f7768e")
+            logger.error(f"Unexpected error: {e}", "SYSTEM")
+        finally:
+            self._safe_set_executing(False)
+
+    def _clear_memory(self):
+        """Clear conversation memory."""
+        self.memory.clear()
+        self._chat_append("🧹 System", "Conversation memory cleared for this session.", color="#e0af68")
+
+    # ─── Thread-safe UI helpers ────────────────────────────
+
+    def _safe_chat_append(self, sender: str, message: str, color: str = "#a9b1d6"):
+        """Thread-safe chat append."""
+        self.after(0, self._chat_append, sender, message, color)
+
+    def _safe_set_executing(self, executing: bool):
+        """Thread-safe execution state update."""
+        self.after(0, self._set_executing, executing)
+
+    # ─── HITL Callbacks ────────────────────────────────────
+
+    def _hitl_ask_permission(self, title: str, message: str) -> bool:
+        """Thread-safe permission dialog."""
+        result = {"value": False}
+        event = threading.Event()
+
+        def show():
+            result["value"] = HITLDialog.ask_permission(self, title, message)
+            event.set()
+
+        self.after(0, show)
+        event.wait()
+        return result["value"]
+
+    def _hitl_ask_input(self, title: str, message: str) -> str | None:
+        """Thread-safe input dialog."""
+        result = {"value": None}
+        event = threading.Event()
+
+        def show():
+            result["value"] = HITLDialog.ask_input(self, title, message)
+            event.set()
+
+        self.after(0, show)
+        event.wait()
+        return result["value"]
+
+    def _hitl_show_info(self, title: str, message: str):
+        """Thread-safe info dialog."""
+        self.after(0, HITLDialog.show_info, self, title, message)
+
+    # ─── Logger Connection ─────────────────────────────────
+
+    def _connect_logger(self):
+        """Connect the logger to the log display."""
+        def on_log(entry):
+            self.after(0, self._append_log, entry)
+        logger.add_callback(on_log)
+
+    def _append_log(self, entry: dict):
+        """Append a log entry to the log viewer."""
+        self.log_text.configure(state="normal")
+        line = f"[{entry['timestamp']}] [{entry['category']}] {entry['message']}\n"
+        self.log_text.insert("end", line)
+        self.log_text.configure(state="disabled")
+        self.log_text.see("end")

@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ARIA Command Center</title>
+    
+    <!-- Fonts -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+    
+    <!-- Icons (Feather) -->
+    <script src="https://unpkg.com/feather-icons"></script>
+    
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<canvas id="aurora-bg"></canvas>
+
+<div class="app-container">
+
+    <!-- SIDEBAR -->
+    <nav class="sidebar">
+        <div class="sidebar-logo">A</div>
+        
+        <div class="sidebar-status online" id="sys-status-indicator"></div>
+        
+        <div class="nav-items">
+            <button class="nav-item active" data-view="chat">
+                <i data-feather="message-square"></i>
+                <div class="tooltip">Command Center</div>
+            </button>
+            <button class="nav-item" data-view="settings">
+                <i data-feather="settings"></i>
+                <div class="tooltip">Settings</div>
+            </button>
+        </div>
+        
+        <div class="nav-spacer"></div>
+        
+        <div class="nav-items">
+            <button class="nav-item" data-action="clear-history">
+                <i data-feather="trash-2"></i>
+                <div class="tooltip">Clear Context</div>
+            </button>
+            <button class="nav-item" data-action="toggle-panel">
+                <i data-feather="sidebar"></i>
+                <div class="tooltip">Toggle Logs</div>
+            </button>
+        </div>
+    </nav>
+
+    <!-- MAIN CONTENT -->
+    <main class="main-content">
+        <!-- HEADER -->
+        <header class="header-bar">
+            <div class="header-left">
+                <h1 class="header-title">ARIA Agent</h1>
+                <div class="header-status" id="sys-status-text">
+                    <div class="status-dot"></div>
+                    <span>Connecting...</span>
+                </div>
+            </div>
+            <div class="header-right">
+                <button class="model-badge" id="jarvis-voice-btn" onclick="toggleJarvisVoice()" title="Toggle JARVIS Voice (Text-to-Speech)" style="background: rgba(0, 210, 255, 0.1); border-color: rgba(0, 210, 255, 0.3); color: #00d2ff; margin-right: 8px;">
+                    <i data-feather="volume-2" class="badge-icon"></i>
+                    <span id="jarvis-voice-text">Voice: ON</span>
+                </button>
+                <button class="model-badge" onclick="switchView('settings')">
+                    <i data-feather="cpu" class="badge-icon"></i>
+                    <span id="current-model-display">JARVIS (llava)</span>
+                </button>
+            </div>
+        </header>
+
+        <!-- CHAT VIEW -->
+        <div id="view-chat" class="chat-area">
+            <div class="chat-messages" id="chat-messages">
+                <div class="welcome-card glass" id="welcome-message">
+                    <div class="welcome-logo" style="background: linear-gradient(135deg, #00d2ff, #0055ff); box-shadow: 0 0 20px rgba(0, 210, 255, 0.4);">J</div>
+                    <h2>J.A.R.V.I.S. Command Center</h2>
+                    <p>Just A Rather Very Intelligent System — 100% Offline Autonomous Desktop Agent. At your service, sir.</p>
+                    <div class="quick-actions">
+                        <button class="quick-action" onclick="setInputValue('Check system status and hardware stats')">⚡ System Diagnostics</button>
+                        <button class="quick-action" onclick="setInputValue('Open word and then blank document inside that generate notes for artificial intelligence')">📝 Notes in Word</button>
+                        <button class="quick-action" onclick="setInputValue('Open youtube.com and play a song from sidhu moosewala')">▶️ Play YouTube</button>
+                        <button class="quick-action" onclick="setInputValue('Open Chrome and go to github.com')">🌐 Open Browser</button>
+                    </div>
+                </div>
+            </div>
+            
+            <div class="input-container">
+                <div class="input-box">
+                    <textarea id="prompt-input" placeholder="Speak or type a command for JARVIS... (Shift+Enter for new line)" rows="1"></textarea>
+                    <div class="input-actions">
+                        <button class="btn btn-secondary" id="mic-btn" onclick="toggleSpeechRecognition()" title="Voice Input (Speak to JARVIS)" style="background: rgba(0, 210, 255, 0.1); border: 1px solid rgba(0, 210, 255, 0.3); color: #00d2ff; padding: 8px 12px; border-radius: 6px; display: flex; align-items: center; justify-content: center; cursor: pointer; transition: all 0.2s;">
+                            <i data-feather="mic" style="width: 15px; height: 15px;"></i>
+                        </button>
+                        <label class="toggle-wrapper" title="Require confirmation for risky actions">
+                            <input type="checkbox" id="safe-mode-toggle" checked>
+                            <div class="toggle-track"></div>
+                            <span class="toggle-label">Safe Mode</span>
+                        </label>
+                        <button class="btn btn-danger hidden" id="cancel-btn" style="background: rgba(255, 60, 60, 0.1); color: #ff5555; border: 1px solid rgba(255, 60, 60, 0.3); padding: 8px 16px; border-radius: 6px; display: flex; align-items: center; gap: 8px; cursor: pointer; transition: all 0.2s;">
+                            <span>Force Stop</span>
+                            <i data-feather="square" style="width: 14px; height: 14px; fill: #ff5555;"></i>
+                        </button>
+                        <button class="btn btn-primary" id="send-btn">
+                            <span>Execute</span>
+                            <i data-feather="play" style="width: 14px; height: 14px;"></i>
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- SETTINGS VIEW -->
+        <div id="view-settings" class="settings-view hidden">
+            <div class="settings-nav">
+                <div class="settings-nav-title">Configuration</div>
+                <button class="settings-nav-item active" data-tab="ai-models">
+                    <i data-feather="cpu" class="nav-icon"></i> AI Models
+                </button>
+                <button class="settings-nav-item" data-tab="safety">
+                    <i data-feather="shield" class="nav-icon"></i> Safety & Access
+                </button>
+                <button class="settings-nav-item" data-tab="execution">
+                    <i data-feather="terminal" class="nav-icon"></i> Execution
+                </button>
+            </div>
+            
+            <div class="settings-panel glass">
+                <!-- AI Models Tab -->
+                <div class="settings-section" id="tab-ai-models">
+                    <h2 class="settings-section-title">Local Offline AI (Zero API Keys)</h2>
+                    <p class="settings-section-desc">ARIA runs 100% locally on your laptop's GPU. No API keys, no cloud limits, completely private.</p>
+                    
+                    <div class="provider-cards">
+                        <div class="provider-card selected" data-provider="ollama" style="grid-column: 1 / -1; display: flex; align-items: center; gap: 16px; padding: 18px;">
+                            <i data-feather="cpu" class="provider-icon" style="color: #00d26a; width: 32px; height: 32px;"></i>
+                            <div>
+                                <div class="provider-name" style="font-size: 16px; font-weight: 600;">Ollama Local Engine</div>
+                                <div class="provider-status" style="color: #00d26a; font-size: 13px;">🟢 Connected &amp; Running Locally • Zero API Keys • Unlimited Quota</div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="form-group" style="margin-top: 15px;">
+                        <label class="form-label">Active Local Model</label>
+                        <select class="form-select" id="model-select">
+                            <option value="llava">llava (Unified Brain &amp; Vision Model)</option>
+                        </select>
+                        <div class="form-hint">All models run on your NVIDIA GeForce RTX 3050 GPU without sending any data over the internet.</div>
+                    </div>
+
+                    <div style="margin-top: 20px; display: flex; gap: 12px;">
+                        <button class="btn btn-ghost" onclick="testConnection()">⚡ Test Local Model</button>
+                    </div>
+                </div>
+
+                <!-- Safety Tab -->
+                <div class="settings-section hidden" id="tab-safety">
+                    <h2 class="settings-section-title">Safety & Permissions</h2>
+                    <p class="settings-section-desc">Control what ARIA is allowed to do on your system.</p>
+                    
+                    <div class="setting-toggle-row">
+                        <div class="setting-toggle-info">
+                            <div class="setting-toggle-title">Safe Mode (Human-in-the-Loop)</div>
+                            <div class="setting-toggle-desc">Require explicit permission before executing destructive commands, deleting files, or sending emails.</div>
+                        </div>
+                        <label class="toggle-wrapper">
+                            <input type="checkbox" checked id="setting-safe-mode">
+                            <div class="toggle-track"></div>
+                        </label>
+                    </div>
+                    
+                    <div class="setting-toggle-row">
+                        <div class="setting-toggle-info">
+                            <div class="setting-toggle-title">Sandbox File System</div>
+                            <div class="setting-toggle-desc">Restrict file operations strictly to the Agentic Ai workspace directory.</div>
+                        </div>
+                        <label class="toggle-wrapper">
+                            <input type="checkbox" checked id="setting-sandbox">
+                            <div class="toggle-track"></div>
+                        </label>
+                    </div>
+                </div>
+
+                <!-- Execution Tab -->
+                <div class="settings-section hidden" id="tab-execution">
+                    <h2 class="settings-section-title">Execution Parameters</h2>
+                    <p class="settings-section-desc">Tune how the agent attempts to solve tasks.</p>
+                    
+                    <div class="form-group">
+                        <label class="form-label">Max Retries per Step</label>
+                        <div class="range-group">
+                            <input type="range" min="1" max="5" value="3" class="range-input" id="setting-max-retries" oninput="document.getElementById('retry-val').textContent = this.value">
+                            <div class="range-value" id="retry-val">3</div>
+                        </div>
+                        <div class="form-hint">How many times ARIA should try to fix an error before giving up.</div>
+                    </div>
+                    
+                    <div class="setting-toggle-row">
+                        <div class="setting-toggle-info">
+                            <div class="setting-toggle-title">Dynamic Re-planning</div>
+                            <div class="setting-toggle-desc">Allow the agent to rewrite its plan if it hits a roadblock.</div>
+                        </div>
+                        <label class="toggle-wrapper">
+                            <input type="checkbox" checked id="setting-replan">
+                            <div class="toggle-track"></div>
+                        </label>
+                    </div>
+                </div>
+                
+                <div style="margin-top: 40px; padding-top: 20px; border-top: 1px solid var(--border); display: flex; justify-content: flex-end;">
+                    <button class="btn btn-primary" onclick="saveSettings()">Save Configuration</button>
+                </div>
+            </div>
+        </div>
+    </main>
+
+    <!-- RIGHT PANEL (LOGS & EXECUTION) -->
+    <aside class="right-panel glass-elevated" id="right-panel">
+        <button class="panel-toggle" onclick="toggleRightPanel()">
+            <i data-feather="chevron-right" id="panel-toggle-icon"></i>
+        </button>
+        
+        <div class="panel-section" style="flex: 0 0 auto;">
+            <div class="panel-section-header">
+                <h3 class="panel-section-title">Execution Plan</h3>
+            </div>
+            <div class="execution-steps" id="execution-plan-container">
+                <div class="step-detail" style="text-align: center; margin-top: 10px;">Awaiting task...</div>
+                <!-- Steps injected here via JS -->
+            </div>
+        </div>
+        
+        <div class="panel-section" style="flex: 1; display: flex; flex-direction: column; overflow: hidden; padding-bottom: 0;">
+            <div class="panel-section-header">
+                <h3 class="panel-section-title">System Logs</h3>
+            </div>
+            <div class="log-viewer">
+                <div class="log-output" id="sys-logs">
+                    <!-- Logs injected here -->
+                </div>
+            </div>
+        </div>
+    </aside>
+
+</div>
+
+<!-- HITL PERMISSION MODAL -->
+<div class="modal-overlay hidden" id="hitl-modal">
+    <div class="modal-card">
+        <div class="modal-header">
+            <h2 class="modal-title">Permission Required</h2>
+        </div>
+        <div class="modal-body">
+            <p style="font-size: 14px; color: var(--text-secondary); margin-bottom: 12px;">ARIA is attempting to execute an action that requires your explicit approval.</p>
+            
+            <div class="hitl-risk medium" id="hitl-risk-badge">
+                <i data-feather="alert-triangle" style="width: 12px; height: 12px;"></i>
+                Medium Risk
+            </div>
+            
+            <div class="hitl-action-detail">
+                <div class="hitl-action-label">Tool / Action</div>
+                <div style="color: var(--text-primary); font-size: 14px; margin-bottom: 12px;" id="hitl-tool-name">bash_command</div>
+                
+                <div class="hitl-action-label">Parameters</div>
+                <div style="color: var(--accent-light);" id="hitl-tool-params">rm -rf /some/directory</div>
+                
+                <div class="hitl-action-label" style="margin-top: 12px;">Reasoning</div>
+                <div style="color: var(--text-muted); font-style: italic;" id="hitl-reasoning">"I need to delete the old build directory to start fresh."</div>
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn btn-ghost" onclick="resolveHITL(false)">Reject</button>
+            <button class="btn btn-primary" onclick="resolveHITL(true)">Approve Action</button>
+        </div>
+    </div>
+</div>
+
+<div class="toast-container" id="toast-container"></div>
+
+<div class="connection-banner hidden" id="connection-banner">
+    <span class="connection-banner-dot"></span>
+    <span id="connection-banner-text">Server disconnected. Attempting to reconnect...</span>
+</div>
+
+<script src="app.js"></script>
+<script>
+    feather.replace();
+</script>
+</body>
+</html>
