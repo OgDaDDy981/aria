@@ -1,6 +1,12 @@
 """
-ARIA — Web Server Backend (v2.0 — SSE Streaming)
-Provides a local REST API with SSE streaming for ReAct loop execution.
+ARIA — Web Server & Agent Command Center Backend (v3.0)
+Provides REST API & Real-time SSE streaming for the autonomous desktop AI agent.
+Features:
+  - Interactive Human-In-The-Loop (HITL) approval protocol via SSE and REST
+  - Dynamic local Ollama model management and health diagnostics
+  - Real-time ReAct loop state streaming (thoughts, tool calls, results, observations)
+  - Remote control security layer with token-based authentication
+  - Direct execution cancellation & emergency stop
 """
 
 import os
@@ -12,10 +18,11 @@ from pathlib import Path
 from flask import Flask, request, jsonify, send_from_directory, Response
 from flask_cors import CORS
 
-from config import SUPPORTED_PROVIDERS
-from memory.key_store import get_configured_providers, save_model_preference, load_model_preference
+import sys
+sys.path.insert(0, str(Path(__file__).parent))
+from config import SUPPORTED_PROVIDERS, DEFAULT_MODEL, SERVER_HOST, SERVER_PORT
+from memory.key_store import save_model_preference, load_model_preference
 from memory.history import ConversationMemory
-from memory.quota_tracker import QuotaTracker
 from models.router import ModelRouter, CLIENT_CLASSES
 from core.interpreter import TaskInterpreterPlanner, _is_simple_chat
 from core.executor import Executor, ExecutionResult
@@ -35,8 +42,10 @@ from memory.logger import logger
 app = Flask(__name__, static_folder="web")
 CORS(app)
 
-# ── Backend State ─────────────────────────────────────────────────────────────
+
 class AriaBackend:
+    """Core runtime managing intelligence, executor, permissions, and tool orchestration."""
+
     def __init__(self):
         self.permissions = PermissionManager()
         self.router = ModelRouter()
@@ -44,6 +53,7 @@ class AriaBackend:
         self.feedback = FeedbackLoop(self.router)
         self.memory = ConversationMemory()
         
+        # Tools Registry
         self.tools = ToolRegistry()
         self.tools.register("file_manager", FileManagerTool(self.permissions.sandbox))
         self.tools.register("content_generator", ContentGeneratorTool(self.router))
@@ -56,17 +66,17 @@ class AriaBackend:
         
         self.executor = Executor(self.tools, self.permissions, self.feedback)
         
-        # Override HITL to automatically approve for now
+        # Human-In-The-Loop Pending Approvals
+        self._pending_permissions: dict[str, dict] = {}
+        
+        # Configure Real HITL callbacks
         self.executor.set_hitl_callbacks(
-            ask_permission=lambda t, m: True,
-            ask_input=lambda t, m: "User input required (skipped in web mode)",
+            ask_permission=self._ask_permission_web,
+            ask_input=lambda t, m: "Acknowledged",
             show_info=lambda t, m: logger.info(f"{t}: {m}")
         )
         
         self.is_executing = False
-        self.execution_thread = None
-        
-        # ReAct streaming state
         self._current_task_id = None
         self._current_command = None
         self._task_events = []
@@ -74,89 +84,124 @@ class AriaBackend:
         
         self._ensure_ollama_running()
         self._load_settings()
-        
-    def _ensure_ollama_running(self):
-        """Ensure local Ollama engine is running on localhost:11434."""
-        try:
-            import urllib.request
-            urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=1.0)
-            return
-        except Exception:
-            pass
 
-        logger.info("Local Ollama not reachable — attempting background auto-start...", "SYSTEM")
+    def _ask_permission_web(self, title: str, message: str) -> bool:
+        """
+        Pauses executor thread, dispatches SSE approval event to frontend,
+        and awaits user decision via /api/permission_response.
+        """
+        req_id = str(uuid.uuid4())[:8]
+        event = threading.Event()
+        
+        self._pending_permissions[req_id] = {
+            "title": title,
+            "message": message,
+            "event": event,
+            "approved": False,
+        }
+        
+        # Push event into task event stream
+        self._task_events.append({
+            "type": "permission_request",
+            "id": req_id,
+            "title": title,
+            "message": message,
+            "timestamp": time.time(),
+        })
+        
+        logger.warning(f"HITL Approval required: {title} (ID: {req_id})", "SECURITY")
+        
+        # Wait up to 120 seconds for user action in UI
+        event.wait(timeout=120)
+        
+        perm = self._pending_permissions.pop(req_id, {})
+        approved = perm.get("approved", False)
+        logger.info(f"HITL Decision for {req_id}: {'APPROVED' if approved else 'DENIED'}", "SECURITY")
+        return approved
+
+    def _ensure_ollama_running(self):
+        """Ensure local Ollama service is reachable, or launch detached process."""
+        if self.router.is_online():
+            logger.info("Ollama engine verified active.", "SYSTEM")
+            return
+
+        logger.info("Local Ollama not reachable — auto-starting background service...", "SYSTEM")
         try:
-            import subprocess, shutil, sys
+            import subprocess, shutil
             local_app = os.path.expandvars(r"%LOCALAPPDATA%\Programs\Ollama\ollama.exe")
             exe = local_app if os.path.exists(local_app) else shutil.which("ollama")
             if exe:
                 creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
                 subprocess.Popen([exe, "serve"], creationflags=creationflags)
-                time.sleep(2.0)
-                logger.info("Ollama engine auto-started in background.", "SYSTEM")
+                time.sleep(2.5)
+                if self.router.is_online():
+                    logger.info("Ollama engine successfully started in background.", "SYSTEM")
         except Exception as e:
             logger.warning(f"Could not auto-start Ollama: {e}", "SYSTEM")
-        
+
     def _load_settings(self):
-        """Load saved model preference from disk, or use default."""
-        configured = get_configured_providers()
-        if not configured:
-            return
-        
-        # Load persisted preference
+        """Load persisted model preferences."""
         prefs = load_model_preference()
-        saved_provider = prefs.get("provider")
-        saved_model = prefs.get("model")
-        
-        if not saved_provider or saved_provider not in configured:
-            saved_provider = configured[0]
-            saved_model = SUPPORTED_PROVIDERS.get(saved_provider, {}).get("default_model", "")
-
-        all_models = SUPPORTED_PROVIDERS.get(saved_provider, {}).get("models", [])
-        if all_models and saved_model not in all_models:
-            saved_model = SUPPORTED_PROVIDERS.get(saved_provider, {}).get("default_model", "")
-            save_model_preference(saved_provider, saved_model)
-
-        tracker = QuotaTracker()
-        
-        # Smart fallback if the saved model is exhausted
-        if tracker.is_exhausted(saved_model):
-            logger.warning(f"Preferred model {saved_model} is exhausted today. Looking for fallback...", "SYSTEM")
-            for fallback_model in all_models:
-                if not tracker.is_exhausted(fallback_model):
-                    logger.info(f"Smart Startup: Auto-switched to {fallback_model} due to quota.", "SYSTEM")
-                    saved_model = fallback_model
-                    save_model_preference(saved_provider, saved_model)
-                    break
-
-        self.router.set_preferred(saved_provider, saved_model)
-        logger.info(f"Active model for session: {saved_provider}/{saved_model}", "SYSTEM")
+        saved_model = prefs.get("model", DEFAULT_MODEL)
+        installed = self.router.get_installed_models()
+        if installed and saved_model not in installed:
+            saved_model = installed[0]
+            save_model_preference("ollama", saved_model)
+        self.router.set_preferred("ollama", saved_model)
+        logger.info(f"Active model for ARIA session: ollama/{saved_model}", "SYSTEM")
 
     def recreate_executor(self):
-        """Instantly abandons the old executor state and creates a fresh one."""
-        self.executor.cancel()  # Signal the old one just in case
-        self.router.clear_dead_models()  # Clear transient error locks so new tasks work immediately
+        """Force stops ongoing task and resets executor state immediately."""
+        self.executor.cancel()
+        # Release any pending HITL events
+        for req in self._pending_permissions.values():
+            req["approved"] = False
+            req["event"].set()
+        self._pending_permissions.clear()
+
+        self.router.clear_dead_models()
         self.executor = Executor(self.tools, self.permissions, self.feedback)
         self.executor.set_hitl_callbacks(
-            ask_permission=lambda t, m: True,
-            ask_input=lambda t, m: "User input required (skipped in web mode)",
+            ask_permission=self._ask_permission_web,
+            ask_input=lambda t, m: "Acknowledged",
             show_info=lambda t, m: logger.info(f"{t}: {m}")
         )
         self.is_executing = False
         self._task_events = []
         self._task_result = None
-        # Clear clipboard to prevent residual content from leaking
-        try:
-            import pyperclip
-            pyperclip.copy('')
-        except Exception:
-            pass
-        logger.warning("Executor was force-recreated. Previous thread abandoned.", "SYSTEM")
+        logger.warning("Emergency stop executed. State cleanly reset.", "SYSTEM")
 
 
 backend = AriaBackend()
 
-# ── API Endpoints ────────────────────────────────────────────────────────────
+
+# ── Security & Remote Access Middleware ──────────────────────────────────────
+
+@app.before_request
+def check_remote_auth():
+    """Protect non-localhost access with authorization token if remote is enabled."""
+    client_ip = request.remote_addr
+    is_local = client_ip in ("127.0.0.1", "localhost", "::1")
+    if is_local:
+        return None  # Local traffic always permitted
+
+    # Remote traffic check
+    prefs = load_model_preference()
+    remote_enabled = prefs.get("remote_access_enabled", False)
+    if not remote_enabled:
+        return jsonify({"error": "Remote access is disabled on this ARIA host."}), 403
+
+    token = prefs.get("remote_token", "")
+    auth_header = request.headers.get("Authorization", "")
+    req_token = request.args.get("token", "")
+    if auth_header.startswith("Bearer "):
+        req_token = auth_header[7:]
+
+    if not token or req_token != token:
+        return jsonify({"error": "Unauthorized remote access token."}), 401
+
+
+# ── Static UI Routes ─────────────────────────────────────────────────────────
 
 @app.route("/")
 def index():
@@ -166,131 +211,175 @@ def index():
 def serve_static(path):
     return send_from_directory("web", path)
 
+
+# ── REST API Endpoints ───────────────────────────────────────────────────────
+
 @app.route("/api/status", methods=["GET"])
 def get_status():
+    installed = backend.router.get_installed_models()
+    active_prov, active_model = backend.router.get_preferred_info()
+    online = backend.router.is_online()
     return jsonify({
         "ready": not backend.is_executing,
-        "configured": len(get_configured_providers()) > 0,
-        "providers": SUPPORTED_PROVIDERS,
-        "current_model": backend.router.get_preferred_info()[1] or "llava"
+        "ollama_online": online,
+        "configured": True,
+        "current_model": active_model or DEFAULT_MODEL,
+        "models": installed or [DEFAULT_MODEL],
+        "is_executing": backend.is_executing,
+        "stats": backend.router._perf_tracker.get_stats(),
     })
+
+
+@app.route("/api/models", methods=["GET"])
+def get_models():
+    """Return live list of installed local Ollama models."""
+    models = backend.router.get_installed_models()
+    active_prov, active_model = backend.router.get_preferred_info()
+    return jsonify({
+        "models": models or [DEFAULT_MODEL],
+        "active_model": active_model or DEFAULT_MODEL,
+        "online": backend.router.is_online(),
+    })
+
 
 @app.route("/api/settings", methods=["GET"])
 def get_settings():
-    """Return current model settings and configuration state so frontend can sync."""
-    prov, model = backend.router.get_preferred_info()
-    active_prov = "ollama"
-    active_model = model or SUPPORTED_PROVIDERS["ollama"]["default_model"]
+    active_prov, active_model = backend.router.get_preferred_info()
+    installed = backend.router.get_installed_models()
+    prefs = load_model_preference()
     return jsonify({
-        "provider": active_prov,
-        "model": active_model,
-        "configured_providers": ["ollama"],
-        "has_key": True,
-        "models": SUPPORTED_PROVIDERS["ollama"]["models"]
+        "provider": "ollama",
+        "model": active_model or DEFAULT_MODEL,
+        "models": installed or [DEFAULT_MODEL],
+        "remote_access_enabled": prefs.get("remote_access_enabled", False),
+        "remote_token": prefs.get("remote_token", "aria-token-1234"),
     })
+
+
+@app.route("/api/settings", methods=["POST"])
+def update_settings():
+    data = request.json or {}
+    model = data.get("model", "").strip()
+    remote_enabled = data.get("remote_access_enabled")
+    remote_token = data.get("remote_token")
+
+    prefs = load_model_preference()
+    if model:
+        save_model_preference("ollama", model)
+        backend.router.set_preferred("ollama", model)
+    if remote_enabled is not None:
+        prefs["remote_access_enabled"] = bool(remote_enabled)
+    if remote_token:
+        prefs["remote_token"] = str(remote_token).strip()
+
+    from config import PREFERENCES_FILE
+    PREFERENCES_FILE.write_text(json.dumps(prefs, indent=2), encoding="utf-8")
+
+    return jsonify({"success": True, "message": f"Settings updated (Active Model: {model or backend.router.get_preferred_info()[1]})."})
+
+
+@app.route("/api/permission_response", methods=["POST"])
+def permission_response():
+    """User approved or denied a pending high-risk action in the web UI."""
+    data = request.json or {}
+    req_id = data.get("id")
+    approved = bool(data.get("approved", False))
+    
+    perm = backend._pending_permissions.get(req_id)
+    if perm:
+        perm["approved"] = approved
+        perm["event"].set()
+        logger.info(f"Received human permission for {req_id}: {approved}", "SECURITY")
+        return jsonify({"success": True, "approved": approved})
+    
+    return jsonify({"success": False, "error": "Request ID expired or not found"}), 404
+
 
 @app.route("/api/test_connection", methods=["POST"])
 def test_connection():
     data = request.json or {}
-    model = data.get("model", "") or SUPPORTED_PROVIDERS["ollama"]["default_model"]
+    model = data.get("model", "") or backend.router.get_preferred_info()[1]
     
-    cls = CLIENT_CLASSES.get("ollama")
-    if not cls:
-        return jsonify({"success": False, "error": "Local Ollama client class not found."})
-        
+    if not backend.router.is_online():
+        backend._ensure_ollama_running()
+
     try:
-        client = cls("ollama", model)
+        client = OllamaClient("ollama", model)
         if not client.initialize():
-            return jsonify({"success": False, "error": "Failed to connect to local Ollama. Is Ollama running on http://localhost:11434?"})
-        resp = client.generate("Hi! Connection test.", "Reply with 'OK'")
+            return jsonify({"success": False, "error": "Could not connect to Ollama on http://127.0.0.1:11434"})
+        
+        t0 = time.time()
+        resp = client.generate("Respond with OK", "You are a test assistant.")
+        dt = time.time() - t0
         if resp.success:
-            reply = resp.text.strip().replace("\n", " ")[:60]
-            return jsonify({"success": True, "message": f"Local AI verified! {model} responded: {reply}"})
+            return jsonify({
+                "success": True,
+                "message": f"Verified! Model '{model}' responded in {dt:.2f}s: {resp.text.strip()[:60]}",
+                "latency_s": round(dt, 2),
+            })
         else:
             return jsonify({"success": False, "error": resp.error or "Model request failed."})
     except Exception as e:
         return jsonify({"success": False, "error": str(e)})
 
-@app.route("/api/settings", methods=["POST"])
-def update_settings():
-    data = request.json or {}
-    provider = "ollama"
-    model = data.get("model", "") or SUPPORTED_PROVIDERS["ollama"]["default_model"]
-    
-    save_model_preference(provider, model)
-    backend.router.set_preferred(provider, model)
-    logger.info(f"Local AI model preference saved to disk: {provider}/{model}", "SYSTEM")
-        
-    return jsonify({
-        "success": True, 
-        "message": f"Local model set to {model}."
-    })
-
 
 @app.route("/api/chat", methods=["POST"])
 def chat():
-    data = request.json
+    data = request.json or {}
     command = data.get("command", "").strip()
-    
+
     if not command:
         return jsonify({"success": False, "error": "Empty command"})
     if backend.is_executing:
-        return jsonify({"success": False, "error": "ARIA is already executing a task."})
-    
-    # Clear transient error locks so each new user command starts fresh
-    backend.router.clear_dead_models()
+        return jsonify({"success": False, "error": "ARIA is currently executing another task."})
 
-    # Check if it's a simple chat (no tools needed)
+    backend.router.clear_dead_models()
     ctx = backend.memory.get_context_string()
-    
+
+    # Fast conversational Q&A
     if _is_simple_chat(command):
-        # Direct LLM answer - no streaming needed
         plan = backend.brain.interpret_and_plan(command, context=ctx)
         if plan.direct_response:
             backend.memory.add_interaction(command, plan.direct_response)
             return jsonify({"success": True, "type": "chat", "response": plan.direct_response})
         elif plan.error:
             return jsonify({"success": False, "error": plan.error})
-    
-    # Agentic task — return task_id for SSE streaming
+
+    # Autonomous agentic task stream
     task_id = str(uuid.uuid4())[:8]
     backend.is_executing = True
     backend._current_task_id = task_id
     backend._current_command = command
-    
-    # Start execution in background thread
-    def run_react():
+    backend._task_events = []
+    backend._task_result = None
+
+    def run_task():
         try:
-            events = []
             def event_cb(event):
-                events.append(event)
-                backend._task_events = events
-            
+                backend._task_events.append(event)
+
             result = backend.executor.execute_react_loop(
                 command, backend.brain, event_callback=event_cb, context_string=ctx
             )
-            backend.memory.add_interaction(command, result.summary)
+            backend.memory.add_interaction(command, result.summary or result.final_output)
             backend._task_result = result
         except Exception as e:
-            logger.error(f"ReAct loop crashed: {e}", "SERVER")
+            logger.error(f"Execution crashed: {e}", "SERVER")
             backend._task_result = ExecutionResult(
-                command=command, success=False, step_results=[], 
+                command=command, success=False, step_results=[],
                 summary=str(e), error=str(e)
             )
         finally:
             backend.is_executing = False
-    
-    backend._task_events = []
-    backend._task_result = None
-    threading.Thread(target=run_react, daemon=True).start()
-    
+
+    threading.Thread(target=run_task, daemon=True).start()
     return jsonify({"success": True, "type": "stream", "task_id": task_id})
 
 
 @app.route("/api/task_stream/<task_id>", methods=["GET"])
 def task_stream(task_id):
-    """SSE endpoint for streaming ReAct loop events to the frontend."""
-    def generate():
+    """SSE endpoint streaming live execution events to web command center."""
+    def event_generator():
         sent_count = 0
         while True:
             events = getattr(backend, '_task_events', [])
@@ -298,32 +387,27 @@ def task_stream(task_id):
                 event = events[sent_count]
                 yield f"data: {json.dumps(event)}\n\n"
                 sent_count += 1
-            
+
             result = getattr(backend, '_task_result', None)
             if result is not None:
-                # Send any remaining events
+                # Flush remaining events
                 events = getattr(backend, '_task_events', [])
                 while sent_count < len(events):
                     event = events[sent_count]
                     yield f"data: {json.dumps(event)}\n\n"
                     sent_count += 1
-                # Send final result
-                final = {
-                    "type": "complete",
-                    "success": result.success,
-                    "summary": result.summary,
-                    "error": result.error or ""
-                }
-                yield f"data: {json.dumps(final)}\n\n"
+
+                # Send final completion event
+                yield f"data: {json.dumps({'type': 'complete', 'success': result.success, 'summary': result.summary, 'error': result.error or ''})}\n\n"
                 return
-            
+
             if not backend.is_executing and result is None:
-                yield f'data: {json.dumps({"type": "error", "content": "Task terminated unexpectedly"})}\n\n'
+                yield f'data: {json.dumps({"type": "error", "content": "Execution terminated"})}\n\n'
                 return
-            
+
             time.sleep(0.1)
-    
-    return Response(generate(), mimetype="text/event-stream", headers={
+
+    return Response(event_generator(), mimetype="text/event-stream", headers={
         'Cache-Control': 'no-cache',
         'X-Accel-Buffering': 'no'
     })
@@ -333,38 +417,27 @@ def task_stream(task_id):
 def cancel():
     if backend.is_executing:
         backend.recreate_executor()
-        return jsonify({"success": True, "message": "Instantly Terminated."})
-    return jsonify({"success": False, "message": "Not executing."})
+        return jsonify({"success": True, "message": "Emergency Stop engaged. Execution terminated."})
+    return jsonify({"success": False, "message": "No task currently running."})
 
 
 @app.route("/api/reset", methods=["POST"])
 def reset():
-    """Reset conversation memory."""
     backend.memory.clear()
-    return jsonify({"success": True})
+    return jsonify({"success": True, "message": "Conversation context cleared."})
 
 
 @app.route("/api/logs", methods=["GET"])
 def get_logs():
     return jsonify({"logs": logger.get_recent(50)})
 
-@app.route("/api/stream_logs", methods=["GET"])
-def stream_logs():
-    def event_stream():
-        q = logger.subscribe()
-        while True:
-            try:
-                # Block until a new log entry is available
-                entry = q.get(timeout=30) # Keep-alive timeout
-                yield f"data: {json.dumps(entry)}\n\n"
-            except Exception:
-                # Send a keep-alive ping to prevent connection timeout
-                yield ": keep-alive\n\n"
-
-    return Response(event_stream(), mimetype="text/event-stream")
 
 def start_server():
-    app.run(host="127.0.0.1", port=5000, debug=False, use_reloader=False)
+    """Start local web server on configured host and port."""
+    prefs = load_model_preference()
+    host = "0.0.0.0" if prefs.get("remote_access_enabled", False) else SERVER_HOST
+    app.run(host=host, port=SERVER_PORT, debug=False, use_reloader=False)
+
 
 if __name__ == "__main__":
     start_server()

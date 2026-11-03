@@ -329,6 +329,16 @@ function connectTaskStream(taskId) {
                     addToolResultBubble(!!evt.success, evt.output || '');
                     break;
 
+                case 'permission_request':
+                    removeTypingIndicator();
+                    showHITLModal({
+                        id: evt.id,
+                        title: evt.title,
+                        message: evt.message,
+                        risk_level: 'high'
+                    });
+                    break;
+
                 case 'final_answer':
                     removeTypingIndicator();
                     addMessage('ai', evt.content || '');
@@ -626,22 +636,22 @@ const PROVIDER_MODELS = {
     ]
 };
 
-function updateModelSelect(provider = 'ollama', selectedModel = '') {
+function updateModelSelect(installedModels = [], selectedModel = '') {
     const modelSelect = document.getElementById('model-select');
     if (!modelSelect) return;
-    const models = PROVIDER_MODELS['ollama'] || [];
     modelSelect.innerHTML = '';
-    models.forEach(m => {
+    const list = installedModels.length > 0 ? installedModels : ['llava:latest'];
+    list.forEach(m => {
         const opt = document.createElement('option');
-        opt.value = m.val;
-        opt.textContent = m.text;
-        if (selectedModel && m.val === selectedModel) {
+        opt.value = m;
+        opt.textContent = `${m} (Local Offline AI)`;
+        if (selectedModel && (m === selectedModel || m.startsWith(selectedModel))) {
             opt.selected = true;
         }
         modelSelect.appendChild(opt);
     });
-    if (!selectedModel && models.length > 0) {
-        modelSelect.value = models[0].val;
+    if (!modelSelect.value && modelSelect.options.length > 0) {
+        modelSelect.options[0].selected = true;
     }
 }
 
@@ -655,27 +665,32 @@ async function loadSettings() {
         if (!res.ok) return;
         const data = await res.json();
         const model = data.model || 'llava';
-        updateModelSelect('ollama', model);
+        const installed = data.models || [];
+        updateModelSelect(installed, model);
         const badge = document.getElementById('current-model-display');
-        if (badge) badge.textContent = `JARVIS (${model})`;
+        if (badge) badge.textContent = `ARIA (${model})`;
+
+        const remoteToggle = document.getElementById('setting-remote-enabled');
+        if (remoteToggle) remoteToggle.checked = !!data.remote_access_enabled;
+        const remoteToken = document.getElementById('setting-remote-token');
+        if (remoteToken && data.remote_token) remoteToken.value = data.remote_token;
     } catch (e) {
         console.error('Failed to load settings:', e);
     }
 }
 
 async function loadSettingsForProvider(provider) {
-    updateModelSelect('ollama');
+    await loadSettings();
 }
 
 async function testConnection() {
     const model = document.getElementById('model-select').value;
-    
     showToast(`Testing local model ${model}...`, 'info');
     try {
         const res = await fetch('/api/test_connection', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ provider: 'ollama', model })
+            body: JSON.stringify({ model })
         });
         const data = await res.json();
         if (data.success) {
@@ -690,12 +705,20 @@ async function testConnection() {
 
 async function saveSettings() {
     const model = document.getElementById('model-select').value;
-    
+    const remoteToggle = document.getElementById('setting-remote-enabled');
+    const remoteToken = document.getElementById('setting-remote-token');
+
+    const payload = {
+        model,
+        remote_access_enabled: remoteToggle ? remoteToggle.checked : false,
+        remote_token: remoteToken ? remoteToken.value.trim() : 'aria-token-1234'
+    };
+
     try {
         const res = await fetch('/api/settings', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ provider: 'ollama', model })
+            body: JSON.stringify(payload)
         });
         const data = await res.json();
         if (data.success) {
@@ -713,55 +736,51 @@ async function saveSettings() {
 // Initial settings load
 setTimeout(loadSettings, 500);
 
-/* ── HITL Modal Logic ───────────────────────────────────────── */
+/* ── HITL Modal Logic (Real Human-In-The-Loop) ───────────────── */
 
-let currentHitlCallback = null;
+let currentHitlId = null;
 
 function showHITLModal(data) {
     const modal = document.getElementById('hitl-modal');
     
-    document.getElementById('hitl-tool-name').textContent = data.tool_name;
-    document.getElementById('hitl-tool-params').textContent = JSON.stringify(data.tool_params, null, 2);
-    document.getElementById('hitl-reasoning').textContent = `"${data.reasoning || 'No reasoning provided.'}"`;
+    document.getElementById('hitl-tool-name').textContent = data.title || "Authorization Request";
+    document.getElementById('hitl-tool-params').textContent = typeof data.message === 'string' ? data.message : JSON.stringify(data.message, null, 2);
+    document.getElementById('hitl-reasoning').textContent = "This sensitive desktop operation requires your explicit authorization before ARIA proceeds.";
     
     // Set risk badge
     const badge = document.getElementById('hitl-risk-badge');
-    badge.className = `hitl-risk ${data.risk_level || 'medium'}`;
-    let icon = 'alert-triangle';
-    if(data.risk_level === 'high') icon = 'alert-octagon';
-    if(data.risk_level === 'low') icon = 'info';
-    
-    badge.innerHTML = `<i data-feather="${icon}" style="width: 12px; height: 12px;"></i> ${data.risk_level || 'Medium'} Risk`;
+    badge.className = `hitl-risk ${data.risk_level || 'high'}`;
+    const icon = data.risk_level === 'high' ? 'alert-octagon' : 'alert-triangle';
+    badge.innerHTML = `<i data-feather="${icon}" style="width: 12px; height: 12px;"></i> ${data.risk_level === 'high' ? 'High' : 'Medium'} Risk Action`;
     feather.replace();
     
+    currentHitlId = data.id;
     modal.classList.remove('hidden');
-    
-    // Save callback id to resolve later
-    currentHitlCallback = data.callback_id;
 }
 
 async function resolveHITL(approved) {
-    if(!currentHitlCallback) return;
+    if (!currentHitlId) return;
+    const reqId = currentHitlId;
+    currentHitlId = null;
     
     document.getElementById('hitl-modal').classList.add('hidden');
     
     try {
-        await fetch('/api/hitl/resolve', {
+        const resp = await fetch('/api/permission_response', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-                callback_id: currentHitlCallback,
+                id: reqId,
                 approved: approved
             })
         });
-        
-        logSystem('hitl', `User ${approved ? 'approved' : 'rejected'} execution`, approved ? 'success' : 'warning');
+        const resData = await resp.json();
+        logSystem('hitl', `User ${approved ? 'approved' : 'rejected'} operation (${reqId})`, approved ? 'success' : 'warning');
+        showToast(approved ? 'Action Authorized' : 'Action Denied', approved ? 'success' : 'warning');
     } catch(err) {
         console.error(err);
-        showToast('Failed to send HITL resolution', 'error');
+        showToast('Failed to deliver authorization decision', 'error');
     }
-    
-    currentHitlCallback = null;
 }
 
 // Clear history

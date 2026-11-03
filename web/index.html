@@ -129,6 +129,9 @@
                 <button class="settings-nav-item" data-tab="execution">
                     <i data-feather="terminal" class="nav-icon"></i> Execution
                 </button>
+                <button class="settings-nav-item" data-tab="remote">
+                    <i data-feather="smartphone" class="nav-icon"></i> Remote Control
+                </button>
             </div>
             
             <div class="settings-panel glass">
@@ -211,6 +214,29 @@
                             <input type="checkbox" checked id="setting-replan">
                             <div class="toggle-track"></div>
                         </label>
+                    </div>
+                </div>
+
+                <!-- Remote Control Tab -->
+                <div class="settings-section hidden" id="tab-remote">
+                    <h2 class="settings-section-title">Secure Remote Access</h2>
+                    <p class="settings-section-desc">Control your Windows computer from your phone or another device over your local network.</p>
+
+                    <div class="setting-toggle-row">
+                        <div class="setting-toggle-info">
+                            <div class="setting-toggle-title">Enable Remote Access</div>
+                            <div class="setting-toggle-desc">Permit connections from mobile phones and other computers on the same network.</div>
+                        </div>
+                        <label class="toggle-wrapper">
+                            <input type="checkbox" id="setting-remote-enabled">
+                            <div class="toggle-track"></div>
+                        </label>
+                    </div>
+
+                    <div class="form-group" style="margin-top: 20px;">
+                        <label class="form-label">Security Pairing Token</label>
+                        <input type="text" class="form-input" id="setting-remote-token" value="aria-token-1234" style="background: var(--bg-input); color: var(--text-primary); border: 1px solid var(--border); padding: 8px 12px; border-radius: 6px; width: 100%; font-family: monospace;">
+                        <div class="form-hint">Requests from non-localhost IP addresses must provide this token via Bearer token or ?token= URL parameter.</div>
                     </div>
                 </div>
                 

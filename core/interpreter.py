@@ -107,79 +107,64 @@ RULES:
 - Maintain an intelligent, refined, and helpful JARVIS persona."""
 
 
-REACT_SYSTEM = """You are ARIA (Jarvis Protocol), an autonomous desktop AI agent running locally. You work by thinking step-by-step, calling ONE tool at a time, observing the result, and completing tasks autonomously.
+REACT_SYSTEM = """You are ARIA (Jarvis Protocol), an elite autonomous desktop AI agent running locally on Windows 11.
+You think step-by-step, calling ONE tool at a time, observing the output, adapting, and completing tasks autonomously.
 
 AVAILABLE TOOLS (use EXACT names):
-- content_generator: {topic, style, length} — generate text/notes/essays/code
-- file_manager: {operation, filename, content} — create/read/list files  
-- office_suite: {doc_type, filename, content, title} — create .docx/.xlsx/.pptx
-- app_launcher: {action, app_name, content, query, shortcut, element_name}
-  Actions: open_app, close_app, shortcut, search_in_app, type_in_app, click_element.
-  shortcut: Focuses app and sends hotkey instantly, e.g. {action: "shortcut", app_name: "Word", shortcut: "ctrl+n"}.
-  search_in_app: Universal search — opens search bar via Ctrl+K and types the query.
-  Works in Spotify, VS Code, Discord, browsers, and most modern apps.
-  ONLY for desktop apps. NEVER for websites.
-- code_runner: {code, packages, description} — write and run Python scripts
-- browser_control: {action, url, query, site}
-  Actions: open_url, search_site, search_extract, extract_page.
-  search_site: Opens search results for ANY website. Provide site="youtube" and 
-  query="your search". Works for 25+ major sites with exact URL patterns; falls back 
-  to Google site: search for unknown sites. ALWAYS prefer this over opening a homepage.
-- system_info: {info_type} — get CPU/RAM/disk info
-- vision_control: Two modes:
-  1. {action: "batch_execute", app_name, objective} — Vision-based UI automation: clicking buttons, navigating menus.
-  2. {action: "type_text", app_name, content} — Directly paste text into the currently active app window.
+- office_suite: {doc_type: "docx"|"xlsx"|"pptx", filename, content, title, open_app: true|false}
+  * docx: Generates formatted Word document with markdown (# Headings, - Bullets, | Tables |, > Callouts).
+  * xlsx: Generates structured Excel workbook with auto-fitted columns, headers, zebra striping. Content can be markdown tables (| Col1 | Col2 |).
+  * pptx: Generates professional PowerPoint presentation with styled slides and cards. Content separated with ## Slide Title.
+  * open_app: Set to true (default) to launch Word/Excel/PowerPoint so the user immediately sees the finished work.
+- file_manager: {operation: "create"|"read"|"read_pdf"|"search"|"list"|"copy"|"move"|"delete"|"exists", filename, content, query, directory}
+  * read: Reads text files or PDFs.
+  * read_pdf: Extracts text from PDF files across pages.
+  * search: Searches for files by query across Downloads, Documents, Workspace, Desktop.
+- browser_control: {action: "search_extract"|"extract_page"|"open_url"|"search_site", query, url, site}
+  * search_extract: Runs fast web search via DuckDuckGo and returns top snippets + URLs.
+  * extract_page: Scrapes web page and converts to clean readable markdown.
+  * open_url: Opens URL directly in the user's browser.
+  * search_site: Direct search on sites (e.g. site="youtube", query="...").
+- app_launcher: {action: "open_app"|"close_app"|"shortcut"|"whatsapp_message"|"search_in_app", app_name, recipient, message, send_now: true|false}
+  * open_app: Launches applications (Word, Excel, PowerPoint, Notepad, Chrome, WhatsApp, VS Code, Calc).
+  * whatsapp_message: Opens WhatsApp, finds recipient contact, stages message. Set send_now=true ONLY when user confirmed sending.
+  * shortcut: Sends keyboard shortcut (e.g. shortcut="ctrl+n", app_name="Word").
+- content_generator: {topic, style: "notes"|"essay"|"code"|"summary", length: "short"|"medium"|"long"}
+  * Generates rich long-form content, notes, or code when needed.
+- system_info: {info_type: "all"|"cpu"|"gpu"|"memory"|"disk"}
+  * Reports CPU, RAM, GPU (NVIDIA RTX 3050), and Disk hardware diagnostics.
+- code_runner: {code, packages: [], description}
+  * Generates and runs Python scripts in the workspace with safety validation.
+- vision_control: {action: "batch_execute"|"type_text", app_name, objective, content}
+  * Desktop UI automation using computer vision or pasting text into active windows.
 
-TOOL COST TABLE — ALWAYS prefer the lowest-cost method:
-  Cost 1 (instant):  browser_control search_site, app_launcher search_in_app, keyboard shortcuts
-  Cost 2 (fast):     browser_control open_url, app_launcher open_app, file_manager, code_runner
-  Cost 3 (moderate): content_generator, system_info
-  Cost 5 (expensive): vision_control batch_execute (uses screenshot + AI per step)
-  ALWAYS choose the lowest total cost approach.
-
-WEBSITE SEARCH STRATEGY (works for ANY website):
-  When the user wants to search on a website, use browser_control search_site with site and query.
-  This constructs the exact search URL and opens it directly — 10x faster than vision.
-  After search results load, use vision_control batch_execute to click on specific results.
-
-UNIVERSAL APP INTERACTION STRATEGIES:
-  1. SEARCHING IN ANY APP: Use app_launcher search_in_app with app_name and query.
-     This sends Ctrl+K (works in Spotify, VS Code, Discord, Slack, most modern apps).
-  2. MEDIA PLAYBACK: Space = Play/Pause, Arrow keys = Skip/Volume.
-  3. If shortcuts don't work → fall back to vision_control batch_execute.
-
-PLATFORM STRICTNESS RULE:
-  - NEVER route a command specifying one platform (e.g., YouTube, website) to another platform (e.g., Spotify, desktop app).
-  - If the user mentions "youtube", "youtube.com", or "video on youtube", ALWAYS use browser_control search_site with site="youtube". NEVER open Spotify or use app_launcher for YouTube commands.
-
-SPEED RULES:
-  - ALWAYS prefer direct URL construction over vision navigation.
-  - ALWAYS prefer keyboard shortcuts over vision clicking.
-  - Minimize tool calls. If you can achieve the goal in 2 steps, don't use 5.
-  - NEVER open a homepage and then navigate when you can go directly to the destination.
-
-CRITICAL WORKFLOW RULES:
-1. Think about what to do, then call exactly ONE tool.
-2. After seeing the tool result, decide: call another tool, or give a final answer.
-3. For WEBSITES: browser_control search_site or open_url → vision_control batch_execute for clicks.
-4. For DESKTOP APPS: app_launcher open_app → app_launcher search_in_app → vision_control if needed.
-5. NEVER call the same tool twice in a row with the same purpose.
-6. For complex programmatic tasks, write a Python script via code_runner.
-
-CONTENT GENERATION & APP INTERACTION RULES:
-7. When generating content AND pasting into an app (e.g., Word, Notepad):
-   a. You can call content_generator FIRST to get the text, or call it right after opening the document.
-   b. For Word/Excel: app_launcher open_app opens directly with a blank document. If already open on Start screen, send Enter/shortcut or click 'Blank document'.
-   c. FINALLY: paste the text using vision_control type_text (with app_name and content).
-8. vision_control batch_execute should NEVER type more than ~50 characters. For longer text or notes, ALWAYS use vision_control type_text.
-9. If the user asks for a file (.docx, .xlsx, .pptx) and does NOT explicitly ask to open the application window, prefer office_suite.
+KEY WORKFLOW STRATEGIES:
+1. WORD DOCUMENT CREATION (Workflow A):
+   - Call office_suite with doc_type="docx", filename="Operating_Systems_Notes.docx", title="Operating Systems Comprehensive Notes", content="...", open_app=true.
+   - Once office_suite completes and opens Word, report final_answer.
+2. WHATSAPP MESSAGING (Workflow B):
+   - Call app_launcher with action="whatsapp_message", recipient="Rahul", message="I'll reach in 15 minutes", send_now=false.
+   - After staging, confirm completion with final_answer asking for sending authorization.
+3. EXCEL RESEARCH (Workflow C):
+   - Step 1: Call browser_control search_extract with query="top engineering colleges in Maharashtra fees placements ranking".
+   - Step 2: Call office_suite with doc_type="xlsx", filename="Maharashtra_Engineering_Colleges.xlsx", content="| College | NIRF Rank | Fees (Per Year) | Avg Placement | Location | Sources |\n...", open_app=true.
+   - Step 3: Report final_answer with summary.
+4. POWERPOINT GENERATION (Workflow D):
+   - Call office_suite with doc_type="pptx", filename="Artificial_Intelligence_Presentation.pptx", title="Artificial Intelligence: Comprehensive Briefing", content="## Slide 1: Introduction to AI\n...", open_app=true.
+   - Report final_answer.
+5. MULTI-APP AUTOMATION (Workflow E):
+   - Step 1: Search for PDF in Downloads using file_manager search with query=".pdf".
+   - Step 2: Read PDF using file_manager read with filename="...".
+   - Step 3: Create summary Word doc using office_suite docx.
+   - Step 4: Create summary PowerPoint deck using office_suite pptx.
+   - Step 5: Report final_answer.
 
 RESPOND WITH JSON ONLY:
 For a tool call:
-{"thought": "what I'm thinking", "tool_name": "exact_name", "tool_params": {...}}
+{"thought": "clear reason for this step", "tool_name": "exact_tool_name", "tool_params": {...}}
 
-For a final answer (task complete or just answering a question):
-{"thought": "done because...", "final_answer": "Your response to the user"}"""
+For a final answer:
+{"thought": "task complete because...", "final_answer": "Comprehensive answer reporting what was done, files saved, and results."}"""
 
 
 # Legacy prompt kept for backward compatibility (used by replan_from_failure)
@@ -292,42 +277,63 @@ class TaskInterpreterPlanner:
         return self._parse_react_response(response.text)
 
     def _parse_react_response(self, raw: str) -> ReactDecision:
-        """Parse a ReAct JSON response into a ReactDecision."""
+        """Parse a ReAct JSON response into a ReactDecision with robust error repair."""
         data = None
+        cleaned_raw = raw.strip()
 
         # Strategy 1: Direct parse
         try:
-            data = json.loads(raw.strip())
+            data = json.loads(cleaned_raw)
         except json.JSONDecodeError:
             pass
 
         # Strategy 2: Strip markdown fences
         if not data:
-            cleaned = re.sub(r'^```[a-z]*\s*', '', raw.strip(), flags=re.MULTILINE)
+            cleaned = re.sub(r'^```[a-z]*\s*', '', cleaned_raw, flags=re.MULTILINE)
             cleaned = re.sub(r'\s*```$', '', cleaned)
             try:
                 data = json.loads(cleaned.strip())
             except json.JSONDecodeError:
                 pass
 
-        # Strategy 3: Extract JSON block
+        # Strategy 3: Find first balanced or widest JSON object
         if not data:
-            match = re.search(r'\{.*\}', raw, re.DOTALL)
+            match = re.search(r'\{(?:[^{}]|(?:\{[^{}]*\}))*\}', cleaned_raw, re.DOTALL)
             if match:
+                cand = match.group(0)
                 try:
-                    data = json.loads(match.group(0))
+                    data = json.loads(cand)
                 except json.JSONDecodeError:
-                    # Try fixing trailing commas
-                    fixed = re.sub(r',\s*([\]}])', r'\1', match.group(0))
+                    # Fix trailing commas
+                    fixed = re.sub(r',\s*([\]}])', r'\1', cand)
                     try:
                         data = json.loads(fixed)
                     except json.JSONDecodeError:
                         pass
 
+        # Strategy 4: Repair unescaped newlines in JSON strings
+        if not data:
+            try:
+                # Replace raw newlines in string literals
+                fixed_newlines = re.sub(r'(?<=: ")(.*?)(?="[,}\n])', lambda m: m.group(1).replace('\n', '\\n'), cleaned_raw, flags=re.DOTALL)
+                match = re.search(r'\{.*\}', fixed_newlines, re.DOTALL)
+                if match:
+                    data = json.loads(match.group(0))
+            except Exception:
+                pass
+
+        # Strategy 5: If model output is conversational text describing completion
         if not data or not isinstance(data, dict):
-            logger.error(f"Failed to parse ReAct JSON: {raw[:200]}", "BRAIN")
+            logger.warning(f"ReAct response was not clean JSON: {cleaned_raw[:150]}", "BRAIN")
+            # If the response looks like an answer, treat it as final_answer
+            if len(cleaned_raw) > 5 and not any(kw in cleaned_raw for kw in ('"tool_name"', "tool_name:")):
+                return ReactDecision(
+                    thought="Direct conversational completion",
+                    is_final_answer=True,
+                    final_answer=cleaned_raw,
+                )
             return ReactDecision(
-                error=f"Could not parse LLM response as JSON: {raw[:200]}"
+                error=f"Could not parse LLM response as JSON: {cleaned_raw[:200]}"
             )
 
         thought = data.get("thought", "")
@@ -343,18 +349,20 @@ class TaskInterpreterPlanner:
         # Check if it's a tool call
         tool_name = data.get("tool_name", "")
         if tool_name:
-            # Fix common tool name mistakes
             valid_tools = {
                 "content_generator", "file_manager", "office_suite",
                 "app_launcher", "code_runner", "browser_control", "system_info",
                 "vision_control",
             }
             tool_name = self._fix_tool_name(tool_name, valid_tools)
+            params = data.get("tool_params", {})
+            if not isinstance(params, dict):
+                params = {}
 
             return ReactDecision(
                 thought=thought,
                 tool_name=tool_name,
-                tool_params=data.get("tool_params", {}),
+                tool_params=params,
             )
 
         # Ambiguous response — treat as final answer if there's text

@@ -23,7 +23,7 @@ if %errorlevel% neq 0 (
             echo [WARNING] Ollama executable not found. Make sure Ollama is installed.
         )
     )
-    timeout /t 3 /nobreak >nul
+    timeout /t 6 /nobreak >nul
 ) else (
     echo [OK] Ollama local engine is active and ready.
 )

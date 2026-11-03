@@ -3,7 +3,7 @@
 ; =====================================================
 
 #define AppName "ARIA Desktop AI Agent"
-#define AppVersion "1.0.0"
+#define AppVersion "2.1.0"
 #define AppPublisher "ARIA Project"
 #define AppExeName "ARIA.exe"
 

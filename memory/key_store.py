@@ -1,83 +1,58 @@
 """
-ARIA — Encrypted API Key Storage
-Stores API keys locally using Fernet symmetric encryption.
-Keys are tied to the machine via a machine-specific salt.
+ARIA — Settings and Preferences Storage
+Persists user configuration (preferred local model, autonomy level, settings).
+No cloud API keys required — 100% local operation.
 """
 
 import json
-import os
-import platform
-import hashlib
-import base64
 from pathlib import Path
-from cryptography.fernet import Fernet, InvalidToken
 
 import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from config import KEYS_DIR, KEYS_FILE
+from config import CONFIG_DIR, PREFERENCES_FILE, DEFAULT_MODEL, DEFAULT_VISION_MODEL
 
 
-def _get_machine_key() -> bytes:
-    """Generate a Fernet key derived from machine-specific info."""
-    machine_id = f"{platform.node()}-{platform.machine()}-{os.getlogin()}-ARIA-SALT-v1"
-    digest = hashlib.sha256(machine_id.encode()).digest()
-    return base64.urlsafe_b64encode(digest)
+def save_model_preference(provider: str, model: str) -> None:
+    """Persist the user's preferred local model to disk."""
+    prefs = load_model_preference()
+    prefs["provider"] = "ollama"
+    prefs["model"] = model
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    PREFERENCES_FILE.write_text(json.dumps(prefs, indent=2), encoding="utf-8")
 
 
-def _get_fernet() -> Fernet:
-    """Get a Fernet instance with the machine-derived key."""
-    return Fernet(_get_machine_key())
+def load_model_preference() -> dict:
+    """Load the user's preferred local model from disk."""
+    if not PREFERENCES_FILE.exists():
+        return {"provider": "ollama", "model": DEFAULT_MODEL, "vision_model": DEFAULT_VISION_MODEL}
+    try:
+        data = json.loads(PREFERENCES_FILE.read_text(encoding="utf-8"))
+        if not data.get("provider"):
+            data["provider"] = "ollama"
+        if not data.get("model"):
+            data["model"] = DEFAULT_MODEL
+        return data
+    except (json.JSONDecodeError, OSError):
+        return {"provider": "ollama", "model": DEFAULT_MODEL, "vision_model": DEFAULT_VISION_MODEL}
 
 
-def save_api_key(provider: str, api_key: str) -> None:
-    """No-op: ARIA runs 100% locally with Ollama (no API keys used)."""
-    pass
+def get_configured_providers() -> list[str]:
+    """Return configured providers (Ollama is the local provider)."""
+    return ["ollama"]
 
+
+# Backward compatibility stubs for UI components that check has_api_key / load_api_key
+def has_api_key(provider: str) -> bool:
+    return provider == "ollama"
 
 def load_api_key(provider: str) -> str | None:
-    """Local offline operation: no API keys exist."""
-    return None
+    return "ollama" if provider == "ollama" else None
 
-
-def load_all_keys() -> dict:
-    """Local offline operation: no external API keys stored."""
-    return {}
-
+def save_api_key(provider: str, api_key: str) -> None:
+    pass
 
 def delete_api_key(provider: str) -> bool:
     return True
 
-
-def has_api_key(provider: str) -> bool:
-    """Returns True exclusively for local Ollama."""
-    return provider == "ollama"
-
-
-def get_configured_providers() -> list[str]:
-    """Return local offline providers."""
-    return ["ollama"]
-
-
-# ── Model Preference Persistence ──────────────────────────────────────────────
-
-_PREFS_FILE = KEYS_DIR / "preferences.json"
-
-def save_model_preference(provider: str, model: str) -> None:
-    """Persist the user's preferred provider/model to disk."""
-    prefs = load_model_preference()
-    prefs["provider"] = provider
-    prefs["model"] = model
-    _PREFS_FILE.write_text(json.dumps(prefs))
-
-def load_model_preference() -> dict:
-    """Load the user's preferred provider/model from disk."""
-    if not _PREFS_FILE.exists():
-        return {"provider": "ollama", "model": "llava"}
-    try:
-        data = json.loads(_PREFS_FILE.read_text())
-        if not data.get("provider"):
-            data["provider"] = "ollama"
-            data["model"] = "llava"
-        return data
-    except (json.JSONDecodeError, OSError):
-        return {"provider": "ollama", "model": "llava"}
+def load_all_keys() -> dict:
+    return {"ollama": "local"}

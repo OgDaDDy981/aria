@@ -282,6 +282,18 @@ class Executor:
                     vision_tool = self.tools.get_tool("vision_control")
                     if vision_tool and hasattr(vision_tool, '_cancel_event'):
                         vision_tool._cancel_event = self._cancel_event
+                    if step["tool_params"].get("action") in ("type_text", "batch_execute") and not step["tool_params"].get("content"):
+                        for prev_res in reversed(step_results):
+                            if prev_res.tool_name == "content_generator" and prev_res.success and prev_res.output:
+                                step["tool_params"]["content"] = prev_res.output
+                                break
+
+                # Auto-inject previous output into office_suite
+                if step["tool_name"] == "office_suite" and not step["tool_params"].get("content"):
+                    for prev_res in reversed(step_results):
+                        if prev_res.tool_name in ("content_generator", "file_manager") and prev_res.success and prev_res.output:
+                            step["tool_params"]["content"] = prev_res.output
+                            break
 
                 step_start = time.time()
                 tool_result = self.tools.execute(step["tool_name"], step["tool_params"])
@@ -478,6 +490,45 @@ class Executor:
                     })
                 break
             else:
+                # ── Risk Check & Human-In-The-Loop Approval ──
+                is_risky, risk_title, risk_msg = self._check_react_tool_risk(tool_name, tool_params)
+                if is_risky:
+                    log.warning(f"High risk operation intercepted: {risk_title}")
+                    if self._ask_permission_callback:
+                        allowed = self._ask_permission_callback(risk_title, risk_msg)
+                        if not allowed:
+                            log.warning(f"Operation denied by user: {risk_title}")
+                            history.append({
+                                "role": "tool",
+                                "content": f"USER DENIED AUTHORIZATION: {risk_title}. Do not attempt this sensitive operation again without explicit consent."
+                            })
+                            step_results.append(StepResult(
+                                step_number=iteration,
+                                description=f"Denied by user: {risk_title}",
+                                tool_name=tool_name,
+                                success=False,
+                                error="User denied permission.",
+                                skipped=True,
+                            ))
+                            if event_callback:
+                                event_callback({
+                                    "type": "tool_result",
+                                    "tool": tool_name,
+                                    "success": False,
+                                    "output": f"Permission denied for {risk_title}",
+                                    "error": "User denied permission",
+                                    "iteration": iteration,
+                                })
+                            continue
+
+                # Auto-inject: if office_suite with empty content but we have generated content, use it
+                if tool_name == "office_suite" and not tool_params.get("content"):
+                    for prev_result in reversed(step_results):
+                        if prev_result.tool_name in ("content_generator", "file_manager") and prev_result.success and prev_result.output:
+                            tool_params["content"] = prev_result.output
+                            log.info(f"Auto-injected {prev_result.tool_name} output into office_suite content")
+                            break
+
                 # Wire cancel event into vision_control so force-stop works mid-vision-loop
                 if tool_name == "vision_control":
                     vision_tool = self.tools.get_tool("vision_control")
@@ -604,6 +655,37 @@ class Executor:
         if not checkpoint_file.exists():
             logger.warning("No checkpoint found to resume.", "EXECUTOR")
             return None
+
+    def _check_react_tool_risk(self, tool_name: str, tool_params: dict) -> tuple[bool, str, str]:
+        """
+        Classifies whether an action is HIGH RISK and requires explicit human authorization.
+        Returns: (is_high_risk, title, message)
+        """
+        # 1. File deletion
+        if tool_name == "file_manager":
+            op = tool_params.get("operation", "").lower()
+            if op in ("delete", "remove", "unlink"):
+                fn = tool_params.get("filename", "unspecified file")
+                return True, "Confirm File Deletion", f"ARIA is requesting permission to permanently delete: '{fn}'"
+
+        # 2. WhatsApp message dispatch
+        elif tool_name == "app_launcher":
+            action = tool_params.get("action", "").lower()
+            if action in ("whatsapp_message", "send_whatsapp") and tool_params.get("send_now", False):
+                recipient = tool_params.get("recipient", "contact")
+                msg = tool_params.get("message", "")
+                return True, "Authorize WhatsApp Message", f"Send message to '{recipient}':\n\n\"{msg}\""
+
+        # 3. Code runner / script execution
+        elif tool_name == "code_runner":
+            desc = tool_params.get("description", "Python Script")
+            code = tool_params.get("code", "")
+            # Check for risky patterns
+            val = self.permissions.check_script(code)
+            if val and val.permission == "ask":
+                return True, f"Execute Script: {desc}", f"Script contains sensitive operations:\n{val.reason}"
+
+        return False, "", ""
         
         try:
             with open(checkpoint_file, "r", encoding="utf-8") as f:
@@ -641,6 +723,37 @@ class Executor:
         except Exception as e:
             logger.error(f"Failed to resume checkpoint: {e}", "EXECUTOR")
             return None
+
+    def _check_react_tool_risk(self, tool_name: str, tool_params: dict) -> tuple[bool, str, str]:
+        """
+        Classifies whether an action is HIGH RISK and requires explicit human authorization.
+        Returns: (is_high_risk, title, message)
+        """
+        # 1. File deletion
+        if tool_name == "file_manager":
+            op = tool_params.get("operation", "").lower()
+            if op in ("delete", "remove", "unlink"):
+                fn = tool_params.get("filename", "unspecified file")
+                return True, "Confirm File Deletion", f"ARIA is requesting permission to permanently delete: '{fn}'"
+
+        # 2. WhatsApp message dispatch
+        elif tool_name == "app_launcher":
+            action = tool_params.get("action", "").lower()
+            if action in ("whatsapp_message", "send_whatsapp") and tool_params.get("send_now", False):
+                recipient = tool_params.get("recipient", "contact")
+                msg = tool_params.get("message", "")
+                return True, "Authorize WhatsApp Message", f"Send message to '{recipient}':\n\n\"{msg}\""
+
+        # 3. Code runner / script execution
+        elif tool_name == "code_runner":
+            desc = tool_params.get("description", "Python Script")
+            code = tool_params.get("code", "")
+            # Check for risky patterns
+            val = self.permissions.check_script(code)
+            if val and val.permission == "ask":
+                return True, f"Execute Script: {desc}", f"Script contains sensitive operations:\n{val.reason}"
+
+        return False, "", ""
 
     def execute_plan(self, plan: TaskPlan,
                      status_callback: Optional[Callable] = None) -> ExecutionResult:
@@ -1003,6 +1116,37 @@ class Executor:
                 return self.permissions.check_script(code)
 
         return None
+
+    def _check_react_tool_risk(self, tool_name: str, tool_params: dict) -> tuple[bool, str, str]:
+        """
+        Classifies whether an action is HIGH RISK and requires explicit human authorization.
+        Returns: (is_high_risk, title, message)
+        """
+        # 1. File deletion
+        if tool_name == "file_manager":
+            op = tool_params.get("operation", "").lower()
+            if op in ("delete", "remove", "unlink"):
+                fn = tool_params.get("filename", "unspecified file")
+                return True, "Confirm File Deletion", f"ARIA is requesting permission to permanently delete: '{fn}'"
+
+        # 2. WhatsApp message dispatch
+        elif tool_name == "app_launcher":
+            action = tool_params.get("action", "").lower()
+            if action in ("whatsapp_message", "send_whatsapp") and tool_params.get("send_now", False):
+                recipient = tool_params.get("recipient", "contact")
+                msg = tool_params.get("message", "")
+                return True, "Authorize WhatsApp Message", f"Send message to '{recipient}':\n\n\"{msg}\""
+
+        # 3. Code runner / script execution
+        elif tool_name == "code_runner":
+            desc = tool_params.get("description", "Python Script")
+            code = tool_params.get("code", "")
+            # Check for risky patterns
+            val = self.permissions.check_script(code)
+            if val and val.permission == "ask":
+                return True, f"Execute Script: {desc}", f"Script contains sensitive operations:\n{val.reason}"
+
+        return False, "", ""
 
     def _sanitize_for_injection(self, value: str) -> str:
         if not value: return ""

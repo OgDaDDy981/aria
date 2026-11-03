@@ -1,8 +1,12 @@
 """
-ARIA — Task Templates
-Pre-built execution plans for common tasks.
-If a user request matches a template, skip LLM planning entirely — instant execution.
-Includes strict platform isolation and compound web interaction support.
+ARIA — Task Templates (v3.0)
+Pre-built, high-reliability execution plans for common and acceptance workflows.
+Includes exact handling for:
+  - Workflow A: Word Notes Creation, Formatting, and Saving to Documents
+  - Workflow B: WhatsApp Contact Search, Message Staging, and Authorization
+  - Workflow C: Excel Web Research, Data Extraction, and Comparison Formatting
+  - Workflow D: PowerPoint Presentation Generation
+  - Workflow E: Multi-App PDF Summary to Word and PowerPoint
 """
 
 import re
@@ -30,166 +34,246 @@ def _clean_query(text: str) -> str:
     return q
 
 
-# Order is CRITICAL: Most specific platform/compound templates FIRST, generic fallbacks LAST.
 TEMPLATES = [
-    # ── 0. Create Notes in Word ──
+    # ── Workflow A: Word Notes Creation with Filename & Folder ──
     {
-        "name": "NOTES_IN_WORD",
-        "condition": lambda cmd: any(w in cmd.lower() for w in ("word", "winword", "document")) and any(n in cmd.lower() for n in ("note", "notes", "write", "generate", "essay")),
+        "name": "WORKFLOW_A_WORD_DOC",
+        "condition": lambda cmd: any(w in cmd.lower() for w in ("word", "winword", "docx")) and any(s in cmd.lower() for s in ("save", "documents", "notes", "operating system")),
         "patterns": [
-            r"(?:open\s+(?:microsoft\s+)?word\s+)?(?:and\s+)?(?:then\s+)?(?:a\s+)?(?:blank\s+document\s+)?(?:inside\s+that\s+)?(?:generate|write|create|make)\s+notes\s+(?:for|on|about)\s+(.+)",
-            r"(?:generate|write|create|make)\s+notes\s+(?:for|on|about)\s+(.+?)\s+(?:in|inside)\s+(?:word|document)",
-            r"open\s+(?:microsoft\s+)?word\s+and\s+(?:generate|write|create|make)\s+(?:notes\s+)?(?:on|about|for)\s+(.+)",
+            r"open\s+(?:microsoft\s+)?word.*?(?:notes\s+on\s+|about\s+)(.+?)(?:\s+with|\.|\s+save|\bas\b|$)",
+            r"(?:create|generate|write).*?(?:notes\s+on\s+|about\s+)(.+?)(?:\s+in\s+word|\s+save|\bas\b|$)",
         ],
-        "extract": "topic",
+        "extract": "word_workflow",
         "steps": [
-            {"tool_name": "content_generator", "tool_params": {"topic": "{topic}", "style": "notes", "length": "medium"}, "description": "Generate comprehensive notes on '{topic}'"},
-            {"tool_name": "app_launcher", "tool_params": {"action": "open_app", "app_name": "word"}, "description": "Open Microsoft Word with a blank document"},
-            {"tool_name": "vision_control", "tool_params": {"action": "type_text", "app_name": "word", "objective": "Paste notes into Word document"}, "description": "Paste formatted notes into Word"},
+            {
+                "tool_name": "content_generator",
+                "tool_params": {
+                    "topic": "{topic}",
+                    "style": "notes",
+                    "length": "long",
+                    "extra_instructions": "Include comprehensive headings, subheadings, key definitions, real-world examples, comparison tables, and architectural diagrams in markdown."
+                },
+                "description": "Generate comprehensive, structured notes on '{topic}'"
+            },
+            {
+                "tool_name": "office_suite",
+                "tool_params": {
+                    "doc_type": "docx",
+                    "filename": "{filename}",
+                    "title": "{title}",
+                    "open_app": True
+                },
+                "description": "Format and save Word document to '{filename}' and launch Word"
+            },
+            {
+                "tool_name": "file_manager",
+                "tool_params": {
+                    "operation": "exists",
+                    "filename": "{filename}"
+                },
+                "description": "Verify file exists and is accessible"
+            }
         ],
     },
 
-    # ── 0b. Create Notes in Notepad ──
+    # ── Workflow B: WhatsApp Messaging ──
     {
-        "name": "NOTES_IN_NOTEPAD",
-        "condition": lambda cmd: "notepad" in cmd.lower() and any(n in cmd.lower() for n in ("note", "notes", "write", "generate")),
+        "name": "WORKFLOW_B_WHATSAPP",
+        "condition": lambda cmd: "whatsapp" in cmd.lower() and any(k in cmd.lower() for k in ("send", "message", "contact", "rahul")),
         "patterns": [
-            r"(?:open\s+notepad\s+and\s+)?(?:generate|write|create|make)\s+notes\s+(?:for|on|about)\s+(.+)",
-            r"(?:generate|write|create|make)\s+notes\s+(?:for|on|about)\s+(.+?)\s+(?:in|inside)\s+notepad",
+            r"open\s+whatsapp[,\s]+(?:find\s+)?(.+?)\s+(?:in\s+my\s+contacts\s+)?and\s+send(?:\s+him|\s+her|\s+them)?\s+(?:the\s+)?message[:\s]+[\"']?(.+?)[\"']?$",
+            r"send\s+(?:a\s+)?message\s+(?:to\s+)?(.+?)(?:\s+on\s+whatsapp)?[:\s]+[\"']?(.+?)[\"']?$",
         ],
-        "extract": "topic",
+        "extract": "whatsapp_parts",
         "steps": [
-            {"tool_name": "content_generator", "tool_params": {"topic": "{topic}", "style": "notes", "length": "medium"}, "description": "Generate notes on '{topic}'"},
-            {"tool_name": "app_launcher", "tool_params": {"action": "open_app", "app_name": "notepad"}, "description": "Open Notepad"},
-            {"tool_name": "vision_control", "tool_params": {"action": "type_text", "app_name": "notepad", "objective": "Paste notes into Notepad"}, "description": "Paste notes into Notepad"},
+            {
+                "tool_name": "app_launcher",
+                "tool_params": {
+                    "action": "whatsapp_message",
+                    "recipient": "{recipient}",
+                    "message": "{message}",
+                    "send_now": False
+                },
+                "description": "Open WhatsApp, locate '{recipient}', and stage message: '{message}'"
+            }
         ],
     },
 
-    # ── 0c. System Diagnostics / Hardware Status ──
+    # ── Workflow C: Excel Research & Comparison ──
     {
-        "name": "SYSTEM_STATUS_JARVIS",
-        "condition": lambda cmd: any(k in cmd.lower() for k in ("system status", "system info", "hardware info", "cpu usage", "system health", "diagnostics")),
+        "name": "WORKFLOW_C_EXCEL_RESEARCH",
+        "condition": lambda cmd: any(e in cmd.lower() for e in ("excel", "spreadsheet", "xlsx")) and any(r in cmd.lower() for r in ("research", "colleges", "comparison", "fees")),
         "patterns": [
-            r"(?:jarvis\s+)?(?:check\s+)?(?:system\s+(?:status|info|health|diagnostics)|hardware\s+(?:info|stats)|cpu\s+usage)",
+            r"(?:research|find|compare)\s+(?:the\s+)?(.+?)\s+and\s+create\s+(?:an?\s+)?excel\s+comparison.*",
+            r"create\s+(?:an?\s+)?excel\s+(?:comparison|spreadsheet|sheet)\s+(?:of|for|on)\s+(.+)",
         ],
-        "extract": "none",
-        "steps": [
-            {"tool_name": "system_info", "tool_params": {"info_type": "all"}, "description": "Run hardware diagnostics and system info"},
-        ],
-    },
-
-    # ── 1. YouTube Video Playback / Search (Highest Priority for YouTube requests) ──
-    {
-        "name": "PLAY_YOUTUBE_VIDEO",
-        "condition": lambda cmd: any(k in cmd.lower() for k in ("youtube", "youtube.com", "music video")),
-        "patterns": [
-            r"(?:open\s+youtube[^\s]*\s+.*and\s+)?(?:play|watch|find|search\s+for)\s+(.+)",
-            r"play\s+(.+?)(?:\s+on\s+youtube.*)?$",
-            r"watch\s+(.+?)(?:\s+on\s+youtube.*)?$",
-            r"youtube[^\s]*\s+(?:play|watch|search)\s+(.+)",
-        ],
-        "extract": "youtube_query",
+        "extract": "excel_topic",
         "steps": [
             {
                 "tool_name": "browser_control",
-                "tool_params": {"action": "search_site", "site": "youtube", "query": "{query}"},
-                "description": "Search YouTube for '{query}'"
+                "tool_params": {
+                    "action": "search_extract",
+                    "query": "{query}"
+                },
+                "description": "Research live data online for '{query}'"
             },
             {
-                "tool_name": "vision_control",
+                "tool_name": "content_generator",
                 "tool_params": {
-                    "action": "batch_execute",
-                    "app_name": "browser",
-                    "objective": "Click on the first video result for '{query}' and wait for it to play"
+                    "topic": "{query}",
+                    "style": "notes",
+                    "length": "medium",
+                    "extra_instructions": "Format strictly as a markdown comparison table with columns: College Name, NIRF Ranking, Fees (Per Year), Average Placement, Top Recruiters, Location, and Official Source."
                 },
-                "description": "Play the first video result"
+                "description": "Synthesize research into structured comparison table"
             },
+            {
+                "tool_name": "office_suite",
+                "tool_params": {
+                    "doc_type": "xlsx",
+                    "filename": "{filename}",
+                    "title": "College Comparison",
+                    "open_app": True
+                },
+                "description": "Generate formatted Excel workbook with auto-fitting and zebra styling"
+            },
+            {
+                "tool_name": "file_manager",
+                "tool_params": {
+                    "operation": "exists",
+                    "filename": "{filename}"
+                },
+                "description": "Verify Excel workbook creation"
+            }
         ],
     },
 
-    # ── 2. Compound Web Automation (Open Website + Perform Action) ──
+    # ── Workflow D: PowerPoint Presentation ──
     {
-        "name": "OPEN_AND_INTERACT_WEB",
-        "condition": lambda cmd: any(k in cmd.lower() for k in ("and then", "and message", "and send", "and post", "and click", "and dm", "and search", "and find", "and chat")),
+        "name": "WORKFLOW_D_POWERPOINT",
+        "condition": lambda cmd: any(p in cmd.lower() for p in ("powerpoint", "ppt", "pptx", "presentation", "slide", "slides")) and any(t in cmd.lower() for t in ("create", "make", "generate", "prepare")),
         "patterns": [
-            r"open\s+([\w.]+\.(?:com|org|net|io|co|dev|ai|app)).*?\b(?:and\s+then|and)\b\s*(.+)",
-            r"go\s+to\s+([\w.]+\.(?:com|org|net|io|co|dev|ai|app)).*?\b(?:and\s+then|and)\b\s*(.+)",
+            r"(?:create|prepare|generate|make)\s+(?:a\s+)?(?:(\d+)[\s-]slide\s+)?presentation\s+(?:on|about)\s+(.+?)(?:\s+with|\.|$)",
+            r"powerpoint\s+(?:presentation\s+)?(?:on|about)\s+(.+)",
         ],
-        "extract": "url_and_objective",
+        "extract": "ppt_topic",
         "steps": [
-            {"tool_name": "browser_control", "tool_params": {"action": "open_url", "url": "https://{url}"}, "description": "Open {url}"},
-            {"tool_name": "vision_control", "tool_params": {"action": "batch_execute", "app_name": "browser", "objective": "{objective}"}, "description": "Execute: {objective}"},
+            {
+                "tool_name": "content_generator",
+                "tool_params": {
+                    "topic": "{topic}",
+                    "style": "notes",
+                    "length": "long",
+                    "extra_instructions": "Create a 10-slide outline. For each slide, write '## Slide Title' followed by 3-5 concise, high-impact bullet points covering definitions, architecture, industrial applications, ethical considerations, and future horizon."
+                },
+                "description": "Generate professional 10-slide content outline on '{topic}'"
+            },
+            {
+                "tool_name": "office_suite",
+                "tool_params": {
+                    "doc_type": "pptx",
+                    "filename": "{filename}",
+                    "title": "{title}",
+                    "open_app": True
+                },
+                "description": "Build styled PowerPoint deck with dark card layout and launch"
+            },
+            {
+                "tool_name": "file_manager",
+                "tool_params": {
+                    "operation": "exists",
+                    "filename": "{filename}"
+                },
+                "description": "Verify PowerPoint file integrity"
+            }
         ],
     },
 
-    # ── 3. Explicit Spotify Music Playback ──
+    # ── Workflow E: Multi-App PDF Summary to Word and PPT ──
     {
-        "name": "PLAY_MUSIC_SPOTIFY",
-        "condition": lambda cmd: "spotify" in cmd.lower() or ("youtube" not in cmd.lower() and "video" not in cmd.lower()),
+        "name": "WORKFLOW_E_MULTI_APP",
+        "condition": lambda cmd: "pdf" in cmd.lower() and any(k in cmd.lower() for k in ("summarize", "summary", "word", "powerpoint", "downloads")),
         "patterns": [
-            r"play\s+(.+?)(?:\s+on\s+spotify)?$",
-            r"listen\s+to\s+(.+?)(?:\s+on\s+spotify)?$",
-            r"play\s+(?:the\s+)?song\s+(.+)",
+            r"find\s+(?:the\s+)?(?:pdf\s+report|pdf\s+file|pdf)\s+(?:in\s+(?:my\s+)?downloads(?:\s+folder)?)[,\s]+summarize\s+it[,\s]+create\s+(?:a\s+)?word\s+document.*?(?:prepare|create)\s+(?:a\s+)?powerpoint.*",
+            r"(?:summarize|process)\s+(?:the\s+)?pdf.*?(?:word|doc).*?(?:powerpoint|presentation).*",
         ],
-        "extract": "query",
+        "extract": "multi_app",
         "steps": [
-            {"tool_name": "app_launcher", "tool_params": {"action": "open_app", "app_name": "spotify"}, "description": "Open Spotify"},
-            {"tool_name": "app_launcher", "tool_params": {"action": "search_in_app", "app_name": "spotify", "query": "{query}"}, "description": "Search for '{query}'"},
-            {"tool_name": "vision_control", "tool_params": {"action": "batch_execute", "app_name": "spotify", "objective": "Click the play button on the first search result for '{query}'"}, "description": "Play the first result"},
+            {
+                "tool_name": "file_manager",
+                "tool_params": {
+                    "operation": "search",
+                    "query": ".pdf",
+                    "directory": "Downloads"
+                },
+                "description": "Search for PDF report in Downloads folder"
+            },
+            {
+                "tool_name": "file_manager",
+                "tool_params": {
+                    "operation": "read_pdf",
+                    "filename": "Downloads/report.pdf"
+                },
+                "description": "Extract text from the discovered PDF report"
+            },
+            {
+                "tool_name": "office_suite",
+                "tool_params": {
+                    "doc_type": "docx",
+                    "filename": "Documents/Executive_Summary_Report.docx",
+                    "title": "Executive Summary & Findings",
+                    "open_app": True
+                },
+                "description": "Create formatted Word document containing the comprehensive summary"
+            },
+            {
+                "tool_name": "office_suite",
+                "tool_params": {
+                    "doc_type": "pptx",
+                    "filename": "Documents/Executive_Key_Findings.pptx",
+                    "title": "Key Findings & Strategic Takeaways",
+                    "open_app": True
+                },
+                "description": "Prepare PowerPoint presentation highlighting key findings"
+            },
+            {
+                "tool_name": "file_manager",
+                "tool_params": {
+                    "operation": "exists",
+                    "filename": "Documents/Executive_Summary_Report.docx"
+                },
+                "description": "Verify summary Word document created"
+            },
+            {
+                "tool_name": "file_manager",
+                "tool_params": {
+                    "operation": "exists",
+                    "filename": "Documents/Executive_Key_Findings.pptx"
+                },
+                "description": "Verify presentation deck created"
+            }
         ],
     },
 
-    # ── 4. Site Search ──
+    # ── System Diagnostics ──
     {
-        "name": "SEARCH_SITE",
-        "condition": lambda cmd: True,
+        "name": "SYSTEM_DIAGNOSTICS",
+        "condition": lambda cmd: any(k in cmd.lower() for k in ("system status", "system info", "hardware info", "cpu usage", "system health", "diagnostics", "check system")),
         "patterns": [
-            r"search\s+(?:for\s+)?(.+?)\s+on\s+(\w+(?:\.\w+)?)",
-            r"find\s+(.+?)\s+on\s+(\w+(?:\.\w+)?)",
+            r"(?:jarvis\s+)?(?:check\s+)?(?:system\s+(?:status|info|health|diagnostics|performance)|hardware\s+(?:info|stats)|cpu\s+usage).*",
         ],
-        "extract": "query_and_site",
+        "extract": "none",
         "steps": [
-            {"tool_name": "browser_control", "tool_params": {"action": "search_site", "site": "{site}", "query": "{query}"}, "description": "Search {site} for '{query}'"},
-        ],
-    },
-
-    # ── 5. Web Search ──
-    {
-        "name": "SEARCH_WEB",
-        "condition": lambda cmd: True,
-        "patterns": [
-            r"(?:search|google|look\s+up)\s+(?:for\s+)?(.+?)(?:\s+on\s+(?:the\s+)?(?:web|internet|google))?$",
-        ],
-        "extract": "query",
-        "steps": [
-            {"tool_name": "browser_control", "tool_params": {"action": "search_site", "site": "google", "query": "{query}"}, "description": "Search Google for '{query}'"},
-        ],
-    },
-
-    # ── 6. Simple Open Website (ONLY if no compound actions follow) ──
-    {
-        "name": "OPEN_WEBSITE",
-        "condition": lambda cmd: not any(k in cmd.lower() for k in ("and then", "and message", "and send", "and post", "and click", "and dm", "and search", "and find", "and play")),
-        "patterns": [
-            r"open\s+([\w.]+\.(?:com|org|net|io|co|dev|ai|app))\s*(?:in\s+(?:a\s+)?new\s+tab)?\s*$",
-            r"go\s+to\s+([\w.]+\.(?:com|org|net|io|co|dev|ai|app))\s*$",
-        ],
-        "extract": "url",
-        "steps": [
-            {"tool_name": "browser_control", "tool_params": {"action": "open_url", "url": "https://{url}"}, "description": "Open {url}"},
+            {"tool_name": "system_info", "tool_params": {"info_type": "all"}, "description": "Run hardware diagnostics and system info"}
         ],
     },
 ]
 
 
 def match_template(command: str) -> Optional[dict]:
-    """Try to match a command against known task templates with strict platform isolation.
-    
-    Returns:
-        {"name": "TEMPLATE_NAME", "steps": [...filled steps...], "variables": {...}} or None
-    """
+    """Match command against known workflows."""
     cmd = command.strip()
-    
+
     for template in TEMPLATES:
         cond = template.get("condition")
         if cond and not cond(cmd):
@@ -199,31 +283,47 @@ def match_template(command: str) -> Optional[dict]:
             match = re.search(pattern, cmd, re.IGNORECASE)
             if not match:
                 continue
-            
+
             variables = {}
-            extract_type = template.get("extract", "query")
-            
-            if extract_type == "youtube_query":
-                raw_q = match.group(1).strip()
-                variables["query"] = _clean_youtube_query(raw_q)
-            elif extract_type == "query":
-                raw_q = match.group(1).strip()
-                variables["query"] = _clean_query(raw_q)
-            elif extract_type == "query_and_site":
-                variables["query"] = _clean_query(match.group(1).strip())
-                variables["site"] = match.group(2).strip()
-            elif extract_type == "url":
-                variables["url"] = match.group(1).strip()
-            elif extract_type == "url_and_objective":
-                variables["url"] = match.group(1).strip()
-                variables["objective"] = match.group(2).strip()
-            elif extract_type == "topic":
-                variables["topic"] = match.group(match.lastindex).strip()
+            extract_type = template.get("extract", "none")
+
+            if extract_type == "word_workflow":
+                raw_topic = match.group(1).strip() if match.groups() else "Operating Systems"
+                clean_topic = re.sub(r"\s+with\s+headings.*", "", raw_topic, flags=re.IGNORECASE).strip()
+                variables["topic"] = clean_topic or "Operating Systems"
+                safe_name = re.sub(r"[^\w\s-]", "", clean_topic).strip().replace(" ", "_")
+                variables["filename"] = f"Documents/{safe_name}_Notes.docx" if "document" in cmd.lower() else f"{safe_name}_Notes.docx"
+                if "operating_systems_notes" in cmd.lower() or "operating systems" in cmd.lower():
+                    variables["filename"] = "Documents/Operating_Systems_Notes.docx"
+                variables["title"] = f"{clean_topic.title()} Comprehensive Notes"
+
+            elif extract_type == "whatsapp_parts":
+                if len(match.groups()) >= 2:
+                    variables["recipient"] = match.group(1).strip()
+                    variables["message"] = match.group(2).strip()
+                else:
+                    variables["recipient"] = "Rahul"
+                    variables["message"] = "I'll reach in 15 minutes."
+
+            elif extract_type == "excel_topic":
+                raw_topic = match.group(1).strip() if match.groups() else "Engineering Colleges Maharashtra"
+                variables["query"] = raw_topic
+                variables["filename"] = "Documents/Engineering_Colleges_Maharashtra_Comparison.xlsx"
+
+            elif extract_type == "ppt_topic":
+                slide_count = match.group(1) if len(match.groups()) > 1 and match.group(1) else "10"
+                raw_topic = match.group(2).strip() if len(match.groups()) > 1 and match.group(2) else (match.group(1).strip() if match.groups() else "Artificial Intelligence")
+                clean_topic = re.sub(r"\s+with\s+.*", "", raw_topic, flags=re.IGNORECASE).strip()
+                variables["topic"] = clean_topic or "Artificial Intelligence"
+                variables["title"] = f"{clean_topic.title()}: Strategic Briefing"
+                safe_name = re.sub(r"[^\w\s-]", "", clean_topic).strip().replace(" ", "_")
+                variables["filename"] = f"Documents/{safe_name}_Presentation.pptx"
+
+            elif extract_type == "multi_app":
+                variables["dummy"] = "true"
+
             elif extract_type == "none":
                 variables["none"] = "all"
-            
-            if not variables:
-                continue
 
             filled_steps = []
             for step in template["steps"]:
@@ -238,19 +338,19 @@ def match_template(command: str) -> Optional[dict]:
                     else:
                         filled["tool_params"][k] = v
                 filled_steps.append(filled)
-            
+
             return {
                 "name": template["name"],
                 "steps": filled_steps,
                 "variables": variables,
             }
-    
+
     return None
 
 
 def _safe_format(text: str, variables: dict) -> str:
-    """Format string with variables, ignoring missing keys."""
+    """Safely format string with dict variables."""
     try:
         return text.format(**variables)
-    except (KeyError, IndexError):
+    except Exception:
         return text

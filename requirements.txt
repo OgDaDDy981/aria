@@ -1,42 +1,38 @@
-# ARIA — Requirements
+# ARIA — Local Autonomous Desktop AI Agent Requirements
 # Install with: pip install -r requirements.txt
 
-# LLM APIs
-google-genai>=1.0.0
+# Local LLM Client (OpenAI-compatible interface for Ollama)
 openai>=1.0.0
 
-# Office document creation
+# Document & Productivity Suite
 python-docx>=0.8.11
 openpyxl>=3.1.0
 python-pptx>=0.6.21
+pypdf>=4.0.0
 
-# Desktop automation — REAL app interaction
+# Desktop Automation & Native Windows Interaction
 pyautogui>=0.9.54
 pygetwindow>=0.0.9
 pywinauto>=0.6.8
 pyperclip>=1.8.2
 
-# UI
+# User Interface
 customtkinter>=5.2.0
 
-# Web Server
+# Web Command Center Server
 flask>=3.0.0
 flask-cors>=4.0.0
 
-# Security
-cryptography>=41.0.0
-
-# System monitoring
+# System Diagnostics & Process Control
 psutil>=5.9.0
-
-# Colored output
+cryptography>=41.0.0
 colorama>=0.4.6
 
-# LaTeX Rendering
+# Mathematical Rendering & Imaging
 matplotlib>=3.7.0
 pillow>=9.5.0
 
-# Web Scraping
+# Web Automation & Online Research
 requests>=2.31.0
 beautifulsoup4>=4.12.0
 markdownify>=0.11.6

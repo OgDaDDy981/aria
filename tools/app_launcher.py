@@ -232,6 +232,8 @@ class AppLauncherTool:
             return self._click_element(params)
         elif action == "search_in_app":
             return self._search_in_app(params)
+        elif action in ("whatsapp_message", "send_whatsapp", "whatsapp"):
+            return self._whatsapp_message(params)
         else:
             return self._open_app(params)
 
@@ -775,6 +777,91 @@ class AppLauncherTool:
                 "search_query": query,
             }
         )
+
+    def _whatsapp_message(self, params: dict) -> ToolResult:
+        """
+        Automates WhatsApp messaging:
+        1. Launches/focuses WhatsApp desktop or WhatsApp Web
+        2. Locates recipient in contacts
+        3. Types message
+        4. Enforces human authorization before transmission
+        """
+        import pyautogui
+        import pyperclip
+        import webbrowser
+        pyautogui.FAILSAFE = False
+
+        recipient = params.get("recipient", params.get("contact", params.get("to", ""))).strip()
+        message = params.get("message", params.get("content", params.get("text", ""))).strip()
+        send_now = params.get("send_now", params.get("confirmed", False))
+
+        if not recipient:
+            return ToolResult(success=False, error="No recipient contact provided for WhatsApp.")
+        if not message:
+            return ToolResult(success=False, error="No message content provided for WhatsApp.")
+
+        logger.info(f"WhatsApp automation initiated: recipient='{recipient}', send_now={send_now}", "APP_LAUNCHER")
+
+        # 1. Try to find and focus active WhatsApp window
+        w = find_window_by_pattern("whatsapp")
+        if not w:
+            # Try launching WhatsApp desktop
+            try:
+                subprocess.Popen("start whatsapp:", shell=True)
+                time.sleep(2.5)
+            except Exception:
+                pass
+            w = find_window_by_pattern("whatsapp")
+
+        # Fallback to browser WhatsApp Web if desktop app is not present
+        if not w:
+            logger.info("WhatsApp desktop not found, opening WhatsApp Web...", "APP_LAUNCHER")
+            webbrowser.open(f"https://web.whatsapp.com/")
+            time.sleep(3.0)
+            w = find_window_by_pattern("browser") or find_window_by_pattern("chrome") or find_window_by_pattern("edge")
+
+        if w:
+            force_activate_window(w)
+            time.sleep(0.8)
+
+        # 2. Search for contact using Ctrl+F or Ctrl+N (WhatsApp universal search shortcut)
+        pyautogui.hotkey("ctrl", "f")
+        time.sleep(0.4)
+        
+        # Clear search and paste recipient name
+        pyperclip.copy(recipient)
+        pyautogui.hotkey("ctrl", "v")
+        time.sleep(0.8)
+
+        # Press Enter or Down arrow to open the matching chat
+        pyautogui.press("enter")
+        time.sleep(0.8)
+
+        # Type message into chat bar via clipboard
+        pyperclip.copy(message)
+        pyautogui.hotkey("ctrl", "v")
+        time.sleep(0.4)
+
+        # 3. Check authorization for sending
+        if send_now:
+            pyautogui.press("enter")
+            time.sleep(0.5)
+            pyperclip.copy("")
+            return ToolResult(
+                success=True,
+                output=f"WhatsApp message dispatched to '{recipient}': \"{message}\"",
+                data={"recipient": recipient, "message": message, "status": "sent"}
+            )
+        else:
+            pyperclip.copy("")
+            return ToolResult(
+                success=True,
+                output=(
+                    f"WhatsApp message prepared for '{recipient}': \"{message}\". "
+                    f"Chat is open with message typed. User confirmation required to finalize sending."
+                ),
+                data={"recipient": recipient, "message": message, "status": "staged", "requires_approval": True}
+            )
 
     def _open_file(self, params: dict) -> ToolResult:
 

@@ -253,19 +253,29 @@ class BrowserControlTool:
         try:
             from duckduckgo_search import DDGS
             import warnings
-            warnings.filterwarnings("ignore", category=RuntimeWarning)
-            
-            results = list(DDGS().text(query, max_results=5))
-                    
+            warnings.filterwarnings("ignore")
+
+            results = []
+            try:
+                results = list(DDGS().text(query, max_results=5))
+            except Exception:
+                pass
+
             if not results:
-                return ToolResult(success=True, output=f"No results found for '{query}'")
-                
+                try:
+                    results = list(DDGS().text(query, backend="html", max_results=5))
+                except Exception:
+                    pass
+
+            if not results:
+                return ToolResult(success=True, output=f"Search returned 0 results for '{query}'. Try a broader query.")
+
             formatted = f"Search Results for '{query}':\n\n"
             for i, r in enumerate(results, 1):
                 formatted += f"{i}. {r.get('title', 'Unknown Title')}\n"
                 formatted += f"   URL: {r.get('href', '')}\n"
                 formatted += f"   Snippet: {r.get('body', '')}\n\n"
-                
+
             return ToolResult(
                 success=True,
                 output=formatted,
