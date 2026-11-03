@@ -40,8 +40,9 @@ TEMPLATES = [
         "name": "WORKFLOW_A_WORD_DOC",
         "condition": lambda cmd: any(w in cmd.lower() for w in ("word", "winword", "docx")) and any(s in cmd.lower() for s in ("save", "documents", "notes", "operating system")),
         "patterns": [
-            r"open\s+(?:microsoft\s+)?word.*?(?:notes\s+on\s+|about\s+)(.+?)(?:\s+with|\.|\s+save|\bas\b|$)",
-            r"(?:create|generate|write).*?(?:notes\s+on\s+|about\s+)(.+?)(?:\s+in\s+word|\s+save|\bas\b|$)",
+            r"(?:open\s+(?:microsoft\s+)?word[,\s]+(?:create\s+(?:a\s+)?blank\s+document[,\s]+)?)?(?:generate|create|write)\s+(?:detailed\s+|comprehensive\s+)?(?:notes\s+(?:on|about)\s+(?P<t1>[a-zA-Z\s]+?)|(?P<t2>[a-zA-Z\s]+?)\s+notes)(?:\s+with|\.|\s+(?:and\s+)?save|\bas\b|$)",
+            r"open\s+(?:microsoft\s+)?word.*?(?:notes\s+(?:on|about)\s+|about\s+)(.+?)(?:\s+with|\.|\s+(?:and\s+)?save|\bas\b|$)",
+            r"(?:create|generate|write).*?(?:notes\s+(?:on|about)\s+|about\s+)(.+?)(?:\s+in\s+word|\s+(?:and\s+)?save|\bas\b|$)",
         ],
         "extract": "word_workflow",
         "steps": [
@@ -267,6 +268,26 @@ TEMPLATES = [
             {"tool_name": "system_info", "tool_params": {"info_type": "all"}, "description": "Run hardware diagnostics and system info"}
         ],
     },
+
+    # ── Quick App Launch Fast-Path ──
+    {
+        "name": "APP_LAUNCH_DIRECT",
+        "condition": lambda cmd: any(cmd.lower().startswith(p) for p in ("open ", "launch ", "start ")) and not any(k in cmd.lower() for k in ("create", "notes", "summarize", "research", "send", "message", "write", "generate", "document", "spreadsheet", "presentation", "colleges")),
+        "patterns": [
+            r"^(?:open|launch|start)\s+(?:the\s+)?(.+?)(?:\s+app|\s+application)?(?:\.|$)",
+        ],
+        "extract": "app_name_extract",
+        "steps": [
+            {
+                "tool_name": "app_launcher",
+                "tool_params": {
+                    "action": "open_app",
+                    "app_name": "{app_name}"
+                },
+                "description": "Launch application: {app_name}"
+            }
+        ],
+    },
 ]
 
 
@@ -288,13 +309,24 @@ def match_template(command: str) -> Optional[dict]:
             extract_type = template.get("extract", "none")
 
             if extract_type == "word_workflow":
-                raw_topic = match.group(1).strip() if match.groups() else "Operating Systems"
-                clean_topic = re.sub(r"\s+with\s+headings.*", "", raw_topic, flags=re.IGNORECASE).strip()
+                fname_match = re.search(r"(?:as|to|into)\s+([a-zA-Z0-9_\.-]+\.docx)", cmd, re.IGNORECASE)
+                explicit_fname = fname_match.group(1).strip() if fname_match else ""
+
+                gd = match.groupdict() if hasattr(match, "groupdict") else {}
+                raw_topic = gd.get("t1") or gd.get("t2") or (match.group(1).strip() if match.groups() else "Operating Systems")
+                clean_topic = re.sub(r"\s+(?:with\s+headings|in\s+word).*", "", str(raw_topic), flags=re.IGNORECASE).strip()
                 variables["topic"] = clean_topic or "Operating Systems"
                 safe_name = re.sub(r"[^\w\s-]", "", clean_topic).strip().replace(" ", "_")
-                variables["filename"] = f"Documents/{safe_name}_Notes.docx" if "document" in cmd.lower() else f"{safe_name}_Notes.docx"
+
+                if explicit_fname:
+                    variables["filename"] = f"Documents/{explicit_fname}" if "document" in cmd.lower() else explicit_fname
+                else:
+                    variables["filename"] = f"Documents/{safe_name}_Notes.docx" if "document" in cmd.lower() else f"{safe_name}_Notes.docx"
+
                 if "operating_systems_notes" in cmd.lower() or "operating systems" in cmd.lower():
-                    variables["filename"] = "Documents/Operating_Systems_Notes.docx"
+                    if not explicit_fname:
+                        variables["filename"] = "Documents/Operating_Systems_Notes.docx"
+
                 variables["title"] = f"{clean_topic.title()} Comprehensive Notes"
 
             elif extract_type == "whatsapp_parts":
@@ -321,6 +353,10 @@ def match_template(command: str) -> Optional[dict]:
 
             elif extract_type == "multi_app":
                 variables["dummy"] = "true"
+
+            elif extract_type == "app_name_extract":
+                app_name = match.group(1).strip() if match.groups() else "File Explorer"
+                variables["app_name"] = app_name
 
             elif extract_type == "none":
                 variables["none"] = "all"

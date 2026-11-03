@@ -51,6 +51,10 @@ class ModelRouter:
         # Load persisted preference
         prefs = load_model_preference()
         self._preferred_model = prefs.get("model", DEFAULT_MODEL)
+        self._cached_models: list[str] = []
+        self._cached_models_time: float = 0.0
+        self._cached_online: bool = True
+        self._cached_online_time: float = 0.0
 
     def set_preferred(self, provider: str, model: str | None = None):
         """Set user's active model choice."""
@@ -67,16 +71,31 @@ class ModelRouter:
     def get_preferred_info(self) -> tuple[str, str]:
         return "ollama", self._preferred_model
 
-    def get_installed_models(self) -> list[str]:
-        """Fetch all locally downloaded models from Ollama."""
-        models = OllamaClient.get_installed_models()
-        if not models and self._preferred_model:
-            return [self._preferred_model]
-        return models
+    def get_installed_models(self, force_refresh: bool = False) -> list[str]:
+        """Fetch all locally downloaded models from Ollama with TTL caching."""
+        now = time.time()
+        if not force_refresh and self._cached_models and (now - self._cached_models_time < 30.0):
+            return self._cached_models
 
-    def is_online(self) -> bool:
-        """Check if local Ollama service is reachable."""
-        return OllamaClient.is_service_online()
+        models = OllamaClient.get_installed_models()
+        if models:
+            self._cached_models = models
+            self._cached_models_time = now
+            return models
+        elif self._preferred_model:
+            return [self._preferred_model]
+        return self._cached_models or [DEFAULT_MODEL]
+
+    def is_online(self, force_refresh: bool = False) -> bool:
+        """Check if local Ollama service is reachable with TTL caching."""
+        now = time.time()
+        if not force_refresh and (now - self._cached_online_time < 10.0):
+            return self._cached_online
+
+        online = OllamaClient.is_service_online()
+        self._cached_online = online
+        self._cached_online_time = now
+        return online
 
     def _get_or_create_client(self, model: str | None = None) -> BaseLLMClient | None:
         target_model = model or self._preferred_model or DEFAULT_MODEL

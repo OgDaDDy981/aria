@@ -42,6 +42,14 @@ class AriaLogger:
         """Register a callback function that receives new log entries for UI display."""
         self._callbacks.append(callback)
 
+    def remove_callback(self, callback):
+        """Unregister a log subscriber callback."""
+        try:
+            if callback in self._callbacks:
+                self._callbacks.remove(callback)
+        except Exception:
+            pass
+
     def _log(self, level: str, message: str, category: str = "SYSTEM"):
         """Internal logging method."""
         timestamp = datetime.datetime.now().strftime("%H:%M:%S")
@@ -97,7 +105,7 @@ class AriaLogger:
         return list(self._entries)
 
     def subscribe(self):
-        """Returns a Queue that receives new log entries (for SSE)."""
+        """Returns (queue, unsubscribe_fn) that receives new log entries (for SSE)."""
         import queue
         q = queue.Queue(maxsize=100)
         
@@ -108,10 +116,7 @@ class AriaLogger:
                 pass
                 
         self.add_callback(callback)
-        # We don't remove callbacks currently to keep it simple, 
-        # but in a robust system we'd need an unsubscribe. 
-        # Since it's a solo-dev desktop app, minor leak per reload is acceptable.
-        return q
+        return q, lambda: self.remove_callback(callback)
 
 # Global logger instance
 logger = AriaLogger()

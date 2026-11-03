@@ -63,6 +63,7 @@ class ReactDecision:
 _CHAT_PATTERNS = [
     r"\bwhat\s+is\b", r"\bhow\s+does\b", r"\bexplain\b", r"\bdefine\b",
     r"\bwhy\s+is\b", r"\bwho\s+is\b", r"\btell\s+me\b", r"\bwhat\s+are\b",
+    r"\bwhich\b", r"\bwho\s+are\s+you\b", r"\bare\s+you\b",
     r"\bcan\s+you\s+(tell|explain|describe|write|show|list|give)\b",
     r"\bwrite\s+(a\s+)?(code|script|program|function|poem|essay|letter|email)\b",
     r"\bgenerate\s+(a\s+)?(list|summary|overview|explanation)\b",
@@ -414,9 +415,18 @@ class TaskInterpreterPlanner:
             recent = "\n".join(lines[-4:]) if len(lines) > 4 else context
             prompt = f"Previous context:\n{recent}\n\nUser: {command}"
 
+        active_prov, active_model = self.router.get_preferred_info()
+        system_prompt = (
+            CHAT_SYSTEM +
+            f"\n\nCURRENT LOCAL RUNTIME ENVIRONMENT:\n"
+            f"- Runtime Engine: Ollama (100% offline, local endpoint http://127.0.0.1:11434)\n"
+            f"- Active Local AI Model: {active_model}\n"
+            f"- Host Operating System: Windows 11"
+        )
+
         response = self.router.generate(
             prompt=prompt,
-            system_prompt=CHAT_SYSTEM,
+            system_prompt=system_prompt,
             task_type="general",
         )
 

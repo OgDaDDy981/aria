@@ -14,6 +14,7 @@ import threading
 import time
 import json
 import uuid
+import queue
 from pathlib import Path
 from flask import Flask, request, jsonify, send_from_directory, Response
 from flask_cors import CORS
@@ -26,6 +27,7 @@ from memory.history import ConversationMemory
 from models.router import ModelRouter, CLIENT_CLASSES
 from core.interpreter import TaskInterpreterPlanner, _is_simple_chat
 from core.executor import Executor, ExecutionResult
+from core.task_manager import task_manager, TaskState
 from core.feedback import FeedbackLoop
 from tools.registry import ToolRegistry
 from tools.file_manager import FileManagerTool
@@ -341,81 +343,155 @@ def chat():
         plan = backend.brain.interpret_and_plan(command, context=ctx)
         if plan.direct_response:
             backend.memory.add_interaction(command, plan.direct_response)
-            return jsonify({"success": True, "type": "chat", "response": plan.direct_response})
+            return jsonify({
+                "success": True,
+                "type": "chat",
+                "response": plan.direct_response,
+                "model": backend.router.get_preferred_info()[1]
+            })
         elif plan.error:
             return jsonify({"success": False, "error": plan.error})
 
     # Autonomous agentic task stream
-    task_id = str(uuid.uuid4())[:8]
+    active_prov, active_model = backend.router.get_preferred_info()
+    task = task_manager.create_task(command, model_used=active_model)
     backend.is_executing = True
-    backend._current_task_id = task_id
-    backend._current_command = command
-    backend._task_events = []
-    backend._task_result = None
+    backend._current_task_id = task.task_id
 
     def run_task():
-        try:
-            def event_cb(event):
-                backend._task_events.append(event)
+        task.started_at = time.time()
+        task.emit_event("task_started", {
+            "model": active_model
+        }, new_state=TaskState.RUNNING)
 
+        def event_cb(event):
+            evt_type = event.get("type", "update")
+            task.emit_event(evt_type, event)
+
+        try:
             result = backend.executor.execute_react_loop(
                 command, backend.brain, event_callback=event_cb, context_string=ctx
             )
             backend.memory.add_interaction(command, result.summary or result.final_output)
-            backend._task_result = result
+            task.result = result
+            task.final_output = result.final_output or result.summary or ""
+            task.completed_at = time.time()
+
+            task.emit_event("complete", {
+                "success": result.success,
+                "summary": result.summary,
+                "final_output": task.final_output,
+                "error": result.error or ""
+            }, new_state=TaskState.COMPLETED if result.success else TaskState.FAILED)
         except Exception as e:
             logger.error(f"Execution crashed: {e}", "SERVER")
-            backend._task_result = ExecutionResult(
-                command=command, success=False, step_results=[],
-                summary=str(e), error=str(e)
-            )
+            task.error = str(e)
+            task.completed_at = time.time()
+            task.emit_event("task_failed", {
+                "error": str(e)
+            }, new_state=TaskState.FAILED)
+            task.emit_event("complete", {
+                "success": False,
+                "summary": f"Execution error: {e}",
+                "final_output": f"Execution error: {e}",
+                "error": str(e)
+            })
         finally:
             backend.is_executing = False
 
     threading.Thread(target=run_task, daemon=True).start()
-    return jsonify({"success": True, "type": "stream", "task_id": task_id})
+    return jsonify({
+        "success": True,
+        "type": "stream",
+        "task_id": task.task_id,
+        "model": active_model
+    })
 
 
 @app.route("/api/task_stream/<task_id>", methods=["GET"])
 def task_stream(task_id):
-    """SSE endpoint streaming live execution events to web command center."""
+    """SSE endpoint streaming live execution events to web command center with keep-alives."""
+    task = task_manager.get_task(task_id)
+    if not task:
+        # Fallback if task ID not found in manager yet
+        return jsonify({"success": False, "error": f"Task {task_id} not found"}), 404
+
+    event_q, unsubscribe = task.subscribe()
+
     def event_generator():
-        sent_count = 0
-        while True:
-            events = getattr(backend, '_task_events', [])
-            while sent_count < len(events):
-                event = events[sent_count]
-                yield f"data: {json.dumps(event)}\n\n"
-                sent_count += 1
-
-            result = getattr(backend, '_task_result', None)
-            if result is not None:
-                # Flush remaining events
-                events = getattr(backend, '_task_events', [])
-                while sent_count < len(events):
-                    event = events[sent_count]
+        try:
+            while True:
+                try:
+                    # Wait for next event with a 4-second timeout to allow keep-alives
+                    event = event_q.get(timeout=4.0)
                     yield f"data: {json.dumps(event)}\n\n"
-                    sent_count += 1
 
-                # Send final completion event
-                yield f"data: {json.dumps({'type': 'complete', 'success': result.success, 'summary': result.summary, 'error': result.error or ''})}\n\n"
-                return
-
-            if not backend.is_executing and result is None:
-                yield f'data: {json.dumps({"type": "error", "content": "Execution terminated"})}\n\n'
-                return
-
-            time.sleep(0.1)
+                    # If this is a terminal event, terminate the stream
+                    if event.get("type") in ("complete", "task_completed", "task_failed", "task_cancelled"):
+                        if task.state in (TaskState.COMPLETED, TaskState.FAILED, TaskState.CANCELLED):
+                            # Drain any remaining pending events
+                            while not event_q.empty():
+                                try:
+                                    rem = event_q.get_nowait()
+                                    yield f"data: {json.dumps(rem)}\n\n"
+                                except Exception:
+                                    break
+                            return
+                except queue.Empty:
+                    # Check if task is already finished
+                    if task.state in (TaskState.COMPLETED, TaskState.FAILED, TaskState.CANCELLED):
+                        return
+                    # Send keep-alive comment so browser/proxy never drops the connection during long inference
+                    yield ": keep-alive\n\n"
+        finally:
+            unsubscribe()
 
     return Response(event_generator(), mimetype="text/event-stream", headers={
         'Cache-Control': 'no-cache',
-        'X-Accel-Buffering': 'no'
+        'X-Accel-Buffering': 'no',
+        'Connection': 'keep-alive'
     })
+
+
+@app.route("/api/stream_logs", methods=["GET"])
+def stream_logs():
+    """SSE endpoint streaming live system logs to web console."""
+    log_q, unsubscribe = logger.subscribe()
+
+    def generate():
+        try:
+            # 1. Send recent history on initial connect
+            for item in logger.get_recent(25):
+                yield f"data: {json.dumps(item)}\n\n"
+
+            # 2. Stream live log entries with 10s keep-alive
+            while True:
+                try:
+                    entry = log_q.get(timeout=10.0)
+                    yield f"data: {json.dumps(entry)}\n\n"
+                except queue.Empty:
+                    yield ": keep-alive\n\n"
+        finally:
+            unsubscribe()
+
+    return Response(generate(), mimetype="text/event-stream", headers={
+        'Cache-Control': 'no-cache',
+        'X-Accel-Buffering': 'no',
+        'Connection': 'keep-alive'
+    })
+
+
+@app.route("/api/tasks", methods=["GET"])
+def get_tasks():
+    """Return recent task history."""
+    tasks = [t.to_dict() for t in task_manager._tasks.values()]
+    return jsonify({"tasks": tasks})
 
 
 @app.route("/api/cancel", methods=["POST"])
 def cancel():
-    if backend.is_executing:
+    cancelled = task_manager.cancel_active_task("Emergency Stop requested by user.")
+    if backend.is_executing or cancelled:
         backend.recreate_executor()
         return jsonify({"success": True, "message": "Emergency Stop engaged. Execution terminated."})
     return jsonify({"success": False, "message": "No task currently running."})

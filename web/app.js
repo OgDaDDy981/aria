@@ -99,16 +99,19 @@ document.querySelector('[data-action="toggle-panel"]').addEventListener('click',
 
 /* ── Server Heartbeat ──────────────────────────────────────── */
 
+let consecutiveHeartbeatFailures = 0;
+
 async function checkServerHealth() {
     try {
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 3000);
+        const timeout = setTimeout(() => controller.abort(), 8000);
         
         const resp = await fetch('/api/status', { signal: controller.signal });
         clearTimeout(timeout);
         
         if (resp.ok) {
             const data = await resp.json();
+            consecutiveHeartbeatFailures = 0;
             setConnectionState('ONLINE');
             lastHeartbeatSuccess = Date.now();
             if (data.current_model) {
@@ -116,8 +119,14 @@ async function checkServerHealth() {
                 if (badge) badge.textContent = data.current_model;
             }
             return true;
+        } else {
+            consecutiveHeartbeatFailures++;
         }
     } catch (e) {
+        consecutiveHeartbeatFailures++;
+    }
+
+    if (consecutiveHeartbeatFailures >= 2) {
         if (connectionState === 'ONLINE') {
             setConnectionState('OFFLINE');
         } else if (connectionState !== 'CHECKING') {
@@ -169,8 +178,9 @@ function setConnectionState(state) {
     }
 }
 
-// Start heartbeat
+// Start heartbeat and live system log stream
 checkServerHealth();
+setupLogStream();
 heartbeatInterval = setInterval(checkServerHealth, 5000);
 
 /* ── Chat Logic ─────────────────────────────────────────────── */
@@ -309,65 +319,127 @@ function closeTaskStream() {
 
 function connectTaskStream(taskId) {
     closeTaskStream();                               // clean up any prior stream
+    let taskHasFinalAnswer = false;
+    let streamRetryCount = 0;
 
     taskEventSource = new EventSource(`/api/task_stream/${taskId}`);
 
     taskEventSource.onmessage = (e) => {
         try {
             const evt = JSON.parse(e.data);
+            streamRetryCount = 0; // Reset retry counter on valid incoming event
 
             switch (evt.type) {
+                case 'task_created':
+                case 'task_started':
+                    setExecutionState(true);
+                    logSystem('TASK', `Task ${evt.task_id || taskId} started (Model: ${evt.model || 'local'})`, 'info');
+                    break;
+
+                case 'planning_started':
+                    logSystem('PLANNER', evt.content || 'Formulating execution strategy...', 'info');
+                    break;
+
+                case 'planning_completed':
+                    if (evt.steps && evt.steps.length > 0) {
+                        renderPlan(evt.steps);
+                    }
+                    break;
+
                 case 'thought':
                     addThoughtBubble(evt.content || '');
                     break;
 
+                case 'tool_started':
                 case 'tool_call':
                     addToolCallBubble(evt.tool || 'unknown', evt.params || {});
+                    if (evt.step_number) {
+                        updateStepStatus(evt.step_number, 'running');
+                    }
                     break;
 
+                case 'tool_progress':
+                    addThoughtBubble(`⏳ ${evt.message || 'Processing...'}`);
+                    break;
+
+                case 'tool_completed':
                 case 'tool_result':
-                    addToolResultBubble(!!evt.success, evt.output || '');
+                    addToolResultBubble(evt.success !== false, evt.output || evt.error || '');
+                    if (evt.step_number) {
+                        updateStepStatus(evt.step_number, evt.success !== false ? 'completed' : 'failed');
+                    }
+                    break;
+
+                case 'tool_failed':
+                    addToolResultBubble(false, evt.error || 'Tool execution error');
+                    if (evt.step_number) {
+                        updateStepStatus(evt.step_number, 'failed');
+                    }
+                    break;
+
+                case 'recovery_started':
+                    addThoughtBubble(`🔄 ${evt.reason || 'Attempting error recovery...'}`);
                     break;
 
                 case 'permission_request':
+                case 'approval_required':
                     removeTypingIndicator();
                     showHITLModal({
                         id: evt.id,
                         title: evt.title,
                         message: evt.message,
-                        risk_level: 'high'
+                        risk_level: evt.risk_level || 'high'
                     });
                     break;
 
                 case 'final_answer':
+                    taskHasFinalAnswer = true;
                     removeTypingIndicator();
                     addMessage('ai', evt.content || '');
                     speakJarvis(evt.content || '');
                     break;
 
                 case 'complete':
+                case 'task_completed':
                     removeTypingIndicator();
                     closeTaskStream();
                     setExecutionState(false);
+                    if (!taskHasFinalAnswer) {
+                        const finalMsg = evt.final_output || evt.summary || 'Task completed successfully.';
+                        addMessage('ai', finalMsg);
+                        speakJarvis(finalMsg);
+                        taskHasFinalAnswer = true;
+                    }
                     if (evt.error) {
-                        addMessage('system', `Error: ${evt.error}`);
-                        showToast('Task finished with errors', 'warning');
-                    } else if (evt.summary) {
-                        logSystem('TASK', evt.summary, 'success');
+                        showToast('Task finished with warnings', 'warning');
+                    } else {
+                        logSystem('TASK', evt.summary || 'Completed', 'success');
                         showToast('Task completed', 'success');
                     }
                     break;
 
                 case 'error':
+                case 'task_failed':
                     removeTypingIndicator();
                     closeTaskStream();
-                    addMessage('system', `Error: ${evt.content || 'Unknown error'}`);
                     setExecutionState(false);
+                    const errMsg = evt.error || evt.content || 'Execution failed';
+                    if (!taskHasFinalAnswer) {
+                        addMessage('system', `Error: ${errMsg}`);
+                    }
                     showToast('Task error', 'error');
                     break;
 
+                case 'task_cancelled':
+                    removeTypingIndicator();
+                    closeTaskStream();
+                    setExecutionState(false);
+                    addMessage('system', 'Execution cancelled by user.');
+                    showToast('Task cancelled', 'warning');
+                    break;
+
                 default:
-                    console.warn('Unknown SSE event type:', evt.type);
+                    console.log('Task stream event:', evt.type, evt);
             }
         } catch (err) {
             console.error('Task-stream parse error', err);
@@ -375,13 +447,16 @@ function connectTaskStream(taskId) {
     };
 
     taskEventSource.onerror = () => {
-        // If the connection drops while still executing, surface it
-        if (isExecuting) {
+        streamRetryCount++;
+        // Allow EventSource to auto-reconnect; only close after repeated failures
+        if (streamRetryCount > 5 && isExecuting) {
             removeTypingIndicator();
             closeTaskStream();
-            addMessage('system', 'Lost connection to task stream. The task may still be running on the server.');
+            if (!taskHasFinalAnswer) {
+                addMessage('system', 'Connection to task stream dropped. Check the system log viewer for progress.');
+            }
             setExecutionState(false);
-            showToast('Stream disconnected', 'error');
+            showToast('Stream disconnected', 'warning');
         }
     };
 }

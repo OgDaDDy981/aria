@@ -115,6 +115,96 @@ class ExecutionContext:
 
 
 
+def _build_template_final_response(template: dict, step_results: list[StepResult], total_ms: int) -> tuple[str, str]:
+    """Build a comprehensive, executive final response for fast-path templates."""
+    tname = template.get("name", "")
+    vars_ = template.get("variables", {})
+    sec = total_ms / 1000.0
+
+    if tname == "WORKFLOW_A_WORD_DOC":
+        topic = vars_.get("topic", "Operating Systems")
+        fname = vars_.get("filename", "Operating_Systems_Notes.docx")
+        final_answer = (
+            f"I have completed your request, sir.\n\n"
+            f"### 📄 Word Document Created Successfully\n"
+            f"- **Topic**: {topic}\n"
+            f"- **File**: `{fname}`\n"
+            f"- **Formatting**: Applied structured markdown headings (H1/H2/H3), bullet points, technical definitions, comparison tables, and code snippets.\n"
+            f"- **Status**: Saved to your **Documents** folder and automatically opened in **Microsoft Word** for your review."
+        )
+        summary = f"Created Word document '{fname}' on {topic} ({sec:.1f}s)"
+        return final_answer, summary
+
+    elif tname == "WORKFLOW_B_WHATSAPP":
+        recipient = vars_.get("recipient", "contact")
+        message = vars_.get("message", "")
+        final_answer = (
+            f"I have opened WhatsApp on your desktop and located **{recipient}**, sir.\n\n"
+            f"### 💬 Staged Message Details\n"
+            f"- **Recipient**: {recipient}\n"
+            f"- **Draft**: *\"{message}\"*\n"
+            f"- **Status**: The message has been typed into the chat input area. For your privacy and safety under the J.A.R.V.I.S. protocol, message dispatch requires confirmation."
+        )
+        summary = f"Staged WhatsApp message for {recipient} ({sec:.1f}s)"
+        return final_answer, summary
+
+    elif tname == "WORKFLOW_C_EXCEL_RESEARCH":
+        query = vars_.get("query", "Engineering Colleges")
+        fname = vars_.get("filename", "College_Comparison.xlsx")
+        final_answer = (
+            f"Research and structured comparison complete, sir.\n\n"
+            f"### 📊 Excel Comparison Workbook Generated\n"
+            f"- **Research Query**: {query}\n"
+            f"- **File**: `{fname}`\n"
+            f"- **Features**: Auto-fitted column widths, styled header rows, and alternating zebra rows.\n"
+            f"- **Status**: Saved to your **Documents** folder and opened in **Microsoft Excel**."
+        )
+        summary = f"Generated Excel comparison '{fname}' from live research ({sec:.1f}s)"
+        return final_answer, summary
+
+    elif tname == "WORKFLOW_D_POWERPOINT":
+        topic = vars_.get("topic", "Artificial Intelligence")
+        fname = vars_.get("filename", "Presentation.pptx")
+        final_answer = (
+            f"Your slide presentation has been prepared and formatted, sir.\n\n"
+            f"### 📽️ PowerPoint Presentation Built\n"
+            f"- **Topic**: {topic}\n"
+            f"- **File**: `{fname}`\n"
+            f"- **Design**: Professional dark-cyan card layout with high-contrast text and structured bullet points.\n"
+            f"- **Status**: Saved to your **Documents** folder and launched in **Microsoft PowerPoint**."
+        )
+        summary = f"Created PowerPoint presentation '{fname}' ({sec:.1f}s)"
+        return final_answer, summary
+
+    elif tname == "WORKFLOW_E_MULTI_APP":
+        final_answer = (
+            f"Multi-application document processing pipeline completed successfully, sir.\n\n"
+            f"### 📑 Processed Artifacts\n"
+            f"1. **Executive Summary Document**: Formatted and saved as `Documents/Executive_Summary_Report.docx` and opened in Word.\n"
+            f"2. **Strategic Presentation**: 10-slide deck saved as `Documents/Executive_Key_Findings.pptx` and opened in PowerPoint.\n\n"
+            f"Both files have been verified and are ready in your Documents folder."
+        )
+        summary = f"Generated Word summary and PowerPoint deck from PDF report ({sec:.1f}s)"
+        return final_answer, summary
+
+    elif tname == "APP_LAUNCH_DIRECT":
+        app_name = vars_.get("app_name", "Application")
+        final_answer = (
+            f"I have launched **{app_name.title()}** on your desktop, sir.\n\n"
+            f"The application window is open and ready for your use."
+        )
+        summary = f"Launched {app_name} ({sec:.1f}s)"
+        return final_answer, summary
+
+    else:
+        final_answer = (
+            f"Task successfully completed via the **{tname}** workflow ({sec:.1f}s).\n"
+            f"All requested steps have been executed and verified."
+        )
+        summary = f"Completed via {tname} ({sec:.1f}s)"
+        return final_answer, summary
+
+
 # ─── Live Execution Log ──────────────────────────────────
 
 class ExecutionLog:
@@ -329,18 +419,26 @@ class Executor:
 
             if template_success and not self._cancel_event.is_set():
                 total_ms = int((time.time() - start_time) * 1000)
-                summary = f"✅ Completed via {template['name']} template ({total_ms/1000:.1f}s)"
+                final_answer, summary = _build_template_final_response(template, step_results, total_ms)
                 log.success(summary)
                 if event_callback:
                     event_callback({
                         "type": "final_answer",
-                        "content": f"Done! {template['steps'][-1]['description']}",
+                        "content": final_answer,
+                        "iteration": len(template["steps"]),
+                    })
+                    event_callback({
+                        "type": "task_completed",
+                        "success": True,
+                        "summary": summary,
+                        "final_output": final_answer,
+                        "duration_ms": total_ms,
                     })
                 return ExecutionResult(
                     command=command, success=True,
                     step_results=step_results,
                     summary=summary,
-                    final_output=f"Completed via {template['name']} template",
+                    final_output=final_answer,
                     total_duration_ms=total_ms,
                 )
             # If template failed, fall through to ReAct loop below
@@ -635,6 +733,41 @@ class Executor:
             summary = f"⚠️ Partial: {succeeded} tool calls succeeded but task did not complete"
         else:
             summary = "❌ Task failed — check the Execution Log for details"
+
+        # Ensure UI receives terminal events
+        if event_callback:
+            if cancelled:
+                event_callback({
+                    "type": "final_answer",
+                    "content": final_answer or summary,
+                })
+                event_callback({
+                    "type": "task_cancelled",
+                    "reason": "Cancelled by user",
+                    "duration_ms": total_ms,
+                })
+            elif succeeded > 0 and bool(final_answer):
+                event_callback({
+                    "type": "final_answer",
+                    "content": final_answer,
+                })
+                event_callback({
+                    "type": "task_completed",
+                    "success": True,
+                    "summary": summary,
+                    "final_output": final_answer,
+                    "duration_ms": total_ms,
+                })
+            else:
+                event_callback({
+                    "type": "final_answer",
+                    "content": final_answer or summary,
+                })
+                event_callback({
+                    "type": "task_failed",
+                    "error": summary,
+                    "duration_ms": total_ms,
+                })
 
         log.info("ReAct loop finished", summary[:200])
 

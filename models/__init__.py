@@ -1,1 +1,1 @@
-# ARIA Models — LLM API integrations (Gemini, DeepSeek, OpenAI)
+# ARIA Models — Local Ollama LLM Engine & Router
