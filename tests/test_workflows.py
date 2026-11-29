@@ -1,169 +1,123 @@
-"""
-Test Suite — Real-World Acceptance Workflows (Phase 4)
-Tests Workflows A, B, C, D, and E end-to-end with verification of output files and states.
-"""
+"""Workflow, Deterministic Intent, Flask API Contract, Recovery & Permission Gate Tests."""
+from __future__ import annotations
 
-import unittest
-import os
-from pathlib import Path
+import json
+import shutil
 import sys
+import threading
+import time
+import unittest
+import uuid
+from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
-from models.router import ModelRouter
-from core.interpreter import TaskInterpreterPlanner
-from core.executor import Executor
-from core.feedback import FeedbackLoop
-from safety.permissions import PermissionManager
-from tools.registry import ToolRegistry
-from tools.file_manager import FileManagerTool
-from tools.content_generator import ContentGeneratorTool
-from tools.app_launcher import AppLauncherTool
-from tools.office_suite import OfficeSuiteTool
-from tools.code_runner import CodeRunnerTool
-from tools.browser_control import BrowserControlTool
-from tools.system_info import SystemInfoTool
-from tools.vision_control import VisionControlTool
-from config import DOCUMENTS_DIR, DOWNLOADS_DIR, WORKSPACE_DIR
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import server
+from config import TEMP_DIR
+from core.intent import classify_intent
+from core.orchestrator import Orchestrator
+from core.recovery import RecoveryEngine
+from core.verifier import VerificationEngine
+from models.base_client import LLMResponse
 
 
-class TestAcceptanceWorkflows(unittest.TestCase):
+class _MockInference:
+    """Minimal isolated fake used strictly for deterministic HITL/cancel unit verification."""
 
-    @classmethod
-    def setUpClass(cls):
-        cls.permissions = PermissionManager()
-        cls.router = ModelRouter()
-        cls.brain = TaskInterpreterPlanner(cls.router)
-        cls.feedback = FeedbackLoop(cls.router)
+    def __init__(self, script_fn):
+        self._fn = script_fn
 
-        cls.tools = ToolRegistry()
-        cls.tools.register("file_manager", FileManagerTool(cls.permissions.sandbox))
-        cls.tools.register("content_generator", ContentGeneratorTool(cls.router))
-        cls.tools.register("app_launcher", AppLauncherTool())
-        cls.tools.register("office_suite", OfficeSuiteTool(cls.permissions.sandbox))
-        cls.tools.register("code_runner", CodeRunnerTool(cls.permissions.sandbox))
-        cls.tools.register("browser_control", BrowserControlTool())
-        cls.tools.register("system_info", SystemInfoTool())
-        cls.tools.register("vision_control", VisionControlTool(router=cls.router))
+    def generate_json(self, **kwargs):
+        return LLMResponse(text='{"steps":[]}', model="mock", provider="mock", success=True)
 
-    def setUp(self):
-        self.executor = Executor(self.tools, self.permissions, self.feedback)
-        # In test suite, approve HITL requests automatically
-        self.executor.set_hitl_callbacks(
-            ask_permission=lambda t, m: True,
-            ask_input=lambda t, m: "Confirmed",
-            show_info=lambda t, m: None
+    def chat_with_tools(self, messages, tools=None, complex_reasoning=False, cancel_event=None):
+        return self._fn(messages, cancel_event)
+
+    def generate(self, **kwargs):
+        return LLMResponse(text="OK", model="mock", provider="mock", success=True)
+
+
+class TestWorkflowsAndServerAPI(unittest.TestCase):
+    def setUp(self) -> None:
+        self.client = server.app.test_client()
+
+    def test_deterministic_intents(self) -> None:
+        d_time = classify_intent("what is the current time and date?")
+        self.assertEqual(d_time.kind, "deterministic_time")
+        d_math = classify_intent("what is 125 * 48 + 25?")
+        self.assertEqual(d_math.kind, "deterministic_math")
+        self.assertIn("6025", d_math.payload["answer"])
+        d_sys = classify_intent("check system diagnostics")
+        self.assertEqual(d_sys.kind, "deterministic_sysinfo")
+        d_app = classify_intent("open calculator")
+        self.assertEqual(d_app.kind, "deterministic_app")
+        d_chat = classify_intent("explain the concept of quantum superposition")
+        self.assertEqual(d_chat.kind, "chat")
+
+    def test_permission_gate_denies_and_approves_organize(self) -> None:
+        tmp = TEMP_DIR / f"perm_gate_{uuid.uuid4().hex[:6]}"
+        tmp.mkdir(parents=True, exist_ok=True)
+        try:
+            f = tmp / "sample.txt"
+            f.write_text("important file", encoding="utf-8")
+
+            calls = {"n": 0}
+
+            def deny_Script(msgs, cancel_ev):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return LLMResponse(
+                        text="",
+                        model="mock",
+                        provider="mock",
+                        tool_calls=[{"function": {"name": "file_manager", "arguments": {"operation": "organize_apply", "directory": str(tmp)}}}],
+                    )
+                return LLMResponse(text="Action declined by user; no files moved.", model="mock", provider="mock")
+
+            orch = Orchestrator(server.backend.tools, _MockInference(deny_Script), server.backend.security)
+            orch.set_permission_callback(lambda title, msg, risk: False)
+            res = orch.execute_command(f"organize {tmp}", task_id="")
+            self.assertTrue(f.exists())
+            self.assertFalse((tmp / "Documents" / "sample.txt").exists())
+
+            # Now test approved path
+            calls["n"] = 0
+            orch.set_permission_callback(lambda title, msg, risk: True)
+            res_ok = orch.execute_command(f"organize {tmp}", task_id="")
+            self.assertTrue(res_ok.success, res_ok.error)
+            self.assertTrue((tmp / "Documents" / "sample.txt").exists())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_recovery_engine_file_lock_and_retry_cap(self) -> None:
+        rec = RecoveryEngine(server.backend.inference)
+        ok, tool, upd, note = rec.attempt_recovery(
+            "step1", "office_suite", {"filename": "report.docx"}, "PermissionError: being used by another process"
         )
+        self.assertTrue(ok)
+        self.assertEqual(tool, "office_suite")
+        self.assertEqual(upd["filename"], "report_v2.docx")
+        rec.attempt_recovery("step1", "office_suite", upd, "PermissionError: being used by another process")
+        ok3, _, _, note3 = rec.attempt_recovery("step1", "office_suite", upd, "PermissionError")
+        self.assertFalse(ok3)
+        self.assertIn("max retries", note3.lower())
 
-    def test_01_workflow_a_microsoft_word(self):
-        """
-        WORKFLOW A — Microsoft Word
-        Command: "Open Microsoft Word, create a blank document, generate comprehensive notes on operating systems with headings, subheadings, examples and proper formatting. Save it in my Documents folder as Operating_Systems_Notes.docx."
-        """
-        command = "Open Microsoft Word, create a blank document, generate comprehensive notes on operating systems with headings, subheadings, examples and proper formatting. Save it in my Documents folder as Operating_Systems_Notes.docx."
-        print(f"\n[WORKFLOW A] Executing: {command}")
-        
-        events = []
-        result = self.executor.execute_react_loop(command, self.brain, event_callback=lambda e: events.append(e))
-        
-        self.assertTrue(result.success, f"Workflow A failed: {result.error}")
-        target_file = DOCUMENTS_DIR / "Operating_Systems_Notes.docx"
-        self.assertTrue(target_file.exists(), f"Target file was not created: {target_file}")
-        self.assertGreater(target_file.stat().st_size, 2000, "Document file is too small or corrupt")
+    def test_flask_rest_api_endpoints_and_storage_cleanup(self) -> None:
+        for ep in ("/api/status", "/api/diagnostics", "/api/storage", "/api/voice/status", "/api/packs", "/api/models", "/api/audit", "/api/workflows", "/api/memory"):
+            r = self.client.get(ep)
+            self.assertEqual(r.status_code, 200, f"{ep} failed: {r.data}")
 
-        # Verify readability via docx
-        import docx
-        doc = docx.Document(str(target_file))
-        self.assertGreater(len(doc.paragraphs), 5)
-        print(f"[WORKFLOW A] SUCCESS: Verified '{target_file.name}' exists ({target_file.stat().st_size} bytes)")
-
-    def test_02_workflow_b_whatsapp_messaging(self):
-        """
-        WORKFLOW B — WhatsApp Messaging
-        Command: "Open WhatsApp, find Rahul in my contacts and send him the message: I'll reach in 15 minutes."
-        """
-        command = "Open WhatsApp, find Rahul in my contacts and send him the message: I'll reach in 15 minutes."
-        print(f"\n[WORKFLOW B] Executing: {command}")
-
-        events = []
-        result = self.executor.execute_react_loop(command, self.brain, event_callback=lambda e: events.append(e))
-        
-        self.assertTrue(result.success, f"Workflow B failed: {result.error}")
-        # Verify that tool called was app_launcher with recipient Rahul
-        tool_events = [e for e in events if e.get("type") == "tool_call"]
-        self.assertTrue(any(e.get("tool") == "app_launcher" for e in tool_events))
-        print("[WORKFLOW B] SUCCESS: Staged and dispatched WhatsApp automation workflow")
-
-    def test_03_workflow_c_excel_research(self):
-        """
-        WORKFLOW C — Excel Research Automation
-        Command: "Research the top five engineering colleges in Maharashtra and create an Excel comparison containing their fees, placements, rankings and locations."
-        """
-        command = "Research the top five engineering colleges in Maharashtra and create an Excel comparison containing their fees, placements, rankings and locations."
-        print(f"\n[WORKFLOW C] Executing: {command}")
-
-        events = []
-        result = self.executor.execute_react_loop(command, self.brain, event_callback=lambda e: events.append(e))
-
-        self.assertTrue(result.success, f"Workflow C failed: {result.error}")
-        target_file = DOCUMENTS_DIR / "Engineering_Colleges_Maharashtra_Comparison.xlsx"
-        self.assertTrue(target_file.exists(), f"Target Excel workbook was not created: {target_file}")
-        self.assertGreater(target_file.stat().st_size, 1000)
-
-        # Verify readability via openpyxl
-        import openpyxl
-        wb = openpyxl.load_workbook(str(target_file))
-        ws = wb.active
-        self.assertGreaterEqual(ws.max_row, 3)
-        print(f"[WORKFLOW C] SUCCESS: Verified '{target_file.name}' exists ({ws.max_row} rows, {target_file.stat().st_size} bytes)")
-
-    def test_04_workflow_d_powerpoint_presentation(self):
-        """
-        WORKFLOW D — PowerPoint Generation
-        Command: "Create a 10-slide presentation on artificial intelligence, with explanations, examples, diagrams and a professional design."
-        """
-        command = "Create a 10-slide presentation on artificial intelligence, with explanations, examples, diagrams and a professional design."
-        print(f"\n[WORKFLOW D] Executing: {command}")
-
-        events = []
-        result = self.executor.execute_react_loop(command, self.brain, event_callback=lambda e: events.append(e))
-
-        self.assertTrue(result.success, f"Workflow D failed: {result.error}")
-        target_file = DOCUMENTS_DIR / "Artificial_Intelligence_Presentation.pptx"
-        self.assertTrue(target_file.exists(), f"Target PowerPoint presentation was not created: {target_file}")
-        self.assertGreater(target_file.stat().st_size, 2000)
-
-        # Verify readability via pptx
-        import pptx
-        prs = pptx.Presentation(str(target_file))
-        self.assertGreaterEqual(len(prs.slides), 3)
-        print(f"[WORKFLOW D] SUCCESS: Verified '{target_file.name}' exists ({len(prs.slides)} slides, {target_file.stat().st_size} bytes)")
-
-    def test_05_workflow_e_multi_app_pdf_summary(self):
-        """
-        WORKFLOW E — Multi-Application Automation
-        Command: "Find the PDF report in my Downloads folder, summarize it, create a Word document containing the summary and prepare a PowerPoint presentation highlighting its key findings."
-        """
-        # Ensure a sample report PDF exists in Downloads
-        sample_pdf = DOWNLOADS_DIR / "report.pdf"
-        import pypdf
-        writer = pypdf.PdfWriter()
-        page = writer.add_blank_page(width=612, height=792)
-        with open(sample_pdf, "wb") as f:
-            writer.write(f)
-
-        command = "Find the PDF report in my Downloads folder, summarize it, create a Word document containing the summary and prepare a PowerPoint presentation highlighting its key findings."
-        print(f"\n[WORKFLOW E] Executing: {command}")
-
-        events = []
-        result = self.executor.execute_react_loop(command, self.brain, event_callback=lambda e: events.append(e))
-
-        self.assertTrue(result.success, f"Workflow E failed: {result.error}")
-        summary_doc = DOCUMENTS_DIR / "Executive_Summary_Report.docx"
-        findings_ppt = DOCUMENTS_DIR / "Executive_Key_Findings.pptx"
-
-        self.assertTrue(summary_doc.exists(), f"Summary Word document not found: {summary_doc}")
-        self.assertTrue(findings_ppt.exists(), f"Findings PowerPoint not found: {findings_ppt}")
-        print(f"[WORKFLOW E] SUCCESS: Verified both '{summary_doc.name}' and '{findings_ppt.name}' exist and are generated")
+        # Storage dry-run on temporary test artifact
+        stale = TEMP_DIR / f"dryrun_probe_{uuid.uuid4().hex[:4]}.tmp"
+        stale.write_text("temp probe", encoding="utf-8")
+        try:
+            r_dry = self.client.post("/api/storage/cleanup", json={"dry_run": True, "targets": ["temp"]})
+            self.assertEqual(r_dry.status_code, 200)
+            self.assertGreaterEqual(r_dry.get_json().get("files_affected", 0), 1)
+            self.assertTrue(stale.exists())
+        finally:
+            stale.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

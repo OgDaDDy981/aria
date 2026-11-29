@@ -1,58 +1,41 @@
 @echo off
-title ARIA Installer Builder
+title ARIA Production Package & Installer Builder
 echo ========================================================
-echo  ARIA — Building Professional Windows Installer
+echo  ARIA v3.0 — Building Production Desktop Package
 echo ========================================================
 echo.
 
-:: ── Step 1: Check that dist/ARIA.exe exists ──────────────
-if not exist "..\dist\ARIA.exe" (
-    echo [!] ARIA.exe not found in dist folder.
-    echo [*] Building ARIA.exe with PyInstaller first...
-    cd ..
-    pyinstaller --name "ARIA" --onefile --windowed ^
-        --collect-all customtkinter ^
-        --hidden-import pyautogui ^
-        --hidden-import pygetwindow ^
-        --hidden-import psutil ^
-        --hidden-import colorama ^
-        --hidden-import openai ^
-        main.py -y
-    cd installer
-    echo.
-)
+cd ..
+echo [*] Cleaning stale build/dist artifacts...
+if exist build rmdir /s /q build
+if exist dist rmdir /s /q dist
 
-:: ── Step 2: Check Inno Setup is installed ────────────────
-set ISCC="C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-if not exist %ISCC% (
-    echo [ERROR] Inno Setup 6 is NOT installed!
-    echo.
-    echo  Please download and install it from:
-    echo  https://jrsoftware.org/isdl.php
-    echo.
-    echo  After installing, run this script again.
+echo [*] Building fast-startup Windows bundle with ARIA.spec...
+pyinstaller --clean -y ARIA.spec
+if %errorlevel% neq 0 (
+    echo [ERROR] PyInstaller build failed.
     pause
     exit /b 1
 )
 
-:: ── Step 3: Build the installer ───────────────────────────
-echo [*] Compiling installer with Inno Setup...
+echo [OK] Bundle ready: dist\ARIA\ARIA.exe
+cd installer
+
+set ISCC="C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+if not exist %ISCC% (
+    echo.
+    echo [INFO] Inno Setup 6 (ISCC.exe) is not installed on this machine.
+    echo        The production bundle dist\ARIA\ARIA.exe built cleanly.
+    echo        Install Inno Setup 6 from https://jrsoftware.org/isdl.php and run:
+    echo        "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" ARIA_Setup.iss
+    exit /b 0
+)
+
 mkdir output 2>nul
 %ISCC% ARIA_Setup.iss
-
 if %errorlevel% == 0 (
-    echo.
-    echo ========================================================
-    echo  SUCCESS! Installer created:
-    echo  installer\output\ARIA_Setup_v1.0.0.exe
-    echo ========================================================
-    echo.
-    echo  Share this single file with anyone.
-    echo  They just double-click it to install ARIA like any app!
-    echo.
-    start "" "output"
+    echo [OK] Installer built at installer\output\ARIA_Setup_v3.0.0.exe
 ) else (
-    echo.
-    echo [ERROR] Installer build failed.
-    pause
+    echo [ERROR] Inno Setup compilation failed.
+    exit /b 1
 )

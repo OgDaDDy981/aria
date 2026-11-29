@@ -1,209 +1,185 @@
-"""
-Test Suite — Tool Ecosystem
-Tests File Manager (including PDF extraction), Office Suite (Word, Excel, PowerPoint),
-System Info, Browser Control, Code Runner, and App Launcher.
-"""
+"""Unit & Integration Tests for ARIA Tools: FileManager, CodeRunner, BrowserControl, DesktopAutomation, SystemInfo, Registry."""
+from __future__ import annotations
 
-import unittest
-import os
-from pathlib import Path
+import http.server
+import shutil
+import socketserver
 import sys
+import threading
+import unittest
+import uuid
+import zipfile
+from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
-from safety.sandbox import Sandbox
-from tools.file_manager import FileManagerTool
-from tools.office_suite import OfficeSuiteTool
-from tools.system_info import SystemInfoTool
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from config import TEMP_DIR
+from safety.security import Sandbox
 from tools.browser_control import BrowserControlTool
 from tools.code_runner import CodeRunnerTool
-from tools.app_launcher import AppLauncherTool
-from config import WORKSPACE_DIR, DOCUMENTS_DIR, DOWNLOADS_DIR
+from tools.desktop_automation import DesktopAutomationTool
+from tools.file_manager import FileManagerTool
+from tools.office_suite import OfficeSuiteTool
+from tools.registry import ToolRegistry
+from tools.system_info import SystemInfoTool
 
 
-class TestToolEcosystem(unittest.TestCase):
-
-    def setUp(self):
+class TestCoreTools(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = TEMP_DIR / f"tools_test_{uuid.uuid4().hex[:6]}"
+        self.tmp.mkdir(parents=True, exist_ok=True)
         self.sandbox = Sandbox()
-        self.file_manager = FileManagerTool(self.sandbox)
-        self.office = OfficeSuiteTool(self.sandbox)
-        self.sys_info = SystemInfoTool()
-        self.browser = BrowserControlTool()
-        self.code_runner = CodeRunnerTool(self.sandbox)
-        self.app_launcher = AppLauncherTool()
+        self.fm = FileManagerTool(self.sandbox)
+        self.off = OfficeSuiteTool(self.sandbox)
+        self.cr = CodeRunnerTool(self.sandbox)
+        self.bc = BrowserControlTool(self.sandbox)
+        self.da = DesktopAutomationTool()
+        self.si = SystemInfoTool()
 
-    def test_01_file_manager_crud_and_pdf(self):
-        """Test file creation, reading, and PDF extraction."""
-        # Create text file
-        res = self.file_manager.execute({
-            "operation": "create",
-            "filename": "test_sample.txt",
-            "content": "ARIA autonomous file verification content."
-        })
-        self.assertTrue(res.success)
-        test_file = Path(res.data["file_path"])
-        self.assertTrue(test_file.exists())
-
-        # Read text file
-        read_res = self.file_manager.execute({
-            "operation": "read",
-            "filename": "test_sample.txt"
-        })
-        self.assertTrue(read_res.success)
-        self.assertIn("autonomous file verification", read_res.output)
-
-        # Create a sample PDF to test native PDF extraction
+    def tearDown(self) -> None:
         try:
-            import pypdf
-            writer = pypdf.PdfWriter()
-            page = writer.add_blank_page(width=612, height=792)
-            pdf_path = DOWNLOADS_DIR / "sample_test_report.pdf"
-            with open(pdf_path, "wb") as f:
-                writer.write(f)
+            self.bc._close_browser()
+        except Exception:
+            pass
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
-            # Test PDF reader
-            pdf_res = self.file_manager.execute({
-                "operation": "read_pdf",
-                "filename": str(pdf_path)
-            })
-            self.assertTrue(pdf_res.success)
-            self.assertEqual(pdf_res.data["pages"], 1)
-        except Exception as e:
-            self.fail(f"PDF extraction test failed: {e}")
+    def test_file_manager_crud_duplicates_zip_slip_and_organize(self) -> None:
+        a = self.tmp / "alpha.txt"
+        b = self.tmp / "alpha_copy.txt"
+        py_f = self.tmp / "hello.py"
+        pdf_f = self.tmp / "brief.pdf"
 
-    def test_02_office_word_generation(self):
-        """Test Word document creation with headings, markdown tables, and formatting."""
-        content = """# Operating Systems Architecture
+        self.assertTrue(self.fm.execute({"operation": "create", "filename": str(a), "content": "identical payload"}).success)
+        self.assertTrue(self.fm.execute({"operation": "copy", "filename": str(a), "destination": str(b)}).success)
+        self.assertTrue(self.fm.execute({"operation": "create", "filename": str(py_f), "content": "print(1)"}).success)
+        self.assertTrue(
+            self.off.execute({
+                "doc_type": "pdf",
+                "filename": str(pdf_f),
+                "title": "PDF Extract Unit Check",
+                "content": (
+                    "# Heading\n\n"
+                    "Detailed multi-sentence technical prose verifying local ReportLab PDF rendering and deterministic pypdf "
+                    "text extraction in strictly offline mode across more than twenty five substantive words for clean automated "
+                    "document integrity and verification compliance checks.\n"
+                ),
+            }).success
+        )
 
-An operating system manages computer hardware and software resources.
+        r_pdf = self.fm.execute({"operation": "read_pdf", "filename": str(pdf_f)})
+        self.assertTrue(r_pdf.success)
+        self.assertIn("ReportLab", r_pdf.output)
 
-## Core Subsystems
-- Kernel and Process Manager
-- Virtual Memory Manager
-- File System and I/O Scheduler
+        r_dup = self.fm.execute({"operation": "duplicates", "directory": str(self.tmp)})
+        self.assertTrue(r_dup.success)
+        self.assertGreaterEqual(len(r_dup.data.get("groups") or []), 1)
 
-## Component Comparison
-| Component | Function | Privilege Level |
-| Kernel | System resource management | Ring 0 |
-| Shell | User interface and command parsing | Ring 3 |
-| Drivers | Hardware device translation | Ring 0/1 |
+        r_prev = self.fm.execute({"operation": "organize_preview", "directory": str(self.tmp)})
+        self.assertTrue(r_prev.success)
+        self.assertGreaterEqual(r_prev.data.get("count", 0), 4)
 
-> Operating systems provide the fundamental foundation for modern computing.
-"""
-        res = self.office.execute({
-            "doc_type": "docx",
-            "filename": "Test_OS_Notes.docx",
-            "title": "Operating Systems Architectural Review",
-            "content": content,
-            "open_app": False  # Headless for unit test
+        r_app = self.fm.execute({"operation": "organize_apply", "directory": str(self.tmp)})
+        self.assertTrue(r_app.success)
+        self.assertTrue(r_app.verified)
+        self.assertTrue((self.tmp / "Code" / "hello.py").exists())
+
+        evil_zip = self.tmp / "slip.zip"
+        with zipfile.ZipFile(evil_zip, "w") as zf:
+            zf.writestr("../../outside_evil.txt", "blocked")
+        r_slip = self.fm.execute({"operation": "archive_extract", "filename": str(evil_zip), "destination": str(self.tmp / "ext")})
+        self.assertFalse(r_slip.success)
+        self.assertIn("traversal", r_slip.error.lower())
+
+        bundle = self.tmp / "code_archive.zip"
+        self.assertTrue(self.fm.execute({"operation": "archive_create", "directory": str(self.tmp / "Code"), "destination": str(bundle)}).success)
+        self.assertTrue(self.fm.execute({"operation": "archive_extract", "filename": str(bundle), "destination": str(self.tmp / "unpacked")}).success)
+        self.assertTrue((self.tmp / "unpacked" / "hello.py").exists())
+
+    def test_code_runner_c_cpp_python_and_error_capture(self) -> None:
+        c_src = (
+            "#include <stdio.h>\n"
+            "int main(void){ int a,b; if(scanf(\"%d %d\",&a,&b)!=2) return 1; printf(\"%d \", a+b); return 0; }\n"
+        )
+        r_c = self.cr.execute({
+            "language": "c",
+            "script_name": str(self.tmp / "add.c"),
+            "code": c_src,
+            "test_cases": '[{"stdin":"4 9","expected_stdout":"13"}]',
         })
-        self.assertTrue(res.success, f"Word generation failed: {res.error}")
-        doc_path = Path(res.data["file_path"])
-        self.assertTrue(doc_path.exists())
-        self.assertGreater(doc_path.stat().st_size, 1000)
-
-        # Verify readable via python-docx
-        import docx
-        doc = docx.Document(str(doc_path))
-        self.assertGreater(len(doc.paragraphs), 2)
-        self.assertEqual(len(doc.tables), 1)
-
-    def test_03_office_excel_markdown_parsing(self):
-        """Test Excel spreadsheet creation from Markdown tables with openpyxl styling."""
-        table_content = """| College Name | NIRF Rank | Fees (Yearly) | Avg Placement | Location |
-| IIT Bombay | 3 | INR 2,25,000 | 21.8 LPA | Mumbai, MH |
-| COEP Pune | 49 | INR 1,40,000 | 9.7 LPA | Pune, MH |
-| VJTI Mumbai | 71 | INR 85,000 | 10.2 LPA | Mumbai, MH |
-| ICT Mumbai | 24 | INR 1,50,000 | 8.5 LPA | Mumbai, MH |
-| VNIT Nagpur | 41 | INR 1,60,000 | 11.4 LPA | Nagpur, MH |"""
-
-        res = self.office.execute({
-            "doc_type": "xlsx",
-            "filename": "Test_Colleges_Comparison.xlsx",
-            "title": "Engineering Comparison",
-            "content": table_content,
-            "open_app": False
+        # Test through ToolRegistry too (ensuring JSON-string coercion works seamlessly)
+        reg = ToolRegistry()
+        reg.register("code_runner", self.cr)
+        r_reg = reg.execute("code_runner", {
+            "language": "c",
+            "script_name": str(self.tmp / "add2.c"),
+            "code": c_src,
+            "test_cases": '[{"stdin":"4 9","expected_stdout":"13"}]',
         })
-        self.assertTrue(res.success, f"Excel generation failed: {res.error}")
-        xls_path = Path(res.data["file_path"])
-        self.assertTrue(xls_path.exists())
-        self.assertGreater(xls_path.stat().st_size, 1000)
+        self.assertTrue(r_reg.success, r_reg.error)
+        self.assertTrue(r_c.success, r_c.error)
 
-        # Verify openpyxl can read it
-        import openpyxl
-        wb = openpyxl.load_workbook(str(xls_path))
-        ws = wb.active
-        self.assertEqual(ws.cell(row=1, column=1).value, "College Name")
-        self.assertEqual(ws.cell(row=2, column=1).value, "IIT Bombay")
-
-    def test_04_office_powerpoint_presentation(self):
-        """Test PowerPoint presentation deck creation."""
-        content = """## Introduction to AI
-- Historical foundations of computational intelligence
-- Turing machines to modern deep learning models
-
-## Neural Networks and Transformers
-- Multi-layer perceptrons and backpropagation
-- Self-attention mechanisms and transformer architecture
-
-## Industry Impact
-- Autonomous driving and robotics
-- Healthcare diagnostics and drug discovery"""
-
-        res = self.office.execute({
-            "doc_type": "pptx",
-            "filename": "Test_AI_Deck.pptx",
-            "title": "Artificial Intelligence: State of the Art",
-            "content": content,
-            "open_app": False
+        r_cpp = self.cr.execute({
+            "language": "cpp",
+            "script_name": str(self.tmp / "hello.cpp"),
+            "code": '#include <iostream>\nint main(){ std::cout << "OK_CPP"; return 0; }',
         })
-        self.assertTrue(res.success, f"PowerPoint generation failed: {res.error}")
-        ppt_path = Path(res.data["file_path"])
-        self.assertTrue(ppt_path.exists())
-        self.assertGreater(ppt_path.stat().st_size, 1000)
+        self.assertTrue(r_cpp.success, r_cpp.error)
 
-        # Verify pptx can read it
-        import pptx
-        prs = pptx.Presentation(str(ppt_path))
-        self.assertEqual(len(prs.slides), 4)  # 1 title + 3 content slides
-
-    def test_05_system_info_telemetry(self):
-        """Test system info tool retrieves CPU, RAM, and GPU stats."""
-        res = self.sys_info.execute({"info_type": "all"})
-        self.assertTrue(res.success)
-        self.assertIn("CPU", res.output)
-        self.assertIn("RAM", res.output)
-        self.assertIn("Storage", res.output)
-
-    def test_06_browser_search_extract(self):
-        """Test DuckDuckGo live web search extraction."""
-        res = self.browser.execute({
-            "action": "search_extract",
-            "query": "Python programming language"
+        r_err = self.cr.execute({
+            "language": "c",
+            "script_name": str(self.tmp / "broken.c"),
+            "code": "int main(){ return }",
         })
-        self.assertTrue(res.success)
-        self.assertTrue("Search Results" in res.output or "results" in res.output.lower())
+        self.assertFalse(r_err.success)
+        self.assertIn("compilation failed", r_err.error.lower())
 
-    def test_07_code_runner_execution(self):
-        """Test safe Python code execution in sandbox."""
-        code = "a = 25\nb = 75\nprint(f'TOTAL: {a + b}')"
-        res = self.code_runner.execute({
-            "code": code,
-            "description": "Addition calculation"
-        })
-        self.assertTrue(res.success)
-        self.assertIn("TOTAL: 100", res.output)
+    def test_browser_extract_and_playwright_edge_automation(self) -> None:
+        html = (
+            "<html><head><title>Loopback Fixture</title></head>"
+            "<body><label for='item'>Item</label><input id='item' />"
+            "<button onclick=\"document.getElementById('res').innerText='Added:' + document.getElementById('item').value\">Add</button>"
+            "<div id='res'>empty</div></body></html>"
+        ).encode("utf-8")
 
-    def test_08_whatsapp_message_staging(self):
-        """Test WhatsApp message staging without unconfirmed dispatch."""
-        res = self.app_launcher.execute({
-            "action": "whatsapp_message",
-            "recipient": "Rahul",
-            "message": "I'll reach in 15 minutes.",
-            "send_now": False
-        })
-        self.assertTrue(res.success)
-        self.assertEqual(res.data["status"], "staged")
-        self.assertTrue(res.data["requires_approval"])
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(html)
+            def log_message(self, *args):
+                pass
+
+        srv = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = f"http://127.0.0.1:{port}/"
+            r_ext = self.bc.execute({"action": "extract_page", "url": url})
+            self.assertTrue(r_ext.success, r_ext.error)
+            self.assertIn("[UNTRUSTED EXTERNAL DATA START", r_ext.output)
+
+            self.assertTrue(self.bc.execute({"action": "navigate", "url": url, "headless": True}).success)
+            self.assertTrue(self.bc.execute({"action": "fill", "locator_type": "label", "name": "Item", "value": "Widget"}).success)
+            self.assertTrue(self.bc.execute({"action": "click", "locator_type": "role", "role": "button", "name": "Add"}).success)
+            r_state = self.bc.execute({"action": "get_state"})
+            self.assertTrue(r_state.success)
+            self.assertIn("Added:Widget", r_state.output)
+            self.assertTrue(self.bc.execute({"action": "close"}).success)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_system_info_and_desktop_calc_launch_close(self) -> None:
+        r_si = self.si.execute({"info_type": "all"})
+        self.assertTrue(r_si.success)
+        self.assertIn("RAM:", r_si.output)
+        self.assertTrue(self.da.execute({"action": "list_windows"}).success)
+        r_open = self.da.execute({"action": "open_app", "app_name": "calc"})
+        self.assertTrue(r_open.success, r_open.error)
+        self.assertTrue(self.da.execute({"action": "close_app", "app_name": "calc"}).success)
 
 
 if __name__ == "__main__":

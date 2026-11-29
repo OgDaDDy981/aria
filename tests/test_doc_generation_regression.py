@@ -1,191 +1,126 @@
-"""
-Regression Test Suite — ARIA Document Generation Pipeline
-Validates:
-  - Test A: Short document ("Create a Word document explaining what an operating system is, with examples.")
-  - Test B: Long educational notes ("Generate comprehensive quantum physics notes with headings, explanations, definitions, examples and comparison tables. Create a formatted Word document and open it in Microsoft Word.")
-  - Test C: Invalid content protection (Direct call to office_suite with content="...")
-  - Test D: Empty response protection (Simulate empty content-generator response)
-  - Test E: Complete workflow for reproduced failure command ("Open Word and a blank document inside that generate detailed notes for quantum physics.")
-"""
+"""Regression Tests Preventing Placeholder Documents, Slide Mismatches & Excel Chart Crashes."""
+from __future__ import annotations
 
-import unittest
-import os
-import re
-from pathlib import Path
+import shutil
 import sys
+import unittest
+import uuid
+from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
-from models.router import ModelRouter
-from models.base_client import LLMResponse
-from core.interpreter import TaskInterpreterPlanner
-from core.executor import Executor
-from core.feedback import FeedbackLoop
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from config import TEMP_DIR
 from core.content_validator import ContentValidator
-from safety.permissions import PermissionManager
-from tools.registry import ToolRegistry
-from tools.file_manager import FileManagerTool
-from tools.content_generator import ContentGeneratorTool
-from tools.app_launcher import AppLauncherTool
+from safety.security import Sandbox
 from tools.office_suite import OfficeSuiteTool
-from tools.code_runner import CodeRunnerTool
-from tools.browser_control import BrowserControlTool
-from tools.system_info import SystemInfoTool
-from tools.vision_control import VisionControlTool
-from config import DOCUMENTS_DIR
 
 
-class TestDocGenerationPipeline(unittest.TestCase):
+class TestDocumentGenerationRegression(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = TEMP_DIR / f"reg_docs_{uuid.uuid4().hex[:6]}"
+        self.tmp.mkdir(parents=True, exist_ok=True)
+        self.office = OfficeSuiteTool(Sandbox())
 
-    @classmethod
-    def setUpClass(cls):
-        cls.permissions = PermissionManager()
-        cls.router = ModelRouter()
-        cls.brain = TaskInterpreterPlanner(cls.router)
-        cls.feedback = FeedbackLoop(cls.router)
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
-        cls.tools = ToolRegistry()
-        cls.tools.register("file_manager", FileManagerTool(cls.permissions.sandbox))
-        cls.tools.register("content_generator", ContentGeneratorTool(cls.router))
-        cls.tools.register("app_launcher", AppLauncherTool())
-        cls.tools.register("office_suite", OfficeSuiteTool(cls.permissions.sandbox))
-        cls.tools.register("code_runner", CodeRunnerTool(cls.permissions.sandbox))
-        cls.tools.register("browser_control", BrowserControlTool())
-        cls.tools.register("system_info", SystemInfoTool())
-        cls.tools.register("vision_control", VisionControlTool(router=cls.router))
-
-    def setUp(self):
-        import subprocess
-        subprocess.run(["powershell", "-Command", "Stop-Process -Name WINWORD -Force -ErrorAction SilentlyContinue"], capture_output=True)
-        self.executor = Executor(self.tools, self.permissions, self.feedback)
-        self.executor.set_hitl_callbacks(
-            ask_permission=lambda t, m: True,
-            ask_input=lambda t, m: "Confirmed",
-            show_info=lambda t, m: None
-        )
-
-    def tearDown(self):
-        import subprocess
-        subprocess.run(["powershell", "-Command", "Stop-Process -Name WINWORD -Force -ErrorAction SilentlyContinue"], capture_output=True)
-
-    def test_c_invalid_content_protection(self):
-        """Test C: Directly test office_suite with content='...' -> must reject."""
-        office_tool = self.tools.get_tool("office_suite")
-        res = office_tool.execute({
+    def test_placeholder_and_ellipsis_docx_rejected_with_no_file(self) -> None:
+        out_path = self.tmp / "bad_notes.docx"
+        res = self.office.execute({
             "doc_type": "docx",
-            "filename": "Test_Invalid_Ellipsis.docx",
-            "title": "Quantum Physics Notes",
-            "content": "...",
-            "open_app": False
+            "filename": str(out_path),
+            "title": "Placeholder Study Guide",
+            "content": "## Introduction\n\nHere are the detailed notes:\n- [insert definition here]\n- ...\n- TODO expand section\n",
         })
-        self.assertFalse(res.success, "office_suite should have rejected content='...'")
-        self.assertIn("rejected", res.error.lower())
-        self.assertEqual(res.data.get("validation_status"), "REJECTED")
+        self.assertFalse(res.success)
+        self.assertFalse(out_path.exists())
 
-        # Verify no file was created on disk
-        target_path = DOCUMENTS_DIR / "Test_Invalid_Ellipsis.docx"
-        self.assertFalse(target_path.exists(), "File should not exist on disk after rejection")
-
-    def test_d_empty_response_protection(self):
-        """Test D: Simulate an empty content-generator response -> must stop and report failure."""
-        from unittest.mock import MagicMock
-        mock_router = MagicMock()
-        mock_router.generate.return_value = LLMResponse(
-            text="", model="llava", provider="ollama", success=True
-        )
-        mock_cg = ContentGeneratorTool(mock_router)
-        res = mock_cg.execute({
-            "topic": "quantum physics",
-            "style": "notes",
-            "length": "long"
+    def test_valid_markdown_docx_creates_verified_tables_and_headings(self) -> None:
+        out_path = self.tmp / "calculus_notes.docx"
+        res = self.office.execute({
+            "doc_type": "docx",
+            "filename": str(out_path),
+            "title": "Integral Calculus Fundamentals",
+            "content": (
+                "# Integral Calculus Fundamentals\n\n"
+                "## Fundamental Theorem of Calculus\n\n"
+                "Integration reverses differentiation and computes accumulated signed area under continuous functions across closed intervals.\n\n"
+                "> Key Identity: d/dx integral(a..x) f(t) dt = f(x)\n\n"
+                "| Technique | Formula | Use Case |\n"
+                "| --- | --- | --- |\n"
+                "| Power Rule | x^(n+1)/(n+1) | Polynomials |\n"
+                "| Substitution | u = g(x), du = g'(x)dx | Composite integrands |\n"
+            ),
         })
-        self.assertFalse(res.success, "content_generator should fail on empty LLM response")
-        self.assertIn("validation", res.error.lower())
-        self.assertFalse(res.data.get("validation", {}).get("is_valid", False))
+        self.assertTrue(res.success, res.error)
+        self.assertTrue(res.verified)
+        self.assertTrue(out_path.exists())
+        self.assertGreaterEqual(res.data.get("table_count", 0), 1)
+        self.assertGreaterEqual(res.data.get("word_count", 0), 25)
 
-    def test_a_short_document(self):
-        """
-        Test A: Short document
-        Command: 'Create a Word document explaining what an operating system is, with examples.'
-        """
-        target_file = DOCUMENTS_DIR / "Operating_System_Notes.docx"
-        if target_file.exists():
-            target_file.unlink()
+    def test_excel_handles_zero_indexed_llm_chart_and_excludes_total_row(self) -> None:
+        out_path = self.tmp / "budget_chart.xlsx"
+        res = self.office.execute({
+            "doc_type": "xlsx",
+            "filename": str(out_path),
+            "title": "Monthly Budget",
+            "rows": [
+                ["Category", "Amount"],
+                ["Housing", 1200],
+                ["Food", 450],
+                ["Transport", 180],
+                ["Total", "=SUM(B2:B4)"],
+            ],
+            "chart": {"type": "bar", "title": "Budget Breakdown", "cat_col": 0, "data_col": 1, "max_row": 5},
+        })
+        self.assertTrue(res.success, res.error)
+        self.assertEqual(res.data.get("formulas"), 1)
+        self.assertEqual(res.data.get("charts"), 1)
 
-        command = "Create a Word document explaining what an operating system is, with examples."
-        events = []
-        result = self.executor.execute_react_loop(command, self.brain, event_callback=lambda e: events.append(e))
+    def test_pptx_exact_slide_count_and_mismatch_failure(self) -> None:
+        slides_7 = [
+            {"title": f"Section {i}: Neural Architectures", "bullets": [f"Architectural mechanism {i} improves gradient flow cleanly.", f"Empirical validation metric {i} confirms generalization."]}
+            for i in range(1, 8)
+        ]
+        ok_path = self.tmp / "ai_8.pptx"
+        ok_res = self.office.execute({
+            "doc_type": "pptx",
+            "filename": str(ok_path),
+            "title": "Artificial Intelligence Overview",
+            "slide_count": 8,
+            "slides": slides_7,
+        })
+        self.assertTrue(ok_res.success, ok_res.error)
+        self.assertEqual(ok_res.data.get("slides"), 8)
 
-        self.assertTrue(result.success, f"Test A execution failed: {result.error}")
-        self.assertTrue(target_file.exists(), f"Target file was not created: {target_file}")
+        bad_path = self.tmp / "ai_mismatch.pptx"
+        bad_res = self.office.execute({
+            "doc_type": "pptx",
+            "filename": str(bad_path),
+            "title": "Short Deck",
+            "slide_count": 8,
+            "slides": slides_7[:3],
+        })
+        self.assertFalse(bad_res.success)
 
-        # Post-inspect DOCX via python-docx
-        import docx
-        doc = docx.Document(str(target_file))
-        paragraphs = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
-        full_text = " ".join(paragraphs)
-        words = len(full_text.split())
-
-        self.assertGreaterEqual(words, 80, f"Document word count too low: {words} words")
-        self.assertTrue(any("operating system" in p.lower() for p in paragraphs), "Topic missing from document")
-        self.assertNotIn("...", full_text, "Literal ellipsis found in document body")
-        self.assertIn("operating_system_notes.docx", result.summary.lower())
-
-    def test_e_reproduced_failure_workflow(self):
-        """
-        Test E & Reproduced Failure Fix:
-        Command: 'Open Word and a blank document inside that generate detailed notes for quantum physics.'
-        """
-        target_file = DOCUMENTS_DIR / "Quantum_Physics_Notes.docx"
-        if target_file.exists():
-            target_file.unlink()
-
-        command = "Open Word and a blank document inside that generate detailed notes for quantum physics."
-        events = []
-        result = self.executor.execute_react_loop(command, self.brain, event_callback=lambda e: events.append(e))
-
-        self.assertTrue(result.success, f"Test E execution failed: {result.error}")
-        self.assertTrue(target_file.exists(), f"Target file was not created: {target_file}")
-
-        import docx
-        doc = docx.Document(str(target_file))
-        body_paras = [p.text.strip() for p in doc.paragraphs[3:] if p.text.strip()]
-        full_body = " ".join(body_paras)
-        word_count = len(full_body.split())
-
-        # Must not be a 10-word stub with ellipsis
-        self.assertGreaterEqual(word_count, 150, f"Document body word count ({word_count}) is far too low for detailed notes")
-        self.assertNotIn("...", full_body, "Literal ellipsis placeholder found in body")
-        self.assertTrue(any("quantum" in p.lower() for p in body_paras), "Content does not discuss quantum physics")
-
-        # Verify structured final answer
-        self.assertIn("Quantum_Physics_Notes.docx", result.final_output)
-        self.assertIn("Content Verification", result.final_output)
-
-    def test_b_long_educational_notes(self):
-        """
-        Test B: Long educational notes
-        Command: 'Generate comprehensive quantum physics notes with headings, explanations, definitions, examples and comparison tables. Create a formatted Word document and open it in Microsoft Word.'
-        """
-        target_file = DOCUMENTS_DIR / "Quantum_Physics_Notes.docx"
-        if target_file.exists():
-            target_file.unlink()
-
-        command = "Generate comprehensive quantum physics notes with headings, explanations, definitions, examples and comparison tables. Create a formatted Word document and open it in Microsoft Word."
-        events = []
-        result = self.executor.execute_react_loop(command, self.brain, event_callback=lambda e: events.append(e))
-
-        self.assertTrue(result.success, f"Test B execution failed: {result.error}")
-        self.assertTrue(target_file.exists(), f"Target file was not created: {target_file}")
-
-        import docx
-        doc = docx.Document(str(target_file))
-        body_paras = [p.text.strip() for p in doc.paragraphs[3:] if p.text.strip()]
-        full_body = " ".join(body_paras)
-        word_count = len(full_body.split())
-
-        self.assertGreaterEqual(word_count, 200, f"Document word count ({word_count}) is too low for comprehensive notes")
-        self.assertGreaterEqual(len(doc.paragraphs), 6, "Insufficient paragraph structure")
-        self.assertNotIn("...", full_body, "Placeholder ellipsis found in notes")
+    def test_pdf_creation_and_roundtrip_verification(self) -> None:
+        out_path = self.tmp / "physics_brief.pdf"
+        res = self.office.execute({
+            "doc_type": "pdf",
+            "filename": str(out_path),
+            "title": "Quantum Superposition Brief",
+            "content": (
+                "# Quantum Superposition\n\n"
+                "Quantum systems exist in coherent linear combinations of eigenstates until projective measurement collapses the state vector.\n\n"
+                "## Practical Applications\n\n"
+                "- Quantum interferometry achieves sub-wavelength phase sensitivity across precision metrology experiments.\n"
+                "- Quantum computing registers encode simultaneous basis amplitudes to execute unitary interference algorithms.\n"
+            ),
+        })
+        self.assertTrue(res.success, res.error)
+        self.assertTrue(out_path.exists())
+        self.assertGreaterEqual(res.data.get("pages", 0), 1)
 
 
 if __name__ == "__main__":

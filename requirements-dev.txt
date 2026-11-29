@@ -1,0 +1,5 @@
+# ARIA — Development, Testing & Packaging Manifest
+-r requirements.txt
+
+# Windows Executable Bundling (install Inno Setup 6 separately for .exe setup compilation)
+pyinstaller>=6.0.0

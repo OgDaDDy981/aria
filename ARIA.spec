@@ -1,68 +1,107 @@
 # -*- mode: python ; coding: utf-8 -*-
-from PyInstaller.utils.hooks import collect_all
+from pathlib import Path
+from PyInstaller.utils.hooks import collect_all, collect_submodules
+
+ROOT = Path('.').resolve()
 
 datas = [
     ('web', 'web'),
+    ('config.py', '.'),
 ]
 binaries = []
 hiddenimports = [
+    'httpx',
+    'webview',
+    'pythonnet',
+    'clr_loader',
+    'pystray',
+    'PIL',
+    'psutil',
     'pyautogui',
     'pygetwindow',
-    'psutil',
-    'colorama',
-    'openai',
-    'pypdf',
+    'pyperclip',
+    'pywinauto',
+    'win32com',
+    'win32com.client',
+    'pythoncom',
+    'docx',
     'openpyxl',
-    'requests',
+    'pptx',
+    'xlsxwriter',
+    'reportlab',
+    'pypdf',
+    'ddgs',
     'bs4',
     'markdownify',
-    'duckduckgo_search',
+    'playwright',
+    'flask',
+    'flask_cors',
+    'sounddevice',
 ]
 
-tmp_ret = collect_all('customtkinter')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+for pkg in ('webview', 'clr_loader', 'pythonnet', 'docx', 'pptx', 'openpyxl', 'reportlab'):
+    try:
+        d, b, h = collect_all(pkg)
+        datas += d
+        binaries += b
+        hiddenimports += h
+    except Exception:
+        pass
 
-tmp_ret = collect_all('docx')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
-
-tmp_ret = collect_all('pptx')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
-
-tmp_ret = collect_all('openpyxl')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+for opt_pkg in ('faster_whisper', 'piper'):
+    try:
+        hiddenimports += collect_submodules(opt_pkg)
+    except Exception:
+        pass
 
 a = Analysis(
     ['main.py'],
-    pathex=[],
+    pathex=[str(ROOT)],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['google.genai', 'google.auth'],
+    excludes=[
+        'matplotlib',
+        'tkinter',
+        'customtkinter',
+        'openai',
+        'google.genai',
+        'google.auth',
+        'cryptography',
+        'torch',
+        'tensorflow',
+        'scipy',
+        'pandas',
+    ],
     noarchive=False,
-    optimize=0,
+    optimize=1,
 )
 pyz = PYZ(a.pure)
 
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,
     name='ARIA',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
-    upx_exclude=[],
-    runtime_tmpdir=None,
+    upx=False,
     console=False,
     disable_windowed_traceback=False,
-    argv_emulation=False,
-    target_arch=None,
-    codesign_identity=None,
-    entitlements_file=None,
+    icon='web/aria_icon.ico',
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name='ARIA',
 )

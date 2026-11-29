@@ -1,105 +1,58 @@
 """
-ARIA — System Info & Diagnostics Tool (v3.0)
-Retrieves CPU, RAM, Disk, and GPU usage metrics, plus running application diagnostics.
+ARIA — System Info & Diagnostics Tool (v5.0)
+Reports verified CPU, RAM, GPU/VRAM, Disk, Power state, and ARIA storage metrics.
 """
 
-import platform
-import subprocess
-from pathlib import Path
+from __future__ import annotations
 
-import sys
-sys.path.insert(0, str(Path(__file__).parent.parent))
+from typing import Any
+
+from core.hardware import hardware_monitor
 from tools.registry import ToolResult
 
 
 class SystemInfoTool:
-    """Retrieves system diagnostics and resource utilization."""
+    DESCRIPTION = "Inspect real-time CPU, RAM, GPU/VRAM, Disk, battery, and installed toolchain diagnostics."
+    PARAMETERS_SCHEMA = {
+        "type": "object",
+        "properties": {
+            "info_type": {
+                "type": "string",
+                "enum": ["all", "cpu", "memory", "ram", "gpu", "disk", "storage", "capabilities"],
+                "description": "Diagnostics category (default all).",
+            },
+        },
+    }
 
-    def execute(self, params: dict) -> ToolResult:
-        info_type = params.get("info_type", "all").lower()
+    def execute(self, params: dict[str, Any]) -> ToolResult:
+        info_type = str(params.get("info_type") or "all").lower()
+        static = hardware_monitor.get_static_capabilities()
+        live = hardware_monitor.get_live_metrics(gpu_poll_interval_s=1.0)
+        storage = hardware_monitor.get_storage_breakdown() if info_type in ("all", "storage", "disk") else {}
 
-        try:
-            import psutil
+        lines: list[str] = []
+        if info_type in ("cpu", "all"):
+            lines.append(f"CPU: {static['cpu_name']} | {live['cpu_percent']}% util ({static['cpu_cores']}C/{static['cpu_threads']}T)")
+        if info_type in ("memory", "ram", "all"):
+            lines.append(f"RAM: {live['ram_used_gb']:.2f} GB used / {live['ram_total_gb']:.2f} GB total ({live['ram_percent']}%) | Free: {live['ram_free_gb']:.2f} GB | ARIA RSS: {live['aria_rss_mb']:.1f} MB")
+        if info_type in ("gpu", "all"):
+            g = live.get("gpu", {})
+            if g.get("available"):
+                lines.append(f"GPU: {g['name']} | {g['gpu_util_pct']}% util | VRAM: {g['vram_used_mb']} MB / {g['vram_total_mb']} MB ({g['vram_free_mb']} MB free)")
+            else:
+                lines.append(f"GPU: {g.get('name', 'Standard Display')}")
+        if info_type in ("disk", "storage", "all"):
+            lines.append(f"Disk (C:): {live['disk_free_gb']:.2f} GB free / {live['disk_total_gb']:.2f} GB total")
+            if storage:
+                lines.append(f"ARIA Footprint: code {storage['app_code_mb']} MB | .venv {storage['venv_mb']} MB | logs {storage['logs_mb']} MB | Ollama models {storage['ollama_models_gb']} GB")
+        if info_type in ("capabilities", "all"):
+            power = f"Battery ({live['battery_percent']}%)" if live.get("on_battery") else "AC Power"
+            lines.append(f"Power: {power} | OS: {static['os']} ({static['os_version']})")
+            lines.append(f"Toolchain: gcc={'yes' if static['compilers']['gcc'] else 'no'}, Word={'yes' if static['office']['word'] else 'no'}, WebView2={static['webview2_version'] or 'missing'}")
 
-            sections = []
-
-            # ── CPU ──────────────────────────────────────────────────────────
-            if info_type in ("cpu", "all"):
-                cpu_percent = psutil.cpu_percent(interval=0.5)
-                cpu_count = psutil.cpu_count(logical=True)
-                cpu_freq = psutil.cpu_freq()
-                freq_str = f"{cpu_freq.current:.0f} MHz" if cpu_freq else "N/A"
-                sections.append(
-                    f"🖥️ CPU: {cpu_percent}% usage | {cpu_count} threads | Clock: {freq_str}"
-                )
-
-            # ── Memory ───────────────────────────────────────────────────────
-            if info_type in ("memory", "ram", "all"):
-                mem = psutil.virtual_memory()
-                total_gb = mem.total / (1024**3)
-                used_gb = mem.used / (1024**3)
-                avail_gb = mem.available / (1024**3)
-                sections.append(
-                    f"🧠 RAM: {used_gb:.1f} GB used / {total_gb:.1f} GB total ({mem.percent}%) | Free: {avail_gb:.1f} GB"
-                )
-
-            # ── GPU ──────────────────────────────────────────────────────────
-            if info_type in ("gpu", "all"):
-                gpu_info = self._get_gpu_info()
-                if gpu_info:
-                    sections.append(f"🎮 GPU: {gpu_info}")
-
-            # ── Disk ─────────────────────────────────────────────────────────
-            if info_type in ("disk", "storage", "all"):
-                disk = psutil.disk_usage("C:\\")
-                total_gb = disk.total / (1024**3)
-                used_gb = disk.used / (1024**3)
-                free_gb = disk.free / (1024**3)
-                sections.append(
-                    f"💾 Storage (C:): {used_gb:.1f} GB / {total_gb:.1f} GB ({disk.percent}% used | {free_gb:.1f} GB free)"
-                )
-
-            # ── System / Host ────────────────────────────────────────────────
-            if info_type in ("os", "all"):
-                sections.append(f"💻 OS: {platform.system()} {platform.release()} ({platform.version()})")
-                sections.append(f"👤 Host: {platform.node()} | Architecture: {platform.machine()}")
-
-            output = "\n".join(sections)
-            return ToolResult(
-                success=True,
-                output=output,
-                data={
-                    "cpu_percent": psutil.cpu_percent(),
-                    "ram_percent": psutil.virtual_memory().percent,
-                    "disk_percent": psutil.disk_usage("C:\\").percent,
-                }
-            )
-
-        except Exception as e:
-            return ToolResult(success=False, error=f"Failed to query system info: {e}")
-
-    def _get_gpu_info(self) -> str:
-        """Query GPU details via nvidia-smi if available, with WMIC/PowerShell fallback."""
-        try:
-            cmd = "nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits"
-            res = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=2)
-            if res.returncode == 0 and res.stdout.strip():
-                parts = [p.strip() for p in res.stdout.strip().split(",")]
-                if len(parts) >= 4:
-                    name, used, total, util = parts[0], parts[1], parts[2], parts[3]
-                    return f"{name} ({util}% util) | VRAM: {used} MB / {total} MB"
-                return res.stdout.strip()
-        except Exception:
-            pass
-
-        # Fallback to PowerShell
-        try:
-            ps_cmd = 'powershell "Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name"'
-            res = subprocess.run(ps_cmd, shell=True, capture_output=True, text=True, timeout=2)
-            if res.returncode == 0 and res.stdout.strip():
-                gpus = [g.strip() for g in res.stdout.strip().split("\n") if g.strip()]
-                return ", ".join(gpus)
-        except Exception:
-            pass
-
-        return "Standard Windows Display Adapter"
+        return ToolResult(
+            success=True,
+            output="\n".join(lines),
+            data={"static": static, "live": live, "storage": storage},
+            verified=True,
+        )

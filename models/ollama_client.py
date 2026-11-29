@@ -1,339 +1,435 @@
 """
-ARIA — Ollama Client (Local AI Engine)
-Handles interactions with local models running on Ollama via OpenAI-compatible API
-and native Ollama REST endpoints.
-Features:
-  - Constrained JSON grammar enforcement (response_format={"type": "json_object"} & format="json")
-  - Dynamic local model discovery via /api/tags
-  - Dual strategy (OpenAI client + Native HTTP fallback)
-  - Multimodal vision support (local vision control via llava)
-  - Zero cloud dependencies, zero external cost, 100% private
+ARIA — Native Ollama HTTP Client (v5.0)
+Direct httpx client for local Ollama REST API (http://127.0.0.1:11434).
+Supports:
+  - Native tool/function calling via /api/chat `tools`
+  - Multimodal vision via message `images`
+  - Toggleable reasoning (`think`: False/True) separated from final response
+  - Hardware-aware `num_ctx`, `num_predict`, and `keep_alive` unloading
+  - Instant socket closure on cancellation
+  - Live TTFT and tokens/sec telemetry from Ollama response metadata
 """
 
-import json
-import base64
-import time
-import threading
-from typing import Callable, Optional
-import urllib.request
-import urllib.error
-import os
-from pathlib import Path
-import sys
+from __future__ import annotations
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
+import base64
+import json
+import os
+import threading
+import time
+from typing import Any, Callable, Optional
+
+import httpx
+
 os.environ["OLLAMA_NO_CLOUD"] = "1"
-from models.base_client import BaseLLMClient, LLMResponse
-from config import OLLAMA_BASE_URL, OLLAMA_OPENAI_URL, DEFAULT_MODEL, DEFAULT_VISION_MODEL
+
+from config import DEFAULT_MODEL, OLLAMA_BASE_URL
 from memory.logger import logger
+from models.base_client import BaseLLMClient, LLMResponse
 
 
 class OllamaClient(BaseLLMClient):
-    """Local Ollama client supporting text, structured JSON, and multimodal vision models."""
+    """Lightweight native Ollama client using httpx without redundant OpenAI SDK overhead."""
 
-    def __init__(self, api_key: str = "ollama", model: str = DEFAULT_MODEL):
+    def __init__(self, api_key: str = "ollama", model: str = DEFAULT_MODEL, base_url: str = OLLAMA_BASE_URL) -> None:
         super().__init__(api_key or "ollama", model, "ollama")
-        self._client = None
-        self._base_url = OLLAMA_BASE_URL
-        self._openai_base_url = OLLAMA_OPENAI_URL
+        self._base_url = base_url.rstrip("/")
+        self._http: Optional[httpx.Client] = None
+        self._lock = threading.Lock()
+
+    def initialize(self) -> bool:
+        with self._lock:
+            if self._http is None or self._http.is_closed:
+                self._http = httpx.Client(
+                    base_url=self._base_url,
+                    timeout=httpx.Timeout(connect=3.0, read=180.0, write=30.0, pool=5.0),
+                    headers={"User-Agent": "ARIA-Desktop/3.0"},
+                )
+            self._initialized = True
+            return True
+
+    def close(self) -> None:
+        with self._lock:
+            if self._http is not None and not self._http.is_closed:
+                try:
+                    self._http.close()
+                except Exception:
+                    pass
+                self._http = None
+
+    # ── Service & Model Management ────────────────────────────────────────────
 
     @staticmethod
-    def get_installed_models() -> list[str]:
-        """Fetch all currently downloaded models from local Ollama."""
+    def is_service_online(base_url: str = OLLAMA_BASE_URL) -> bool:
         try:
-            req = urllib.request.Request(f"{OLLAMA_BASE_URL}/api/tags", headers={"User-Agent": "ARIA"})
-            with urllib.request.urlopen(req, timeout=2.0) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                models = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
+            with httpx.Client(timeout=1.5) as client:
+                r = client.get(f"{base_url.rstrip('/')}/api/tags")
+                return r.status_code == 200
+        except Exception:
+            return False
+
+    @staticmethod
+    def get_installed_models(base_url: str = OLLAMA_BASE_URL) -> list[dict[str, Any]]:
+        """Return detailed installed model metadata from /api/tags."""
+        try:
+            with httpx.Client(timeout=2.5) as client:
+                r = client.get(f"{base_url.rstrip('/')}/api/tags")
+                if r.status_code != 200:
+                    return []
+                data = r.json()
+                models = []
+                for m in data.get("models", []):
+                    name = m.get("name", "")
+                    if not name:
+                        continue
+                    size_bytes = int(m.get("size", 0) or 0)
+                    details = m.get("details", {}) or {}
+                    models.append({
+                        "name": name,
+                        "size_bytes": size_bytes,
+                        "size_gb": round(size_bytes / (1024**3), 2),
+                        "family": details.get("family", ""),
+                        "parameter_size": details.get("parameter_size", ""),
+                        "quantization": details.get("quantization_level", ""),
+                        "modified_at": m.get("modified_at", ""),
+                    })
                 return models
         except Exception:
             return []
 
     @staticmethod
-    def is_service_online() -> bool:
-        """Check if local Ollama HTTP server is responsive."""
+    def get_loaded_models(base_url: str = OLLAMA_BASE_URL) -> list[dict[str, Any]]:
+        """Inspect currently VRAM/RAM-resident models via /api/ps."""
         try:
-            req = urllib.request.Request(f"{OLLAMA_BASE_URL}/api/tags", headers={"User-Agent": "ARIA"})
-            with urllib.request.urlopen(req, timeout=1.5) as resp:
-                return resp.status == 200
+            with httpx.Client(timeout=2.0) as client:
+                r = client.get(f"{base_url.rstrip('/')}/api/ps")
+                if r.status_code != 200:
+                    return []
+                out = []
+                for m in r.json().get("models", []):
+                    size_total = int(m.get("size", 0) or 0)
+                    size_vram = int(m.get("size_vram", 0) or 0)
+                    out.append({
+                        "name": m.get("name", ""),
+                        "size_mb": round(size_total / (1024 * 1024), 1),
+                        "vram_mb": round(size_vram / (1024 * 1024), 1),
+                        "context_length": m.get("context_length", 0),
+                        "expires_at": m.get("expires_at", ""),
+                    })
+                return out
+        except Exception:
+            return []
+
+    @staticmethod
+    def unload_model(model_name: str, base_url: str = OLLAMA_BASE_URL) -> bool:
+        """Immediately release VRAM/RAM held by `model_name` via keep_alive=0."""
+        if not model_name:
+            return False
+        try:
+            with httpx.Client(timeout=5.0) as client:
+                r = client.post(
+                    f"{base_url.rstrip('/')}/api/generate",
+                    json={"model": model_name, "keep_alive": 0},
+                )
+                return r.status_code == 200
         except Exception:
             return False
 
-    def initialize(self) -> bool:
+    @staticmethod
+    def pull_model(
+        model_name: str,
+        on_progress: Optional[Callable[[dict[str, Any]], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+        base_url: str = OLLAMA_BASE_URL,
+    ) -> tuple[bool, str]:
+        """Pull a model on demand from Ollama with streaming progress."""
         try:
-            from openai import OpenAI
-            self._client = OpenAI(
-                api_key=self.api_key or "ollama",
-                base_url=self._openai_base_url,
-                timeout=120.0,
-            )
-            self._initialized = True
-            return True
+            with httpx.Client(timeout=httpx.Timeout(connect=5.0, read=600.0, write=10.0, pool=5.0)) as client:
+                with client.stream("POST", f"{base_url.rstrip('/')}/api/pull", json={"model": model_name, "stream": True}) as resp:
+                    if resp.status_code != 200:
+                        return False, f"HTTP {resp.status_code}: {resp.read().decode(errors='ignore')}"
+                    for line in resp.iter_lines():
+                        if cancel_event and cancel_event.is_set():
+                            return False, "Download cancelled by user."
+                        if not line:
+                            continue
+                        try:
+                            evt = json.loads(line)
+                        except Exception:
+                            continue
+                        if evt.get("error"):
+                            return False, str(evt["error"])
+                        if on_progress:
+                            on_progress(evt)
+                        if evt.get("status") == "success":
+                            return True, f"Model '{model_name}' downloaded successfully."
+            return True, f"Model '{model_name}' ready."
         except Exception as e:
-            logger.warning(f"Failed to initialize OpenAI client for Ollama: {e}", "OLLAMA")
-            self._initialized = False
-            return False
+            return False, str(e)
+
+    @staticmethod
+    def delete_model(model_name: str, base_url: str = OLLAMA_BASE_URL) -> tuple[bool, str]:
+        """Remove a model via Ollama's native delete API (preserves shared layers cleanly)."""
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                r = client.request("DELETE", f"{base_url.rstrip('/')}/api/delete", json={"model": model_name})
+                if r.status_code == 200:
+                    return True, f"Removed model '{model_name}'."
+                return False, f"Failed to remove '{model_name}': HTTP {r.status_code} {r.text}"
+        except Exception as e:
+            return False, str(e)
+
+    # ── Chat & Inference ──────────────────────────────────────────────────────
+
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: Optional[list[dict[str, Any]]] = None,
+        response_format: Optional[str | dict[str, Any]] = None,
+        num_ctx: int = 4096,
+        max_tokens: int = 2048,
+        temperature: float = 0.25,
+        think: Optional[bool] = False,
+        keep_alive: str | int = "5m",
+        on_token: Optional[Callable[[str, int], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> LLMResponse:
+        """Execute a native Ollama /api/chat request with streaming, tools, vision, and cancel."""
+        t0 = time.perf_counter()
+        if cancel_event and cancel_event.is_set():
+            return LLMResponse(
+                text="", model=self.model, provider="ollama",
+                success=False, error="Cancelled by user", user_cancelled=True,
+            )
+
+        if not self._initialized:
+            self.initialize()
+
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": True,
+            "keep_alive": keep_alive,
+            "options": {
+                "num_ctx": int(num_ctx),
+                "num_predict": int(max_tokens),
+                "temperature": float(temperature),
+            },
+        }
+        if tools:
+            payload["tools"] = tools
+        if response_format is not None:
+            payload["format"] = response_format
+        if think is not None:
+            payload["think"] = think
+
+        collected_text: list[str] = []
+        collected_thinking: list[str] = []
+        collected_tool_calls: list[dict[str, Any]] = []
+        tokens = 0
+        prompt_tokens = 0
+        completion_tokens = 0
+        eval_duration_ns = 0
+        t_first: float | None = None
+
+        try:
+            with self._http.stream("POST", "/api/chat", json=payload) as resp:
+                if resp.status_code == 404:
+                    err_body = resp.read().decode(errors="ignore")
+                    return LLMResponse(
+                        text="", model=self.model, provider="ollama",
+                        success=False,
+                        error=f"Model '{self.model}' not found in Ollama ({err_body.strip() or '404'}). Pull it via Settings or 'ollama pull {self.model}'.",
+                    )
+                if resp.status_code != 200:
+                    err_body = resp.read().decode(errors="ignore")
+                    return LLMResponse(
+                        text="", model=self.model, provider="ollama",
+                        success=False, error=f"Ollama HTTP {resp.status_code}: {err_body[:300]}",
+                    )
+
+                for line in resp.iter_lines():
+                    if cancel_event and cancel_event.is_set():
+                        resp.close()
+                        total_ms = int((time.perf_counter() - t0) * 1000)
+                        return LLMResponse(
+                            text="".join(collected_text),
+                            thinking="".join(collected_thinking),
+                            model=self.model,
+                            provider="ollama",
+                            tokens_used=tokens,
+                            total_ms=total_ms,
+                            success=False,
+                            error="Cancelled by user",
+                            user_cancelled=True,
+                        )
+                    if not line:
+                        continue
+                    try:
+                        chunk = json.loads(line)
+                    except Exception:
+                        continue
+
+                    if chunk.get("error"):
+                        return LLMResponse(
+                            text="".join(collected_text), model=self.model, provider="ollama",
+                            success=False, error=str(chunk["error"]),
+                        )
+
+                    msg = chunk.get("message") or {}
+                    think_delta = msg.get("thinking") or ""
+                    if think_delta:
+                        collected_thinking.append(think_delta)
+
+                    delta = msg.get("content") or ""
+                    if delta:
+                        if t_first is None:
+                            t_first = time.perf_counter()
+                        collected_text.append(delta)
+                        tokens += 1
+                        if on_token:
+                            on_token(delta, tokens)
+
+                    tcs = msg.get("tool_calls") or []
+                    if tcs:
+                        if t_first is None:
+                            t_first = time.perf_counter()
+                        collected_tool_calls.extend(tcs)
+
+                    if chunk.get("done"):
+                        prompt_tokens = int(chunk.get("prompt_eval_count", 0) or 0)
+                        completion_tokens = int(chunk.get("eval_count", 0) or 0)
+                        eval_duration_ns = int(chunk.get("eval_duration", 0) or 0)
+                        break
+
+            total_s = max(time.perf_counter() - t0, 0.001)
+            ttft_ms = int(((t_first or time.perf_counter()) - t0) * 1000)
+            total_ms = int(total_s * 1000)
+            eff_tokens = completion_tokens or tokens
+            if eval_duration_ns > 0 and eff_tokens > 0:
+                tps = round(eff_tokens / (eval_duration_ns / 1e9), 2)
+            else:
+                tps = round(eff_tokens / total_s, 2)
+
+            return LLMResponse(
+                text="".join(collected_text),
+                thinking="".join(collected_thinking),
+                tool_calls=collected_tool_calls,
+                model=self.model,
+                provider="ollama",
+                tokens_used=eff_tokens,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=eff_tokens,
+                ttft_ms=ttft_ms,
+                total_ms=total_ms,
+                tokens_per_sec=tps,
+                success=True,
+            )
+
+        except httpx.ConnectError:
+            return LLMResponse(
+                text="", model=self.model, provider="ollama", success=False,
+                error="Could not connect to Ollama on http://127.0.0.1:11434. Ensure Ollama is running.",
+            )
+        except httpx.ReadTimeout:
+            return LLMResponse(
+                text="".join(collected_text), model=self.model, provider="ollama", success=False,
+                error=f"Inference timed out on model '{self.model}'. Try a smaller context or Eco profile.",
+            )
+        except Exception as e:
+            return LLMResponse(
+                text="".join(collected_text), model=self.model, provider="ollama", success=False,
+                error=f"Ollama request error: {e}",
+            )
+
+    # ── Compatibility Convenience Methods ─────────────────────────────────────
 
     def generate(
         self,
         prompt: str,
         system_prompt: str = "",
-        max_tokens: int = 1500,
+        max_tokens: int = 2048,
         on_token: Optional[Callable[[str, int], None]] = None,
-        cancel_event: Optional[threading.Event] = None
+        cancel_event: Optional[threading.Event] = None,
+        num_ctx: int = 4096,
+        think: bool = False,
+        keep_alive: str | int = "5m",
+        temperature: float = 0.3,
     ) -> LLMResponse:
-        t0 = time.time()
-        if cancel_event and cancel_event.is_set():
-            return LLMResponse(
-                text="", model=self.model, provider=self.provider,
-                success=False, error="Cancelled by user", user_cancelled=True
-            )
-
-        if not self._initialized:
-            if not self.initialize():
-                return LLMResponse(
-                    text="", model=self.model, provider=self.provider,
-                    success=False, error="Ollama client could not be initialized. Is Ollama running on http://127.0.0.1:11434?"
-                )
-
-        logger.info(f"Ollama generation started: model='{self.model}', max_tokens={max_tokens}", "OLLAMA")
-
-        try:
-            messages = []
-            if system_prompt:
-                messages.append({"role": "system", "content": system_prompt})
-            messages.append({"role": "user", "content": prompt})
-
-            stream = self._client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                temperature=0.3,
-                max_tokens=max_tokens,
-                stream=True,
-            )
-
-            collected = []
-            tokens = 0
-            t_first = None
-
-            for chunk in stream:
-                if cancel_event and cancel_event.is_set():
-                    try:
-                        stream.close()
-                    except Exception:
-                        pass
-                    elapsed = time.time() - t0
-                    logger.warning(f"Ollama generation aborted by user after {tokens} tokens ({elapsed:.2f}s)", "OLLAMA")
-                    return LLMResponse(
-                        text="".join(collected),
-                        model=self.model,
-                        provider=self.provider,
-                        tokens_used=tokens,
-                        success=False,
-                        error="Generation cancelled by user",
-                        user_cancelled=True,
-                    )
-
-                if chunk.choices and len(chunk.choices) > 0:
-                    delta = chunk.choices[0].delta.content or ""
-                    if delta:
-                        if t_first is None:
-                            t_first = time.time()
-                            logger.info(f"Ollama first token received in {(t_first - t0):.2f}s", "OLLAMA")
-                        collected.append(delta)
-                        tokens += 1
-                        if on_token:
-                            on_token(delta, tokens)
-
-            total_sec = max(time.time() - t0, 0.001)
-            tps = tokens / total_sec
-            full_text = "".join(collected)
-            logger.info(f"Ollama generation completed: {tokens} tokens in {total_sec:.2f}s ({tps:.1f} t/s)", "OLLAMA")
-
-            return LLMResponse(
-                text=full_text, model=self.model, provider=self.provider,
-                tokens_used=tokens, success=True,
-            )
-
-        except Exception as e:
-            logger.warning(f"OpenAI streaming fallback to native: {e}", "OLLAMA")
-            return self._generate_native(
-                prompt, system_prompt, use_json=False,
-                max_tokens=max_tokens, on_token=on_token, cancel_event=cancel_event
-            )
+        messages: list[dict[str, Any]] = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": prompt})
+        return self.chat(
+            messages=messages,
+            num_ctx=num_ctx,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            think=think,
+            keep_alive=keep_alive,
+            on_token=on_token,
+            cancel_event=cancel_event,
+        )
 
     def generate_json(
         self,
         prompt: str,
         system_prompt: str = "",
         max_tokens: int = 1500,
-        cancel_event: Optional[threading.Event] = None
+        cancel_event: Optional[threading.Event] = None,
+        num_ctx: int = 4096,
+        think: bool = False,
+        keep_alive: str | int = "5m",
     ) -> LLMResponse:
-        """
-        Generate structured JSON with grammar-constrained decoding.
-        Passes response_format={"type": "json_object"} to Ollama.
-        """
-        t0 = time.time()
-        if cancel_event and cancel_event.is_set():
-            return LLMResponse(
-                text="", model=self.model, provider=self.provider,
-                success=False, error="Cancelled by user", user_cancelled=True
-            )
-
-        if not self._initialized:
-            if not self.initialize():
-                return LLMResponse(
-                    text="", model=self.model, provider=self.provider,
-                    success=False, error="Ollama client could not be initialized. Is Ollama running on http://127.0.0.1:11434?"
-                )
-
         full_system = (system_prompt or "") + (
-            "\n\nCRITICAL: Respond STRICTLY with a valid JSON object. No conversational intro, no commentary, no markdown outside the JSON."
+            "\n\nRespond STRICTLY with a valid JSON object. No prose outside JSON."
         )
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": full_system.strip()},
+            {"role": "user", "content": prompt},
+        ]
+        resp = self.chat(
+            messages=messages,
+            response_format="json",
+            num_ctx=num_ctx,
+            max_tokens=max_tokens,
+            temperature=0.1,
+            think=think,
+            keep_alive=keep_alive,
+            cancel_event=cancel_event,
+        )
+        if resp.success:
+            resp.text = self._strip_fences(resp.text)
+        return resp
 
-        try:
-            messages = []
-            if full_system:
-                messages.append({"role": "system", "content": full_system})
-            messages.append({"role": "user", "content": prompt})
-
-            response = self._client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                temperature=0.1,
-                max_tokens=max_tokens,
-                response_format={"type": "json_object"},
-            )
-
-            text = response.choices[0].message.content or ""
-            tokens = response.usage.total_tokens if response.usage else 0
-
-            # Clean any stray markdown fences
-            text = self._strip_fences(text)
-
-            # Validate that it is valid JSON
-            try:
-                json.loads(text)
-            except Exception:
-                # If invalid, attempt native format=json
-                return self._generate_native(
-                    prompt, full_system, use_json=True,
-                    max_tokens=max_tokens, cancel_event=cancel_event
-                )
-
-            return LLMResponse(
-                text=text, model=self.model, provider=self.provider,
-                tokens_used=tokens, success=True,
-            )
-
-        except Exception as e:
-            # Native Ollama /api/chat fallback with format="json"
-            return self._generate_native(
-                prompt, full_system, use_json=True,
-                max_tokens=max_tokens, cancel_event=cancel_event
-            )
-
-    def _generate_native(
+    def generate_vision(
         self,
         prompt: str,
+        image_bytes: bytes,
         system_prompt: str = "",
-        use_json: bool = False,
-        max_tokens: int = 1500,
-        on_token: Optional[Callable[[str, int], None]] = None,
-        cancel_event: Optional[threading.Event] = None
+        max_tokens: int = 1024,
+        num_ctx: int = 4096,
+        keep_alive: str | int = "5m",
+        cancel_event: Optional[threading.Event] = None,
     ) -> LLMResponse:
-        """Native Ollama /api/chat endpoint fallback with streaming and cancellation."""
-        t0 = time.time()
-        if cancel_event and cancel_event.is_set():
-            return LLMResponse(
-                text="", model=self.model, provider=self.provider,
-                success=False, error="Cancelled by user", user_cancelled=True
-            )
-
-        try:
-            messages = []
-            if system_prompt:
-                messages.append({"role": "system", "content": system_prompt})
-            messages.append({"role": "user", "content": prompt})
-
-            payload = {
-                "model": self.model,
-                "messages": messages,
-                "stream": True,
-                "options": {
-                    "temperature": 0.1 if use_json else 0.4,
-                    "num_predict": max_tokens,
-                }
-            }
-            if use_json:
-                payload["format"] = "json"
-
-            req = urllib.request.Request(
-                f"{self._base_url}/api/chat",
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"}
-            )
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                collected = []
-                tokens = 0
-                t_first = None
-                for line in resp:
-                    if cancel_event and cancel_event.is_set():
-                        resp.close()
-                        elapsed = time.time() - t0
-                        logger.warning(f"Native Ollama generation aborted by user after {tokens} tokens ({elapsed:.2f}s)", "OLLAMA")
-                        return LLMResponse(
-                            text="".join(collected),
-                            model=self.model,
-                            provider=self.provider,
-                            tokens_used=tokens,
-                            success=False,
-                            error="Generation cancelled by user",
-                            user_cancelled=True,
-                        )
-                    if not line:
-                        continue
-                    try:
-                        data = json.loads(line.decode("utf-8"))
-                    except Exception:
-                        continue
-
-                    msg = data.get("message", {})
-                    delta = msg.get("content", "")
-                    if delta:
-                        if t_first is None:
-                            t_first = time.time()
-                            logger.info(f"Native Ollama first token in {(t_first - t0):.2f}s", "OLLAMA")
-                        collected.append(delta)
-                        tokens += 1
-                        if on_token:
-                            on_token(delta, tokens)
-
-                    if data.get("done"):
-                        break
-
-                text = "".join(collected)
-                if use_json:
-                    text = self._strip_fences(text)
-                total_sec = max(time.time() - t0, 0.001)
-                tps = tokens / total_sec
-                logger.info(f"Native Ollama completed: {tokens} tokens in {total_sec:.2f}s ({tps:.1f} t/s)", "OLLAMA")
-                return LLMResponse(
-                    text=text, model=self.model, provider=self.provider,
-                    tokens_used=tokens, success=True
-                )
-        except Exception as err:
-            err_msg = str(err)
-            if "10061" in err_msg or "Connection refused" in err_msg or "timed out" in err_msg:
-                err_msg = "Could not connect to Ollama. Make sure Ollama is running on your machine (http://127.0.0.1:11434)."
-            return LLMResponse(
-                text="", model=self.model, provider=self.provider,
-                success=False, error=err_msg
-            )
+        b64 = base64.b64encode(image_bytes).decode("utf-8")
+        messages: list[dict[str, Any]] = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": prompt, "images": [b64]})
+        return self.chat(
+            messages=messages,
+            num_ctx=num_ctx,
+            max_tokens=max_tokens,
+            temperature=0.15,
+            think=False,
+            keep_alive=keep_alive,
+            cancel_event=cancel_event,
+        )
 
     @staticmethod
     def _strip_fences(text: str) -> str:
-        s = text.strip()
+        s = (text or "").strip()
         if s.startswith("```json"):
             s = s[7:]
         elif s.startswith("```"):
@@ -341,82 +437,3 @@ class OllamaClient(BaseLLMClient):
         if s.endswith("```"):
             s = s[:-3]
         return s.strip()
-
-    def generate_vision(self, prompt: str, image_bytes: bytes, system_prompt: str = "") -> LLMResponse:
-        """Execute multimodal vision control via local vision model."""
-        if not self._initialized:
-            if not self.initialize():
-                return LLMResponse(
-                    text="", model=self.model, provider=self.provider,
-                    success=False, error="Ollama client could not be initialized. Is Ollama running on http://127.0.0.1:11434?"
-                )
-
-        b64_image = base64.b64encode(image_bytes).decode("utf-8")
-        vision_model = self.model or DEFAULT_VISION_MODEL
-
-        # Strategy 1: OpenAI-compatible format with base64 data URL
-        try:
-            messages = []
-            if system_prompt:
-                messages.append({"role": "system", "content": system_prompt})
-            messages.append({
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": f"data:image/jpeg;base64,{b64_image}"
-                        }
-                    }
-                ]
-            })
-
-            response = self._client.chat.completions.create(
-                model=vision_model,
-                messages=messages,
-                temperature=0.2,
-                max_tokens=2048,
-            )
-            text = response.choices[0].message.content or ""
-            tokens = response.usage.total_tokens if response.usage else 0
-            return LLMResponse(
-                text=text, model=vision_model, provider=self.provider,
-                tokens_used=tokens, success=True
-            )
-        except Exception:
-            # Strategy 2: Native Ollama /api/chat endpoint
-            try:
-                req_data = {
-                    "model": vision_model,
-                    "messages": [
-                        {"role": "user", "content": prompt, "images": [b64_image]}
-                    ],
-                    "stream": False,
-                    "options": {"temperature": 0.2}
-                }
-                if system_prompt:
-                    req_data["messages"].insert(0, {"role": "system", "content": system_prompt})
-
-                req = urllib.request.Request(
-                    f"{self._base_url}/api/chat",
-                    data=json.dumps(req_data).encode("utf-8"),
-                    headers={"Content-Type": "application/json"}
-                )
-                with urllib.request.urlopen(req, timeout=90) as resp:
-                    result = json.loads(resp.read().decode("utf-8"))
-                    text = result.get("message", {}).get("content", "")
-                    return LLMResponse(
-                        text=text, model=vision_model, provider=self.provider,
-                        success=True
-                    )
-            except Exception as e2:
-                err_msg = str(e2)
-                if "not found" in err_msg.lower() or "404" in err_msg:
-                    err_msg = f"Vision model '{vision_model}' is not installed in Ollama. Run: ollama run {vision_model}"
-                elif "10061" in err_msg or "Connection error" in err_msg:
-                    err_msg = "Could not connect to Ollama. Make sure Ollama is running on your machine (http://127.0.0.1:11434)."
-                return LLMResponse(
-                    text="", model=vision_model, provider=self.provider,
-                    success=False, error=err_msg
-                )

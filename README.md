@@ -1,77 +1,24 @@
-# 🤖 ARIA — Autonomous Responsive Intelligent Agent
+# ARIA — Autonomous Responsive Intelligent Agent (v3.0)
 
-A desktop AI agent for Windows 11 that accepts natural language commands and executes real actions on your computer.
+**Local-First Autonomous Windows 11 Desktop Intelligence** designed around laptop hardware limits (Ryzen 5 / RTX 3050 6 GB VRAM / 16 GB RAM). Runs completely offline for core reasoning, document authoring, coding/debugging, file orchestration, desktop control, and browser automation — with **zero paid API keys** and **zero cloud telemetry**.
 
-## ⚡ Quick Start
+## Core Capabilities
+- **Autonomous Tool Loop (`core/orchestrator.py`):** Native Ollama streaming tool calls (`qwen3.5:4b` primary, `qwen3.5:2b` Eco fallback), lightweight preview plans, instant sub-second Emergency Stop (`Esc`), Pause / Resume / Take-Over controls, and bounded deterministic error recovery (`core/recovery.py`).
+- **Verified Office & Document Generation (`tools/office_suite.py`):** Creates styled `.docx`, `.xlsx` (with formulas like `=SUM(...)` + Bar/Pie/Line charts), exact-count `.pptx` decks, and ReportLab `.pdf` reports — every file is reopened from disk and validated against placeholders/ellipses before completion.
+- **Coding, Compilation & Testing (`tools/code_runner.py`):** Writes, compiles (`gcc` / `g++`), runs, and validates Python, C, and C++ programs against automated test cases inside sandboxed folders.
+- **Two-Phase File Organization & Archives (`tools/file_manager.py`):** Inspects folders, detects SHA-256 duplicates, prevents Zip-Slip extraction attacks, previews organization plans, obtains explicit Human-in-the-Loop approval, and verifies byte conservation.
+- **Desktop & Browser Automation (`tools/desktop_automation.py`, `tools/browser_control.py`):** Direct Win32/UIA control, on-demand cropped UI vision, DuckDuckGo search extraction (`ddgs`), untrusted prompt-injection boundaries, and Playwright automation via your existing Microsoft Edge/Chrome browser.
+- **Native Desktop Shell (`main.py`, `web/`):** Fast Edge WebView2 (`pywebview`) + tray (`pystray`) interface (`132 KB`, zero CDNs), Obsidian & Warm Ivory themes, live Execution Inspector, Artifact Workspace, FTS5 Memory CRUD, Storage Cleanup, and Local Voice (`faster-whisper` + Piper/Windows SAPI).
 
-### 1. Install Python 3.10+
-Download from [python.org](https://python.org) if not installed.
+## Quick Start
+1. Ensure [Ollama](https://ollama.com) is installed and run: `ollama pull qwen3.5:4b` (optional Eco fallback: `ollama pull qwen3.5:2b`).
+2. Activate `.venv` (`pip install -r requirements.txt`) and launch `run.bat` or `.venv\Scripts\python.exe main.py`.
 
-### 2. Install Dependencies
-```bash
-cd "Agentic Ai"
-pip install -r requirements.txt
-```
-
-### 3. Run ARIA
-```bash
-python main.py
-```
-
-### 4. Configure API Key
-- Select your provider (Gemini / DeepSeek / OpenAI)
-- Enter your API key
-- Click "Save"
-- You're ready!
-
-## 🔑 Getting API Keys
-
-| Provider | Get Key At | Free Tier? |
-|---|---|---|
-| **Google Gemini** | [aistudio.google.com](https://aistudio.google.com/apikey) | ✅ Yes |
-| **DeepSeek** | [platform.deepseek.com](https://platform.deepseek.com) | ✅ Yes (limited) |
-| **OpenAI** | [platform.openai.com](https://platform.openai.com/api-keys) | ❌ Paid |
-
-## 💬 Example Commands
-
-```
-"Write detailed notes on quantum physics and save as Word doc"
-"Create a PowerPoint presentation about AI with 5 slides"
-"Open Chrome and search for Python tutorials"
-"Create a Python script that calculates compound interest"
-"Get my system information"
-"List files in my workspace"
-"Open Notepad"
-```
-
-## 🏗️ Architecture
-
-```
-User → Interpreter → Planner → Executor → Tools → Output
-                                    ↕
-                              HITL (when needed)
-```
-
-### 3-Layer Tool System
-1. **Built-in Tools** — File manager, Office suite, App launcher, Browser, Code runner
-2. **Dynamic Scripts** — LLM generates Python scripts for any app with a library
-3. **PyAutoGUI** — Fallback for apps with no API
-
-## 🔐 Safety
-- Sandboxed workspace (files only in `./workspace/`)
-- Command allowlist/blocklist
-- 3-tier permissions: AUTO / ASK / BLOCK
-- All actions logged
-
-## 📁 Project Structure
-```
-├── main.py              # Entry point
-├── config.py            # Global configuration
-├── core/                # Agent brain (interpreter, planner, executor)
-├── models/              # LLM clients (Gemini, DeepSeek, OpenAI)
-├── tools/               # Action tools (files, office, browser, etc.)
-├── safety/              # Validation and sandboxing
-├── ui/                  # CustomTkinter interface
-├── memory/              # Logging, history, key storage
-└── workspace/           # Agent's sandbox directory
-```
+## Documentation & Reports
+- [Installation Guide](docs/INSTALLATION.md)
+- [Architecture Specification](docs/ARCHITECTURE.md)
+- [Model Benchmark Report](docs/MODEL_BENCHMARK_REPORT.md)
+- [Performance Report](docs/PERFORMANCE_REPORT.md)
+- [Debloating & Cleanup Report](docs/CLEANUP_REPORT.md)
+- [Design System](DESIGN.md)
+- [Changelog](CHANGELOG.md)

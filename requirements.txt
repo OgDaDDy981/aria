@@ -1,40 +1,43 @@
-# ARIA — Local Autonomous Desktop AI Agent Requirements
+# ARIA — Minimal Production Dependencies (v3.0)
+# Core runtime is offline-first, CPU/VRAM lightweight, with no external AI SDK bloat.
 # Install with: pip install -r requirements.txt
 
-# Local LLM Client (OpenAI-compatible interface for Ollama)
-openai>=1.0.0
+# Local AI HTTP & Asynchronous Client (Ollama native /api/chat + tools + vision)
+httpx>=0.28.0
 
-# Document & Productivity Suite
-python-docx>=0.8.11
-openpyxl>=3.1.0
-python-pptx>=0.6.21
+# Native Windows Desktop Host & Tray Integration (Edge WebView2)
+pywebview>=6.0.0
+pystray>=0.19.5
+pillow>=11.0.0
+
+# Document & Verified Artifact Generation Suite
+python-docx>=1.1.0
+openpyxl>=3.1.5
+python-pptx>=1.0.0
+reportlab>=4.2.0
 pypdf>=4.0.0
 
-# Desktop Automation & Native Windows Interaction
+# Desktop & Browser Automation (Uses system Edge/Chrome channel; zero duplicate binary)
 pyautogui>=0.9.54
 pygetwindow>=0.0.9
 pywinauto>=0.6.8
 pyperclip>=1.8.2
+pywin32>=308
+playwright>=1.48.0
 
-# User Interface
-customtkinter>=5.2.0
-
-# Web Command Center Server
-flask>=3.0.0
-flask-cors>=4.0.0
-
-# System Diagnostics & Process Control
-psutil>=5.9.0
-cryptography>=41.0.0
+# Local Web Loopback Server & Utilities
+flask>=3.1.0
+flask-cors>=5.0.0
+psutil>=6.0.0
 colorama>=0.4.6
 
-# Mathematical Rendering & Imaging
-matplotlib>=3.7.0
-pillow>=9.5.0
-
-# Web Automation & Online Research
-requests>=2.31.0
+# Search & Readable Web Extraction
+ddgs>=9.0.0
+requests>=2.32.0
 beautifulsoup4>=4.12.0
-markdownify>=0.11.6
-duckduckgo-search>=5.3.0
-playwright>=1.40.0
+markdownify>=0.13.0
+
+# Optional Modular Local Voice Engine (CPU INT8 Whisper STT + Piper/Windows SAPI TTS)
+faster-whisper>=1.1.0
+piper-tts>=1.5.0
+sounddevice>=0.5.0

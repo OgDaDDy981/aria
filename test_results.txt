@@ -1,2 +1,0 @@
-gemini-2.5-flash: SUCCESS -> empty
-gemini-2.5-flash-lite: SUCCESS -> OK

@@ -1,212 +1,158 @@
 """
-ARIA — Content Generator Tool (v4.0)
-Generates rich, substantive text content (notes, essays, code, reports) using local LLM.
-Features:
-  - Live token streaming with word-count progress emission
-  - Multi-tier content quality validation via ContentValidator
-  - Controlled single-retry self-repair on insufficient or truncated content
-  - Rejection of stubs, placeholders, ellipses, and unfulfilled templates
-  - Instant socket closure on user cancellation
+ARIA — Content Generator Tool (v5.0)
+Generates verified, structured long-form documents, notes, slide outlines, and reports
+using the hardware-aware InferenceManager and ContentValidator.
 """
 
-from pathlib import Path
-import time
-import sys
-from typing import Callable, Optional
+from __future__ import annotations
+
 import threading
+import time
+from typing import Any, Callable, Optional
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
-from tools.registry import ToolResult
-from models.router import ModelRouter
-from core.content_validator import ContentValidator, ValidationResult
+from core.content_validator import ContentValidator
 from memory.logger import logger
+from tools.registry import ToolResult
 
+CONTENT_SYSTEM_PROMPT = """You are ARIA's technical and academic writer.
+Write substantive, accurate, well-structured content directly addressing the topic.
 
-CONTENT_SYSTEM_PROMPT = """You are ARIA's master academic and technical writer.
-Generate substantive, comprehensive, and impeccably structured content based on the user's topic.
-
-Strict Requirements:
-- Write comprehensive, in-depth content with clear sections and explanations
-- Use markdown formatting: # Title, ## Section Headings, ### Subheadings, - Bullet Points, | Tables |, > Definitions/Callouts
-- Never output placeholders, ellipses ("..."), stubs, or "TODO" notes
-- Provide concrete definitions, thorough theoretical explanations, and real-world examples
-- Do NOT add conversational meta-talk like "Here are your notes" or "Sure, I can help" — start directly with the content
-- For code: include complete, working code with inline documentation"""
+Requirements:
+- Use clean Markdown: # Title, ## Section Headings, ### Subheadings, - Bullet Points, | Tables |, > Callouts
+- Never output placeholders, ellipses ("..."), stubs, "[insert ...]", or "TODO" items
+- Do NOT write conversational meta-talk like "Here are your notes:" — begin directly with the content
+- If an exact slide count is requested, generate the exact number of content sections (## Slide Title) needed."""
 
 
 class ContentGeneratorTool:
-    """Generates substantive text content using LLM with live progress, validation, and cancellation."""
+    DESCRIPTION = (
+        "Generate substantive, validated Markdown content (notes, reports, slide outlines, summaries) "
+        "before creating Word, PowerPoint, or PDF documents."
+    )
+    PARAMETERS_SCHEMA = {
+        "type": "object",
+        "required": ["topic"],
+        "properties": {
+            "topic": {"type": "string", "description": "Subject or full prompt for content generation."},
+            "style": {
+                "type": "string",
+                "enum": ["notes", "report", "slides", "summary", "essay"],
+                "description": "Content format (default notes).",
+            },
+            "length": {
+                "type": "string",
+                "enum": ["short", "medium", "long"],
+                "description": "Target depth (default medium).",
+            },
+            "extra_instructions": {"type": "string", "description": "Specific constraints (e.g. '7 content slides', table columns, source data)."},
+        },
+    }
 
-    def __init__(self, router: ModelRouter):
-        self.router = router
+    def __init__(self, inference_manager: Any) -> None:
+        self.inference = inference_manager
         self._cancel_event: Optional[threading.Event] = None
         self._progress_callback: Optional[Callable[[str], None]] = None
 
-    def execute(self, params: dict) -> ToolResult:
-        topic = params.get("topic", "")
-        style = params.get("style", "notes")
-        length = params.get("length", "medium")
-        extra = params.get("extra_instructions", "")
+    def execute(self, params: dict[str, Any]) -> ToolResult:
+        topic = str(params.get("topic") or "").strip()
+        style = str(params.get("style") or "notes").lower()
+        length = str(params.get("length") or "medium").lower()
+        extra = str(params.get("extra_instructions") or "").strip()
 
         cancel_event = params.get("_cancel_event") or self._cancel_event
-        progress_callback = params.get("_progress_callback") or self._progress_callback
+        progress_cb = params.get("_progress_callback") or self._progress_callback
 
         if not topic:
-            return ToolResult(success=False, error="No topic provided for content generation")
-
+            return ToolResult(success=False, error="No topic provided.")
         if cancel_event and cancel_event.is_set():
-            return ToolResult(success=False, error="Content generation cancelled before start")
+            return ToolResult(success=False, error="Cancelled before generation.")
 
         length_guide = {
-            "short": "Concise summary around 200-350 words with at least 1-2 structured headings.",
-            "medium": "Well-structured educational piece around 400-700 words with headings, definitions, and examples.",
-            "long": "Comprehensive educational notes around 700-1200 words with detailed headings, technical definitions, practical examples, comparison tables, and key takeaways.",
+            "short": "Concise 200-350 words with 2+ structured headings.",
+            "medium": "Well-structured 400-650 words with headings, clear explanations, examples, and a comparison table where useful.",
+            "long": "Comprehensive 650-1100 words with detailed sections, concrete examples, formulas/tables, and takeaways.",
         }
-
-        token_map = {
-            "short": 600,
-            "medium": 1000,
-            "long": 1500,
-        }
-        max_tokens = token_map.get(length, 1000)
+        token_map = {"short": 800, "medium": 1400, "long": 2048}
+        max_tokens = token_map.get(length, 1400)
 
         prompt = (
-            f"Generate comprehensive, structured {style} about: {topic}\n"
-            f"Depth Level: {length_guide.get(length, length_guide['medium'])}\n"
+            f"Write structured {style} on: {topic}\n"
+            f"Target depth: {length_guide.get(length, length_guide['medium'])}\n"
         )
         if extra:
-            prompt += f"Mandatory formatting and coverage: {extra}\n"
+            prompt += f"Mandatory constraints: {extra}\n"
 
-        task_type = "code" if style == "code" else "content"
+        def _generate_once(gen_prompt: str, limit: int, label: str = ""):
+            chunks: list[str] = []
+            last_emit = 0.0
 
-        def _run_generation(gen_prompt: str, tokens_limit: int, attempt_label: str = ""):
-            tokens_accumulator = []
-            last_progress_time = 0.0
-
-            def on_token_received(delta: str, token_count: int):
-                nonlocal last_progress_time
-                tokens_accumulator.append(delta)
+            def on_tok(delta: str, count: int) -> None:
+                nonlocal last_emit
+                chunks.append(delta)
                 now = time.time()
-                if token_count == 1 or token_count % 20 == 0 or (now - last_progress_time >= 1.5):
-                    last_progress_time = now
-                    words = len("".join(tokens_accumulator).split())
-                    if progress_callback:
-                        try:
-                            prefix = f"{attempt_label} " if attempt_label else ""
-                            progress_callback(f"{prefix}Writing {topic}: {words} words ({token_count} tokens generated)...")
-                        except Exception:
-                            pass
+                if progress_cb and (count == 1 or count % 25 == 0 or now - last_emit >= 1.5):
+                    last_emit = now
+                    words = len("".join(chunks).split())
+                    try:
+                        progress_cb(f"{label}Generating {topic[:40]}: {words} words ({count} tokens)...")
+                    except Exception:
+                        pass
 
-            if progress_callback:
-                try:
-                    prefix = f"{attempt_label} " if attempt_label else ""
-                    progress_callback(f"{prefix}Connecting to local model to research and write {topic}...")
-                except Exception:
-                    pass
-
-            return self.router.generate(
+            return self.inference.generate(
                 prompt=gen_prompt,
                 system_prompt=CONTENT_SYSTEM_PROMPT,
-                task_type=task_type,
-                max_tokens=tokens_limit,
-                on_token=on_token_received,
+                task_type="content",
+                max_tokens=limit,
+                on_token=on_tok,
                 cancel_event=cancel_event,
+                think=False,
             )
 
-        # ── Primary Generation ──
-        response = _run_generation(prompt, max_tokens)
+        resp = _generate_once(prompt, max_tokens)
+        if getattr(resp, "user_cancelled", False):
+            return ToolResult(success=False, error="Content generation cancelled by user.")
+        if not resp.success:
+            return ToolResult(success=False, error=f"Content generation failed: {resp.error}")
 
-        if getattr(response, "user_cancelled", False):
-            return ToolResult(success=False, error="Content generation cancelled by user")
+        raw_text = resp.text.strip()
+        val_len = "short" if style == "slides" else length
+        val = ContentValidator.validate(raw_text, topic=topic, length=val_len, doc_type="docx")
 
-        if not response.success:
-            return ToolResult(success=False, error=f"Content generation failed: {response.error}")
-
-        raw_text = response.text.strip()
-
-        # ── Validation Tier 1 ──
-        val_result = ContentValidator.validate(raw_text, topic=topic, length=length, doc_type="docx")
-
-        # ── Controlled Single-Retry on Validation Failure ──
-        if not val_result.is_valid and not (cancel_event and cancel_event.is_set()):
-            logger.warning(
-                f"Generated content failed quality validation ({val_result.detected_issues}). "
-                f"Attempting single controlled regeneration...",
-                "CONTENT"
-            )
-            if progress_callback:
-                try:
-                    progress_callback(
-                        f"Content quality check flagged issues ({'; '.join(val_result.detected_issues[:2])}). "
-                        f"Initiating controlled completion for {topic}..."
-                    )
-                except Exception:
-                    pass
-
+        if not val.is_valid and not (cancel_event and cancel_event.is_set()):
+            logger.warning(f"Content validation flagged {val.detected_issues}; retrying once", "CONTENT")
             retry_prompt = (
-                f"Generate full, comprehensive {style} on: {topic}.\n"
-                f"The previous draft had issues: {'; '.join(val_result.detected_issues)}.\n"
-                f"Requirements:\n"
-                f"- Write a fully elaborated academic text with detailed markdown headings (#, ##, ###)\n"
-                f"- Include clear definitions, in-depth theoretical explanations, and real-world examples\n"
-                f"- Include a markdown comparison table where relevant\n"
-                f"- CRITICAL: Do NOT use ellipses ('...'), TODOs, stubs, or placeholders. Write every section out in full detail.\n"
+                f"Rewrite complete, valid {style} about: {topic}.\n"
+                f"Fix these defects from the previous draft: {'; '.join(val.detected_issues)}.\n"
+                f"Include clear Markdown headings (#, ##), real examples, and zero '...' or placeholders.\n"
+                + (f"Mandatory constraints: {extra}\n" if extra else "")
             )
-            if extra:
-                retry_prompt += f"Mandatory elements: {extra}\n"
+            retry_resp = _generate_once(retry_prompt, min(max_tokens + 300, 2200), "[Refining] ")
+            if getattr(retry_resp, "user_cancelled", False):
+                return ToolResult(success=False, error="Content generation cancelled by user.")
+            if retry_resp.success and retry_resp.text.strip():
+                r_val = ContentValidator.validate(retry_resp.text.strip(), topic=topic, length=val_len, doc_type="docx")
+                if r_val.score >= val.score:
+                    raw_text = retry_resp.text.strip()
+                    val = r_val
 
-            # Give a slight token headroom on retry
-            retry_tokens = min(max_tokens + 200, 1600)
-            retry_response = _run_generation(retry_prompt, retry_tokens, attempt_label="[Refining]")
-
-            if getattr(retry_response, "user_cancelled", False):
-                return ToolResult(success=False, error="Content generation cancelled by user")
-
-            if retry_response.success and retry_response.text.strip():
-                retry_val = ContentValidator.validate(retry_response.text.strip(), topic=topic, length=length, doc_type="docx")
-                # If retry improved content, adopt it
-                if retry_val.score >= val_result.score:
-                    raw_text = retry_response.text.strip()
-                    val_result = retry_val
-
-        # ── Final Validation Decision ──
-        if not val_result.is_valid:
-            error_msg = f"Content generation failed quality validation: {'; '.join(val_result.detected_issues)}"
-            logger.error(error_msg, "CONTENT")
-            if progress_callback:
-                try:
-                    progress_callback(f"❌ {error_msg}")
-                except Exception:
-                    pass
+        if not val.is_valid:
             return ToolResult(
                 success=False,
-                error=error_msg,
-                data={"validation": val_result.to_dict(), "raw_sample": raw_text[:200]},
+                error=f"Generated content failed quality validation: {'; '.join(val.detected_issues)}",
+                data={"validation": val.to_dict()},
             )
-
-        # Content is verified and valid
-        if progress_callback:
-            try:
-                progress_callback(
-                    f"Content validation passed: {val_result.word_count} words across {val_result.section_count} sections."
-                )
-            except Exception:
-                pass
-
-        logger.info(
-            f"Content generator succeeded: {val_result.word_count} words, "
-            f"{val_result.section_count} sections, quality score {val_result.score:.2f}",
-            "CONTENT"
-        )
 
         return ToolResult(
             success=True,
             output=raw_text,
             data={
                 "content": raw_text,
-                "word_count": val_result.word_count,
-                "section_count": val_result.section_count,
-                "tokens_used": response.tokens_used,
-                "validation": val_result.to_dict(),
+                "word_count": val.word_count,
+                "section_count": val.section_count,
+                "tokens_used": resp.tokens_used,
+                "tokens_per_sec": resp.tokens_per_sec,
+                "validation": val.to_dict(),
             },
+            verified=True,
+            verification_summary=f"Validated {val.word_count} words across {val.section_count} sections.",
         )

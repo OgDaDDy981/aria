@@ -1,324 +1,600 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="obsidian">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>ARIA Command Center</title>
-    
-    <!-- Fonts -->
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-    
-    <!-- Icons (Feather) -->
-    <script src="https://unpkg.com/feather-icons"></script>
-    
-    <link rel="stylesheet" href="style.css">
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ARIA — Autonomous Responsive Intelligent Agent</title>
+  <link rel="icon" type="image/svg+xml" href="/aria_logo.svg" />
+  <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
-
-<canvas id="aurora-bg"></canvas>
-
-<div class="app-container">
-
-    <!-- SIDEBAR -->
-    <nav class="sidebar">
-        <div class="sidebar-logo">A</div>
-        
-        <div class="sidebar-status online" id="sys-status-indicator"></div>
-        
-        <div class="nav-items">
-            <button class="nav-item active" data-view="chat">
-                <i data-feather="message-square"></i>
-                <div class="tooltip">Command Center</div>
-            </button>
-            <button class="nav-item" data-view="settings">
-                <i data-feather="settings"></i>
-                <div class="tooltip">Settings</div>
-            </button>
-        </div>
-        
-        <div class="nav-spacer"></div>
-        
-        <div class="nav-items">
-            <button class="nav-item" data-action="clear-history">
-                <i data-feather="trash-2"></i>
-                <div class="tooltip">Clear Context</div>
-            </button>
-            <button class="nav-item" data-action="toggle-panel">
-                <i data-feather="sidebar"></i>
-                <div class="tooltip">Toggle Logs</div>
-            </button>
-        </div>
-    </nav>
-
-    <!-- MAIN CONTENT -->
-    <main class="main-content">
-        <!-- HEADER -->
-        <header class="header-bar">
-            <div class="header-left">
-                <h1 class="header-title">ARIA Agent</h1>
-                <div class="header-status" id="sys-status-text">
-                    <div class="status-dot"></div>
-                    <span>Connecting...</span>
-                </div>
-            </div>
-            <div class="header-right">
-                <button class="model-badge" id="jarvis-voice-btn" onclick="toggleJarvisVoice()" title="Toggle JARVIS Voice (Text-to-Speech)" style="background: rgba(0, 210, 255, 0.1); border-color: rgba(0, 210, 255, 0.3); color: #00d2ff; margin-right: 8px;">
-                    <i data-feather="volume-2" class="badge-icon"></i>
-                    <span id="jarvis-voice-text">Voice: ON</span>
-                </button>
-                <button class="model-badge" onclick="switchView('settings')">
-                    <i data-feather="cpu" class="badge-icon"></i>
-                    <span id="current-model-display">JARVIS (llava)</span>
-                </button>
-            </div>
-        </header>
-
-        <!-- CHAT VIEW -->
-        <div id="view-chat" class="chat-area">
-            <div class="chat-messages" id="chat-messages">
-                <div class="welcome-card glass" id="welcome-message">
-                    <div class="welcome-logo" style="background: linear-gradient(135deg, #00d2ff, #0055ff); box-shadow: 0 0 20px rgba(0, 210, 255, 0.4);">J</div>
-                    <h2>J.A.R.V.I.S. Command Center</h2>
-                    <p>Just A Rather Very Intelligent System — 100% Offline Autonomous Desktop Agent. At your service, sir.</p>
-                    <div class="quick-actions">
-                        <button class="quick-action" onclick="setInputValue('Check system status and hardware stats')">⚡ System Diagnostics</button>
-                        <button class="quick-action" onclick="setInputValue('Open word and then blank document inside that generate notes for artificial intelligence')">📝 Notes in Word</button>
-                        <button class="quick-action" onclick="setInputValue('Open youtube.com and play a song from sidhu moosewala')">▶️ Play YouTube</button>
-                        <button class="quick-action" onclick="setInputValue('Open Chrome and go to github.com')">🌐 Open Browser</button>
-                    </div>
-                </div>
-            </div>
-            
-            <div class="input-container">
-                <div class="input-box">
-                    <textarea id="prompt-input" placeholder="Speak or type a command for JARVIS... (Shift+Enter for new line)" rows="1"></textarea>
-                    <div class="input-actions">
-                        <button class="btn btn-secondary" id="mic-btn" onclick="toggleSpeechRecognition()" title="Voice Input (Speak to JARVIS)" style="background: rgba(0, 210, 255, 0.1); border: 1px solid rgba(0, 210, 255, 0.3); color: #00d2ff; padding: 8px 12px; border-radius: 6px; display: flex; align-items: center; justify-content: center; cursor: pointer; transition: all 0.2s;">
-                            <i data-feather="mic" style="width: 15px; height: 15px;"></i>
-                        </button>
-                        <label class="toggle-wrapper" title="Require confirmation for risky actions">
-                            <input type="checkbox" id="safe-mode-toggle" checked>
-                            <div class="toggle-track"></div>
-                            <span class="toggle-label">Safe Mode</span>
-                        </label>
-                        <button class="btn btn-danger hidden" id="cancel-btn" style="background: rgba(255, 60, 60, 0.1); color: #ff5555; border: 1px solid rgba(255, 60, 60, 0.3); padding: 8px 16px; border-radius: 6px; display: flex; align-items: center; gap: 8px; cursor: pointer; transition: all 0.2s;">
-                            <span>Force Stop</span>
-                            <i data-feather="square" style="width: 14px; height: 14px; fill: #ff5555;"></i>
-                        </button>
-                        <button class="btn btn-primary" id="send-btn">
-                            <span>Execute</span>
-                            <i data-feather="play" style="width: 14px; height: 14px;"></i>
-                        </button>
-                    </div>
-                </div>
-            </div>
-        </div>
-
-        <!-- SETTINGS VIEW -->
-        <div id="view-settings" class="settings-view hidden">
-            <div class="settings-nav">
-                <div class="settings-nav-title">Configuration</div>
-                <button class="settings-nav-item active" data-tab="ai-models">
-                    <i data-feather="cpu" class="nav-icon"></i> AI Models
-                </button>
-                <button class="settings-nav-item" data-tab="safety">
-                    <i data-feather="shield" class="nav-icon"></i> Safety & Access
-                </button>
-                <button class="settings-nav-item" data-tab="execution">
-                    <i data-feather="terminal" class="nav-icon"></i> Execution
-                </button>
-                <button class="settings-nav-item" data-tab="remote">
-                    <i data-feather="smartphone" class="nav-icon"></i> Remote Control
-                </button>
-            </div>
-            
-            <div class="settings-panel glass">
-                <!-- AI Models Tab -->
-                <div class="settings-section" id="tab-ai-models">
-                    <h2 class="settings-section-title">Local Offline AI (Zero API Keys)</h2>
-                    <p class="settings-section-desc">ARIA runs 100% locally on your laptop's GPU. No API keys, no cloud limits, completely private.</p>
-                    
-                    <div class="provider-cards">
-                        <div class="provider-card selected" data-provider="ollama" style="grid-column: 1 / -1; display: flex; align-items: center; gap: 16px; padding: 18px;">
-                            <i data-feather="cpu" class="provider-icon" style="color: #00d26a; width: 32px; height: 32px;"></i>
-                            <div>
-                                <div class="provider-name" style="font-size: 16px; font-weight: 600;">Ollama Local Engine</div>
-                                <div class="provider-status" style="color: #00d26a; font-size: 13px;">🟢 Connected &amp; Running Locally • Zero API Keys • Unlimited Quota</div>
-                            </div>
-                        </div>
-                    </div>
-
-                    <div class="form-group" style="margin-top: 15px;">
-                        <label class="form-label">Active Local Model</label>
-                        <select class="form-select" id="model-select">
-                            <option value="llava">llava (Unified Brain &amp; Vision Model)</option>
-                        </select>
-                        <div class="form-hint">All models run on your NVIDIA GeForce RTX 3050 GPU without sending any data over the internet.</div>
-                    </div>
-
-                    <div style="margin-top: 20px; display: flex; gap: 12px;">
-                        <button class="btn btn-ghost" onclick="testConnection()">⚡ Test Local Model</button>
-                    </div>
-                </div>
-
-                <!-- Safety Tab -->
-                <div class="settings-section hidden" id="tab-safety">
-                    <h2 class="settings-section-title">Safety & Permissions</h2>
-                    <p class="settings-section-desc">Control what ARIA is allowed to do on your system.</p>
-                    
-                    <div class="setting-toggle-row">
-                        <div class="setting-toggle-info">
-                            <div class="setting-toggle-title">Safe Mode (Human-in-the-Loop)</div>
-                            <div class="setting-toggle-desc">Require explicit permission before executing destructive commands, deleting files, or sending emails.</div>
-                        </div>
-                        <label class="toggle-wrapper">
-                            <input type="checkbox" checked id="setting-safe-mode">
-                            <div class="toggle-track"></div>
-                        </label>
-                    </div>
-                    
-                    <div class="setting-toggle-row">
-                        <div class="setting-toggle-info">
-                            <div class="setting-toggle-title">Sandbox File System</div>
-                            <div class="setting-toggle-desc">Restrict file operations strictly to the Agentic Ai workspace directory.</div>
-                        </div>
-                        <label class="toggle-wrapper">
-                            <input type="checkbox" checked id="setting-sandbox">
-                            <div class="toggle-track"></div>
-                        </label>
-                    </div>
-                </div>
-
-                <!-- Execution Tab -->
-                <div class="settings-section hidden" id="tab-execution">
-                    <h2 class="settings-section-title">Execution Parameters</h2>
-                    <p class="settings-section-desc">Tune how the agent attempts to solve tasks.</p>
-                    
-                    <div class="form-group">
-                        <label class="form-label">Max Retries per Step</label>
-                        <div class="range-group">
-                            <input type="range" min="1" max="5" value="3" class="range-input" id="setting-max-retries" oninput="document.getElementById('retry-val').textContent = this.value">
-                            <div class="range-value" id="retry-val">3</div>
-                        </div>
-                        <div class="form-hint">How many times ARIA should try to fix an error before giving up.</div>
-                    </div>
-                    
-                    <div class="setting-toggle-row">
-                        <div class="setting-toggle-info">
-                            <div class="setting-toggle-title">Dynamic Re-planning</div>
-                            <div class="setting-toggle-desc">Allow the agent to rewrite its plan if it hits a roadblock.</div>
-                        </div>
-                        <label class="toggle-wrapper">
-                            <input type="checkbox" checked id="setting-replan">
-                            <div class="toggle-track"></div>
-                        </label>
-                    </div>
-                </div>
-
-                <!-- Remote Control Tab -->
-                <div class="settings-section hidden" id="tab-remote">
-                    <h2 class="settings-section-title">Secure Remote Access</h2>
-                    <p class="settings-section-desc">Control your Windows computer from your phone or another device over your local network.</p>
-
-                    <div class="setting-toggle-row">
-                        <div class="setting-toggle-info">
-                            <div class="setting-toggle-title">Enable Remote Access</div>
-                            <div class="setting-toggle-desc">Permit connections from mobile phones and other computers on the same network.</div>
-                        </div>
-                        <label class="toggle-wrapper">
-                            <input type="checkbox" id="setting-remote-enabled">
-                            <div class="toggle-track"></div>
-                        </label>
-                    </div>
-
-                    <div class="form-group" style="margin-top: 20px;">
-                        <label class="form-label">Security Pairing Token</label>
-                        <input type="text" class="form-input" id="setting-remote-token" value="aria-token-1234" style="background: var(--bg-input); color: var(--text-primary); border: 1px solid var(--border); padding: 8px 12px; border-radius: 6px; width: 100%; font-family: monospace;">
-                        <div class="form-hint">Requests from non-localhost IP addresses must provide this token via Bearer token or ?token= URL parameter.</div>
-                    </div>
-                </div>
-                
-                <div style="margin-top: 40px; padding-top: 20px; border-top: 1px solid var(--border); display: flex; justify-content: flex-end;">
-                    <button class="btn btn-primary" onclick="saveSettings()">Save Configuration</button>
-                </div>
-            </div>
-        </div>
-    </main>
-
-    <!-- RIGHT PANEL (LOGS & EXECUTION) -->
-    <aside class="right-panel glass-elevated" id="right-panel">
-        <button class="panel-toggle" onclick="toggleRightPanel()">
-            <i data-feather="chevron-right" id="panel-toggle-icon"></i>
+  <div id="app-shell" class="app-shell">
+    <!-- Top Compact Utility Header -->
+    <header class="topbar" role="banner">
+      <div class="topbar-left">
+        <button id="btn-toggle-nav" class="icon-btn" title="Toggle Navigation Rail (Alt+N)" aria-label="Toggle navigation sidebar">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
         </button>
-        
-        <div class="panel-section" style="flex: 0 0 auto;">
-            <div class="panel-section-header">
-                <h3 class="panel-section-title">Execution Plan</h3>
-            </div>
-            <div class="execution-steps" id="execution-plan-container">
-                <div class="step-detail" style="text-align: center; margin-top: 10px;">Awaiting task...</div>
-                <!-- Steps injected here via JS -->
-            </div>
+        <div class="brand-lockup">
+          <img src="/aria_logo.svg" alt="" class="brand-logo" width="24" height="24" />
+          <span class="brand-name">ARIA</span>
+          <span class="brand-badge">LOCAL AI</span>
         </div>
-        
-        <div class="panel-section" style="flex: 1; display: flex; flex-direction: column; overflow: hidden; padding-bottom: 0;">
-            <div class="panel-section-header">
-                <h3 class="panel-section-title">System Logs</h3>
+
+        <nav class="main-nav" role="tablist" aria-label="Primary views">
+          <button class="nav-tab active" data-view="command" role="tab" aria-selected="true" title="Command Center (Alt+1)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            <span>Command</span>
+          </button>
+          <button class="nav-tab" data-view="artifacts" role="tab" aria-selected="false" title="Artifacts Workspace (Alt+2)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+            <span>Artifacts</span>
+            <span id="badge-artifacts-count" class="count-pill hidden">0</span>
+          </button>
+          <button class="nav-tab" data-view="memory" role="tab" aria-selected="false" title="Memory & Workflows (Alt+3)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+            <span>Memory</span>
+          </button>
+          <button class="nav-tab" data-view="settings" role="tab" aria-selected="false" title="Settings & Diagnostics (Alt+4)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span>Settings</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="topbar-right">
+        <button id="pill-status" class="status-pill" title="Open Hardware Diagnostics & Model Manager">
+          <span id="status-dot" class="dot online"></span>
+          <span id="status-model">qwen3.5:4b</span>
+          <span class="sep">•</span>
+          <span id="status-profile">Balanced</span>
+          <span class="sep">•</span>
+          <span id="status-tps">— tok/s</span>
+        </button>
+
+        <button id="btn-palette" class="btn-ghost" title="Command Palette (Ctrl+K)">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <span>Palette</span>
+          <kbd>Ctrl K</kbd>
+        </button>
+
+        <button id="btn-theme" class="icon-btn" title="Switch Theme (Obsidian / Ivory)" aria-label="Toggle color theme">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+        </button>
+
+        <button id="btn-toggle-inspector" class="icon-btn" title="Toggle Execution Inspector (Alt+I)" aria-label="Toggle execution inspector">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="15" y1="4" x2="15" y2="20"/></svg>
+        </button>
+
+        <button id="btn-new-session" class="btn-ghost" title="Clear Current Session Thread">New Chat</button>
+      </div>
+    </header>
+
+    <!-- Main 3-Region Workspace -->
+    <div id="workspace-grid" class="workspace-grid">
+      <!-- Left Navigation Rail -->
+      <aside id="left-rail" class="left-rail" aria-label="Workflows and task history">
+        <div class="rail-section">
+          <div class="rail-header">
+            <span>SAVED WORKFLOWS</span>
+            <button id="btn-add-workflow" class="tiny-btn" title="Save New Workflow Template">+ Add</button>
+          </div>
+          <div id="workflows-list" class="rail-list">
+            <div class="empty-hint">No workflows saved yet.</div>
+          </div>
+        </div>
+
+        <div class="rail-section rail-grow">
+          <div class="rail-header">
+            <span>RECENT TASKS</span>
+            <button id="btn-refresh-tasks" class="tiny-btn" title="Refresh history">↻</button>
+          </div>
+          <div id="tasks-history-list" class="rail-list scrollable">
+            <div class="empty-hint">No completed tasks yet.</div>
+          </div>
+        </div>
+
+        <!-- Pinned Live Resource & Profile Strip -->
+        <div class="rail-footer">
+          <div class="mini-telemetry">
+            <div class="tele-row">
+              <span>RAM</span>
+              <strong id="mini-ram">—</strong>
             </div>
-            <div class="log-viewer">
-                <div class="log-output" id="sys-logs">
-                    <!-- Logs injected here -->
+            <div class="tele-row">
+              <span>VRAM</span>
+              <strong id="mini-vram">—</strong>
+            </div>
+            <div class="tele-row">
+              <span>CPU</span>
+              <strong id="mini-cpu">—</strong>
+            </div>
+          </div>
+          <div class="profile-switcher" role="group" aria-label="Performance Mode">
+            <button class="prof-btn" data-prof="eco" title="Minimum RAM/VRAM (qwen3.5:2b)">Eco</button>
+            <button class="prof-btn active" data-prof="balanced" title="Balanced RTX 3050 Default (qwen3.5:4b)">Balanced</button>
+            <button class="prof-btn" data-prof="performance" title="Extended Context & Reasoning">Perf</button>
+          </div>
+          <div class="rail-quick-actions">
+            <button id="btn-unload-vram" class="tiny-link" title="Immediately release Ollama GPU VRAM">Unload VRAM</button>
+            <button id="btn-quick-storage" class="tiny-link" title="Inspect & clean temporary files">Storage Clean</button>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Primary Dynamic Center Stage -->
+      <main id="center-stage" class="center-stage" role="main">
+        <!-- VIEW 1: COMMAND CENTER -->
+        <section id="view-command" class="view-panel active">
+          <div id="chat-feed" class="chat-feed scrollable">
+            <div id="empty-welcome" class="empty-welcome">
+              <div class="welcome-mark">
+                <img src="/aria_logo.svg" alt="ARIA" width="44" height="44" />
+              </div>
+              <h1>Autonomous Local Windows Intelligence</h1>
+              <p>Offline-first reasoning, file orchestration, verified Office documents, C/Python compilation, and desktop control.</p>
+              <div class="starter-grid">
+                <button class="starter-card" data-prompt="Create a 6-slide PowerPoint presentation about Artificial Intelligence in Modern Healthcare and verify the slide count.">
+                  <strong>PowerPoint Deck</strong>
+                  <span>Generate &amp; verify 6 formatted slides</span>
+                </button>
+                <button class="starter-card" data-prompt="Preview organizing my Downloads folder safely by category and show the proposed moves first.">
+                  <strong>Organize Downloads</strong>
+                  <span>Two-phase preview &amp; verified move</span>
+                </button>
+                <button class="starter-card" data-prompt="Write a C program for insertion sort, compile it with gcc, and verify it against test cases.">
+                  <strong>Compile &amp; Test C</strong>
+                  <span>Build with gcc &amp; verify outputs</span>
+                </button>
+                <button class="starter-card" data-prompt="Create an Excel monthly expense tracker with formulas (=SUM) and a bar chart.">
+                  <strong>Excel + Chart</strong>
+                  <span>Real formulas, chart &amp; verification</span>
+                </button>
+              </div>
+            </div>
+            <div id="messages-list" class="messages-list"></div>
+          </div>
+
+          <!-- Native Drag & Drop Overlay -->
+          <div id="drop-overlay" class="drop-overlay hidden">
+            <div class="drop-box">
+              <strong>Drop files to attach to ARIA</strong>
+              <span>PDF, DOCX, XLSX, code, CSV, images, or folders</span>
+            </div>
+          </div>
+
+          <!-- Unified Command Bar -->
+          <div class="composer-wrap">
+            <div id="attachments-tray" class="attachments-tray hidden"></div>
+            <div id="voice-live-banner" class="voice-live-banner hidden">
+              <span class="rec-dot"></span>
+              <span id="voice-live-label">Listening locally on CPU INT8...</span>
+              <button id="btn-voice-stop" class="tiny-btn danger">Stop &amp; Transcribe</button>
+            </div>
+            <div class="composer-box">
+              <input id="file-picker-input" type="file" multiple class="hidden" />
+              <button id="btn-attach" class="composer-icon-btn" title="Attach local file(s)">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+              </button>
+              <button id="btn-voice-mic" class="composer-icon-btn" title="Push-to-Talk Local Whisper Dictation (Ctrl+Space)">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+              </button>
+              <textarea id="command-input" rows="1" placeholder="Ask ARIA to build documents, organize folders, compile code, or automate..." aria-label="Command input"></textarea>
+              <div id="running-controls" class="running-controls hidden">
+                <button id="btn-pause" class="btn-ctrl" title="Pause between steps">Pause</button>
+                <button id="btn-resume" class="btn-ctrl hidden" title="Resume execution">Resume</button>
+                <button id="btn-takeover" class="btn-ctrl" title="Pause so you can take manual control">Take Over</button>
+                <button id="btn-stop" class="btn-danger" title="Emergency Stop (Esc)">Stop</button>
+              </div>
+              <button id="btn-send" class="btn-primary" title="Execute Command (Enter)">
+                <span>Execute</span>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+              </button>
+            </div>
+            <div class="composer-hints">
+              <span>Enter to execute • Shift+Enter newline • Esc stops active task • Drag files anywhere</span>
+              <span id="tts-pill-status" class="tts-indicator">TTS Off</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 2: ARTIFACT WORKSPACE -->
+        <section id="view-artifacts" class="view-panel">
+          <div class="view-header">
+            <div>
+              <h2>Generated Artifacts</h2>
+              <p class="muted">Every document, workbook, presentation, PDF, and compiled program independently verified on disk.</p>
+            </div>
+            <div class="view-toolbar">
+              <input id="artifact-search" type="search" class="input-field" placeholder="Filter by filename or extension (.pptx, .c, .xlsx)..." />
+              <button id="btn-refresh-artifacts" class="btn-ghost">Refresh</button>
+            </div>
+          </div>
+          <div id="artifacts-grid" class="artifacts-grid scrollable">
+            <div class="empty-hint">No generated artifacts yet. Ask ARIA to build a document, spreadsheet, deck, or program.</div>
+          </div>
+        </section>
+
+        <!-- VIEW 3: MEMORY & WORKFLOWS -->
+        <section id="view-memory" class="view-panel">
+          <div class="view-header">
+            <div>
+              <h2>Persistent Memory &amp; Workflows</h2>
+              <p class="muted">Local SQLite FTS5 knowledge base — inspect, search, edit, export, or clear any stored fact.</p>
+            </div>
+            <div class="view-toolbar">
+              <input id="memory-search" type="search" class="input-field" placeholder="Search stored facts or preferences..." />
+              <button id="btn-export-memory" class="btn-ghost">Export JSON</button>
+              <button id="btn-clear-memory" class="btn-danger-outline">Clear All</button>
+            </div>
+          </div>
+
+          <div class="two-col-body scrollable">
+            <div class="panel-card">
+              <h3>Add Memory Fact</h3>
+              <form id="form-add-memory" class="inline-form">
+                <select id="mem-category" class="input-field">
+                  <option value="fact">Fact</option>
+                  <option value="preference">Preference</option>
+                  <option value="project">Project</option>
+                  <option value="contact">Contact</option>
+                </select>
+                <input id="mem-key" type="text" class="input-field" placeholder="Short key (e.g. university_major)" required />
+                <input id="mem-content" type="text" class="input-field grow" placeholder="Details ARIA should remember selectively..." required />
+                <button type="submit" class="btn-primary">Save</button>
+              </form>
+              <div id="memory-list" class="memory-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 4: SETTINGS & DIAGNOSTICS (9 Functional Sections) -->
+        <section id="view-settings" class="view-panel">
+          <div class="settings-layout">
+            <nav class="settings-subnav" aria-label="Settings categories">
+              <button class="subnav-btn active" data-sec="sec-general">General &amp; Appearance</button>
+              <button class="subnav-btn" data-sec="sec-models">Local AI Models</button>
+              <button class="subnav-btn" data-sec="sec-performance">Performance &amp; Power</button>
+              <button class="subnav-btn" data-sec="sec-privacy">Privacy &amp; Sandbox</button>
+              <button class="subnav-btn" data-sec="sec-voice">Voice &amp; Audio Packs</button>
+              <button class="subnav-btn" data-sec="sec-storage">Storage &amp; Cleanup</button>
+              <button class="subnav-btn" data-sec="sec-diagnostics">Hardware Diagnostics</button>
+              <button class="subnav-btn" data-sec="sec-audit">Security Audit Trail</button>
+              <button class="subnav-btn" data-sec="sec-logs">Live System Logs</button>
+            </nav>
+
+            <div class="settings-content scrollable">
+              <!-- 1. General -->
+              <div id="sec-general" class="setting-section active">
+                <h2>General &amp; Appearance</h2>
+                <div class="setting-group">
+                  <div class="setting-row">
+                    <div>
+                      <strong>Color Theme</strong>
+                      <p>Switch between matte Obsidian Dark and archival Ivory Light.</p>
+                    </div>
+                    <select id="set-theme" class="input-field">
+                      <option value="obsidian">Obsidian Dark (Default)</option>
+                      <option value="ivory">Warm Ivory Light</option>
+                    </select>
+                  </div>
+                  <div class="setting-row">
+                    <div>
+                      <strong>Interactive First-Run Onboarding</strong>
+                      <p>Inspect hardware readiness, verify Ollama service, and test setup anytime.</p>
+                    </div>
+                    <button id="btn-launch-onboarding" class="btn-ghost">Open Setup Wizard</button>
+                  </div>
                 </div>
-            </div>
-        </div>
-    </aside>
+              </div>
 
-</div>
+              <!-- 2. Local AI Models -->
+              <div id="sec-models" class="setting-section">
+                <h2>Local AI Models (Ollama Offline Engine)</h2>
+                <div class="setting-group">
+                  <div class="setting-row">
+                    <div>
+                      <strong>Active Primary Model</strong>
+                      <p>Used for planning, tool execution, Office documents, coding, and screenshot vision.</p>
+                    </div>
+                    <div class="row-actions">
+                      <select id="set-model" class="input-field"></select>
+                      <button id="btn-test-model" class="btn-ghost">Test Response</button>
+                      <button id="btn-settings-unload" class="btn-ghost">Unload VRAM</button>
+                    </div>
+                  </div>
+                  <div id="model-test-output" class="notice-banner hidden"></div>
+                  <div class="setting-row">
+                    <div>
+                      <strong>Pull Additional Local Model</strong>
+                      <p>Download another Ollama tag (e.g. <code>qwen3.5:2b</code>) on demand.</p>
+                    </div>
+                    <div class="row-actions">
+                      <input id="input-pull-model" type="text" class="input-field" placeholder="model:tag" />
+                      <button id="btn-pull-model" class="btn-primary">Pull Model</button>
+                    </div>
+                  </div>
+                  <h3>Installed Local Models</h3>
+                  <div id="installed-models-table" class="data-list"></div>
+                </div>
+              </div>
 
-<!-- HITL PERMISSION MODAL -->
-<div class="modal-overlay hidden" id="hitl-modal">
-    <div class="modal-card">
-        <div class="modal-header">
-            <h2 class="modal-title">Permission Required</h2>
-        </div>
-        <div class="modal-body">
-            <p style="font-size: 14px; color: var(--text-secondary); margin-bottom: 12px;">ARIA is attempting to execute an action that requires your explicit approval.</p>
-            
-            <div class="hitl-risk medium" id="hitl-risk-badge">
-                <i data-feather="alert-triangle" style="width: 12px; height: 12px;"></i>
-                Medium Risk
+              <!-- 3. Performance & Hardware Adaptation -->
+              <div id="sec-performance" class="setting-section">
+                <h2>Performance &amp; Multitasking Adaptation</h2>
+                <div class="setting-group">
+                  <div class="setting-row">
+                    <div>
+                      <strong>Active Inference Profile</strong>
+                      <p>Controls context window, idle VRAM release timer, and Eco fallback behavior.</p>
+                    </div>
+                    <select id="set-profile" class="input-field">
+                      <option value="eco">Eco — Lightweight (2B fallback, 90s unload)</option>
+                      <option value="balanced">Balanced — Default RTX 3050 (4B, 5m unload)</option>
+                      <option value="performance">Performance — Deep Context (8K ctx, 10m unload)</option>
+                    </select>
+                  </div>
+                  <div class="setting-row">
+                    <div>
+                      <strong>Automatic Load Adaptation</strong>
+                      <p>Automatically step down to Eco mode on battery power or when free RAM/VRAM becomes tight.</p>
+                    </div>
+                    <label class="toggle">
+                      <input id="set-auto-adapt" type="checkbox" checked />
+                      <span>Enabled</span>
+                    </label>
+                  </div>
+                  <div id="profile-adaptation-banner" class="notice-banner">Status loading...</div>
+                </div>
+              </div>
+
+              <!-- 4. Privacy, Sandbox & Approvals -->
+              <div id="sec-privacy" class="setting-section">
+                <h2>Privacy, Sandbox &amp; Approvals</h2>
+                <div class="setting-group">
+                  <div class="setting-row">
+                    <div>
+                      <strong>Workspace Folder Sandbox</strong>
+                      <p>Restrict file operations strictly to Workspace, Documents, Downloads, Desktop, Artifacts, and Temp.</p>
+                    </div>
+                    <label class="toggle">
+                      <input id="set-sandbox" type="checkbox" checked />
+                      <span>Enforced</span>
+                    </label>
+                  </div>
+                  <div class="setting-row">
+                    <div>
+                      <strong>Autonomy Level</strong>
+                      <p>Determines when ARIA pauses for Human-in-the-Loop confirmation (deletions &amp; external submits always ask).</p>
+                    </div>
+                    <select id="set-autonomy" class="input-field">
+                      <option value="low">Low — Confirm every write/launch</option>
+                      <option value="medium">Medium — Balanced (Recommended)</option>
+                      <option value="high">High — Auto-approve safe workspace writes</option>
+                    </select>
+                  </div>
+                  <div class="setting-row">
+                    <div>
+                      <strong>Remote LAN Access (Off by Default)</strong>
+                      <p>Requires DPAPI-encrypted bearer token when enabled; loopback 127.0.0.1 is used otherwise.</p>
+                    </div>
+                    <div class="row-actions">
+                      <label class="toggle"><input id="set-remote" type="checkbox" /><span>Enable LAN</span></label>
+                      <button id="btn-gen-token" class="btn-ghost">Generate Bearer Token</button>
+                    </div>
+                  </div>
+                  <div id="remote-token-banner" class="notice-banner hidden"></div>
+                </div>
+              </div>
+
+              <!-- 5. Voice & Audio -->
+              <div id="sec-voice" class="setting-section">
+                <h2>Local Voice &amp; Optional Audio Packs</h2>
+                <div class="setting-group">
+                  <div class="setting-row">
+                    <div>
+                      <strong>Automatic Spoken Replies (TTS)</strong>
+                      <p>Speak final responses aloud using Piper neural voice or Windows native SAPI.</p>
+                    </div>
+                    <div class="row-actions">
+                      <label class="toggle"><input id="set-tts" type="checkbox" /><span>Read Replies</span></label>
+                      <button id="btn-test-tts" class="btn-ghost">Test Voice</button>
+                      <button id="btn-stop-tts" class="btn-ghost">Stop</button>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div>
+                      <strong>Dictation Language &amp; Speed</strong>
+                      <p>Multilingual Whisper INT8 CPU speech recognition (unloads automatically after 120s idle).</p>
+                    </div>
+                    <div class="row-actions">
+                      <select id="set-voice-lang" class="input-field">
+                        <option value="auto">Auto Detect (EN / HI)</option>
+                        <option value="en">English (en)</option>
+                        <option value="hi">Hindi (hi)</option>
+                      </select>
+                      <input id="set-voice-rate" type="range" min="0.7" max="1.6" step="0.1" value="1.0" />
+                      <span id="voice-rate-val">1.0x</span>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div>
+                      <strong>Input Microphone</strong>
+                      <p>Detected Windows capture devices.</p>
+                    </div>
+                    <select id="set-mic-device" class="input-field"></select>
+                  </div>
+                  <h3>Optional Modular Voice Packs</h3>
+                  <div id="packs-list" class="data-list"></div>
+                </div>
+              </div>
+
+              <!-- 6. Storage & Cleanup -->
+              <div id="sec-storage" class="setting-section">
+                <h2>Storage Inventory &amp; Safe Cleanup</h2>
+                <div class="setting-group">
+                  <div id="storage-breakdown-grid" class="metrics-grid"></div>
+                  <div class="row-actions">
+                    <button id="btn-storage-dryrun" class="btn-ghost">Preview Reclaimable Temp &amp; Cache</button>
+                    <button id="btn-storage-clean" class="btn-primary">Clean Temp, Cache &amp; Screenshots</button>
+                  </div>
+                  <div id="storage-cleanup-result" class="notice-banner hidden"></div>
+                </div>
+              </div>
+
+              <!-- 7. Diagnostics -->
+              <div id="sec-diagnostics" class="setting-section">
+                <h2>Live Hardware &amp; Toolchain Diagnostics</h2>
+                <div class="setting-group">
+                  <div id="diagnostics-cards" class="metrics-grid"></div>
+                  <button id="btn-refresh-diag" class="btn-ghost">Refresh Diagnostics</button>
+                </div>
+              </div>
+
+              <!-- 8. Security Audit Trail -->
+              <div id="sec-audit" class="setting-section">
+                <h2>Security &amp; Permission Audit Log</h2>
+                <div class="setting-group">
+                  <button id="btn-refresh-audit" class="btn-ghost">Refresh Trail</button>
+                  <div id="audit-table" class="data-list monospace-list"></div>
+                </div>
+              </div>
+
+              <!-- 9. Live Logs -->
+              <div id="sec-logs" class="setting-section">
+                <h2>Real-Time System Logs (SSE)</h2>
+                <div class="setting-group">
+                  <pre id="live-logs-box" class="logs-pre scrollable"></pre>
+                </div>
+              </div>
             </div>
-            
-            <div class="hitl-action-detail">
-                <div class="hitl-action-label">Tool / Action</div>
-                <div style="color: var(--text-primary); font-size: 14px; margin-bottom: 12px;" id="hitl-tool-name">bash_command</div>
-                
-                <div class="hitl-action-label">Parameters</div>
-                <div style="color: var(--accent-light);" id="hitl-tool-params">rm -rf /some/directory</div>
-                
-                <div class="hitl-action-label" style="margin-top: 12px;">Reasoning</div>
-                <div style="color: var(--text-muted); font-style: italic;" id="hitl-reasoning">"I need to delete the old build directory to start fresh."</div>
-            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Right Collapsible Execution Inspector -->
+      <aside id="right-inspector" class="right-inspector" aria-label="Execution inspector">
+        <div class="inspector-header">
+          <div class="insp-title">
+            <span>EXECUTION INSPECTOR</span>
+            <span id="insp-state-badge" class="state-badge idle">IDLE</span>
+          </div>
+          <span id="insp-timer" class="mono-timer">0.0s</span>
         </div>
-        <div class="modal-footer">
-            <button class="btn btn-ghost" onclick="resolveHITL(false)">Reject</button>
-            <button class="btn btn-primary" onclick="resolveHITL(true)">Approve Action</button>
+
+        <div id="insp-plan-block" class="insp-block hidden">
+          <div class="block-label">EXECUTION PLAN</div>
+          <ul id="insp-plan-list" class="plan-list"></ul>
         </div>
+
+        <div class="insp-block grow">
+          <div class="block-label">STEP TIMELINE &amp; VERIFICATION</div>
+          <div id="insp-steps-list" class="steps-timeline scrollable">
+            <div class="empty-hint">Live tool calls, safety checks, recovery attempts, and disk verification results appear here.</div>
+          </div>
+        </div>
+
+        <div id="insp-verify-block" class="insp-verify-card hidden">
+          <div class="block-label">INDEPENDENT VERIFICATION</div>
+          <div id="insp-verify-summary" class="verify-summary"></div>
+          <ul id="insp-verify-checks" class="verify-checks"></ul>
+        </div>
+      </aside>
     </div>
-</div>
+  </div>
 
-<div class="toast-container" id="toast-container"></div>
+  <!-- HITL Approval Modal -->
+  <div id="modal-permission" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="perm-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span id="perm-risk-badge" class="risk-badge high">HIGH RISK</span>
+        <h3 id="perm-title">Confirmation Required</h3>
+      </div>
+      <p id="perm-message" class="modal-body-text"></p>
+      <div class="modal-actions">
+        <button id="btn-perm-deny" class="btn-danger-outline">Deny (Esc)</button>
+        <button id="btn-perm-approve" class="btn-primary">Approve Action</button>
+      </div>
+    </div>
+  </div>
 
-<div class="connection-banner hidden" id="connection-banner">
-    <span class="connection-banner-dot"></span>
-    <span id="connection-banner-text">Server disconnected. Attempting to reconnect...</span>
-</div>
+  <!-- Artifact Content Preview Modal -->
+  <div id="modal-preview" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="preview-title">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h3 id="preview-title">Artifact Preview</h3>
+        <button id="btn-close-preview" class="tiny-btn" aria-label="Close preview">✕</button>
+      </div>
+      <pre id="preview-content" class="preview-pre scrollable"></pre>
+      <div class="modal-actions">
+        <button id="btn-preview-copy" class="btn-ghost">Copy Content</button>
+        <button id="btn-preview-open" class="btn-primary">Open in Default App</button>
+      </div>
+    </div>
+  </div>
 
-<script src="app.js"></script>
-<script>
-    feather.replace();
-</script>
+  <!-- Ctrl+K Command Palette -->
+  <div id="modal-palette" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Command Palette">
+    <div class="modal-card modal-palette">
+      <input id="palette-input" type="search" class="palette-search" placeholder="Type an action, view, or workflow..." />
+      <div id="palette-results" class="palette-list scrollable"></div>
+    </div>
+  </div>
+
+  <!-- Add Workflow Modal -->
+  <div id="modal-workflow" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="wf-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="wf-modal-title">Save Reusable Workflow</h3>
+        <button id="btn-close-wf" class="tiny-btn">✕</button>
+      </div>
+      <form id="form-workflow" class="stack-form">
+        <label>Name <input id="wf-name" type="text" class="input-field" placeholder="e.g. Clean Downloads Safely" required /></label>
+        <label>Description <input id="wf-desc" type="text" class="input-field" placeholder="Short summary of what this runs" /></label>
+        <label>Command Template <textarea id="wf-cmd" rows="3" class="input-field" placeholder="Full instruction prompt..." required></textarea></label>
+        <div class="modal-actions">
+          <button type="button" id="btn-cancel-wf" class="btn-ghost">Cancel</button>
+          <button type="submit" class="btn-primary">Save Workflow</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Confirm Action Modal (replaces browser confirm()) -->
+  <div id="modal-confirm" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="confirm-title">Confirm Action</h3>
+      </div>
+      <p id="confirm-message" class="modal-body-text"></p>
+      <div class="modal-actions">
+        <button id="btn-confirm-cancel" class="btn-ghost">Cancel</button>
+        <button id="btn-confirm-ok" class="btn-danger">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Onboarding First-Run Wizard -->
+  <div id="modal-onboarding" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="onboard-title">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <div class="brand-lockup">
+          <img src="/aria_logo.svg" alt="" width="24" height="24" />
+          <h3 id="onboard-title">Welcome to ARIA — Hardware &amp; Local Readiness Check</h3>
+        </div>
+        <button id="btn-onboard-skip" class="tiny-btn" title="Close">✕</button>
+      </div>
+      <div id="onboard-body" class="onboard-grid"></div>
+      <div class="modal-actions">
+        <button id="btn-onboard-later" class="btn-ghost">Skip for Now</button>
+        <button id="btn-onboard-finish" class="btn-primary">Finish Setup &amp; Start</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Subtle Toast Notification Region -->
+  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
 </body>
 </html>

@@ -1,77 +1,71 @@
-"""
-Test Suite — Local AI Engine (Ollama)
-Tests Ollama connectivity, model availability, and structured JSON generation.
-"""
+"""Local AI Runtime, Hardware Telemetry, Inference Profiles & SQLite Memory Tests."""
+from __future__ import annotations
 
-import unittest
 import json
-from pathlib import Path
 import sys
+import unittest
+from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from config import DEFAULT_MODEL, PERFORMANCE_PROFILES
+from core.hardware import hardware_monitor
+from memory.database import db
+from models.inference_manager import InferenceManager
 from models.ollama_client import OllamaClient
-from models.router import ModelRouter
 
 
-class TestLocalAIEngine(unittest.TestCase):
+class TestLocalAIRuntime(unittest.TestCase):
+    def test_hardware_capabilities_and_live_metrics(self) -> None:
+        hw = hardware_monitor.get_static_capabilities()
+        live = hardware_monitor.get_live_metrics(gpu_poll_interval_s=3.0)
+        storage = hardware_monitor.get_storage_breakdown()
+        self.assertIn("Windows", hw.get("os", ""))
+        self.assertGreater(hw.get("ram_total_gb", 0), 4.0)
+        self.assertIn("ram_free_gb", live)
+        self.assertIn("gpu", live)
+        self.assertGreater(storage.get("ollama_models_gb", 0), 0.0)
 
-    def setUp(self):
-        self.router = ModelRouter()
+    def test_performance_profiles_disable_blocking_think_by_default(self) -> None:
+        self.assertFalse(PERFORMANCE_PROFILES["eco"]["think"])
+        self.assertFalse(PERFORMANCE_PROFILES["balanced"]["think"])
+        self.assertFalse(PERFORMANCE_PROFILES["balanced"]["complex_think"])
 
-    def test_01_ollama_online(self):
-        """Verify Ollama local server is online."""
-        is_online = self.router.is_online()
-        self.assertTrue(is_online, "Ollama local service is not responding on http://127.0.0.1:11434")
+    def test_inference_manager_status_and_selection(self) -> None:
+        im = InferenceManager()
+        try:
+            self.assertEqual(im.select_runtime_model(PERFORMANCE_PROFILES["eco"]), "qwen3.5:2b")
+            self.assertEqual(im.select_runtime_model(PERFORMANCE_PROFILES["balanced"]), DEFAULT_MODEL)
+        finally:
+            im.shutdown()
 
-    def test_02_model_discovery(self):
-        """Verify models are discovered from local Ollama tags."""
-        models = self.router.get_installed_models()
-        self.assertIsInstance(models, list)
-        self.assertGreater(len(models), 0, "No models discovered in local Ollama instance")
-        print(f"\n[TEST] Discovered local Ollama models: {models}")
+    def test_sqlite_fts5_memory_crud_isolated(self) -> None:
+        mid = db.add_memory("unit_test_framework", "Prefer pure C99 for embedded firmware", category="fact", source="test")
+        try:
+            hits = db.search_relevant_context("What language do I prefer for embedded firmware?")
+            self.assertTrue(any(h["id"] == mid for h in hits))
+            self.assertTrue(db.update_memory(mid, "unit_test_framework", "Prefer Rust or C99 for firmware", category="fact"))
+            hits2 = db.search_relevant_context("Rust firmware")
+            self.assertTrue(any(h["id"] == mid for h in hits2))
+        finally:
+            self.assertTrue(db.delete_memory(mid))
 
-    def test_03_text_generation(self):
-        """Verify local model responds with text."""
-        res = self.router.generate("Say 'ARIA is operational' in exactly 3 words.", "You are a concise AI.")
-        self.assertTrue(res.success, f"Generation failed: {res.error}")
-        self.assertGreater(len(res.text.strip()), 0)
-        print(f"\n[TEST] Model text response: {res.text.strip()[:80]}")
-
-    def test_04_structured_json_generation(self):
-        """Verify model produces valid structured JSON via constrained grammar."""
-        prompt = "Produce a JSON object with keys 'status' (string 'online'), 'agent' (string 'ARIA'), and 'code' (number 200)."
-        res = self.router.generate_json(prompt)
-        self.assertTrue(res.success, f"JSON generation failed: {res.error}")
-        
-        # Parse and verify fields
-        data = json.loads(res.text.strip())
-        self.assertIsInstance(data, dict)
-        self.assertIn("status", data)
-        self.assertIn("agent", data)
-        print(f"\n[TEST] Structured JSON parsed successfully: {data}")
-
-    def test_05_malformed_json_resilience(self):
-        """Verify interpreter parser repairs malformed or fenced JSON strings."""
-        from core.interpreter import TaskInterpreterPlanner
-        brain = TaskInterpreterPlanner(self.router)
-
-        # Fenced markdown JSON
-        fenced = "```json\n{\"thought\": \"thinking\", \"tool_name\": \"system_info\", \"tool_params\": {\"info_type\": \"all\"}}\n```"
-        dec = brain._parse_react_response(fenced)
-        self.assertEqual(dec.tool_name, "system_info")
-        self.assertEqual(dec.tool_params.get("info_type"), "all")
-
-        # Trailing comma JSON
-        trailing = "{\"thought\": \"thinking\", \"final_answer\": \"Done!\",}"
-        dec2 = brain._parse_react_response(trailing)
-        self.assertTrue(dec2.is_final_answer)
-        self.assertEqual(dec2.final_answer, "Done!")
-
-        # Conversational text fallback
-        conversational = "I have reviewed your system status and everything is running normally."
-        dec3 = brain._parse_react_response(conversational)
-        self.assertTrue(dec3.is_final_answer)
-        self.assertIn("running normally", dec3.final_answer)
+    def test_live_ollama_json_and_unload(self) -> None:
+        if not OllamaClient.is_service_online():
+            self.skipTest("Ollama daemon offline")
+        models = [m["name"] for m in OllamaClient.get_installed_models()]
+        self.assertIn(DEFAULT_MODEL, models)
+        c = OllamaClient("ollama", DEFAULT_MODEL)
+        c.initialize()
+        try:
+            resp = c.generate_json('Return JSON {"status":"ok"}', "Strict JSON.", max_tokens=60, think=False)
+            self.assertTrue(resp.success, resp.error)
+            data = json.loads(resp.text)
+            self.assertEqual(data.get("status"), "ok")
+        finally:
+            c.close()
+            OllamaClient.unload_model(DEFAULT_MODEL)
 
 
 if __name__ == "__main__":

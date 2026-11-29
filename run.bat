@@ -1,19 +1,19 @@
 @echo off
 setlocal enabledelayedexpansion
-title ARIA - Offline Desktop AI Agent
+title ARIA — Autonomous Responsive Intelligent Agent
 chcp 65001 >nul
 
 echo ========================================================
-echo   ARIA - Local Autonomous AI Agent (100%% Offline)
+echo   ARIA v3.0 — Local Autonomous Windows Intelligence
 echo ========================================================
 echo.
 
-:: 1. Ensure Ollama service is running (100% offline local operation)
+:: 1. Ensure local Ollama engine is active (100% offline default)
 set OLLAMA_NO_CLOUD=1
 echo [*] Checking local Ollama engine (http://127.0.0.1:11434)...
 curl -s --connect-timeout 2 http://127.0.0.1:11434/api/tags >nul 2>&1
 if %errorlevel% neq 0 (
-    echo [*] Starting Ollama local engine in background...
+    echo [*] Starting local Ollama runtime...
     if exist "%LOCALAPPDATA%\Programs\Ollama\ollama.exe" (
         start "Ollama Engine" /b "%LOCALAPPDATA%\Programs\Ollama\ollama.exe" serve
     ) else (
@@ -21,15 +21,15 @@ if %errorlevel% neq 0 (
         if !errorlevel! equ 0 (
             start "Ollama Engine" /b ollama serve
         ) else (
-            echo [WARNING] Ollama executable not found. Make sure Ollama is installed.
+            echo [WARNING] Ollama executable not found. Install Ollama from https://ollama.com
         )
     )
-    timeout /t 6 /nobreak >nul
+    timeout /t 4 /nobreak >nul
 ) else (
-    echo [OK] Ollama local engine is active and ready.
+    echo [OK] Local Ollama runtime active.
 )
 
-:: 2. Resolve Python environment
+:: 2. Resolve Python runtime (.venv preferred)
 set "PYTHON_EXE="
 if exist "%~dp0.venv\Scripts\python.exe" (
     set "PYTHON_EXE=%~dp0.venv\Scripts\python.exe"
@@ -38,24 +38,21 @@ if exist "%~dp0.venv\Scripts\python.exe" (
     if !errorlevel! equ 0 (
         set "PYTHON_EXE=python"
     ) else (
-        echo [ERROR] Python environment not found!
-        echo Please ensure Python or .venv is installed.
+        echo [ERROR] Python runtime not found. Create .venv and install requirements.txt.
         pause
         exit /b 1
     )
 )
 
-:: 3. Setup workspace directory
 if not exist "%~dp0workspace" mkdir "%~dp0workspace"
 
-:: 4. Launch ARIA (starts local server + opens browser automatically)
-echo [*] Launching ARIA Agent on http://localhost:5000...
+echo [*] Launching ARIA Native Desktop Window (WebView2 on 127.0.0.1:5050)...
 echo --------------------------------------------------------
 cd /d "%~dp0"
 "%PYTHON_EXE%" main.py
 
 if %errorlevel% neq 0 (
     echo.
-    echo [ERROR] ARIA stopped unexpectedly.
+    echo [ERROR] ARIA exited with code %errorlevel%.
     pause
 )

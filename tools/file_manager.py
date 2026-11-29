@@ -1,278 +1,590 @@
 """
-ARIA — File Manager Tool (v3.0)
-Creates, reads, copies, moves, lists, and searches files across authorized user folders.
-Includes native PDF extraction support via pypdf.
+ARIA — File Manager & Safe Directory Organizer (v5.0)
+Supports CRUD, PDF extraction, archives, duplicate detection, metadata inspection,
+and two-phase directory organization (preview plan -> approved execution -> verification).
 """
 
+from __future__ import annotations
+
+import hashlib
 import os
 import shutil
+import uuid
+import zipfile
+from collections import defaultdict
 from pathlib import Path
+from typing import Any
 
-import sys
-sys.path.insert(0, str(Path(__file__).parent.parent))
+from config import DESKTOP_DIR, DOCUMENTS_DIR, DOWNLOADS_DIR, WORKSPACE_DIR
+from safety.security import Sandbox
 from tools.registry import ToolResult
-from safety.sandbox import Sandbox
-from memory.logger import logger
-from config import WORKSPACE_DIR, DOWNLOADS_DIR, DOCUMENTS_DIR, DESKTOP_DIR
+
+CATEGORY_MAP = {
+    "Documents": {".pdf", ".doc", ".docx", ".txt", ".md", ".rtf", ".odt"},
+    "Spreadsheets": {".xlsx", ".xls", ".csv", ".ods"},
+    "Presentations": {".pptx", ".ppt", ".odp"},
+    "Images": {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico"},
+    "Archives": {".zip", ".rar", ".7z", ".tar", ".gz"},
+    "Code": {".py", ".c", ".cpp", ".h", ".hpp", ".js", ".ts", ".html", ".css", ".json", ".yaml", ".yml", ".sql"},
+    "Installers": {".exe", ".msi", ".msix"},
+    "Audio_Video": {".mp3", ".wav", ".flac", ".mp4", ".mkv", ".mov", ".avi"},
+}
+
+
+def _categorize_extension(ext: str) -> str:
+    ext = ext.lower()
+    for cat, exts in CATEGORY_MAP.items():
+        if ext in exts:
+            return cat
+    return "Other"
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 class FileManagerTool:
-    """Manages files within authorized user paths (Workspace, Documents, Downloads, Desktop)."""
+    DESCRIPTION = (
+        "Manage user files and folders (create, read, read_pdf, list, search, exists, "
+        "copy, move, rename, delete, mkdir, inspect, duplicates, archive_create, "
+        "archive_extract, organize_preview, organize_apply)."
+    )
+    PARAMETERS_SCHEMA = {
+        "type": "object",
+        "required": ["operation"],
+        "properties": {
+            "operation": {
+                "type": "string",
+                "enum": [
+                    "create", "write", "read", "read_pdf", "list", "search", "find",
+                    "exists", "copy", "move", "rename", "delete", "mkdir",
+                    "inspect", "duplicates", "archive_create", "archive_extract",
+                    "organize_preview", "organize_apply",
+                ],
+                "description": "File operation to execute.",
+            },
+            "filename": {"type": "string", "description": "Target file path or name."},
+            "destination": {"type": "string", "description": "Destination path for copy/move/rename/archive."},
+            "directory": {"type": "string", "description": "Target directory path (e.g. Downloads, Documents, workspace)."},
+            "content": {"type": "string", "description": "Text content when creating/writing a file."},
+            "query": {"type": "string", "description": "Search substring or extension (e.g. '.pdf')."},
+            "plan": {"type": "array", "description": "Optional explicit move list [{src, dst}] for organize_apply."},
+        },
+    }
 
-    def __init__(self, sandbox: Sandbox):
+    def __init__(self, sandbox: Sandbox) -> None:
         self.sandbox = sandbox
+        self._pending_org_plans: dict[str, list[dict[str, str]]] = {}
 
-    def execute(self, params: dict) -> ToolResult:
-        operation = params.get("operation", "create").lower()
-
+    def execute(self, params: dict[str, Any]) -> ToolResult:
+        op = str(params.get("operation", "list")).lower().strip()
         dispatch = {
             "create": self._create,
             "write": self._create,
             "read": self._read,
             "read_pdf": self._read_pdf,
-            "copy": self._copy,
-            "move": self._move,
             "list": self._list,
-            "delete": self._delete,
-            "mkdir": self._mkdir,
             "search": self._search,
             "find": self._search,
             "exists": self._exists,
+            "copy": self._copy,
+            "move": self._move,
+            "rename": self._move,
+            "delete": self._delete,
+            "mkdir": self._mkdir,
+            "inspect": self._inspect,
+            "duplicates": self._duplicates,
+            "archive_create": self._archive_create,
+            "archive_extract": self._archive_extract,
+            "organize_preview": self._organize_preview,
+            "organize_apply": self._organize_apply,
         }
-
-        handler = dispatch.get(operation)
+        handler = dispatch.get(op)
         if not handler:
-            return ToolResult(success=False, error=f"Unknown file operation: {operation}")
-
+            return ToolResult(success=False, error=f"Unsupported file operation: '{op}'")
         return handler(params)
 
-    def _get_safe_path(self, filename: str, operation: str) -> Path | ToolResult:
-        if not filename:
-            return ToolResult(success=False, error=f"No filename provided for {operation}")
-        safe_path = self.sandbox.resolve_safe_path(filename)
-        is_valid, reason = self.sandbox.validate_path(str(safe_path), operation=operation)
-        if not is_valid:
+    def _safe_path(self, raw_path: str, op: str, default_dir: Path | None = None) -> Path | ToolResult:
+        if not raw_path:
+            return ToolResult(success=False, error=f"No path provided for '{op}'")
+        p = self.sandbox.resolve_safe_path(raw_path, default_dir=default_dir)
+        ok, reason = self.sandbox.validate_path(str(p), op)
+        if not ok:
             return ToolResult(success=False, error=reason)
-        return safe_path
+        return p
 
-    def _create(self, params: dict) -> ToolResult:
-        filename = params.get("filename", "output.txt")
+    def _create(self, params: dict[str, Any]) -> ToolResult:
+        filename = params.get("filename", "")
         content = params.get("content", "")
-
-        path = self._get_safe_path(filename, "create")
-        if isinstance(path, ToolResult):
-            return path
-
+        p = self._safe_path(filename, "create")
+        if isinstance(p, ToolResult):
+            return p
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+            written = p.read_text(encoding="utf-8")
             return ToolResult(
                 success=True,
-                output=f"Created file: {path} ({len(content)} characters)",
-                data={"file_path": str(path), "filename": path.name, "exists": True},
+                output=f"Created and verified '{p}' ({len(written)} chars, {p.stat().st_size} bytes).",
+                data={"file_path": str(p), "filename": p.name, "size": p.stat().st_size, "exists": True},
+                verified=True,
+                verification_summary=f"Verified file on disk ({p.stat().st_size} bytes).",
             )
         except Exception as e:
-            return ToolResult(success=False, error=f"Failed to create file: {e}")
+            return ToolResult(success=False, error=f"Failed to create '{p}': {e}")
 
-    def _read(self, params: dict) -> ToolResult:
+    def _read(self, params: dict[str, Any]) -> ToolResult:
         filename = params.get("filename", "")
-        if not filename:
-            return ToolResult(success=False, error="No filename provided to read")
-
-        # Automatically route .pdf files to PDF reader
         if filename.lower().endswith(".pdf"):
             return self._read_pdf(params)
-
-        path = self._get_safe_path(filename, "read")
-        if isinstance(path, ToolResult):
-            return path
-
-        if not path.exists():
-            return ToolResult(success=False, error=f"File not found: {filename} at {path}")
-
+        p = self._safe_path(filename, "read")
+        if isinstance(p, ToolResult):
+            return p
+        if not p.exists() or not p.is_file():
+            return ToolResult(success=False, error=f"File not found: {p}")
         try:
-            content = path.read_text(encoding="utf-8", errors="replace")
-            # Truncate if gigantic
-            display_content = content
-            if len(display_content) > 10000:
-                display_content = display_content[:10000] + f"\n\n[... Truncated ({len(content)} chars total) ...]"
+            text = p.read_text(encoding="utf-8", errors="replace")
+            preview = text[:12000] + (f"\n\n[... Truncated ({len(text)} chars total) ...]" if len(text) > 12000 else "")
             return ToolResult(
                 success=True,
-                output=display_content,
-                data={"content": content, "file_path": str(path), "size": path.stat().st_size},
+                output=preview,
+                data={"content": text, "file_path": str(p), "size": p.stat().st_size},
+                verified=True,
             )
         except Exception as e:
-            return ToolResult(success=False, error=f"Failed to read file: {e}")
+            return ToolResult(success=False, error=f"Failed to read '{p}': {e}")
 
-    def _read_pdf(self, params: dict) -> ToolResult:
-        """Extract plain text from a PDF file using pypdf."""
+    def _read_pdf(self, params: dict[str, Any]) -> ToolResult:
         filename = params.get("filename", "")
-        path = self._get_safe_path(filename, "read_pdf")
-        if isinstance(path, ToolResult):
-            return path
-
-        if not path.exists():
-            return ToolResult(success=False, error=f"PDF file not found: {path}")
-
+        p = self._safe_path(filename, "read_pdf")
+        if isinstance(p, ToolResult):
+            return p
+        if not p.exists() or not p.is_file():
+            return ToolResult(success=False, error=f"PDF file not found: {p}")
         try:
             import pypdf
-            reader = pypdf.PdfReader(str(path))
+            reader = pypdf.PdfReader(str(p))
             num_pages = len(reader.pages)
-            text_parts = []
-            for i, page in enumerate(reader.pages):
-                page_text = page.extract_text() or ""
-                if page_text.strip():
-                    text_parts.append(f"--- Page {i+1} ---\n{page_text.strip()}")
-
-            full_text = "\n\n".join(text_parts)
-            if not full_text.strip():
-                full_text = "(The PDF appears to be empty or contains scanned images without embedded text)"
-
-            summary_preview = full_text[:8000] + (f"\n\n[... Truncated ({len(full_text)} chars total across {num_pages} pages) ...]" if len(full_text) > 8000 else "")
-
+            parts = []
+            for idx, page in enumerate(reader.pages, start=1):
+                txt = (page.extract_text() or "").strip()
+                if txt:
+                    parts.append(f"--- Page {idx} ---\n{txt}")
+            full_text = "\n\n".join(parts)
+            if not full_text:
+                return ToolResult(
+                    success=False,
+                    error=f"PDF '{p.name}' ({num_pages} pages) contains no extractable text (possibly scanned image-only PDF).",
+                    data={"pages": num_pages, "file_path": str(p), "empty_text": True},
+                )
+            preview = full_text[:10000] + (f"\n\n[... Truncated ({len(full_text)} chars total) ...]" if len(full_text) > 10000 else "")
             return ToolResult(
                 success=True,
-                output=f"Extracted text from {path.name} ({num_pages} pages):\n\n{summary_preview}",
-                data={"content": full_text, "pages": num_pages, "file_path": str(path)},
+                output=f"Extracted text from {p.name} ({num_pages} pages):\n\n{preview}",
+                data={"content": full_text, "pages": num_pages, "file_path": str(p)},
+                verified=True,
             )
-        except ImportError:
-            return ToolResult(success=False, error="pypdf is not installed. Run: pip install pypdf")
         except Exception as e:
-            return ToolResult(success=False, error=f"Failed to parse PDF: {e}")
+            return ToolResult(success=False, error=f"Failed to read PDF '{p}': {e}")
 
-    def _search(self, params: dict) -> ToolResult:
-        """Search for a file matching pattern across user folders."""
-        query = params.get("query", params.get("filename", "")).lower()
-        directory = params.get("directory", "")
+    def _list(self, params: dict[str, Any]) -> ToolResult:
+        subdir = params.get("directory", "") or params.get("filename", "")
+        p = self.sandbox.resolve_safe_path(subdir) if subdir else WORKSPACE_DIR
+        ok, reason = self.sandbox.validate_path(str(p), "list")
+        if not ok:
+            return ToolResult(success=False, error=reason)
+        if not p.exists() or not p.is_dir():
+            return ToolResult(success=False, error=f"Directory not found: {p}")
 
-        search_roots = []
-        if directory:
-            p = self.sandbox.resolve_safe_path(directory)
-            search_roots = [p] if p.exists() else []
-        else:
-            search_roots = [DOWNLOADS_DIR, DOCUMENTS_DIR, WORKSPACE_DIR, DESKTOP_DIR]
-
-        found = []
-        for root in search_roots:
-            if not root.exists():
-                continue
-            try:
-                for item in root.glob("**/*"):
-                    if item.is_file() and query in item.name.lower():
-                        found.append(str(item))
-                        if len(found) >= 15:
-                            break
-            except Exception:
-                continue
-
-        if found:
-            formatted = f"Found {len(found)} matching file(s):\n" + "\n".join(f"- {f}" for f in found)
-            return ToolResult(
-                success=True,
-                output=formatted,
-                data={"files": found, "first_match": found[0]},
-            )
-        else:
-            return ToolResult(
-                success=False,
-                error=f"No files matching '{query}' found in {', '.join(r.name for r in search_roots)}",
-            )
-
-    def _exists(self, params: dict) -> ToolResult:
-        filename = params.get("filename", "")
-        path = self._get_safe_path(filename, "exists")
-        if isinstance(path, ToolResult):
-            return path
-        exists = path.exists()
+        entries = []
+        file_items = []
+        for item in sorted(p.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower())):
+            if item.is_dir():
+                entries.append(f"[DIR]  {item.name}/")
+            else:
+                sz = item.stat().st_size
+                entries.append(f"[FILE] {item.name} ({sz:,} bytes)")
+            file_items.append(str(item))
         return ToolResult(
-            success=exists,
-            output=f"File exists: {path}" if exists else f"File does not exist: {path}",
-            data={"exists": exists, "file_path": str(path)},
+            success=True,
+            output="\n".join(entries) if entries else "(empty directory)",
+            data={"directory": str(p), "items": file_items, "count": len(entries)},
+            verified=True,
         )
 
-    def _copy(self, params: dict) -> ToolResult:
-        source = params.get("filename", "")
-        dest = params.get("destination", "")
-        src_path = self._get_safe_path(source, "copy (source)")
-        if isinstance(src_path, ToolResult): return src_path
-        dst_path = self._get_safe_path(dest, "copy (dest)")
-        if isinstance(dst_path, ToolResult): return dst_path
+    def _search(self, params: dict[str, Any]) -> ToolResult:
+        query = str(params.get("query") or params.get("filename") or "").lower().strip()
+        directory = str(params.get("directory") or "").strip()
+        roots = [self.sandbox.resolve_safe_path(directory)] if directory else [DOWNLOADS_DIR, DOCUMENTS_DIR, WORKSPACE_DIR, DESKTOP_DIR]
+        matches: list[str] = []
+        for root in roots:
+            if not root.exists():
+                continue
+            ok, _ = self.sandbox.validate_path(str(root), "search")
+            if not ok:
+                continue
+            for item in root.rglob("*"):
+                try:
+                    if item.is_file() and (not query or query in item.name.lower()):
+                        matches.append(str(item))
+                        if len(matches) >= 30:
+                            break
+                except OSError:
+                    continue
+        if not matches:
+            return ToolResult(success=False, error=f"No files matching '{query}' found.")
+        return ToolResult(
+            success=True,
+            output=f"Found {len(matches)} matching file(s):\n" + "\n".join(f"- {m}" for m in matches),
+            data={"files": matches, "first_match": matches[0]},
+            verified=True,
+        )
 
-        if not src_path.exists():
-            return ToolResult(success=False, error=f"Source not found: {source}")
+    def _exists(self, params: dict[str, Any]) -> ToolResult:
+        filename = params.get("filename", "")
+        p = self._safe_path(filename, "exists")
+        if isinstance(p, ToolResult):
+            return p
+        exists = p.exists()
+        size = p.stat().st_size if exists and p.is_file() else 0
+        return ToolResult(
+            success=exists,
+            output=f"Verified exists: {p} ({size:,} bytes)" if exists else f"Does not exist: {p}",
+            data={"exists": exists, "file_path": str(p), "size": size},
+            verified=exists,
+        )
 
+    def _copy(self, params: dict[str, Any]) -> ToolResult:
+        src = self._safe_path(params.get("filename", ""), "copy")
+        if isinstance(src, ToolResult):
+            return src
+        dst = self._safe_path(params.get("destination", ""), "copy")
+        if isinstance(dst, ToolResult):
+            return dst
+        if not src.exists():
+            return ToolResult(success=False, error=f"Source not found: {src}")
+        if dst.is_dir():
+            dst = dst / src.name
         try:
-            dst_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_path, dst_path)
-            return ToolResult(success=True, output=f"Copied {source} → {dst_path}")
-        except Exception as e:
-            return ToolResult(success=False, error=f"Failed to copy: {e}")
-
-    def _move(self, params: dict) -> ToolResult:
-        source = params.get("filename", "")
-        dest = params.get("destination", "")
-        src_path = self._get_safe_path(source, "move (source)")
-        if isinstance(src_path, ToolResult): return src_path
-        dst_path = self._get_safe_path(dest, "move (dest)")
-        if isinstance(dst_path, ToolResult): return dst_path
-
-        if not src_path.exists():
-            return ToolResult(success=False, error=f"Source not found: {source}")
-
-        try:
-            dst_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src_path), str(dst_path))
-            return ToolResult(success=True, output=f"Moved {source} → {dst_path}")
-        except Exception as e:
-            return ToolResult(success=False, error=f"Failed to move: {e}")
-
-    def _list(self, params: dict) -> ToolResult:
-        subdir = params.get("directory", "")
-        path = self.sandbox.resolve_safe_path(subdir) if subdir else WORKSPACE_DIR
-
-        if not path.exists():
-            return ToolResult(success=False, error=f"Directory not found: {subdir or path}")
-
-        try:
-            items = []
-            for item in sorted(path.iterdir()):
-                kind = "📁" if item.is_dir() else "📄"
-                size = f" ({item.stat().st_size} bytes)" if item.is_file() else ""
-                items.append(f"{kind} {item.name}{size}")
-
-            output = "\n".join(items) if items else "(empty directory)"
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            verified = dst.exists() and dst.stat().st_size == src.stat().st_size
             return ToolResult(
-                success=True,
-                output=output,
-                data={"files": [str(f) for f in path.iterdir()]},
+                success=verified,
+                output=f"Copied {src} -> {dst} ({dst.stat().st_size:,} bytes)",
+                data={"src": str(src), "dst": str(dst)},
+                verified=verified,
             )
         except Exception as e:
-            return ToolResult(success=False, error=f"Failed to list directory: {e}")
+            return ToolResult(success=False, error=f"Copy failed: {e}")
 
-    def _delete(self, params: dict) -> ToolResult:
-        filename = params.get("filename", "")
-        path = self._get_safe_path(filename, "delete")
-        if isinstance(path, ToolResult): return path
-
-        if not path.exists():
-            return ToolResult(success=False, error=f"File not found: {filename}")
-
+    def _move(self, params: dict[str, Any]) -> ToolResult:
+        src = self._safe_path(params.get("filename", ""), "move")
+        if isinstance(src, ToolResult):
+            return src
+        dst = self._safe_path(params.get("destination", ""), "move")
+        if isinstance(dst, ToolResult):
+            return dst
+        if not src.exists():
+            return ToolResult(success=False, error=f"Source not found: {src}")
+        if dst.is_dir():
+            dst = dst / src.name
         try:
-            if path.is_dir():
-                shutil.rmtree(path)
+            orig_size = src.stat().st_size if src.is_file() else 0
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dst))
+            verified = dst.exists() and not src.exists()
+            return ToolResult(
+                success=verified,
+                output=f"Moved {src} -> {dst}",
+                data={"src": str(src), "dst": str(dst), "size": orig_size},
+                verified=verified,
+            )
+        except Exception as e:
+            return ToolResult(success=False, error=f"Move failed: {e}")
+
+    def _delete(self, params: dict[str, Any]) -> ToolResult:
+        p = self._safe_path(params.get("filename", "") or params.get("directory", ""), "delete")
+        if isinstance(p, ToolResult):
+            return p
+        if not p.exists():
+            return ToolResult(success=False, error=f"Not found: {p}")
+        try:
+            if p.is_dir():
+                shutil.rmtree(p)
             else:
-                path.unlink()
-            return ToolResult(success=True, output=f"Deleted: {path}")
+                p.unlink()
+            return ToolResult(success=not p.exists(), output=f"Deleted: {p}", verified=not p.exists())
         except Exception as e:
-            return ToolResult(success=False, error=f"Failed to delete: {e}")
+            return ToolResult(success=False, error=f"Delete failed: {e}")
 
-    def _mkdir(self, params: dict) -> ToolResult:
-        dirname = params.get("directory", params.get("filename", ""))
-        path = self._get_safe_path(dirname, "mkdir")
-        if isinstance(path, ToolResult): return path
-
+    def _mkdir(self, params: dict[str, Any]) -> ToolResult:
+        p = self._safe_path(params.get("directory") or params.get("filename", ""), "mkdir")
+        if isinstance(p, ToolResult):
+            return p
         try:
-            path.mkdir(parents=True, exist_ok=True)
-            return ToolResult(success=True, output=f"Created directory: {path}")
+            p.mkdir(parents=True, exist_ok=True)
+            return ToolResult(success=p.is_dir(), output=f"Created directory: {p}", data={"directory": str(p)}, verified=p.is_dir())
         except Exception as e:
-            return ToolResult(success=False, error=f"Failed to create directory: {e}")
+            return ToolResult(success=False, error=f"mkdir failed: {e}")
+
+    def _inspect(self, params: dict[str, Any]) -> ToolResult:
+        p = self._safe_path(params.get("filename", "") or params.get("directory", ""), "inspect")
+        if isinstance(p, ToolResult):
+            return p
+        if not p.exists():
+            return ToolResult(success=False, error=f"Path not found: {p}")
+        st = p.stat()
+        info: dict[str, Any] = {
+            "path": str(p),
+            "name": p.name,
+            "is_dir": p.is_dir(),
+            "size_bytes": st.st_size,
+            "modified_ts": st.st_mtime,
+        }
+        if p.is_file():
+            info["extension"] = p.suffix.lower()
+            info["sha256"] = _sha256_file(p)
+        else:
+            children = list(p.iterdir())
+            info["item_count"] = len(children)
+        return ToolResult(
+            success=True,
+            output="\n".join(f"{k}: {v}" for k, v in info.items()),
+            data=info,
+            verified=True,
+        )
+
+    def _duplicates(self, params: dict[str, Any]) -> ToolResult:
+        target = params.get("directory") or params.get("filename") or ""
+        p = self.sandbox.resolve_safe_path(target) if target else DOWNLOADS_DIR
+        ok, reason = self.sandbox.validate_path(str(p), "duplicates")
+        if not ok:
+            return ToolResult(success=False, error=reason)
+        if not p.is_dir():
+            return ToolResult(success=False, error=f"Directory not found: {p}")
+
+        by_size: dict[int, list[Path]] = defaultdict(list)
+        for item in p.rglob("*"):
+            if item.is_file():
+                try:
+                    sz = item.stat().st_size
+                    if sz > 0:
+                        by_size[sz].append(item)
+                except OSError:
+                    pass
+
+        by_hash: dict[str, list[str]] = defaultdict(list)
+        for sz, paths in by_size.items():
+            if len(paths) < 2:
+                continue
+            for fp in paths:
+                try:
+                    by_hash[_sha256_file(fp)].append(str(fp))
+                except OSError:
+                    pass
+
+        dups = [group for group in by_hash.values() if len(group) > 1]
+        if not dups:
+            return ToolResult(success=True, output=f"No duplicate files found in {p}.", data={"groups": []}, verified=True)
+
+        lines = [f"Found {len(dups)} duplicate file group(s) in {p}:"]
+        for idx, g in enumerate(dups, 1):
+            lines.append(f"Group {idx}:")
+            for f in g:
+                lines.append(f"  - {f}")
+        return ToolResult(success=True, output="\n".join(lines), data={"groups": dups}, verified=True)
+
+    def _archive_create(self, params: dict[str, Any]) -> ToolResult:
+        src = self._safe_path(params.get("directory") or params.get("filename", ""), "archive_create")
+        if isinstance(src, ToolResult):
+            return src
+        dst_raw = params.get("destination") or f"{src.name}.zip"
+        dst = self._safe_path(dst_raw, "archive_create")
+        if isinstance(dst, ToolResult):
+            return dst
+        if not src.exists():
+            return ToolResult(success=False, error=f"Source not found: {src}")
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            file_count = 0
+            with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                if src.is_file():
+                    zf.write(src, src.name)
+                    file_count = 1
+                else:
+                    for item in src.rglob("*"):
+                        if item.is_file():
+                            zf.write(item, item.relative_to(src))
+                            file_count += 1
+            return ToolResult(
+                success=dst.exists(),
+                output=f"Created zip archive {dst} ({file_count} file(s), {dst.stat().st_size:,} bytes)",
+                data={"file_path": str(dst), "files_archived": file_count, "size": dst.stat().st_size},
+                verified=dst.exists(),
+            )
+        except Exception as e:
+            return ToolResult(success=False, error=f"Archive creation failed: {e}")
+
+    def _archive_extract(self, params: dict[str, Any]) -> ToolResult:
+        src = self._safe_path(params.get("filename", ""), "archive_extract")
+        if isinstance(src, ToolResult):
+            return src
+        dst_raw = params.get("destination") or params.get("directory") or str(src.parent / src.stem)
+        dst = self._safe_path(dst_raw, "archive_extract")
+        if isinstance(dst, ToolResult):
+            return dst
+        if not src.exists():
+            return ToolResult(success=False, error=f"Archive not found: {src}")
+        try:
+            dst.mkdir(parents=True, exist_ok=True)
+            dst_resolved = dst.resolve()
+            extracted = []
+            with zipfile.ZipFile(src, "r") as zf:
+                for member in zf.infolist():
+                    target = (dst_resolved / member.filename).resolve()
+                    try:
+                        target.relative_to(dst_resolved)  # Blocks zip-slip path traversal
+                    except ValueError:
+                        return ToolResult(success=False, error=f"Zip-slip path traversal blocked: {member.filename}")
+                    zf.extract(member, dst_resolved)
+                    if not member.is_dir():
+                        extracted.append(str(target))
+            return ToolResult(
+                success=True,
+                output=f"Extracted {len(extracted)} file(s) to {dst_resolved}",
+                data={"destination": str(dst_resolved), "extracted_files": extracted[:50], "count": len(extracted)},
+                verified=True,
+            )
+        except Exception as e:
+            return ToolResult(success=False, error=f"Archive extraction failed: {e}")
+
+    def _build_organization_plan(self, target_dir: Path) -> list[dict[str, Any]]:
+        moves: list[dict[str, Any]] = []
+        used_targets: set[Path] = set()
+        for item in sorted(target_dir.iterdir(), key=lambda p: p.name.lower()):
+            if not item.is_file():
+                continue
+            category = _categorize_extension(item.suffix)
+            dest_dir = target_dir / category
+            dest = dest_dir / item.name
+            counter = 1
+            while (dest.exists() and dest != item) or dest in used_targets:
+                dest = dest_dir / f"{item.stem}_{counter}{item.suffix}"
+                counter += 1
+            used_targets.add(dest)
+            moves.append({
+                "src": str(item),
+                "dst": str(dest),
+                "category": category,
+                "name": item.name,
+                "size": item.stat().st_size,
+            })
+        return moves
+
+    def _organize_preview(self, params: dict[str, Any]) -> ToolResult:
+        raw_dir = params.get("directory") or params.get("filename") or "Downloads"
+        target_dir = self._safe_path(raw_dir, "organize_preview")
+        if isinstance(target_dir, ToolResult):
+            return target_dir
+        if not target_dir.is_dir():
+            return ToolResult(success=False, error=f"Directory not found: {target_dir}")
+
+        moves = self._build_organization_plan(target_dir)
+        if not moves:
+            return ToolResult(
+                success=True,
+                output=f"No top-level loose files to organize inside {target_dir}.",
+                data={"directory": str(target_dir), "moves": [], "count": 0},
+                verified=True,
+            )
+
+        plan_id = uuid.uuid4().hex[:8]
+        self._pending_org_plans[plan_id] = moves
+
+        by_cat: dict[str, int] = defaultdict(int)
+        for m in moves:
+            by_cat[m["category"]] += 1
+
+        summary_lines = [f"Proposed organization plan ({plan_id}) for {target_dir} ({len(moves)} file(s)):"]
+        for cat, cnt in sorted(by_cat.items()):
+            summary_lines.append(f"  - {cat}/ : {cnt} file(s)")
+        summary_lines.append("Sample moves:")
+        for m in moves[:15]:
+            summary_lines.append(f"  * {m['name']} -> {m['category']}/{Path(m['dst']).name}")
+        if len(moves) > 15:
+            summary_lines.append(f"  ... and {len(moves) - 15} more")
+
+        return ToolResult(
+            success=True,
+            output="\n".join(summary_lines),
+            data={"plan_id": plan_id, "directory": str(target_dir), "moves": moves, "count": len(moves), "categories": dict(by_cat)},
+            verified=True,
+        )
+
+    def _organize_apply(self, params: dict[str, Any]) -> ToolResult:
+        raw_dir = params.get("directory") or params.get("filename") or "Downloads"
+        target_dir = self._safe_path(raw_dir, "organize_apply")
+        if isinstance(target_dir, ToolResult):
+            return target_dir
+        if not target_dir.is_dir():
+            return ToolResult(success=False, error=f"Directory not found: {target_dir}")
+
+        plan = params.get("plan")
+        if not plan:
+            plan = self._build_organization_plan(target_dir)
+
+        if not plan:
+            return ToolResult(success=True, output=f"Directory {target_dir} already organized (0 loose files).", data={"moved": 0}, verified=True)
+
+        moved: list[dict[str, Any]] = []
+        errors: list[str] = []
+        total_bytes_before = sum(Path(m["src"]).stat().st_size for m in plan if Path(m["src"]).exists())
+
+        for m in plan:
+            src = Path(m["src"])
+            dst = Path(m["dst"])
+            ok_s, r_s = self.sandbox.validate_path(str(src), "move")
+            ok_d, r_d = self.sandbox.validate_path(str(dst), "move")
+            if not ok_s or not ok_d:
+                errors.append(r_s if not ok_s else r_d)
+                continue
+            if not src.exists():
+                errors.append(f"Missing source: {src}")
+                continue
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(src), str(dst))
+                if dst.exists() and not src.exists():
+                    moved.append({"src": str(src), "dst": str(dst), "size": dst.stat().st_size})
+                else:
+                    errors.append(f"Move verification failed for {src.name}")
+            except Exception as e:
+                errors.append(f"{src.name}: {e}")
+
+        total_bytes_after = sum(Path(m["dst"]).stat().st_size for m in moved if Path(m["dst"]).exists())
+        data_preserved = total_bytes_after == total_bytes_before and len(errors) == 0
+
+        return ToolResult(
+            success=len(moved) > 0 and len(errors) == 0,
+            output=(
+                f"Organized {len(moved)} file(s) in {target_dir}. "
+                f"Byte integrity check: {total_bytes_after:,} / {total_bytes_before:,} bytes preserved."
+                + (f" Errors: {errors}" if errors else "")
+            ),
+            error="; ".join(errors) if errors else "",
+            data={
+                "directory": str(target_dir),
+                "moved_count": len(moved),
+                "moved": moved,
+                "bytes_before": total_bytes_before,
+                "bytes_after": total_bytes_after,
+                "data_preserved": data_preserved,
+            },
+            verified=data_preserved,
+            verification_summary=f"Moved {len(moved)} files; verified {total_bytes_after:,} bytes intact.",
+        )
