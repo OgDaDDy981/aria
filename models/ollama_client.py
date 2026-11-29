@@ -13,12 +13,16 @@ Features:
 import json
 import base64
 import time
+import threading
+from typing import Callable, Optional
 import urllib.request
 import urllib.error
+import os
 from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
+os.environ["OLLAMA_NO_CLOUD"] = "1"
 from models.base_client import BaseLLMClient, LLMResponse
 from config import OLLAMA_BASE_URL, OLLAMA_OPENAI_URL, DEFAULT_MODEL, DEFAULT_VISION_MODEL
 from memory.logger import logger
@@ -70,8 +74,21 @@ class OllamaClient(BaseLLMClient):
             self._initialized = False
             return False
 
-    def generate(self, prompt: str, system_prompt: str = "") -> LLMResponse:
+    def generate(
+        self,
+        prompt: str,
+        system_prompt: str = "",
+        max_tokens: int = 1500,
+        on_token: Optional[Callable[[str, int], None]] = None,
+        cancel_event: Optional[threading.Event] = None
+    ) -> LLMResponse:
         t0 = time.time()
+        if cancel_event and cancel_event.is_set():
+            return LLMResponse(
+                text="", model=self.model, provider=self.provider,
+                success=False, error="Cancelled by user", user_cancelled=True
+            )
+
         if not self._initialized:
             if not self.initialize():
                 return LLMResponse(
@@ -79,38 +96,90 @@ class OllamaClient(BaseLLMClient):
                     success=False, error="Ollama client could not be initialized. Is Ollama running on http://127.0.0.1:11434?"
                 )
 
+        logger.info(f"Ollama generation started: model='{self.model}', max_tokens={max_tokens}", "OLLAMA")
+
         try:
             messages = []
             if system_prompt:
                 messages.append({"role": "system", "content": system_prompt})
             messages.append({"role": "user", "content": prompt})
 
-            response = self._client.chat.completions.create(
+            stream = self._client.chat.completions.create(
                 model=self.model,
                 messages=messages,
                 temperature=0.3,
-                max_tokens=4096,
+                max_tokens=max_tokens,
+                stream=True,
             )
 
-            text = response.choices[0].message.content or ""
-            tokens = response.usage.total_tokens if response.usage else 0
-            duration_ms = int((time.time() - t0) * 1000)
+            collected = []
+            tokens = 0
+            t_first = None
+
+            for chunk in stream:
+                if cancel_event and cancel_event.is_set():
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+                    elapsed = time.time() - t0
+                    logger.warning(f"Ollama generation aborted by user after {tokens} tokens ({elapsed:.2f}s)", "OLLAMA")
+                    return LLMResponse(
+                        text="".join(collected),
+                        model=self.model,
+                        provider=self.provider,
+                        tokens_used=tokens,
+                        success=False,
+                        error="Generation cancelled by user",
+                        user_cancelled=True,
+                    )
+
+                if chunk.choices and len(chunk.choices) > 0:
+                    delta = chunk.choices[0].delta.content or ""
+                    if delta:
+                        if t_first is None:
+                            t_first = time.time()
+                            logger.info(f"Ollama first token received in {(t_first - t0):.2f}s", "OLLAMA")
+                        collected.append(delta)
+                        tokens += 1
+                        if on_token:
+                            on_token(delta, tokens)
+
+            total_sec = max(time.time() - t0, 0.001)
+            tps = tokens / total_sec
+            full_text = "".join(collected)
+            logger.info(f"Ollama generation completed: {tokens} tokens in {total_sec:.2f}s ({tps:.1f} t/s)", "OLLAMA")
 
             return LLMResponse(
-                text=text, model=self.model, provider=self.provider,
+                text=full_text, model=self.model, provider=self.provider,
                 tokens_used=tokens, success=True,
             )
 
         except Exception as e:
-            # Fallback to native /api/chat
-            return self._generate_native(prompt, system_prompt, use_json=False)
+            logger.warning(f"OpenAI streaming fallback to native: {e}", "OLLAMA")
+            return self._generate_native(
+                prompt, system_prompt, use_json=False,
+                max_tokens=max_tokens, on_token=on_token, cancel_event=cancel_event
+            )
 
-    def generate_json(self, prompt: str, system_prompt: str = "") -> LLMResponse:
+    def generate_json(
+        self,
+        prompt: str,
+        system_prompt: str = "",
+        max_tokens: int = 1500,
+        cancel_event: Optional[threading.Event] = None
+    ) -> LLMResponse:
         """
         Generate structured JSON with grammar-constrained decoding.
         Passes response_format={"type": "json_object"} to Ollama.
         """
         t0 = time.time()
+        if cancel_event and cancel_event.is_set():
+            return LLMResponse(
+                text="", model=self.model, provider=self.provider,
+                success=False, error="Cancelled by user", user_cancelled=True
+            )
+
         if not self._initialized:
             if not self.initialize():
                 return LLMResponse(
@@ -132,7 +201,7 @@ class OllamaClient(BaseLLMClient):
                 model=self.model,
                 messages=messages,
                 temperature=0.1,
-                max_tokens=4096,
+                max_tokens=max_tokens,
                 response_format={"type": "json_object"},
             )
 
@@ -147,7 +216,10 @@ class OllamaClient(BaseLLMClient):
                 json.loads(text)
             except Exception:
                 # If invalid, attempt native format=json
-                return self._generate_native(prompt, full_system, use_json=True)
+                return self._generate_native(
+                    prompt, full_system, use_json=True,
+                    max_tokens=max_tokens, cancel_event=cancel_event
+                )
 
             return LLMResponse(
                 text=text, model=self.model, provider=self.provider,
@@ -156,10 +228,28 @@ class OllamaClient(BaseLLMClient):
 
         except Exception as e:
             # Native Ollama /api/chat fallback with format="json"
-            return self._generate_native(prompt, full_system, use_json=True)
+            return self._generate_native(
+                prompt, full_system, use_json=True,
+                max_tokens=max_tokens, cancel_event=cancel_event
+            )
 
-    def _generate_native(self, prompt: str, system_prompt: str = "", use_json: bool = False) -> LLMResponse:
-        """Native Ollama /api/chat endpoint fallback."""
+    def _generate_native(
+        self,
+        prompt: str,
+        system_prompt: str = "",
+        use_json: bool = False,
+        max_tokens: int = 1500,
+        on_token: Optional[Callable[[str, int], None]] = None,
+        cancel_event: Optional[threading.Event] = None
+    ) -> LLMResponse:
+        """Native Ollama /api/chat endpoint fallback with streaming and cancellation."""
+        t0 = time.time()
+        if cancel_event and cancel_event.is_set():
+            return LLMResponse(
+                text="", model=self.model, provider=self.provider,
+                success=False, error="Cancelled by user", user_cancelled=True
+            )
+
         try:
             messages = []
             if system_prompt:
@@ -169,9 +259,10 @@ class OllamaClient(BaseLLMClient):
             payload = {
                 "model": self.model,
                 "messages": messages,
-                "stream": False,
+                "stream": True,
                 "options": {
                     "temperature": 0.1 if use_json else 0.4,
+                    "num_predict": max_tokens,
                 }
             }
             if use_json:
@@ -183,13 +274,53 @@ class OllamaClient(BaseLLMClient):
                 headers={"Content-Type": "application/json"}
             )
             with urllib.request.urlopen(req, timeout=120) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                text = data.get("message", {}).get("content", "")
+                collected = []
+                tokens = 0
+                t_first = None
+                for line in resp:
+                    if cancel_event and cancel_event.is_set():
+                        resp.close()
+                        elapsed = time.time() - t0
+                        logger.warning(f"Native Ollama generation aborted by user after {tokens} tokens ({elapsed:.2f}s)", "OLLAMA")
+                        return LLMResponse(
+                            text="".join(collected),
+                            model=self.model,
+                            provider=self.provider,
+                            tokens_used=tokens,
+                            success=False,
+                            error="Generation cancelled by user",
+                            user_cancelled=True,
+                        )
+                    if not line:
+                        continue
+                    try:
+                        data = json.loads(line.decode("utf-8"))
+                    except Exception:
+                        continue
+
+                    msg = data.get("message", {})
+                    delta = msg.get("content", "")
+                    if delta:
+                        if t_first is None:
+                            t_first = time.time()
+                            logger.info(f"Native Ollama first token in {(t_first - t0):.2f}s", "OLLAMA")
+                        collected.append(delta)
+                        tokens += 1
+                        if on_token:
+                            on_token(delta, tokens)
+
+                    if data.get("done"):
+                        break
+
+                text = "".join(collected)
                 if use_json:
                     text = self._strip_fences(text)
+                total_sec = max(time.time() - t0, 0.001)
+                tps = tokens / total_sec
+                logger.info(f"Native Ollama completed: {tokens} tokens in {total_sec:.2f}s ({tps:.1f} t/s)", "OLLAMA")
                 return LLMResponse(
                     text=text, model=self.model, provider=self.provider,
-                    success=True
+                    tokens_used=tokens, success=True
                 )
         except Exception as err:
             err_msg = str(err)

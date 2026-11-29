@@ -5,6 +5,8 @@ Abstract base class that all LLM providers must implement.
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from typing import Callable, Optional
+import threading
 
 
 @dataclass
@@ -16,6 +18,7 @@ class LLMResponse:
     tokens_used: int = 0
     success: bool = True
     error: str | None = None
+    user_cancelled: bool = False
 
 
 class BaseLLMClient(ABC):
@@ -33,8 +36,15 @@ class BaseLLMClient(ABC):
         pass
 
     @abstractmethod
-    def generate(self, prompt: str, system_prompt: str = "") -> LLMResponse:
-        """Generate a response from the LLM."""
+    def generate(
+        self,
+        prompt: str,
+        system_prompt: str = "",
+        max_tokens: int = 2048,
+        on_token: Optional[Callable[[str, int], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> LLMResponse:
+        """Generate a response from the LLM with streaming and cancellation support."""
         pass
 
     @abstractmethod

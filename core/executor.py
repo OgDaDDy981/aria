@@ -17,6 +17,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from core.interpreter import TaskPlan, TaskStep
 from core.feedback import FeedbackLoop
+from core.content_validator import ContentValidator
 from tools.registry import ToolRegistry, ToolResult
 from safety.permissions import PermissionManager
 from safety.validator import PermissionLevel
@@ -36,6 +37,7 @@ class StepResult:
     skipped: bool = False
     user_cancelled: bool = False
     duration_ms: int = 0
+    data: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -124,15 +126,37 @@ def _build_template_final_response(template: dict, step_results: list[StepResult
     if tname == "WORKFLOW_A_WORD_DOC":
         topic = vars_.get("topic", "Operating Systems")
         fname = vars_.get("filename", "Operating_Systems_Notes.docx")
+
+        # Extract verifiable metrics from step results
+        office_res = next((r for r in step_results if r.tool_name == "office_suite"), None)
+        office_data = getattr(office_res, "data", {}) if office_res else {}
+
+        words = office_data.get("word_count", 0)
+        sections = office_data.get("section_count", 0)
+        file_size = office_data.get("size", 0)
+        file_path = office_data.get("file_path", fname)
+        app_opened = office_data.get("app_opened", True)
+        val_status = office_data.get("validation_status", "PASSED")
+
+        if (not words or not sections) and office_res and office_res.output:
+            m = re.search(r"\((\d+)\s+words,\s+(\d+)\s+sections", office_res.output)
+            if m:
+                words = words or int(m.group(1))
+                sections = sections or int(m.group(2))
+
+        app_status_text = "Opened in **Microsoft Word** for your review." if app_opened else "Saved to disk."
+
         final_answer = (
             f"I have completed your request, sir.\n\n"
             f"### 📄 Word Document Created Successfully\n"
             f"- **Topic**: {topic}\n"
             f"- **File**: `{fname}`\n"
-            f"- **Formatting**: Applied structured markdown headings (H1/H2/H3), bullet points, technical definitions, comparison tables, and code snippets.\n"
-            f"- **Status**: Saved to your **Documents** folder and automatically opened in **Microsoft Word** for your review."
+            f"- **Location**: `{file_path}` ({file_size:,} bytes)\n"
+            f"- **Content Verification**: {val_status} ({words:,} words across {sections} structured sections)\n"
+            f"- **Formatting**: Hierarchical headings (H1/H2/H3), technical definitions, comparison tables, bullet points, and accent styling.\n"
+            f"- **Status**: {app_status_text}"
         )
-        summary = f"Created Word document '{fname}' on {topic} ({sec:.1f}s)"
+        summary = f"Created Word document '{Path(fname).name}' ({words} words, {sec:.1f}s)"
         return final_answer, summary
 
     elif tname == "WORKFLOW_B_WHATSAPP":
@@ -367,6 +391,19 @@ class Executor:
                         "iteration": i,
                     })
 
+                # Wire cancel event and progress callback for content_generator
+                if step["tool_name"] == "content_generator":
+                    content_tool = self.tools.get_tool("content_generator")
+                    if content_tool:
+                        content_tool._cancel_event = self._cancel_event
+                        if event_callback:
+                            content_tool._progress_callback = lambda msg, it=i: event_callback({
+                                "type": "tool_progress",
+                                "tool": "content_generator",
+                                "message": msg,
+                                "iteration": it,
+                            })
+
                 # Wire cancel event for vision_control
                 if step["tool_name"] == "vision_control":
                     vision_tool = self.tools.get_tool("vision_control")
@@ -379,11 +416,15 @@ class Executor:
                                 break
 
                 # Auto-inject previous output into office_suite
-                if step["tool_name"] == "office_suite" and not step["tool_params"].get("content"):
-                    for prev_res in reversed(step_results):
-                        if prev_res.tool_name in ("content_generator", "file_manager") and prev_res.success and prev_res.output:
-                            step["tool_params"]["content"] = prev_res.output
-                            break
+                if step["tool_name"] == "office_suite":
+                    content_candidate = step["tool_params"].get("content", "")
+                    is_ph, _ = ContentValidator.is_placeholder(content_candidate)
+                    if not content_candidate or is_ph:
+                        for prev_res in reversed(step_results):
+                            if prev_res.tool_name in ("content_generator", "file_manager") and prev_res.success and prev_res.output:
+                                step["tool_params"]["content"] = prev_res.output
+                                log.info(f"Auto-injected {prev_res.tool_name} output into office_suite content ({len(prev_res.output.split())} words)")
+                                break
 
                 step_start = time.time()
                 tool_result = self.tools.execute(step["tool_name"], step["tool_params"])
@@ -397,6 +438,7 @@ class Executor:
                     output=tool_result.output or "",
                     error=tool_result.error or "",
                     duration_ms=duration_ms,
+                    data=getattr(tool_result, "data", {}) or {},
                 ))
 
                 if event_callback:
@@ -417,7 +459,25 @@ class Executor:
                     template_success = False
                     break
 
-            if template_success and not self._cancel_event.is_set():
+            if self._cancel_event.is_set():
+                log.warning("Template execution cancelled by user")
+                total_ms = int((time.time() - start_time) * 1000)
+                if event_callback:
+                    event_callback({
+                        "type": "task_cancelled",
+                        "message": "Task cancelled by user.",
+                        "duration_ms": total_ms,
+                    })
+                return ExecutionResult(
+                    command=command,
+                    success=False,
+                    step_results=step_results,
+                    summary="Cancelled by user",
+                    error="Execution cancelled by user",
+                    total_duration_ms=total_ms,
+                )
+
+            if template_success:
                 total_ms = int((time.time() - start_time) * 1000)
                 final_answer, summary = _build_template_final_response(template, step_results, total_ms)
                 log.success(summary)
@@ -619,13 +679,72 @@ class Executor:
                                 })
                             continue
 
-                # Auto-inject: if office_suite with empty content but we have generated content, use it
-                if tool_name == "office_suite" and not tool_params.get("content"):
-                    for prev_result in reversed(step_results):
-                        if prev_result.tool_name in ("content_generator", "file_manager") and prev_result.success and prev_result.output:
-                            tool_params["content"] = prev_result.output
-                            log.info(f"Auto-injected {prev_result.tool_name} output into office_suite content")
-                            break
+                # Auto-inject / Autonomous Pipeline Enforcement for office_suite
+                if tool_name == "office_suite":
+                    content_candidate = tool_params.get("content", "")
+                    is_ph, ph_reason = ContentValidator.is_placeholder(content_candidate)
+                    if not content_candidate or is_ph:
+                        injected = False
+                        for prev_result in reversed(step_results):
+                            if prev_result.tool_name in ("content_generator", "file_manager") and prev_result.success and prev_result.output:
+                                tool_params["content"] = prev_result.output
+                                log.info(f"Auto-injected {prev_result.tool_name} output into office_suite content ({len(prev_result.output.split())} words)")
+                                injected = True
+                                break
+
+                        # Controlled Pipeline Enforcement: If no content was previously generated,
+                        # invoke content_generator first to guarantee real, validated notes are created!
+                        if not injected and tool_params.get("doc_type", "docx") in ("docx", "word"):
+                            topic_cand = tool_params.get("title") or command
+                            clean_t = re.sub(r"(?:open\s+word|create\s+a\s+blank\s+document|inside\s+that|generate\s+detailed\s+notes\s+for|comprehensive\s+notes\s+on|notes\s+for|notes\s+on)", "", topic_cand, flags=re.I).strip(" ,.-") or "Comprehensive Notes"
+                            log.info(f"Pipeline enforcement: Autonomous pre-generation of '{clean_t}' triggered before office_suite")
+                            if event_callback:
+                                event_callback({
+                                    "type": "thought",
+                                    "content": f"⚡ Controlled Pipeline: Invoking content_generator to generate and validate comprehensive notes on '{clean_t}' before creating Word document.",
+                                    "iteration": iteration,
+                                })
+                            cg_tool = self.tools.get_tool("content_generator")
+                            if cg_tool:
+                                cg_res = cg_tool.execute({
+                                    "topic": clean_t,
+                                    "style": "notes",
+                                    "length": "long",
+                                    "_cancel_event": self._cancel_event,
+                                    "_progress_callback": lambda msg, it=iteration: event_callback and event_callback({
+                                        "type": "tool_progress",
+                                        "tool": "content_generator",
+                                        "message": msg,
+                                        "iteration": it,
+                                    })
+                                })
+                                if cg_res.success and cg_res.output:
+                                    tool_params["content"] = cg_res.output
+                                    step_results.append(StepResult(
+                                        step_number=iteration,
+                                        description=f"content_generator: Generated verified notes on '{clean_t}'",
+                                        tool_name="content_generator",
+                                        success=True,
+                                        output=cg_res.output[:500],
+                                        duration_ms=0,
+                                        data=getattr(cg_res, "data", {}) or {},
+                                    ))
+                                    log.info(f"Pre-generated {len(cg_res.output.split())} words and injected into office_suite")
+                                else:
+                                    log.error(f"Pre-generation failed: {cg_res.error}")
+
+                # Wire cancel event and progress callback for content_generator
+                if tool_name == "content_generator":
+                    content_tool = self.tools.get_tool("content_generator")
+                    if content_tool:
+                        content_tool._cancel_event = self._cancel_event
+                        if event_callback:
+                            content_tool._progress_callback = lambda msg, it=iteration: event_callback({
+                                "type": "tool_progress",
+                                "tool": "content_generator",
+                                "message": msg,
+                                "iteration": it,
+                            })
 
                 # Wire cancel event into vision_control so force-stop works mid-vision-loop
                 if tool_name == "vision_control":
@@ -686,6 +805,7 @@ class Executor:
                 output=tool_result.output or "",
                 error=tool_result.error or "",
                 duration_ms=duration_ms,
+                data=getattr(tool_result, "data", {}) or {},
             ))
 
             if tool_result.success:
@@ -720,19 +840,60 @@ class Executor:
             log.warning(f"ReAct loop hit max iterations ({REACT_MAX_ITERATIONS})")
             final_answer = "Task reached maximum iterations without completing. Partial progress may have been made."
 
-        # ── Build final result ──
+        # ── Build final result with Truthful Verification ──
         total_ms = int((time.time() - start_time) * 1000)
         succeeded = sum(1 for r in step_results if r.success)
         cancelled = any(r.user_cancelled for r in step_results)
 
+        task_success = True
+        failure_reasons = []
+
         if cancelled:
+            task_success = False
             summary = "🚫 Task cancelled by user"
-        elif final_answer:
-            summary = final_answer
-        elif succeeded > 0:
-            summary = f"⚠️ Partial: {succeeded} tool calls succeeded but task did not complete"
         else:
-            summary = "❌ Task failed — check the Execution Log for details"
+            # Check for failed steps in critical document tools
+            for r in step_results:
+                if not r.success and not r.skipped:
+                    if r.tool_name in ("content_generator", "office_suite"):
+                        task_success = False
+                        failure_reasons.append(f"{r.tool_name} failed: {r.error}")
+
+            # Check if command was a document creation command
+            is_doc_cmd = any(w in command.lower() for w in ("word", "document", "docx", "notes", "excel", "spreadsheet", "powerpoint", "presentation"))
+            if is_doc_cmd:
+                office_steps = [r for r in step_results if r.tool_name == "office_suite"]
+                if not office_steps:
+                    task_success = False
+                    failure_reasons.append("No document generation tool was executed.")
+                elif any(not r.success for r in office_steps):
+                    task_success = False
+                    failed_step = next(r for r in office_steps if not r.success)
+                    failure_reasons.append(f"Document generation failed: {failed_step.error}")
+                else:
+                    # Check validation status from office_suite
+                    last_office = office_steps[-1]
+                    val_stat = getattr(last_office, "data", {}).get("validation_status", "PASSED")
+                    if val_stat != "PASSED":
+                        task_success = False
+                        failure_reasons.append("Document content failed structural verification.")
+
+            if not task_success:
+                summary = f"❌ Task incomplete: {'; '.join(failure_reasons)}"
+                final_answer = (
+                    f"I was unable to successfully complete the document generation request, sir.\n\n"
+                    f"### ⚠️ Issues Encountered:\n" +
+                    "\n".join(f"- {issue}" for issue in failure_reasons) +
+                    "\n\nDocument creation halted to prevent creating placeholder or invalid files."
+                )
+            elif final_answer:
+                summary = final_answer
+            elif succeeded > 0:
+                summary = f"⚠️ Partial: {succeeded} tool calls succeeded but task did not complete"
+                task_success = False
+            else:
+                summary = "❌ Task failed — check the Execution Log for details"
+                task_success = False
 
         # Ensure UI receives terminal events
         if event_callback:
@@ -746,7 +907,7 @@ class Executor:
                     "reason": "Cancelled by user",
                     "duration_ms": total_ms,
                 })
-            elif succeeded > 0 and bool(final_answer):
+            elif task_success and bool(final_answer):
                 event_callback({
                     "type": "final_answer",
                     "content": final_answer,
@@ -773,7 +934,7 @@ class Executor:
 
         return ExecutionResult(
             command=command,
-            success=bool(final_answer) and not cancelled,
+            success=task_success and not cancelled,
             step_results=step_results,
             summary=summary,
             final_output=final_answer,

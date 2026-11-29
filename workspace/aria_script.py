@@ -1,2 +1,3 @@
-result = 69 * 5
-print(result)
+a = 25
+b = 75
+print(f'TOTAL: {a + b}')

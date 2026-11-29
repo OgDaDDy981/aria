@@ -117,6 +117,7 @@ AVAILABLE TOOLS (use EXACT names):
   * xlsx: Generates structured Excel workbook with auto-fitted columns, headers, zebra striping. Content can be markdown tables (| Col1 | Col2 |).
   * pptx: Generates professional PowerPoint presentation with styled slides and cards. Content separated with ## Slide Title.
   * open_app: Set to true (default) to launch Word/Excel/PowerPoint so the user immediately sees the finished work.
+  * CRITICAL: Requires substantial, real content. NEVER pass "..." or placeholder text. For educational notes or documents, ALWAYS generate content using content_generator first!
 - file_manager: {operation: "create"|"read"|"read_pdf"|"search"|"list"|"copy"|"move"|"delete"|"exists", filename, content, query, directory}
   * read: Reads text files or PDFs.
   * read_pdf: Extracts text from PDF files across pages.
@@ -131,7 +132,7 @@ AVAILABLE TOOLS (use EXACT names):
   * whatsapp_message: Opens WhatsApp, finds recipient contact, stages message. Set send_now=true ONLY when user confirmed sending.
   * shortcut: Sends keyboard shortcut (e.g. shortcut="ctrl+n", app_name="Word").
 - content_generator: {topic, style: "notes"|"essay"|"code"|"summary", length: "short"|"medium"|"long"}
-  * Generates rich long-form content, notes, or code when needed.
+  * Generates rich long-form content, educational notes, or code. MUST be called BEFORE office_suite when creating notes, reports, or articles.
 - system_info: {info_type: "all"|"cpu"|"gpu"|"memory"|"disk"}
   * Reports CPU, RAM, GPU (NVIDIA RTX 3050), and Disk hardware diagnostics.
 - code_runner: {code, packages: [], description}
@@ -141,8 +142,10 @@ AVAILABLE TOOLS (use EXACT names):
 
 KEY WORKFLOW STRATEGIES:
 1. WORD DOCUMENT CREATION (Workflow A):
-   - Call office_suite with doc_type="docx", filename="Operating_Systems_Notes.docx", title="Operating Systems Comprehensive Notes", content="...", open_app=true.
-   - Once office_suite completes and opens Word, report final_answer.
+   - Step 1: Call content_generator with topic="<Topic>", style="notes", length="long" (or "medium"/"short").
+   - Step 2: Call office_suite with doc_type="docx", filename="<Topic_Notes>.docx", title="<Topic Comprehensive Notes>", open_app=true. (The validated generated content will be passed automatically).
+   - Step 3: Once office_suite completes and opens Word, report final_answer.
+   NEVER pass "..." or placeholder text to office_suite. Always call content_generator first!
 2. WHATSAPP MESSAGING (Workflow B):
    - Call app_launcher with action="whatsapp_message", recipient="Rahul", message="I'll reach in 15 minutes", send_now=false.
    - After staging, confirm completion with final_answer asking for sending authorization.

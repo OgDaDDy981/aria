@@ -8,7 +8,8 @@ echo   ARIA - Local Autonomous AI Agent (100%% Offline)
 echo ========================================================
 echo.
 
-:: 1. Ensure Ollama service is running
+:: 1. Ensure Ollama service is running (100% offline local operation)
+set OLLAMA_NO_CLOUD=1
 echo [*] Checking local Ollama engine (http://127.0.0.1:11434)...
 curl -s --connect-timeout 2 http://127.0.0.1:11434/api/tags >nul 2>&1
 if %errorlevel% neq 0 (

@@ -38,11 +38,13 @@ TEMPLATES = [
     # ── Workflow A: Word Notes Creation with Filename & Folder ──
     {
         "name": "WORKFLOW_A_WORD_DOC",
-        "condition": lambda cmd: any(w in cmd.lower() for w in ("word", "winword", "docx")) and any(s in cmd.lower() for s in ("save", "documents", "notes", "operating system")),
+        "condition": lambda cmd: any(w in cmd.lower() for w in ("word", "winword", "docx", "document")) and any(s in cmd.lower() for s in ("notes", "operating system", "physics", "generate", "create", "write", "explaining", "explain", "blank")),
         "patterns": [
-            r"(?:open\s+(?:microsoft\s+)?word[,\s]+(?:create\s+(?:a\s+)?blank\s+document[,\s]+)?)?(?:generate|create|write)\s+(?:detailed\s+|comprehensive\s+)?(?:notes\s+(?:on|about)\s+(?P<t1>[a-zA-Z\s]+?)|(?P<t2>[a-zA-Z\s]+?)\s+notes)(?:\s+with|\.|\s+(?:and\s+)?save|\bas\b|$)",
-            r"open\s+(?:microsoft\s+)?word.*?(?:notes\s+(?:on|about)\s+|about\s+)(.+?)(?:\s+with|\.|\s+(?:and\s+)?save|\bas\b|$)",
-            r"(?:create|generate|write).*?(?:notes\s+(?:on|about)\s+|about\s+)(.+?)(?:\s+in\s+word|\s+(?:and\s+)?save|\bas\b|$)",
+            r"(?:open\s+(?:microsoft\s+)?word[,\s]+(?:(?:and\s+|create\s+)(?:a\s+)?blank\s+document[,\s]*(?:inside\s+that[,\s]*)?)?)?(?:generate|create|write)\s+(?:detailed\s+|comprehensive\s+)?(?:notes\s+(?:on|about|for)\s+(?P<t1>[a-zA-Z0-9\s_-]+?)|(?P<t2>[a-zA-Z0-9\s_-]+?)\s+notes)(?:\s+with|\.|\s+(?:and\s+)?save|\bas\b|\s+create|$)",
+            r"(?:generate|create|write)\s+(?:detailed\s+|comprehensive\s+)?(?P<t1>[a-zA-Z0-9\s_-]+?)\s+notes.*?(?:create\s+(?:a\s+)?(?:formatted\s+)?word\s+document|in\s+(?:microsoft\s+)?word)",
+            r"(?:create|generate|write|open)\s+(?:a\s+)?(?:formatted\s+)?(?:word\s+document|blank\s+document).*?(?:explaining|about|on|for)\s+(?P<t1>.+?)(?:\s+with|\.|\s+(?:and\s+)?save|\bas\b|$)",
+            r"open\s+(?:microsoft\s+)?word.*?(?:notes\s+(?:on|about|for)\s+|about\s+|explaining\s+)(?P<t1>.+?)(?:\s+with|\.|\s+(?:and\s+)?save|\bas\b|$)",
+            r"(?:create|generate|write).*?(?:notes\s+(?:on|about|for)\s+|about\s+|explaining\s+)(?P<t1>.+?)(?:\s+in\s+word|\s+(?:and\s+)?save|\bas\b|$)",
         ],
         "extract": "word_workflow",
         "steps": [
@@ -51,7 +53,7 @@ TEMPLATES = [
                 "tool_params": {
                     "topic": "{topic}",
                     "style": "notes",
-                    "length": "long",
+                    "length": "{length}",
                     "extra_instructions": "Include comprehensive headings, subheadings, key definitions, real-world examples, comparison tables, and architectural diagrams in markdown."
                 },
                 "description": "Generate comprehensive, structured notes on '{topic}'"
@@ -314,20 +316,29 @@ def match_template(command: str) -> Optional[dict]:
 
                 gd = match.groupdict() if hasattr(match, "groupdict") else {}
                 raw_topic = gd.get("t1") or gd.get("t2") or (match.group(1).strip() if match.groups() else "Operating Systems")
-                clean_topic = re.sub(r"\s+(?:with\s+headings|in\s+word).*", "", str(raw_topic), flags=re.IGNORECASE).strip()
+                clean_topic = re.sub(r"^(?:what\s+an?\s+|what\s+is\s+an?\s+)", "", str(raw_topic), flags=re.IGNORECASE)
+                clean_topic = re.sub(r"[\s,]+(?:is|with\s+headings|with\s+examples|with\s+definitions|with\s+comparison|in\s+word|in\s+microsoft\s+word|and\s+open\s+.*|and\s+save\s+.*).*", "", clean_topic, flags=re.IGNORECASE).strip().strip(" ,.-")
                 variables["topic"] = clean_topic or "Operating Systems"
-                safe_name = re.sub(r"[^\w\s-]", "", clean_topic).strip().replace(" ", "_")
+                safe_name = re.sub(r"[^\w\s-]", "", clean_topic.title()).strip().replace(" ", "_")
+
+                # Determine length
+                if any(k in cmd.lower() for k in ("comprehensive", "detailed", "in-depth", "complete", "comparison table")):
+                    variables["length"] = "long"
+                elif any(k in cmd.lower() for k in ("short", "brief", "quick")):
+                    variables["length"] = "short"
+                else:
+                    variables["length"] = "medium"
 
                 if explicit_fname:
                     variables["filename"] = f"Documents/{explicit_fname}" if "document" in cmd.lower() else explicit_fname
                 else:
-                    variables["filename"] = f"Documents/{safe_name}_Notes.docx" if "document" in cmd.lower() else f"{safe_name}_Notes.docx"
+                    variables["filename"] = f"Documents/{safe_name}_Notes.docx" if ("document" in cmd.lower() or "save" in cmd.lower() or "notes" in cmd.lower()) else f"{safe_name}_Notes.docx"
 
                 if "operating_systems_notes" in cmd.lower() or "operating systems" in cmd.lower():
                     if not explicit_fname:
                         variables["filename"] = "Documents/Operating_Systems_Notes.docx"
 
-                variables["title"] = f"{clean_topic.title()} Comprehensive Notes"
+                variables["title"] = f"{clean_topic.title()} Comprehensive Notes" if "notes" not in clean_topic.lower() else clean_topic.title()
 
             elif extract_type == "whatsapp_parts":
                 if len(match.groups()) >= 2:

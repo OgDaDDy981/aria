@@ -10,6 +10,8 @@ Features:
 """
 
 import time
+import threading
+from typing import Callable, Optional
 from datetime import datetime
 from pathlib import Path
 import sys
@@ -112,13 +114,34 @@ class ModelRouter:
         logger.error(f"Failed to initialize Ollama client for model '{target_model}'.", "ROUTER")
         return None
 
-    def generate(self, prompt: str, system_prompt: str = "", task_type: str = "general") -> LLMResponse:
-        """Generate plain text from local model."""
-        return self._execute(prompt, system_prompt, task_type, use_json=False)
+    def generate(
+        self,
+        prompt: str,
+        system_prompt: str = "",
+        task_type: str = "general",
+        max_tokens: int = 1500,
+        on_token: Optional[Callable[[str, int], None]] = None,
+        cancel_event: Optional[threading.Event] = None
+    ) -> LLMResponse:
+        """Generate plain text from local model with live streaming and cancellation."""
+        return self._execute(
+            prompt, system_prompt, task_type, use_json=False,
+            max_tokens=max_tokens, on_token=on_token, cancel_event=cancel_event
+        )
 
-    def generate_json(self, prompt: str, system_prompt: str = "", task_type: str = "tool_calling") -> LLMResponse:
+    def generate_json(
+        self,
+        prompt: str,
+        system_prompt: str = "",
+        task_type: str = "tool_calling",
+        max_tokens: int = 1500,
+        cancel_event: Optional[threading.Event] = None
+    ) -> LLMResponse:
         """Generate structured JSON from local model using constrained grammar."""
-        return self._execute(prompt, system_prompt, task_type, use_json=True)
+        return self._execute(
+            prompt, system_prompt, task_type, use_json=True,
+            max_tokens=max_tokens, on_token=None, cancel_event=cancel_event
+        )
 
     def generate_vision(self, prompt: str, image_bytes: bytes, task_type: str = "vision") -> LLMResponse:
         """Execute multimodal vision inference."""
@@ -140,13 +163,22 @@ class ModelRouter:
 
         return resp
 
-    def _execute(self, prompt: str, system_prompt: str, task_type: str, use_json: bool) -> LLMResponse:
+    def _execute(
+        self,
+        prompt: str,
+        system_prompt: str,
+        task_type: str,
+        use_json: bool,
+        max_tokens: int = 1500,
+        on_token: Optional[Callable[[str, int], None]] = None,
+        cancel_event: Optional[threading.Event] = None
+    ) -> LLMResponse:
         self._req_count += 1
         t0 = time.time()
 
-        # Check prompt cache for identical requests
+        # Check prompt cache for identical requests (only if no cancel requested)
         cache_key = f"{'json|' if use_json else ''}{hash(prompt)}|{hash(system_prompt)}"
-        if cache_key in self._cache:
+        if cache_key in self._cache and not (cancel_event and cancel_event.is_set()):
             return self._cache[cache_key]
 
         # Select target model
@@ -160,9 +192,9 @@ class ModelRouter:
             )
 
         if use_json:
-            resp = client.generate_json(prompt, system_prompt)
+            resp = client.generate_json(prompt, system_prompt, max_tokens=max_tokens, cancel_event=cancel_event)
         else:
-            resp = client.generate(prompt, system_prompt)
+            resp = client.generate(prompt, system_prompt, max_tokens=max_tokens, on_token=on_token, cancel_event=cancel_event)
 
         duration_ms = int((time.time() - t0) * 1000)
 
@@ -171,8 +203,9 @@ class ModelRouter:
             self._cache[cache_key] = resp
             return resp
         else:
-            self._perf_tracker.log_error(target_model)
-            resp.error = _friendly_error(resp.error or "", target_model)
+            if not getattr(resp, "user_cancelled", False):
+                self._perf_tracker.log_error(target_model)
+                resp.error = _friendly_error(resp.error or "", target_model)
             return resp
 
     def clear_dead_models(self):

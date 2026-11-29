@@ -130,14 +130,17 @@ class AriaBackend:
         logger.info("Local Ollama not reachable — auto-starting background service...", "SYSTEM")
         try:
             import subprocess, shutil
+            os.environ["OLLAMA_NO_CLOUD"] = "1"
             local_app = os.path.expandvars(r"%LOCALAPPDATA%\Programs\Ollama\ollama.exe")
             exe = local_app if os.path.exists(local_app) else shutil.which("ollama")
             if exe:
                 creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-                subprocess.Popen([exe, "serve"], creationflags=creationflags)
+                env = os.environ.copy()
+                env["OLLAMA_NO_CLOUD"] = "1"
+                subprocess.Popen([exe, "serve"], env=env, creationflags=creationflags)
                 time.sleep(2.5)
                 if self.router.is_online():
-                    logger.info("Ollama engine successfully started in background.", "SYSTEM")
+                    logger.info("Ollama engine successfully started in background (cloud disabled).", "SYSTEM")
         except Exception as e:
             logger.warning(f"Could not auto-start Ollama: {e}", "SYSTEM")
 

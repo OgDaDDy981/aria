@@ -91,6 +91,9 @@ BLOCKED_COMMANDS = [
 ]
 
 # ─── Local LLM Configuration (Ollama) ────────────────────
+# Strictly enforce 100% offline local inference (disable cloud features)
+os.environ["OLLAMA_NO_CLOUD"] = "1"
+
 OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 OLLAMA_OPENAI_URL = "http://127.0.0.1:11434/v1"
 DEFAULT_MODEL = "llava"
