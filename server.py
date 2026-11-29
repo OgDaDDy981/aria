@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import secrets
 import shutil
 import socket
@@ -59,6 +60,7 @@ from tools.file_manager import FileManagerTool
 from tools.office_suite import OfficeSuiteTool
 from tools.registry import ToolRegistry
 from tools.system_info import SystemInfoTool
+from tools.visualizer import VisualizationTool
 
 app = Flask(__name__, static_folder=str(WEB_DIR))
 CORS(app, resources={r"/api/*": {"origins": ["http://127.0.0.1:*", "http://localhost:*"]}})
@@ -102,6 +104,7 @@ class AriaBackend:
         self.tools.register("browser_control", BrowserControlTool(self.security.sandbox))
         self.tools.register("desktop_automation", DesktopAutomationTool(self.inference))
         self.tools.register("system_info", SystemInfoTool())
+        self.tools.register("visualizer", VisualizationTool())
 
         self.orchestrator = Orchestrator(self.tools, self.inference, self.security)
         self._pending_permissions: dict[str, dict[str, Any]] = {}
@@ -390,7 +393,7 @@ def api_conversation_detail(conv_id: str):
             new_title = str(data.get("title") or "").strip()
             if not new_title:
                 return jsonify({"success": False, "error": "Title cannot be empty"}), 400
-            db.update_conversation(conv_id, title=new_title, bump_activity=False)
+            db.update_conversation(conv_id, title=new_title, bump_activity=False, manual_title=True)
         return jsonify({"success": True, "conversation": db.get_conversation(conv_id)})
 
     # DELETE
@@ -431,13 +434,18 @@ def api_chat():
         if backend.is_executing:
             return jsonify({"success": False, "error": "A task is currently running. Wait, pause, or stop it first."}), 409
 
-        # Ensure conversation exists and persist immediately BEFORE launching worker
+        # Ensure conversation exists and promote provisional greeting title cleanly on first substantive subject
         conv = db.get_conversation(conv_id) if conv_id else None
         if not conv:
             conv = db.create_conversation(title=derive_conversation_title(command), conv_id=conv_id or None)
             conv_id = conv["id"]
-        elif conv.get("title") in ("New Chat", "") and not conv.get("messages"):
-            db.update_conversation(conv_id, title=derive_conversation_title(command))
+        else:
+            cur_t = str(conv.get("title") or "").strip()
+            is_manual = bool(conv.get("manual_title"))
+            if not is_manual and cur_t.lower() in ("new chat", "greeting", "assistant", "user", "system", ""):
+                cand_title = derive_conversation_title(command)
+                if cand_title != "New Chat":
+                    db.update_conversation(conv_id, title=cand_title)
 
         pending_clar = conv.get("pending_clarification") or {}
         db.set_pref("active_conversation_id", conv_id)
@@ -535,9 +543,14 @@ def api_chat():
                 pause_event=task.pause_event,
                 pending_clarification=pending_clar if pending_clar else None,
             )
-            task.final_output = res.final_output or res.summary
+            from core.content_validator import sanitize_model_output
+            clean_final = sanitize_model_output(res.final_output or res.summary or "")
+            if not clean_final:
+                clean_final = "Generated visual component." if res.components else "Task finished without output."
+            task.final_output = clean_final
             task.completed_at = time.time()
             task.artifacts = list(res.artifacts or [])
+            task.components = list(res.components or [])
             task.verification = dict(res.verification or {})
             task.timings = dict(res.timings or {})
 
@@ -561,12 +574,16 @@ def api_chat():
                 "error": res.error,
                 "command": command,
                 "artifacts": res.artifacts,
+                "components": res.components,
+                "activity": res.activity,
+                "contract": res.contract,
+                "response_mode": res.response_mode,
                 "verification": res.verification,
                 "timings": res.timings,
                 "model": active_model,
                 "duration_ms": res.total_duration_ms,
             }
-            db.add_message(
+            saved_msg_id = db.add_message(
                 "assistant",
                 task.final_output,
                 conversation_id=conv_id,
@@ -606,6 +623,7 @@ def api_chat():
                 {
                     "command": command,
                     "model": active_model,
+                    "message_id": saved_msg_id,
                     "success": res.success,
                     "cancelled": final_state == TaskState.CANCELLED,
                     "partial_success": res.partial_success,
@@ -615,6 +633,10 @@ def api_chat():
                     "error": res.error,
                     "verification": res.verification,
                     "artifacts": res.artifacts,
+                    "components": res.components,
+                    "activity": res.activity,
+                    "contract": res.contract,
+                    "response_mode": res.response_mode,
                     "timings": res.timings,
                     "duration_ms": res.total_duration_ms,
                 },
@@ -844,10 +866,87 @@ def api_artifacts():
     return jsonify({"artifacts": db.list_artifacts(query=q, limit=100, conversation_id=conv_id)})
 
 
-@app.route("/api/artifacts/<artifact_id>", methods=["DELETE"])
+@app.route("/api/artifacts/<artifact_id>", methods=["DELETE", "PATCH"])
 def api_artifact_delete(artifact_id: str):
-    ok = db.delete_artifact_record(artifact_id)
+    if request.method == "DELETE":
+        ok = db.delete_artifact_record(artifact_id)
+        return jsonify({"success": ok}), (200 if ok else 404)
+
+    data = request.json or {}
+    new_name = Path(str(data.get("name") or "").strip()).name
+    if not new_name:
+        return jsonify({"success": False, "error": "Valid filename is required"}), 400
+    items = db.list_artifacts(limit=300)
+    art = next((a for a in items if a["id"] == artifact_id), None)
+    if not art:
+        return jsonify({"success": False, "error": "Artifact not found"}), 404
+    old_p = Path(art["file_path"])
+    if not _is_authorized_artifact_path(old_p):
+        return jsonify({"success": False, "error": "Access denied"}), 403
+    if not new_name.lower().endswith(old_p.suffix.lower()) and old_p.suffix:
+        new_name += old_p.suffix
+    new_p = old_p.parent / re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", new_name)
+    if new_p.exists() and new_p != old_p:
+        return jsonify({"success": False, "error": f"'{new_p.name}' already exists."}), 409
+    try:
+        if old_p.exists():
+            old_p.rename(new_p)
+        updated = db.rename_artifact_record(artifact_id, new_p.name, str(new_p))
+        return jsonify({"success": True, "artifact": updated})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route("/api/messages/<int:message_id>/widget_state", methods=["PATCH"])
+def api_message_widget_state(message_id: int):
+    data = request.json or {}
+    widget_state = data.get("widget_state")
+    if not isinstance(widget_state, dict):
+        return jsonify({"success": False, "error": "widget_state must be a JSON object"}), 400
+    ok = db.update_message_metadata(message_id, {"widget_state": widget_state})
     return jsonify({"success": ok}), (200 if ok else 404)
+
+
+@app.route("/api/messages/render_ack", methods=["POST"])
+def api_message_render_ack():
+    """Confirm independent frontend DOM visual rendering status back to task/message."""
+    data = request.json or {}
+    rendered = bool(data.get("rendered", False))
+    component_count = int(data.get("component_count", 0) or 0)
+    err = str(data.get("error") or "")[:300]
+    msg_id = data.get("message_id")
+    task_id = str(data.get("task_id") or "").strip()
+
+    if task_id:
+        t = task_manager.get_task(task_id)
+        if t:
+            with t._lock:
+                t.verification["frontend_rendered"] = rendered
+                t.verification["frontend_component_count"] = component_count
+                if err:
+                    t.verification["frontend_render_error"] = err
+    ok_db = True
+    if msg_id is not None and str(msg_id).isdigit():
+        ok_db = db.record_render_ack(int(msg_id), rendered=rendered, component_count=component_count, error=err)
+    return jsonify({"success": ok_db, "rendered": rendered, "component_count": component_count})
+
+
+@app.route("/api/code/save", methods=["POST"])
+def api_code_save():
+    data = request.json or {}
+    code = str(data.get("code") or "")
+    lang = str(data.get("language") or "txt").lower().strip()
+    ext_map = {"python": ".py", "py": ".py", "c": ".c", "cpp": ".cpp", "c++": ".cpp", "java": ".java", "javascript": ".js", "js": ".js", "json": ".json", "bash": ".sh", "html": ".html", "css": ".css"}
+    ext = ext_map.get(lang, ".txt")
+    raw_name = Path(str(data.get("filename") or f"snippet_{uuid.uuid4().hex[:6]}{ext}").strip()).name
+    safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", raw_name)
+    if not safe_name.lower().endswith(ext):
+        safe_name += ext
+    from config import WORKSPACE_DIR
+    dst = backend.security.sandbox.resolve_safe_path(safe_name, default_dir=WORKSPACE_DIR)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text(code, encoding="utf-8")
+    return jsonify({"success": True, "file_path": str(dst), "filename": dst.name})
 
 
 @app.route("/api/artifacts/prune", methods=["POST"])

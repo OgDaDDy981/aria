@@ -13,6 +13,10 @@ from tools.registry import ToolResult
 
 class SystemInfoTool:
     DESCRIPTION = "Inspect real-time CPU, RAM, GPU/VRAM, Disk, battery, and installed toolchain diagnostics."
+    CAPABILITIES = ["read_hardware_diagnostics", "read_storage_breakdown"]
+    SIDE_EFFECTS = "read_only"
+    VERIFICATION_CAPABILITIES = ["psutil_and_nvidia_smi"]
+    SAFE_TO_RETRY = True
     PARAMETERS_SCHEMA = {
         "type": "object",
         "properties": {

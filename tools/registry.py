@@ -35,10 +35,16 @@ class ToolSpec:
     description: str
     parameters: dict[str, Any]
     instance: Any
+    capabilities: list[str] = field(default_factory=list)
+    preconditions: list[str] = field(default_factory=list)
+    permission_level: str = "auto"
+    side_effects: str = "none"
+    verification_capabilities: list[str] = field(default_factory=list)
+    safe_to_retry: bool = True
 
 
 class ToolRegistry:
-    """Central typed registry with JSON schema export and parameter validation."""
+    """Central typed registry with JSON schema export, capability metadata, and contract validation."""
 
     def __init__(self) -> None:
         self._tools: dict[str, ToolSpec] = {}
@@ -52,12 +58,38 @@ class ToolRegistry:
     ) -> None:
         desc = description or getattr(tool_instance, "DESCRIPTION", f"Tool: {name}")
         schema = parameters or getattr(tool_instance, "PARAMETERS_SCHEMA", {"type": "object", "properties": {}})
-        self._tools[name] = ToolSpec(name=name, description=desc, parameters=schema, instance=tool_instance)
+        caps = list(getattr(tool_instance, "CAPABILITIES", []) or [])
+        pre = list(getattr(tool_instance, "PRECONDITIONS", []) or [])
+        perm = str(getattr(tool_instance, "PERMISSION_LEVEL", "auto"))
+        side = str(getattr(tool_instance, "SIDE_EFFECTS", "none"))
+        ver_caps = list(getattr(tool_instance, "VERIFICATION_CAPABILITIES", []) or [])
+        retry_ok = bool(getattr(tool_instance, "SAFE_TO_RETRY", True))
+        self._tools[name] = ToolSpec(
+            name=name,
+            description=desc,
+            parameters=schema,
+            instance=tool_instance,
+            capabilities=caps,
+            preconditions=pre,
+            permission_level=perm,
+            side_effects=side,
+            verification_capabilities=ver_caps,
+            safe_to_retry=retry_ok,
+        )
         logger.info(f"Registered tool: {name}", "TOOLS")
 
     def get_tool(self, name: str) -> Any:
         spec = self._tools.get(name)
         return spec.instance if spec else None
+
+    def get_tool_spec(self, name: str) -> ToolSpec | None:
+        return self._tools.get(name)
+
+    def check_contract_relevance(self, tool_name: str, contract: Any) -> tuple[bool, str]:
+        """Reject tools disallowed by the active TaskContract to prevent objective drift."""
+        if contract is None or not hasattr(contract, "is_tool_allowed"):
+            return True, "OK"
+        return contract.is_tool_allowed(tool_name)
 
     def get_ollama_tools(self, names: list[str] | None = None) -> list[dict[str, Any]]:
         """Return compact Ollama function tool schemas without duplicating long prose."""

@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ARIA — Autonomous Responsive Intelligent Agent</title>
   <link rel="icon" type="image/svg+xml" href="/aria_logo.svg" />
+  <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -71,7 +72,7 @@
     </header>
 
     <!-- Main 3-Region Workspace -->
-    <div id="workspace-grid" class="workspace-grid">
+    <div id="workspace-grid" class="workspace-grid insp-collapsed">
       <!-- Left Navigation Rail -->
       <aside id="left-rail" class="left-rail" aria-label="Workflows and task history">
         <div class="rail-section">
@@ -633,6 +634,15 @@
   <!-- Subtle Toast Notification Region -->
   <div id="toast-region" class="toast-region" aria-live="polite"></div>
 
+  <!-- Local Offline Rich Rendering & ARIA Canvas Modules (Zero CDN) -->
+  <script src="/vendor/marked.min.js"></script>
+  <script src="/vendor/katex/katex.min.js"></script>
+  <script src="/vendor/prism/prism-core.min.js"></script>
+  <script src="/canvas/markdown.js"></script>
+  <script src="/canvas/charts.js"></script>
+  <script src="/canvas/diagrams.js"></script>
+  <script src="/canvas/widgets.js"></script>
+  <script src="/canvas/index.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

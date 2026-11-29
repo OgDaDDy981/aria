@@ -16,11 +16,26 @@
 | **Multimodal UI Vision Accuracy** | Hallucinated `"$1,500"` / `"Export PO"` (`3417 ms`) | Accurate `"$1250"` / `"EXPORT PDF"` (**`1286 ms`**) | **2.66× faster** + accurate UI reading |
 | **Emergency Stop Cancellation Latency** | Delayed until step/LLM socket timeout | **`252 ms`** (`0.252 s` abort via socket close) | Instant user interruptibility |
 | **Idle Server CPU Utilization** | `0.00%` | **`0.00%`** (8s–10s polling suspended when hidden) | Zero background battery drain |
-| **Idle Backend RAM Footprint (RSS)** | `44.24 MB` (without desktop shell/voice) | **`51.60 MB`** (with Flask + SQLite FTS5 + HW + Voice manager) | Minimal overhead inside 16 GB laptop |
-| **Idle Ollama VRAM After Reaper/Unload** | Held until default 5m Ollama timer | **`50 MiB` system idle** (`/api/ps` empty cleanly) | Leaves full 6 GB VRAM free for gaming/CAD/IDE |
-| **Frontend Asset Weight** | Unbundled assets + external CDN fonts & icons | **`132.01 KB`** total (`web/`), **0 external network requests** | Offline-first startup; zero font/CDN hangs |
-| **Startup Latency (Headless Server)** | `1.345 s` (minimal) | `2.525 s` (with full SQLite schema + hardware detection) | Full UI interactive in `< 3 s` |
-| **Automated Test Coverage** | 29 mixed legacy tests (stale `test_local_ai`, `test_workflows`, desktop-hijacking `test_08`) | **60 automated tests across 7 suites (`test_acceptance_18`, `test_comprehensive_audit_18`, unit, regression, safety, Playwright UI & live Office/Ollama E2E)** | Covers LaTeX/code validation, multi-chat UI, SSE replay & security |
+| **Idle Backend RAM Footprint (RSS)** | `44.24 MB` (without desktop shell/voice) | **`44.96 MB`** (with v6 Canvas + Contracts + Flask + SQLite FTS5) | Minimal overhead inside 15.19 GiB laptop |
+| **Idle Ollama VRAM After Reaper/Unload** | Held until default 5m Ollama timer | **`0 MiB` used / `6002 MiB` free** (warm `3737 MiB`, `/api/ps` empty cleanly) | Leaves full 6 GB VRAM free when idle |
+| **Frontend Asset Weight (`web/`)** | `132.01 KB` (v5.1 basic SPA) | **`922.8 KB` (`944,963 B` total)**: `631.3 KB` offline KaTeX/Fonts/Marked/Prism + `97.9 KB` Canvas SVG/Widgets, **0 external requests** | Rich offline Canvas suite in `< 1 MB` |
+| **Startup Latency (Headless Server)** | `1.345 s` (minimal) / `2.525 s` (v5.1) | **`0.936 s`** (`import server` + schema + hardware + Ollama check) | Full UI interactive under `1 s` |
+| **Automated Test Coverage** | 29 mixed legacy tests / 60 v5.1 tests | **85 automated tests across 8 suites (all 60 baseline + 25 Next-Gen intelligence, media, Canvas & UI security tests)** | Empirically validates streaming, charts, widgets, and browser automation |
+
+---
+
+## 1c. v6.0 Next-Gen Runtime Benchmarks (Measured Live on Target Hardware)
+
+| Benchmark | Observed Measurement | Notes |
+| :--- | :--- | :--- |
+| **Zero-LLM Fast-Path Latency (`250 * 16 + 75`)** | **`5.24 ms`** (`0` inference calls) | Deterministic AST math, time/date, and app launch |
+| **Warm Token Streaming (`qwen3.5:4b`)** | **`357 ms` TTFT**, **`38.23 tok/s`** | `132` tokens over SSE `answer_delta` channel; cold load TTFT `5,259 ms` |
+| **Active GPU VRAM Utilization (`qwen3.5:4b`)** | **`3,737 / 6,144 MiB`** (`93%` GPU util, `2,985 MiB` model weight) | Reclaimed cleanly to **`0 MiB`** used after `unload_idle_models()` |
+| **Markdown + KaTeX + Code Render Time (Client)** | **`1.4 ms`** | Measured via `performance.now()` in Playwright Chromium |
+| **Deterministic 360-Point SVG Math Graph Render** | **`1.8 ms`** | Server-sampled `SafeMathExpression` -> SVG polyline + axis ticks |
+| **Educational BST SVG Diagram Render** | **`0.4 ms`** | Deterministic theme-aware SVG geometry |
+| **Interactive Calculator Latency (Slider -> Result)** | **Instant (`< 1 ms`, `0` LLM calls)** | Pure JS deterministic math + debounced SQLite state save |
+| **YouTube Channel Media Playback (`MJO` in Chrome)** | **Verified `currentTime` advance (`0.0s → 0.54s` live, `0.3s → 1.5s` fixture)** | Matches `@MakeJokeOf` (`Make Joke Of`) with `content_generator` blocked (`0` doc calls) |
 
 ---
 

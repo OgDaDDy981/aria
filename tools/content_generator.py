@@ -54,6 +54,10 @@ class ContentGeneratorTool:
         "Generate substantive, validated Markdown content (notes, reports, slide outlines, summaries) "
         "before creating Word, PowerPoint, or PDF documents."
     )
+    CAPABILITIES = ["generate_document_content", "generate_slide_outline", "sectioned_long_generation"]
+    SIDE_EFFECTS = "local_llm_inference_only"
+    VERIFICATION_CAPABILITIES = ["context_aware_content_validation", "topic_relevance", "no_unresolved_templates"]
+    SAFE_TO_RETRY = False
     PARAMETERS_SCHEMA = {
         "type": "object",
         "required": ["topic"],

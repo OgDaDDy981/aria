@@ -25,6 +25,10 @@ class CodeRunnerTool:
     DESCRIPTION = (
         "Write, compile (for C/C++ via gcc/g++), execute, and run test cases for Python, C, or C++ programs."
     )
+    CAPABILITIES = ["write_code", "compile_c_cpp", "execute_python", "run_test_cases"]
+    SIDE_EFFECTS = "writes_code_and_runs_local_binary"
+    VERIFICATION_CAPABILITIES = ["compiler_exit_code", "test_case_stdout_assertions"]
+    SAFE_TO_RETRY = True
     PARAMETERS_SCHEMA = {
         "type": "object",
         "required": ["code"],

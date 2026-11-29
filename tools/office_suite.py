@@ -38,6 +38,10 @@ class OfficeSuiteTool:
         "Create, append, or edit professional Word (.docx), Excel (.xlsx with formulas & charts), "
         "PowerPoint (.pptx with exact slide_count), and PDF (.pdf) files."
     )
+    CAPABILITIES = ["create_docx", "append_docx", "edit_active_word", "create_xlsx", "create_pptx", "create_pdf"]
+    SIDE_EFFECTS = "writes_document_files"
+    VERIFICATION_CAPABILITIES = ["reopen_from_disk", "word_count", "table_count", "slide_count", "excel_formulas_and_charts"]
+    SAFE_TO_RETRY = True
     PARAMETERS_SCHEMA = {
         "type": "object",
         "required": ["doc_type", "filename"],

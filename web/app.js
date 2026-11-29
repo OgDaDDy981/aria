@@ -38,12 +38,13 @@
     backendOnline: true,
     userNavigated: false,
     cancelPendingStart: false,
+    inspectorPinned: false,
   };
 
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
-  // ── Security-First Escaping & Clean Markdown Renderer ──────────────────────
+  // ── Security-First Escaping & Rich ARIA Canvas Markdown Bridge ─────────────
   function esc(str) {
     return String(str ?? "")
       .replace(/&/g, "&amp;")
@@ -53,74 +54,62 @@
       .replace(/'/g, "&#39;");
   }
 
-  function inlineMd(text) {
-    return esc(text)
-      .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
-      .replace(/\*(.+?)\*/g, "<em>$1</em>")
-      .replace(/`([^`]+)`/g, "<code>$1</code>");
+  function isNearFeedBottom() {
+    const feed = $("#chat-feed");
+    if (!feed) return true;
+    return feed.scrollHeight - feed.scrollTop - feed.clientHeight < 110;
+  }
+
+  function scrollFeedToBottomIfNear(force = false) {
+    const feed = $("#chat-feed");
+    if (!feed) return;
+    if (force || isNearFeedBottom()) feed.scrollTop = feed.scrollHeight;
+  }
+
+  async function saveCodeSnippetToFile(codeText, lang) {
+    const extMap = { python: "py", py: "py", c: "c", cpp: "cpp", "c++": "cpp", javascript: "js", js: "js", typescript: "ts", ts: "ts", json: "json", bash: "sh", sql: "sql" };
+    const ext = extMap[String(lang || "text").toLowerCase()] || "txt";
+    const suggested = `aria_snippet_${Date.now().toString().slice(-5)}.${ext}`;
+    const dlg = await promptInputDialog({ title: "Save Code Snippet", label1: "Filename", val1: suggested });
+    if (!dlg || !dlg.val1?.trim()) return;
+    try {
+      const res = await api("/api/code/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: codeText, language: lang, filename: dlg.val1.trim() }),
+      });
+      toast(`Saved ${res.filename || "snippet"}`, "ok");
+      loadArtifactsCount();
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  }
+
+  function runCodeSnippetInAria(codeText, lang) {
+    if (state.isExecuting) {
+      toast("A task is already running. Wait or stop it first.", "err");
+      return;
+    }
+    executeCommand(`Run this ${lang} code and show the output:\n\`\`\`${lang}\n${codeText}\n\`\`\``);
+  }
+
+  function renderRichMarkdownElement(targetEl, raw, streaming = false) {
+    if (!targetEl) return;
+    if (window.AriaMarkdown?.renderInto) {
+      window.AriaMarkdown.renderInto(targetEl, raw, {
+        streaming,
+        onSaveCode: saveCodeSnippetToFile,
+        onRunCode: runCodeSnippetInAria,
+      });
+      return;
+    }
+    targetEl.innerHTML = `<pre style="white-space:pre-wrap">${esc(raw)}</pre>`;
   }
 
   function renderMarkdown(raw) {
-    const src = String(raw || "");
-    const blocks = src.split(/(```[\s\S]*?```)/g);
-    let html = "";
-    for (const part of blocks) {
-      if (part.startsWith("```") && part.endsWith("```")) {
-        const inner = part.slice(3, -3);
-        const nl = inner.indexOf("\n");
-        const lang = nl >= 0 ? inner.slice(0, nl).trim() || "text" : "text";
-        const code = nl >= 0 ? inner.slice(nl + 1) : inner;
-        html += `<div class="code-block-wrap"><div class="code-block-head"><span>${esc(lang)}</span><button type="button" class="tiny-btn copy-code-btn">Copy</button></div><pre><code>${esc(code)}</code></pre></div>`;
-        continue;
-      }
-
-      const lines = part.split(/\r?\n/);
-      let i = 0;
-      while (i < lines.length) {
-        const ln = lines[i].trim();
-        if (!ln) { i++; continue; }
-
-        if (ln.startsWith("|") && ln.endsWith("|") && i + 1 < lines.length && lines[i + 1].includes("---")) {
-          const rows = [];
-          while (i < lines.length && lines[i].trim().startsWith("|")) {
-            const cells = lines[i].trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
-            rows.push(cells);
-            i++;
-          }
-          if (rows.length >= 2) {
-            html += `<table class="msg-table"><thead><tr>${rows[0].map((c) => `<th>${inlineMd(c)}</th>`).join("")}</tr></thead><tbody>`;
-            for (let r = 2; r < rows.length; r++) {
-              html += `<tr>${rows[r].map((c) => `<td>${inlineMd(c)}</td>`).join("")}</tr>`;
-            }
-            html += `</tbody></table>`;
-            continue;
-          }
-        }
-
-        if (ln.startsWith("### ")) { html += `<h3>${inlineMd(ln.slice(4))}</h3>`; i++; }
-        else if (ln.startsWith("## ")) { html += `<h2>${inlineMd(ln.slice(3))}</h2>`; i++; }
-        else if (ln.startsWith("# ")) { html += `<h1>${inlineMd(ln.slice(2))}</h1>`; i++; }
-        else if (ln.startsWith("- ") || ln.startsWith("* ")) {
-          html += "<ul>";
-          while (i < lines.length && (lines[i].trim().startsWith("- ") || lines[i].trim().startsWith("* "))) {
-            html += `<li>${inlineMd(lines[i].trim().slice(2))}</li>`;
-            i++;
-          }
-          html += "</ul>";
-        } else if (/^\d+\.\s+/.test(ln)) {
-          html += "<ol>";
-          while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
-            html += `<li>${inlineMd(lines[i].trim().replace(/^\d+\.\s+/, ""))}</li>`;
-            i++;
-          }
-          html += "</ol>";
-        } else {
-          html += `<p>${inlineMd(ln)}</p>`;
-          i++;
-        }
-      }
-    }
-    return html || "<p></p>";
+    const tmp = document.createElement("div");
+    renderRichMarkdownElement(tmp, raw, false);
+    return tmp.innerHTML;
   }
 
   function formatRelTime(ts) {
@@ -435,62 +424,286 @@
     feed.scrollTop = feed.scrollHeight;
   }
 
-  function appendMessage(role, content, meta = "", artifacts = [], recoveryMeta = null) {
+  function renderActivityAccordion(card, activityItems) {
+    if (!card || !Array.isArray(activityItems) || !activityItems.length) return;
+    let acc = card.querySelector(".activity-accordion");
+    if (!acc) {
+      acc = document.createElement("details");
+      acc.className = "activity-accordion";
+      const body = card.querySelector(".msg-body");
+      if (body) card.insertBefore(acc, body);
+      else card.appendChild(acc);
+    }
+    const doneCnt = activityItems.filter((it) => it.status === "completed").length;
+    const failCnt = activityItems.filter((it) => it.status === "failed").length;
+    const latest = activityItems[activityItems.length - 1]?.label || "Execution Steps";
+    const summaryLabel = failCnt
+      ? `Activity (${doneCnt}/${activityItems.length} completed, ${failCnt} issue)`
+      : `Execution Activity • ${doneCnt}/${activityItems.length} • ${latest}`;
+    acc.innerHTML =
+      `<summary><span>${esc(summaryLabel)}</span><span class="canvas-sub">Details</span></summary>` +
+      `<div class="activity-list">${activityItems
+        .map((it) => {
+          const st = String(it.status || "completed");
+          const ic = st === "completed" ? "✓" : st === "failed" ? "✗" : "●";
+          return `<div class="activity-item ${esc(st)}"><span class="act-dot">${ic}</span><span>${esc(it.label || "")}</span>${it.detail ? `<span class="act-err">${esc(it.detail)}</span>` : ""}</div>`;
+        })
+        .join("")}</div>`;
+  }
+
+  function persistMessageWidgetState(messageId, template, widgetState) {
+    if (!messageId || typeof messageId !== "number") return;
+    api(`/api/messages/${encodeURIComponent(messageId)}/widget_state`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ widget_state: { template, ...widgetState } }),
+    }).catch(() => {});
+  }
+
+  function renderArtifactsIntoCard(card, artifacts) {
+    const old = card.querySelector(".msg-artifacts-strip");
+    if (old) old.remove();
+    if (!Array.isArray(artifacts) || !artifacts.length) return;
+
+    const strip = document.createElement("div");
+    strip.className = "msg-artifacts-strip";
+    strip.innerHTML = artifacts
+      .map((a) => {
+        const sizeTxt = a.size_bytes ? ` • ${(Number(a.size_bytes) / 1024).toFixed(1)} KB` : "";
+        return (
+          `<div class="art-chip">` +
+          `<span class="art-name">${esc(a.name || "Artifact")}<small class="canvas-sub">${esc(sizeTxt)}</small></span>` +
+          `<button type="button" class="tiny-btn art-open-inline" data-path="${esc(a.file_path)}">Open</button>` +
+          `<button type="button" class="tiny-btn art-reveal-inline" data-path="${esc(a.file_path)}">Folder</button>` +
+          `<button type="button" class="tiny-btn art-copy-inline" data-path="${esc(a.file_path)}">Copy Path</button>` +
+          (a.id ? `<button type="button" class="tiny-btn art-rename-inline" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Rename</button>` : "") +
+          `</div>`
+        );
+      })
+      .join("");
+
+    strip.querySelectorAll(".art-open-inline").forEach((b) => (b.onclick = () => openArtifactOnDisk(b.dataset.path)));
+    strip.querySelectorAll(".art-reveal-inline").forEach((b) => (b.onclick = () => revealArtifactOnDisk(b.dataset.path)));
+    strip.querySelectorAll(".art-copy-inline").forEach((b) => {
+      b.onclick = () => {
+        navigator.clipboard?.writeText(b.dataset.path || "");
+        toast("Copied file path", "ok");
+      };
+    });
+    strip.querySelectorAll(".art-rename-inline").forEach((b) => {
+      b.onclick = async () => {
+        const dlg = await promptInputDialog({ title: "Rename Artifact", label1: "New filename", val1: b.dataset.name });
+        if (!dlg || !dlg.val1?.trim() || dlg.val1.trim() === b.dataset.name) return;
+        try {
+          const res = await api(`/api/artifacts/${encodeURIComponent(b.dataset.id)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ name: dlg.val1.trim() }),
+          });
+          if (res.artifact) {
+            const idx = artifacts.findIndex((x) => x.id === b.dataset.id);
+            if (idx >= 0) artifacts[idx] = res.artifact;
+            renderArtifactsIntoCard(card, artifacts);
+            toast(`Renamed to ${res.artifact.name}`, "ok");
+          }
+        } catch (e) {
+          toast(e.message, "err");
+        }
+      };
+    });
+    card.appendChild(strip);
+  }
+
+  function attachAssistantActionBar(card, rawMarkdown, cmdForRegen = "") {
+    const prev = card.querySelector(".msg-action-bar");
+    if (prev) prev.remove();
+    const bar = document.createElement("div");
+    bar.className = "msg-action-bar";
+    bar.innerHTML =
+      `<button type="button" class="tiny-btn act-copy-msg">Copy</button>` +
+      `<button type="button" class="tiny-btn act-export-md">Export .md</button>` +
+      `<button type="button" class="tiny-btn act-save-mem">Save Note</button>` +
+      (cmdForRegen ? `<button type="button" class="tiny-btn act-regen">Regenerate</button>` : "");
+
+    bar.querySelector(".act-copy-msg").onclick = (e) => {
+      navigator.clipboard?.writeText(rawMarkdown || "");
+      e.target.textContent = "Copied";
+      setTimeout(() => (e.target.textContent = "Copy"), 1300);
+    };
+    bar.querySelector(".act-export-md").onclick = () => {
+      const blob = new Blob([rawMarkdown || ""], { type: "text/markdown;charset=utf-8" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `aria_response_${Date.now()}.md`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+    };
+    bar.querySelector(".act-save-mem").onclick = async () => {
+      const snippet = String(rawMarkdown || "").slice(0, 600).trim();
+      if (!snippet) return;
+      try {
+        await api("/api/memory", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ category: "notes", content: snippet, importance: 3 }),
+        });
+        toast("Saved summary to ARIA Memory", "ok");
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    };
+    const regenBtn = bar.querySelector(".act-regen");
+    if (regenBtn) {
+      regenBtn.onclick = async () => {
+        const hasSideEffect = /\b(open|launch|create|write|delete|remove|run|play|save|close|word|excel|chrome|edge)\b/i.test(cmdForRegen);
+        if (hasSideEffect) {
+          const ok = await confirmDialog(
+            "Re-run Action Command?",
+            `This command performs computer/file/browser actions:\n"${cmdForRegen}"\n\nRe-run it now?`
+          );
+          if (!ok) return;
+        }
+        executeCommand(cmdForRegen);
+      };
+    }
+    card.appendChild(bar);
+  }
+
+  function syncInspectorVisibility(mode) {
+    const grid = $("#workspace-grid");
+    if (!grid) return;
+    if (mode === "open_action") {
+      grid.classList.remove("insp-collapsed");
+    } else if (mode === "collapse_unless_pinned") {
+      if (!state.inspectorPinned) grid.classList.add("insp-collapsed");
+    }
+  }
+
+  function sendRenderAck(taskId, messageId, rendered, count, errors = []) {
+    if (!taskId && typeof messageId !== "number") return;
+    fetch("/api/messages/render_ack", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        task_id: taskId || "",
+        message_id: typeof messageId === "number" ? messageId : undefined,
+        rendered: Boolean(rendered),
+        component_count: Number(count || 0),
+        error: Array.isArray(errors) ? errors.join("; ") : String(errors || ""),
+      }),
+    }).catch(() => {});
+  }
+
+  function populateCanvasComponents(card, components, messageId = null, savedWidgetState = null, taskId = "") {
+    let slot = card.querySelector(".canvas-slot");
+    if (!slot) {
+      slot = document.createElement("div");
+      slot.className = "canvas-slot";
+      card.appendChild(slot);
+    }
+    slot.innerHTML = "";
+    if (!Array.isArray(components) || !components.length || !window.AriaCanvas) return;
+    let saveTimer = null;
+    const renderCtx = {
+      widgetState: savedWidgetState || null,
+      onSaveWidgetState: (nextState, compTemplate) => {
+        if (!messageId || typeof messageId !== "number") return;
+        clearTimeout(saveTimer);
+        saveTimer = setTimeout(() => persistMessageWidgetState(messageId, compTemplate || "", nextState), 450);
+      },
+    };
+    let okCount = 0;
+    const errs = [];
+    components.forEach((comp) => {
+      const wState =
+        savedWidgetState && (!savedWidgetState.template || savedWidgetState.template === comp?.data?.template)
+          ? savedWidgetState
+          : null;
+      const renderedCard = window.AriaCanvas.renderComponent(slot, comp, {
+        widgetState: wState,
+        onSaveWidgetState: (nextState) => renderCtx.onSaveWidgetState(nextState, comp?.data?.template || ""),
+      });
+      if (renderedCard && renderedCard.dataset.renderOk === "true") okCount += 1;
+      else errs.push(renderedCard?.dataset?.renderError || `Failed to render ${comp?.type || "component"}`);
+    });
+    if (components.length > 0 && !card.dataset.renderAckSent) {
+      card.dataset.renderAckSent = "1";
+      sendRenderAck(taskId, messageId, okCount > 0 && errs.length === 0, okCount, errs);
+    }
+  }
+
+  function appendMessage(role, content, meta = "", artifacts = [], recoveryMeta = null, richOpts = {}) {
+    const trimmed = String(content || "").trim();
+    if (role === "assistant" && /^(?:assistant|model|user|system)$/i.test(trimmed) && !(richOpts.components || []).length) {
+      return null;
+    }
     removeLiveChatProgress();
     $("#empty-welcome").classList.add("hidden");
     const list = $("#messages-list");
+    if (richOpts.taskId) {
+      const existing = list.querySelector(`[data-task-id="${CSS.escape(String(richOpts.taskId))}"]`);
+      if (existing) return existing;
+    }
     const card = document.createElement("div");
-    card.className = `msg-card ${role}`;
+    card.className = role === "assistant" ? "msg-card assistant editorial" : `msg-card ${role}`;
+    if (richOpts.taskId) card.dataset.taskId = String(richOpts.taskId);
 
-    const head = `<div class="msg-meta"><strong>${role === "user" ? "YOU" : "ARIA"}</strong><span>${esc(meta)}</span></div>`;
-    const bodyHtml = role === "user"
-      ? `<div class="msg-body"><p>${esc(content)}</p></div>`
-      : `<div class="msg-body">${renderMarkdown(content)}</div>`;
+    const head = document.createElement("div");
+    head.className = "msg-meta";
+    head.innerHTML = `<strong>${role === "user" ? "YOU" : "ARIA"}</strong><span>${esc(meta)}</span>`;
+    card.appendChild(head);
 
-    let artHtml = "";
-    if (Array.isArray(artifacts) && artifacts.length) {
-      artHtml = `<div class="msg-artifacts-strip">` +
-        artifacts.map((a) => `<div class="art-chip"><span>${esc(a.name || "Artifact")}</span><button type="button" class="tiny-btn art-open-inline" data-path="${esc(a.file_path)}">Open</button><button type="button" class="tiny-btn art-reveal-inline" data-path="${esc(a.file_path)}">Folder</button></div>`).join("") +
-        `</div>`;
+    if (role === "assistant" && Array.isArray(richOpts.activity) && richOpts.activity.length) {
+      renderActivityAccordion(card, richOpts.activity);
     }
 
-    let recHtml = "";
+    const body = document.createElement("div");
+    body.className = "msg-body";
+    if (role === "user") {
+      body.innerHTML = `<p>${esc(content)}</p>`;
+    } else {
+      renderRichMarkdownElement(body, content, false);
+    }
+    card.appendChild(body);
+
+    if (role === "assistant") {
+      populateCanvasComponents(card, richOpts.components || [], richOpts.messageId || null, richOpts.widgetState || null);
+    }
+    renderArtifactsIntoCard(card, artifacts);
+
     if (role === "assistant" && recoveryMeta && recoveryMeta.showRecovery) {
       const cmd = recoveryMeta.command || "";
-      recHtml = `<div class="msg-recovery-strip">` +
+      const rec = document.createElement("div");
+      rec.className = "msg-recovery-strip";
+      rec.innerHTML =
         (cmd ? `<button type="button" class="tiny-btn accent rec-retry" data-cmd="${esc(cmd)}">Retry Task</button>` : "") +
         (cmd ? `<button type="button" class="tiny-btn rec-edit" data-cmd="${esc(cmd)}">Edit Instruction</button>` : "") +
         (Array.isArray(artifacts) && artifacts.length ? `<button type="button" class="tiny-btn rec-open" data-path="${esc(artifacts[0].file_path)}">Open Partial Result</button>` : "") +
-        `<button type="button" class="tiny-btn rec-inspect">View Error Details</button>` +
-        `</div>`;
+        `<button type="button" class="tiny-btn rec-inspect">View Error Details</button>`;
+      rec.querySelectorAll(".rec-retry").forEach((b) => (b.onclick = () => executeCommand(b.dataset.cmd)));
+      rec.querySelectorAll(".rec-edit").forEach((b) => {
+        b.onclick = () => {
+          $("#command-input").value = b.dataset.cmd;
+          $("#command-input").focus();
+        };
+      });
+      rec.querySelectorAll(".rec-open").forEach((b) => (b.onclick = () => openArtifactOnDisk(b.dataset.path)));
+      rec.querySelectorAll(".rec-inspect").forEach((b) => {
+        b.onclick = () => {
+          state.inspectorPinned = true;
+          syncInspectorVisibility("open_action");
+        };
+      });
+      card.appendChild(rec);
     }
 
-    card.innerHTML = head + bodyHtml + artHtml + recHtml;
-    card.querySelectorAll(".copy-code-btn").forEach((btn) => {
-      btn.onclick = () => {
-        const txt = btn.closest(".code-block-wrap").querySelector("code").textContent;
-        navigator.clipboard?.writeText(txt);
-        btn.textContent = "Copied";
-        setTimeout(() => (btn.textContent = "Copy"), 1500);
-      };
-    });
-    card.querySelectorAll(".art-open-inline").forEach((b) => (b.onclick = () => openArtifactOnDisk(b.dataset.path)));
-    card.querySelectorAll(".art-reveal-inline").forEach((b) => (b.onclick = () => revealArtifactOnDisk(b.dataset.path)));
-    card.querySelectorAll(".rec-retry").forEach((b) => (b.onclick = () => executeCommand(b.dataset.cmd)));
-    card.querySelectorAll(".rec-edit").forEach((b) => {
-      b.onclick = () => {
-        $("#command-input").value = b.dataset.cmd;
-        $("#command-input").focus();
-      };
-    });
-    card.querySelectorAll(".rec-open").forEach((b) => (b.onclick = () => openArtifactOnDisk(b.dataset.path)));
-    card.querySelectorAll(".rec-inspect").forEach((b) => {
-      b.onclick = () => $("#workspace-grid").classList.remove("insp-collapsed");
-    });
+    if (role === "assistant") {
+      attachAssistantActionBar(card, content, recoveryMeta?.command || richOpts.command || "");
+    }
 
     list.appendChild(card);
-    const feed = $("#chat-feed");
-    feed.scrollTop = feed.scrollHeight;
+    scrollFeedToBottomIfNear(true);
+    return card;
   }
 
   // ── Execution Inspector & Task Stream Synchronization ──────────────────────
@@ -583,6 +796,12 @@
     if (!isActive && snap.elapsed_ms != null) {
       $("#insp-timer").textContent = `${(Number(snap.elapsed_ms) / 1000).toFixed(1)}s`;
     }
+    const hasActionSteps = Array.isArray(snap.steps) && snap.steps.some((s) => s.tool && s.tool !== "visualizer");
+    if (st === "FAILED" || (isActive && hasActionSteps)) {
+      syncInspectorVisibility("open_action");
+    } else {
+      syncInspectorVisibility("collapse_unless_pinned");
+    }
   }
 
   function connectTaskStream(taskId, afterSeq = 0) {
@@ -598,7 +817,45 @@
 
     let latestFinalAnswer = "";
     let latestArtifacts = [];
+    let liveCard = null;
+    let streamBuf = "";
+    let streamTimer = null;
+    let liveComponents = [];
+    let liveActivity = [];
+    let liveArtifacts = [];
     let completed = false;
+
+    function ensureLiveAssistantCard() {
+      if (liveCard && liveCard.isConnected) return liveCard;
+      const list = $("#messages-list");
+      const existing = list.querySelector(`[data-task-id="${CSS.escape(taskId)}"]`);
+      if (existing) {
+        liveCard = existing;
+        return existing;
+      }
+      removeLiveChatProgress();
+      $("#empty-welcome").classList.add("hidden");
+      const card = document.createElement("div");
+      card.className = "msg-card assistant editorial streaming-active";
+      card.dataset.taskId = taskId;
+      card.innerHTML =
+        `<div class="msg-meta"><strong>ARIA</strong><span>Streaming response...</span></div>` +
+        `<div class="msg-body"><p class="empty-hint">Thinking...</p></div>` +
+        `<div class="canvas-slot"></div>`;
+      list.appendChild(card);
+      liveCard = card;
+      scrollFeedToBottomIfNear(true);
+      return card;
+    }
+
+    function flushStreamMarkdown(isStreaming) {
+      if (!liveCard) return;
+      const body = liveCard.querySelector(".msg-body");
+      if (body && streamBuf) {
+        renderRichMarkdownElement(body, streamBuf, isStreaming);
+        scrollFeedToBottomIfNear(false);
+      }
+    }
 
     es.onmessage = (ev) => {
       let evt;
@@ -622,15 +879,23 @@
       if (evt.type === "plan_ready" && Array.isArray(evt.steps) && evt.steps.length && isViewingThisConv) {
         $("#insp-plan-block").classList.remove("hidden");
         $("#insp-plan-list").innerHTML = evt.steps.map((s) => `<li><strong>${esc(s.tool || "step")}:</strong> ${esc(s.title)}</li>`).join("");
+      } else if (evt.type === "activity_update" && isViewingThisConv) {
+        if (Array.isArray(evt.items)) liveActivity = evt.items;
+        if (liveCard) {
+          renderActivityAccordion(liveCard, liveActivity);
+        } else if (evt.latest?.label) {
+          updateLiveChatProgress(evt.latest.label, evt.state || "EXECUTING");
+        }
       } else if (evt.type === "task_stage" && isViewingThisConv) {
-        updateLiveChatProgress(evt.message || evt.current_operation, evt.state || "EXECUTING");
+        if (!liveCard) updateLiveChatProgress(evt.message || evt.current_operation, evt.state || "EXECUTING");
         setExecutionUI(true, evt.state || "EXECUTING", String(evt.state || "executing").toLowerCase());
       } else if (evt.type === "tool_call" && isViewingThisConv) {
         addStepCard(evt.step, evt.tool, "active", JSON.stringify(evt.params || {}).slice(0, 180));
+        if (evt.tool && evt.tool !== "visualizer") syncInspectorVisibility("open_action");
       } else if (evt.type === "step_progress" && isViewingThisConv) {
         const last = $("#insp-steps-list").lastElementChild;
         if (last && last.querySelector(".step-out")) last.querySelector(".step-out").textContent = evt.message || "";
-        updateLiveChatProgress(evt.message || "Working...", evt.state || "EXECUTING");
+        if (!liveCard) updateLiveChatProgress(evt.message || "Working...", evt.state || "EXECUTING");
       } else if (evt.type === "tool_result" && isViewingThisConv) {
         addStepCard(
           evt.step,
@@ -638,13 +903,44 @@
           evt.success ? "ok" : "err",
           evt.success ? `${evt.output || "OK"} (${evt.duration_ms || 0} ms)` : `ERROR: ${evt.error}`
         );
+      } else if (evt.type === "visual_component" && evt.component && isViewingThisConv) {
+        liveComponents.push(evt.component);
+        const card = ensureLiveAssistantCard();
+        const slot = card.querySelector(".canvas-slot");
+        if (slot && window.AriaCanvas) window.AriaCanvas.renderComponent(slot, evt.component);
+        scrollFeedToBottomIfNear(false);
+      } else if (evt.type === "artifact_created" && evt.artifact) {
+        liveArtifacts.push(evt.artifact);
+      } else if (evt.type === "answer_started" && isViewingThisConv) {
+        ensureLiveAssistantCard();
+        if (liveActivity.length) renderActivityAccordion(liveCard, liveActivity);
+      } else if (evt.type === "answer_delta" && isViewingThisConv) {
+        ensureLiveAssistantCard();
+        streamBuf += evt.delta || "";
+        if (!streamTimer) {
+          streamTimer = setTimeout(() => {
+            streamTimer = null;
+            flushStreamMarkdown(true);
+          }, 80);
+        }
+      } else if (evt.type === "answer_completed" && isViewingThisConv) {
+        if (streamTimer) { clearTimeout(streamTimer); streamTimer = null; }
+        latestFinalAnswer = evt.content || streamBuf;
+        if (Array.isArray(evt.components) && evt.components.length && !liveComponents.length) {
+          liveComponents = evt.components;
+        }
+        if (liveCard && latestFinalAnswer) {
+          streamBuf = latestFinalAnswer;
+          flushStreamMarkdown(false);
+        }
       } else if (evt.type === "recovery_attempt" && isViewingThisConv) {
         const note = document.createElement("div");
         note.className = "step-card active";
         note.innerHTML = `<div class="step-head"><span>Recovery</span><span>↻</span></div><div class="step-out">${esc(evt.note || "")}</div>`;
         $("#insp-steps-list").appendChild(note);
-        updateLiveChatProgress(evt.note || "Recovering from error...", "RECOVERING");
+        if (!liveCard) updateLiveChatProgress(evt.note || "Recovering from error...", "RECOVERING");
       } else if (evt.type === "permission_request") {
+        syncInspectorVisibility("open_action");
         state.activePermId = evt.id;
         $("#perm-risk-badge").textContent = `${String(evt.risk_level || "high").toUpperCase()} RISK`;
         $("#perm-title").textContent = evt.title || "Approval Required";
@@ -652,7 +948,7 @@
         $("#modal-permission").classList.remove("hidden");
         if (isViewingThisConv) {
           setExecutionUI(true, "AWAITING_APPROVAL", "awaiting_approval");
-          updateLiveChatProgress(`Waiting for your approval: ${evt.title}`, "AWAITING_APPROVAL");
+          if (!liveCard) updateLiveChatProgress(`Waiting for your approval: ${evt.title}`, "AWAITING_APPROVAL");
         }
       } else if (evt.type === "permission_resolved") {
         $("#modal-permission").classList.add("hidden");
@@ -662,13 +958,13 @@
         state.isPaused = true;
         if (isViewingThisConv) {
           setExecutionUI(true, evt.takeover ? "TAKEOVER" : "PAUSED", "paused");
-          updateLiveChatProgress(evt.message || "Paused by user.", "PAUSED");
+          if (!liveCard) updateLiveChatProgress(evt.message || "Paused by user.", "PAUSED");
         }
       } else if (evt.type === "execution_resumed") {
         state.isPaused = false;
         if (isViewingThisConv) {
           setExecutionUI(true, "EXECUTING", "executing");
-          updateLiveChatProgress("Resuming execution...", "EXECUTING");
+          if (!liveCard) updateLiveChatProgress("Resuming execution...", "EXECUTING");
         }
       } else if (evt.type === "verification_result" && isViewingThisConv) {
         $("#insp-verify-block").classList.remove("hidden");
@@ -679,8 +975,12 @@
       } else if (evt.type === "final_answer") {
         latestFinalAnswer = evt.content || "";
         latestArtifacts = evt.artifacts || [];
+        if (Array.isArray(evt.components) && evt.components.length && !liveComponents.length) {
+          liveComponents = evt.components;
+        }
       } else if (evt.type === "complete" || evt.type === "task_cancelled") {
         completed = true;
+        if (streamTimer) { clearTimeout(streamTimer); streamTimer = null; }
         es.close();
         const modelLabel = evt.model || state.activeTask?.model_used || "ARIA";
         const cmdLabel = evt.command || state.activeTask?.command || "";
@@ -693,23 +993,66 @@
         renderActiveTaskBanner();
 
         if (isViewingThisConv) {
-          const out = evt.final_output || latestFinalAnswer || evt.message || "Completed.";
-          const arts = evt.artifacts || latestArtifacts || [];
+          const out = evt.final_output || latestFinalAnswer || streamBuf || evt.message || "Completed.";
+          const arts = evt.artifacts || (liveArtifacts.length ? liveArtifacts : latestArtifacts) || [];
+          const comps = Array.isArray(evt.components) && evt.components.length ? evt.components : liveComponents;
+          const act = Array.isArray(evt.activity) && evt.activity.length ? evt.activity : liveActivity;
+          const msgDbId = evt.message_id || null;
           const dur = evt.duration_ms ? `${(evt.duration_ms / 1000).toFixed(1)}s` : "";
-          const showRec = !evt.success && !evt.needs_clarification;
-          appendMessage("assistant", out, `${modelLabel}${dur ? " • " + dur : ""}`, arts, {
-            showRecovery: showRec,
-            command: cmdLabel,
-          });
+          const metaStr = `${modelLabel}${dur ? " • " + dur : ""}`;
+          const showRec = !evt.success && !evt.needs_clarification && !evt.cancelled;
+
+          if (liveCard && liveCard.isConnected) {
+            liveCard.classList.remove("streaming-active");
+            const metaEl = liveCard.querySelector(".msg-meta");
+            if (metaEl) metaEl.innerHTML = `<strong>ARIA</strong><span>${esc(metaStr)}</span>`;
+            if (act.length) renderActivityAccordion(liveCard, act);
+            const bodyEl = liveCard.querySelector(".msg-body");
+            if (bodyEl) renderRichMarkdownElement(bodyEl, out, false);
+            populateCanvasComponents(liveCard, comps, msgDbId, null, taskId);
+            renderArtifactsIntoCard(liveCard, arts);
+            if (showRec) {
+              const rec = document.createElement("div");
+              rec.className = "msg-recovery-strip";
+              rec.innerHTML =
+                (cmdLabel ? `<button type="button" class="tiny-btn accent rec-retry" data-cmd="${esc(cmdLabel)}">Retry Task</button>` : "") +
+                (cmdLabel ? `<button type="button" class="tiny-btn rec-edit" data-cmd="${esc(cmdLabel)}">Edit Instruction</button>` : "") +
+                `<button type="button" class="tiny-btn rec-inspect">View Error Details</button>`;
+              rec.querySelectorAll(".rec-retry").forEach((b) => (b.onclick = () => executeCommand(b.dataset.cmd)));
+              rec.querySelectorAll(".rec-edit").forEach((b) => (b.onclick = () => { $("#command-input").value = b.dataset.cmd; $("#command-input").focus(); }));
+              rec.querySelectorAll(".rec-inspect").forEach((b) => (b.onclick = () => {
+                state.inspectorPinned = true;
+                syncInspectorVisibility("open_action");
+              }));
+              liveCard.appendChild(rec);
+            }
+            attachAssistantActionBar(liveCard, out, cmdLabel);
+            scrollFeedToBottomIfNear(false);
+          } else {
+            appendMessage("assistant", out, metaStr, arts, {
+              showRecovery: showRec,
+              command: cmdLabel,
+            }, {
+              components: comps,
+              activity: act,
+              messageId: msgDbId,
+              command: cmdLabel,
+              taskId,
+            });
+          }
 
           if (evt.cancelled || evt.type === "task_cancelled" || String(evt.state || "").toUpperCase() === "CANCELLED") {
             setExecutionUI(false, "CANCELLED", "cancelled");
           } else if (evt.success) {
             setExecutionUI(false, "COMPLETED", "completed");
+            const hadSysTools = Array.isArray(evt.steps) && evt.steps.some((s) => s.tool_name && s.tool_name !== "visualizer");
+            if (!hadSysTools) syncInspectorVisibility("collapse_unless_pinned");
           } else if (evt.partial_success) {
             setExecutionUI(false, "PARTIALLY_COMPLETED", "partially_completed");
+            syncInspectorVisibility("open_action");
           } else {
             setExecutionUI(false, "FAILED", "failed");
+            syncInspectorVisibility("open_action");
           }
         } else {
           toast(evt.success ? "Background task completed." : "Background task finished with issues.", evt.success ? "ok" : "err");
@@ -788,6 +1131,7 @@
     appendMessage("user", cmd, attLabel);
     updateLiveChatProgress("Understanding your request...", "QUEUED");
     resetInspector(cmd);
+    syncInspectorVisibility("collapse_unless_pinned");
     setExecutionUI(true, "QUEUED", "queued", Date.now());
     $("#btn-send").disabled = true;
 
@@ -933,7 +1277,16 @@
       }
 
       $("#messages-list").innerHTML = "";
-      const msgs = conv.messages || [];
+      const rawMsgs = conv.messages || [];
+      const msgs = rawMsgs.filter((m) => {
+        const r = String(m?.role || "").toLowerCase();
+        if (r !== "user" && r !== "assistant" && r !== "system") return false;
+        const meta = m.metadata || {};
+        const comps = meta.components || [];
+        const txt = String(m.content || "").trim();
+        if (r === "assistant" && !comps.length && /^(?:assistant|model|user|system)?$/i.test(txt)) return false;
+        return true;
+      });
       if (!msgs.length) {
         $("#empty-welcome").classList.remove("hidden");
       } else {
@@ -950,7 +1303,15 @@
             m.content,
             infoParts.join(" • "),
             arts,
-            isFailed ? { showRecovery: true, command: meta.command || "" } : null
+            isFailed ? { showRecovery: true, command: meta.command || "" } : null,
+            {
+              components: meta.components || [],
+              activity: meta.activity || [],
+              messageId: m.id,
+              widgetState: meta.widget_state || null,
+              contract: meta.contract || null,
+              command: meta.command || "",
+            }
           );
         }
       }
@@ -1075,6 +1436,8 @@
               ${a.exists ? `<button type="button" class="tiny-btn prev-art" data-id="${esc(a.id)}" data-name="${esc(a.name)}" data-path="${esc(a.file_path)}">Preview</button>
               <button type="button" class="tiny-btn open-art" data-path="${esc(a.file_path)}">Open</button>
               <button type="button" class="tiny-btn reveal-art" data-path="${esc(a.file_path)}">Folder</button>
+              <button type="button" class="tiny-btn copy-art" data-path="${esc(a.file_path)}">Copy Path</button>
+              <button type="button" class="tiny-btn ren-art" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Rename</button>
               <button type="button" class="tiny-btn attach-art" data-name="${esc(a.name)}" data-path="${esc(a.file_path)}">Follow Up</button>` : ""}
               <button type="button" class="tiny-btn danger del-art" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Remove</button>
             </div>
@@ -1083,6 +1446,27 @@
 
       grid.querySelectorAll(".open-art").forEach((b) => (b.onclick = () => openArtifactOnDisk(b.dataset.path)));
       grid.querySelectorAll(".reveal-art").forEach((b) => (b.onclick = () => revealArtifactOnDisk(b.dataset.path)));
+      grid.querySelectorAll(".copy-art").forEach((b) => {
+        b.onclick = () => {
+          navigator.clipboard?.writeText(b.dataset.path || "");
+          toast("Copied artifact path.");
+        };
+      });
+      grid.querySelectorAll(".ren-art").forEach((b) => {
+        b.onclick = async () => {
+          const dlg = await promptInputDialog({ title: "Rename Artifact", label1: "Filename", val1: b.dataset.name });
+          if (!dlg || !dlg.val1?.trim() || dlg.val1.trim() === b.dataset.name) return;
+          try {
+            await api(`/api/artifacts/${encodeURIComponent(b.dataset.id)}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ name: dlg.val1.trim() }),
+            });
+            toast("Artifact renamed.");
+            loadArtifacts();
+          } catch (e) { toast(e.message, "err"); }
+        };
+      });
       grid.querySelectorAll(".attach-art").forEach((b) => {
         b.onclick = () => {
           if (!state.attachments.some((a) => a.path === b.dataset.path)) {
@@ -1472,7 +1856,11 @@
     $$(".starter-card").forEach((b) => (b.onclick = () => executeCommand(b.dataset.prompt)));
 
     $("#btn-toggle-nav").onclick = () => $("#workspace-grid").classList.toggle("nav-collapsed");
-    $("#btn-toggle-inspector").onclick = () => $("#workspace-grid").classList.toggle("insp-collapsed");
+    $("#btn-toggle-inspector").onclick = () => {
+      const grid = $("#workspace-grid");
+      grid.classList.toggle("insp-collapsed");
+      state.inspectorPinned = !grid.classList.contains("insp-collapsed");
+    };
     $("#pill-status").onclick = () => { switchView("settings"); switchSettingsSection("sec-diagnostics"); };
     $("#btn-quick-storage").onclick = () => { switchView("settings"); switchSettingsSection("sec-storage"); };
     $("#btn-palette").onclick = openPalette;

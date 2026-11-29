@@ -1,0 +1,324 @@
+/* ARIA Canvas — Safe GFM Markdown, Offline KaTeX Math & Lazy Prism Code Renderer (v6.0) */
+"use strict";
+
+(() => {
+  const SAFE_HREF_RE = /^(?:https?:\/\/|mailto:|\/|#)/i;
+  const loadedLangs = new Map();
+  let markedConfigured = false;
+
+  const PRISM_DEPS = {
+    c: ["clike", "c"],
+    cpp: ["clike", "c", "cpp"],
+    "c++": ["clike", "c", "cpp"],
+    java: ["clike", "java"],
+    javascript: ["clike", "javascript"],
+    js: ["clike", "javascript"],
+    typescript: ["clike", "javascript", "typescript"],
+    ts: ["clike", "javascript", "typescript"],
+    python: ["python"],
+    py: ["python"],
+    json: ["json"],
+    bash: ["bash"],
+    sh: ["bash"],
+    shell: ["bash"],
+    sql: ["sql"],
+  };
+
+  function escapeHtml(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function sanitizeHref(raw) {
+    const s = String(raw ?? "").trim();
+    if (!s || /[\x00-\x1f]/.test(s)) return "";
+    if (/^\s*(?:javascript|vbscript|data):/i.test(s)) return "";
+    return SAFE_HREF_RE.test(s) ? s : "";
+  }
+
+  function loadScriptOnce(src) {
+    if (loadedLangs.has(src)) return loadedLangs.get(src);
+    const p = new Promise((resolve) => {
+      const sc = document.createElement("script");
+      sc.src = src;
+      sc.async = true;
+      sc.onload = () => resolve(true);
+      sc.onerror = () => resolve(false);
+      document.head.appendChild(sc);
+    });
+    loadedLangs.set(src, p);
+    return p;
+  }
+
+  async function highlightCodeElement(codeEl, rawLang) {
+    if (!codeEl || !window.Prism) return;
+    const langKey = String(rawLang || "text").toLowerCase().trim();
+    const chain = PRISM_DEPS[langKey];
+    if (!chain) return;
+    for (const dep of chain) {
+      await loadScriptOnce(`/vendor/prism/prism-${dep}.min.js`);
+    }
+    const prismLang = langKey === "c++" ? "cpp" : langKey === "py" ? "python" : langKey === "js" ? "javascript" : langKey === "ts" ? "typescript" : langKey === "sh" || langKey === "shell" ? "bash" : langKey;
+    const grammar = window.Prism.languages[prismLang];
+    if (grammar && window.Prism.highlight) {
+      try {
+        codeEl.innerHTML = window.Prism.highlight(codeEl.textContent || "", grammar, prismLang);
+      } catch (_) {}
+    }
+  }
+
+  // Protect code spans & math delimiters before marked parses Markdown
+  function deferIncompleteStreamingMath(src) {
+    let out = src;
+    const ddMatches = [...out.matchAll(/(?<!\\)\$\$/g)];
+    if (ddMatches.length % 2 === 1) {
+      const idx = ddMatches[ddMatches.length - 1].index ?? -1;
+      if (idx >= 0) out = out.slice(0, idx) + "\n\n_Rendering equation…_\n";
+    }
+    const openB = out.lastIndexOf("\\[");
+    const closeB = out.lastIndexOf("\\]");
+    if (openB > closeB) {
+      out = out.slice(0, openB) + "\n\n_Rendering equation…_\n";
+    }
+    const openP = out.lastIndexOf("\\(");
+    const closeP = out.lastIndexOf("\\)");
+    if (openP > closeP) {
+      out = out.slice(0, openP);
+    }
+    return out;
+  }
+
+  function looksLikeInlineMath(rawInner) {
+    const t = String(rawInner || "").trim();
+    if (!t) return false;
+    if (/^\d[\d,.\s]*(?:and|or|to|for|per|usd|inr|eur|[-–]|$)/i.test(t) && !/[\\^_{}=<>]/.test(t)) {
+      return false;
+    }
+    const hasSpacesAtEdge = rawInner !== t;
+    if (hasSpacesAtEdge) {
+      return /[\\^_{}=<>+\-*/]|^[a-zA-Z]$/.test(t);
+    }
+    if (/^\d+(?:[.,]\d+)?%?$/.test(t)) return false;
+    return true;
+  }
+
+  function preprocessContent(rawSrc, isStreaming = false) {
+    let src = String(rawSrc || "").replace(/\r\n?/g, "\n");
+    if (src.length > 60000) src = src.slice(0, 60000) + "\n\n[Truncated for display]";
+
+    // If streaming paused inside an open code fence, close it temporarily so layout never flickers
+    const fenceMatches = src.match(/```/g);
+    const hasOpenFence = Boolean(fenceMatches && fenceMatches.length % 2 === 1);
+    if (isStreaming && hasOpenFence) {
+      src += "\n```";
+    }
+
+    const codeHolders = [];
+    const mathItems = [];
+
+    // 1. Protect fenced & inline code so LaTeX regex never touches code strings
+    src = src.replace(/```[\s\S]*?```|`[^`\n]+`/g, (m) => {
+      const tok = `@@ARIACODE${codeHolders.length}@@`;
+      codeHolders.push(m);
+      return tok;
+    });
+
+    if (isStreaming && !hasOpenFence) {
+      src = deferIncompleteStreamingMath(src);
+    }
+
+    // 2. Protect display math ($$...$$, \[...\], equation/aligned/cases/matrix envs) then inline math (\(...\) and $...$)
+    const pushMath = (expr, displayMode) => {
+      const id = mathItems.length;
+      mathItems.push({ expr: expr.trim(), displayMode });
+      return displayMode ? `\n\n@@ARIAMATH${id}@@\n\n` : `@@ARIAMATH${id}@@`;
+    };
+
+    src = src.replace(/\$\$([\s\S]{1,1800}?)\$\$/g, (_, e) => pushMath(e, true));
+    src = src.replace(/\\\[([\s\S]{1,1800}?)\\\]/g, (_, e) => pushMath(e, true));
+    src = src.replace(
+      /\\begin\{(aligned|align\*?|equation\*?|cases|pmatrix|bmatrix)\}([\s\S]{1,1500}?)\\end\{\1\}/g,
+      (m) => pushMath(m, true)
+    );
+    src = src.replace(/\\\(([^\n\\]*(?:\\.[^\n\\]*)*?)\\\)/g, (_, e) => pushMath(e, false));
+    src = src.replace(/(^|[^\\$])\$([^\n$]{1,420}?)\$(?!\d)/g, (full, pre, expr) => {
+      if (!looksLikeInlineMath(expr)) return full;
+      return `${pre}${pushMath(expr, false)}`;
+    });
+
+    // 3. Restore code holders so marked parses code fences cleanly
+    src = src.replace(/@@ARIACODE(\d+)@@/g, (_, idx) => codeHolders[Number(idx)] || "");
+    return { text: src, mathItems };
+  }
+
+  function renderMathToken(item) {
+    if (window.katex && window.katex.renderToString) {
+      try {
+        const rendered = window.katex.renderToString(item.expr, {
+          displayMode: Boolean(item.displayMode),
+          throwOnError: false,
+          strict: "ignore",
+          trust: false,
+          maxSize: 10,
+          maxExpand: 200,
+        });
+        return item.displayMode ? `<div class="math-block">${rendered}</div>` : `<span class="math-inline">${rendered}</span>`;
+      } catch (_) {}
+    }
+    const cls = item.displayMode ? "math-fallback display" : "math-fallback";
+    return `<code class="${cls}">${escapeHtml(item.expr)}</code>`;
+  }
+
+  function ensureMarkedConfigured() {
+    if (markedConfigured || !window.marked) return;
+    const renderer = new window.marked.Renderer();
+
+    // Strict Security: escape ANY raw inline or block HTML
+    renderer.html = (tok) => escapeHtml(typeof tok === "string" ? tok : tok?.raw || tok?.text || "");
+
+    renderer.link = (tok) => {
+      const href = sanitizeHref(tok.href);
+      const text = tok.tokens ? window.marked.Parser.parseInline(tok.tokens) : escapeHtml(tok.text || "");
+      if (!href) return `<span class="unsafe-link-blocked" title="Unsafe link blocked">${text}</span>`;
+      const ext = /^https?:/i.test(href) ? ' target="_blank" rel="noopener noreferrer"' : "";
+      const titleAttr = tok.title ? ` title="${escapeHtml(tok.title)}"` : "";
+      return `<a href="${escapeHtml(href)}"${titleAttr}${ext}>${text}</a>`;
+    };
+
+    renderer.image = (tok) => {
+      const href = sanitizeHref(tok.href);
+      if (!href || !href.startsWith("/")) {
+        return `<span class="img-alt-fallback">[Image: ${escapeHtml(tok.text || "external image blocked")}]</span>`;
+      }
+      return `<img src="${escapeHtml(href)}" alt="${escapeHtml(tok.text || "")}" style="max-width:100%" />`;
+    };
+
+    renderer.table = (tok) => {
+      const headCells = (tok.header || [])
+        .map((c) => `<th>${window.marked.Parser.parseInline(c.tokens || [])}</th>`)
+        .join("");
+      const bodyRows = (tok.rows || [])
+        .map(
+          (row) =>
+            `<tr>${row.map((c) => `<td>${window.marked.Parser.parseInline(c.tokens || [])}</td>`).join("")}</tr>`
+        )
+        .join("");
+      return `<div class="table-scroll-wrap"><table class="msg-table"><thead><tr>${headCells}</tr></thead><tbody>${bodyRows}</tbody></table></div>`;
+    };
+
+    renderer.code = (tok) => {
+      const rawLang = String(tok.lang || "text").trim();
+      const lang = rawLang.replace(/[^a-zA-Z0-9_+#-]/g, "").slice(0, 24) || "text";
+      const codeText = String(tok.text || "");
+      const low = lang.toLowerCase();
+
+      if (low === "mermaid" || low === "flowchart") {
+        const b64 = btoa(unescape(encodeURIComponent(codeText)));
+        return `<div class="aria-flowchart-embed" data-mermaid-b64="${b64}"></div>`;
+      }
+
+      const canRun = ["python", "py", "c", "cpp", "c++"].includes(low);
+      const runnableBtn = canRun
+        ? `<button type="button" class="tiny-btn run-code-btn" data-lang="${escapeHtml(low)}" title="Run inside sandboxed code_runner">Run</button>`
+        : "";
+      const lineCount = Math.max(1, codeText.split(/\r?\n/).length);
+      return (
+        `<div class="code-block-wrap" data-lang="${escapeHtml(low)}">` +
+        `<div class="code-block-head">` +
+        `<span class="code-lang-pill">${escapeHtml(lang.toUpperCase())} <small>${lineCount}L</small></span>` +
+        `<div class="code-actions">` +
+        `<button type="button" class="tiny-btn copy-code-btn">Copy</button>` +
+        `<button type="button" class="tiny-btn save-code-btn" data-lang="${escapeHtml(low)}">Save</button>` +
+        runnableBtn +
+        `</div></div>` +
+        `<pre><code class="language-${escapeHtml(low)}">${escapeHtml(codeText)}</code></pre>` +
+        `</div>`
+      );
+    };
+
+    window.marked.use({
+      gfm: true,
+      breaks: true,
+      renderer,
+    });
+    markedConfigured = true;
+  }
+
+  function renderRichMarkdownInto(container, rawText, options = {}) {
+    if (!container) return;
+    const isStreaming = Boolean(options.streaming);
+    const { text, mathItems } = preprocessContent(rawText, isStreaming);
+
+    let html = "";
+    if (window.marked) {
+      ensureMarkedConfigured();
+      try {
+        html = window.marked.parse(text);
+      } catch (_) {
+        html = `<p>${escapeHtml(rawText)}</p>`;
+      }
+    } else {
+      html = `<pre style="white-space:pre-wrap">${escapeHtml(rawText)}</pre>`;
+    }
+
+    // Inject safe KaTeX math after Markdown layout
+    html = html.replace(/@@ARIAMATH(\d+)@@/g, (_, idx) => {
+      const item = mathItems[Number(idx)];
+      return item ? renderMathToken(item) : "";
+    });
+
+    container.innerHTML = html || "<p></p>";
+
+    // Hydrate Mermaid / Flowchart fenced blocks via trusted SVG renderer
+    container.querySelectorAll(".aria-flowchart-embed").forEach((slot) => {
+      try {
+        const src = decodeURIComponent(escape(atob(slot.dataset.mermaidB64 || "")));
+        if (window.AriaCanvas?.renderMermaidFlowchart) {
+          window.AriaCanvas.renderMermaidFlowchart(slot, src);
+        } else {
+          slot.innerHTML = `<pre><code>${escapeHtml(src)}</code></pre>`;
+        }
+      } catch (_) {
+        slot.textContent = "Flowchart could not be rendered.";
+      }
+    });
+
+    // Attach code block actions
+    container.querySelectorAll(".code-block-wrap").forEach((wrap) => {
+      const codeEl = wrap.querySelector("code");
+      const rawCode = codeEl?.textContent || "";
+      const lang = wrap.dataset.lang || "text";
+
+      wrap.querySelector(".copy-code-btn")?.addEventListener("click", (ev) => {
+        navigator.clipboard?.writeText(rawCode);
+        const b = ev.currentTarget;
+        b.textContent = "Copied";
+        setTimeout(() => (b.textContent = "Copy"), 1400);
+      });
+
+      wrap.querySelector(".save-code-btn")?.addEventListener("click", () => {
+        if (options.onSaveCode) options.onSaveCode(rawCode, lang);
+      });
+
+      wrap.querySelector(".run-code-btn")?.addEventListener("click", () => {
+        if (options.onRunCode) options.onRunCode(rawCode, lang);
+      });
+
+      // Defer syntax highlighting until stream finishes so tokens render instantaneously without flicker
+      if (!isStreaming && codeEl) {
+        highlightCodeElement(codeEl, lang);
+      }
+    });
+  }
+
+  window.AriaMarkdown = {
+    escapeHtml,
+    sanitizeHref,
+    renderInto: renderRichMarkdownInto,
+    highlightCodeElement,
+  };
+})();

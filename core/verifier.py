@@ -11,9 +11,47 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from core.content_validator import ContentValidator
+from core.content_validator import ContentValidator, sanitize_model_output
+from core.contracts import DeliverableType, IntentCategory, OutcomeStatus, TaskContract, VISUAL_DELIVERABLE_TYPES
 from memory.database import db
 from tools.window_patterns import find_window_by_pattern
+
+
+_VISUAL_COMP_TYPE_MAP: dict[str, set[str]] = {
+    DeliverableType.MATHEMATICAL_GRAPH: {"math_graph", "line_chart"},
+    DeliverableType.DATA_CHART: {"bar_chart", "line_chart", "pie_chart", "scatter_plot", "histogram", "math_graph"},
+    DeliverableType.DIAGRAM: {"educational_diagram", "flowchart"},
+    DeliverableType.FLOWCHART: {"flowchart", "educational_diagram"},
+    DeliverableType.INTERACTIVE_WIDGET: {"interactive_calculator", "interactive_demo"},
+}
+
+_PLOTTING_CODE_SUBSTITUTION_RE = re.compile(
+    r"```(?:python|py)?[\s\S]*?(?:import\s+matplotlib|from\s+matplotlib|plt\.plot|plt\.show|plt\.figure)",
+    re.IGNORECASE,
+)
+
+
+def _component_has_valid_payload(comp: dict[str, Any]) -> bool:
+    """Confirm a Canvas visual component actually holds plottable/renderable data."""
+    if not isinstance(comp, dict):
+        return False
+    ctype = str(comp.get("type") or "").lower()
+    data = comp.get("data") or {}
+    if not isinstance(data, dict):
+        return False
+    if ctype == "math_graph":
+        series = data.get("series") or []
+        return any(isinstance(s, dict) and len(s.get("points") or []) >= 2 for s in series)
+    if ctype in ("line_chart", "bar_chart", "pie_chart", "scatter_plot", "histogram"):
+        series = data.get("series") or []
+        return any(isinstance(s, dict) and len(s.get("values") or []) >= 1 for s in series)
+    if ctype == "flowchart":
+        return len(data.get("nodes") or []) >= 1
+    if ctype == "educational_diagram":
+        return bool(data.get("kind"))
+    if ctype in ("interactive_calculator", "interactive_demo"):
+        return bool(data.get("template"))
+    return True
 
 
 @dataclass
@@ -22,11 +60,19 @@ class VerificationReport:
     checks: list[dict[str, Any]] = field(default_factory=list)
     failures: list[str] = field(default_factory=list)
     artifacts: list[dict[str, Any]] = field(default_factory=list)
+    outcomes: list[dict[str, Any]] = field(default_factory=list)
+    overall_status: str = "completed"  # completed | partially_completed | failed
 
     @property
     def summary(self) -> str:
-        if not self.checks:
+        if not self.checks and not self.outcomes:
             return "No verifiable external artifacts or OS side-effects required."
+        if self.outcomes:
+            v = sum(1 for o in self.outcomes if o.get("status") == OutcomeStatus.VERIFIED)
+            t = len(self.outcomes)
+            if self.verified:
+                return f"Objective verification passed ({v}/{t} required outcomes verified)."
+            return f"Partial/incomplete verification ({v}/{t} outcomes verified): {'; '.join(self.failures)}"
         passed = sum(1 for c in self.checks if c["passed"])
         if self.verified:
             return f"Independent verification passed ({passed}/{len(self.checks)} checks)."
@@ -34,7 +80,7 @@ class VerificationReport:
 
 
 class VerificationEngine:
-    """Performs post-task verification across documents, code, files, apps, and browser."""
+    """Performs post-task objective verification across documents, code, files, apps, and browser/media."""
 
     def verify_task(
         self,
@@ -42,9 +88,20 @@ class VerificationEngine:
         step_records: list[dict[str, Any]],
         task_id: str = "",
         conversation_id: str = "",
+        contract: TaskContract | None = None,
+        components: list[dict[str, Any]] | None = None,
+        final_output: str = "",
+        frontend_render_ok: bool | None = None,
     ) -> VerificationReport:
         report = VerificationReport(verified=True)
         cmd_lower = (command or "").lower()
+        comps = [c for c in (components or []) if isinstance(c, dict)]
+        clean_out = sanitize_model_output(final_output or "")
+
+        # Never accept bare role-label leakage as a valid completed answer
+        if final_output and clean_out.strip().lower() in ("assistant", "user", "system", "model"):
+            report.verified = False
+            report.failures.append("Response contained invalid protocol/role token leakage.")
 
         # 1. Inspect every produced file artifact independently on disk
         seen_paths: set[str] = set()
@@ -131,7 +188,160 @@ class VerificationEngine:
                         "detail": f"Window verified for {app}" if w else f"Process verified for {app}",
                     })
 
+        # 4. Evaluate objective-level outcomes & deliverables from TaskContract
+        if contract and contract.required_outcomes:
+            self._evaluate_contract_outcomes(
+                report,
+                contract,
+                step_records,
+                exts_created,
+                components=comps,
+                final_output=clean_out,
+                frontend_render_ok=frontend_render_ok,
+            )
+
+        if not report.verified:
+            any_ok = any(o.get("status") == OutcomeStatus.VERIFIED for o in report.outcomes) or any(
+                c.get("passed") for c in report.checks
+            ) or any(s.get("success") for s in step_records)
+            report.overall_status = "partially_completed" if any_ok else "failed"
+        else:
+            report.overall_status = "completed"
+
         return report
+
+    def _evaluate_contract_outcomes(
+        self,
+        report: VerificationReport,
+        contract: TaskContract,
+        step_records: list[dict[str, Any]],
+        exts_created: set[str],
+        components: list[dict[str, Any]] | None = None,
+        final_output: str = "",
+        frontend_render_ok: bool | None = None,
+    ) -> None:
+        svc_l = (contract.service or "").lower()
+        browser_steps = [s for s in step_records if s.get("tool_name") == "browser_control"]
+        app_steps = [s for s in step_records if s.get("tool_name") in ("desktop_automation", "app_launcher")]
+        code_steps = [s for s in step_records if s.get("tool_name") == "code_runner"]
+        comps = list(components or [])
+        req_visuals = contract.required_visual_deliverables() if hasattr(contract, "required_visual_deliverables") else []
+
+        for req in contract.required_outcomes:
+            key = req.key
+            status = OutcomeStatus.UNVERIFIED
+            detail = ""
+
+            if key == "app_open":
+                app_ok = any(s.get("success") for s in app_steps) or any(
+                    bool((s.get("data") or {}).get("browser_channel")) and s.get("success") for s in browser_steps
+                )
+                status = OutcomeStatus.VERIFIED if app_ok else OutcomeStatus.FAILED
+                detail = f"{contract.application or 'Application'} session active" if app_ok else f"Failed to open {contract.application or 'application'}"
+
+            elif key in ("site_loaded", "browser_verified"):
+                site_ok = any(
+                    s.get("success") and (
+                        not svc_l or svc_l in str((s.get("data") or {}).get("url") or "").lower()
+                        or svc_l in str((s.get("data") or {}).get("title") or "").lower()
+                    )
+                    for s in browser_steps
+                )
+                status = OutcomeStatus.VERIFIED if site_ok else OutcomeStatus.FAILED
+                detail = f"{contract.service or 'Target page'} loaded" if site_ok else f"Target site '{contract.service}' did not load"
+
+            elif key in ("channel_identified", "video_belongs_to_channel"):
+                ch_ok = any(
+                    s.get("success") and bool((s.get("data") or {}).get("channel_matched"))
+                    for s in browser_steps
+                )
+                status = OutcomeStatus.VERIFIED if ch_ok else OutcomeStatus.FAILED
+                detail = "Channel/video ownership confirmed from DOM" if ch_ok else "Requested channel/video match not verified"
+
+            elif key == "media_playing":
+                play_ok = any(
+                    s.get("success")
+                    and (s.get("params") or {}).get("action") == "media_control"
+                    and bool((s.get("data") or {}).get("playing_advancing"))
+                    and not bool((s.get("data") or {}).get("ad_showing"))
+                    for s in browser_steps
+                )
+                status = OutcomeStatus.VERIFIED if play_ok else OutcomeStatus.FAILED
+                if not play_ok:
+                    mc = next((s for s in reversed(browser_steps) if (s.get("params") or {}).get("action") == "media_control"), None)
+                    detail = (mc or {}).get("error") or "Media playback time advancement was not verified"
+                else:
+                    mc = next((s for s in reversed(browser_steps) if (s.get("params") or {}).get("action") == "media_control" and s.get("success")), {})
+                    detail = f"Playback advancing ({(mc.get('data') or {}).get('current_time_t1')}s -> {(mc.get('data') or {}).get('current_time_t2')}s)"
+
+            elif key == "media_paused":
+                p_ok = any(
+                    s.get("success") and (s.get("params") or {}).get("action") == "media_control" and bool((s.get("data") or {}).get("paused"))
+                    for s in browser_steps
+                )
+                status = OutcomeStatus.VERIFIED if p_ok else OutcomeStatus.FAILED
+                detail = "Player paused" if p_ok else "Pause state unverified"
+
+            elif key == "file_verified":
+                f_ok = bool(exts_created) and all(c.get("passed") for c in report.checks if c.get("target") and not str(c.get("target")).startswith("app:"))
+                status = OutcomeStatus.VERIFIED if f_ok else OutcomeStatus.FAILED
+                detail = "Output file verified on disk" if f_ok else "Document verification failed or missing"
+
+            elif key in ("code_ran", "tests_passed"):
+                c_ok = any(s.get("success") for s in code_steps)
+                status = OutcomeStatus.VERIFIED if c_ok else OutcomeStatus.FAILED
+                detail = "Compiled and test cases verified" if c_ok else "Code execution/testing failed"
+
+            elif key == "visual_rendered":
+                valid_comps = [c for c in comps if _component_has_valid_payload(c)]
+                missing_types: list[str] = []
+                for dv in req_visuals:
+                    allowed_types = _VISUAL_COMP_TYPE_MAP.get(dv.type, set())
+                    if allowed_types and not any(str(c.get("type") or "").lower() in allowed_types for c in valid_comps):
+                        missing_types.append(dv.type)
+                has_unrequested_plot_code = (
+                    (not getattr(contract, "code_requested", False))
+                    and bool(_PLOTTING_CODE_SUBSTITUTION_RE.search(final_output or ""))
+                )
+                if frontend_render_ok is False:
+                    status = OutcomeStatus.FAILED
+                    detail = "Frontend failed to render the visual component cleanly in ARIA Canvas."
+                elif not valid_comps or missing_types:
+                    status = OutcomeStatus.FAILED
+                    if has_unrequested_plot_code:
+                        detail = "Required visual graph/diagram was omitted and substituted with unrequested Python plotting code."
+                    else:
+                        detail = f"Expected visual deliverable(s) {missing_types or ['component']} were not produced with valid renderable data."
+                else:
+                    status = OutcomeStatus.VERIFIED
+                    detail = f"Validated {len(valid_comps)} visual component(s) ({', '.join(str(c.get('type')) for c in valid_comps)})"
+
+            elif key == "source_code_included":
+                has_fence = bool(re.search(r"```[a-zA-Z0-9+#\-]*\n[\s\S]{10,}?```", final_output or ""))
+                status = OutcomeStatus.VERIFIED if has_fence else OutcomeStatus.FAILED
+                detail = "Requested code block included cleanly" if has_fence else "User requested code, but no valid code block was delivered."
+
+            elif key in ("explanation_delivered", "answer_streamed"):
+                txt = (final_output or "").strip()
+                ans_ok = bool(txt) and txt.lower() not in ("assistant", "user", "system", "model")
+                if ans_ok or key == "answer_streamed" and any(s.get("success") for s in step_records):
+                    status = OutcomeStatus.VERIFIED
+                    detail = "Clean formatted response delivered"
+                else:
+                    status = OutcomeStatus.FAILED
+                    detail = "Response text was empty or contained invalid role leakage."
+
+            else:
+                any_ok = any(s.get("success") for s in step_records)
+                status = OutcomeStatus.VERIFIED if any_ok else OutcomeStatus.UNVERIFIED
+                detail = "Step executed cleanly" if any_ok else "Outcome unverified"
+
+            report.outcomes.append({"key": req.key, "name": req.name, "status": status, "detail": detail})
+            report.checks.append({"target": req.name, "passed": status == OutcomeStatus.VERIFIED, "detail": detail})
+            if req.required and status != OutcomeStatus.VERIFIED:
+                report.verified = False
+                if detail not in report.failures:
+                    report.failures.append(detail)
 
     def _verify_file_on_disk(self, path: Path, command: str, meta: dict[str, Any]) -> dict[str, Any]:
         if not path.exists():

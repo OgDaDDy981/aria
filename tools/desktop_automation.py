@@ -34,6 +34,10 @@ class DesktopAutomationTool:
         "focus_window, arrange_window, inspect_controls, click_control, type_text, shortcut, "
         "dismiss_dialog, capture_and_read, whatsapp_message."
     )
+    CAPABILITIES = ["open_app", "close_app", "window_management", "uia_controls", "keyboard_mouse_fallback"]
+    SIDE_EFFECTS = "desktop_ui_and_process_control"
+    VERIFICATION_CAPABILITIES = ["window_title_match", "process_active"]
+    SAFE_TO_RETRY = True
     PARAMETERS_SCHEMA = {
         "type": "object",
         "required": ["action"],

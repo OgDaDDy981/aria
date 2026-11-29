@@ -59,6 +59,8 @@ TITLE_PATTERNS: dict[str, list[str]] = {
     "intellij":             ["IntelliJ"],
     "eclipse":              ["Eclipse"],
     "git bash":             ["Git Bash", "MINGW"],
+    "python":               ["Python", "python.exe"],
+    "idle":                 ["IDLE", "Python"],
     # System
     "file explorer":        ["File Explorer", "This PC", "Documents"],
     "explorer":             ["File Explorer", "This PC"],
@@ -118,6 +120,7 @@ APP_REGISTRY = {
     "vscode": "code",
     "vs code": "code",
     "visual studio code": "code",
+    "python": "python.exe",
 
     # Media
     "spotify": "spotify:",

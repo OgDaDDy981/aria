@@ -53,6 +53,13 @@ class FileManagerTool:
         "copy, move, rename, delete, mkdir, inspect, duplicates, archive_create, "
         "archive_extract, organize_preview, organize_apply)."
     )
+    CAPABILITIES = [
+        "file_create", "file_read", "pdf_read", "list_dir", "search_files",
+        "copy_move_rename_delete", "duplicates_hash", "archive_zip", "two_phase_organize",
+    ]
+    SIDE_EFFECTS = "filesystem_mutations_within_sandbox"
+    VERIFICATION_CAPABILITIES = ["sha256_hash", "byte_size", "exists_check"]
+    SAFE_TO_RETRY = True
     PARAMETERS_SCHEMA = {
         "type": "object",
         "required": ["operation"],

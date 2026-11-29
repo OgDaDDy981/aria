@@ -1,38 +1,37 @@
-# ARIA Architecture Specification (v5.1 Flagship)
+# ARIA Architecture Specification (v6.0 Next-Gen)
 
 ## 1. System Overview
-ARIA (**Autonomous Responsive Intelligent Agent**) is a local-first, offline-capable Windows 11 desktop software automation platform powered by native Ollama streaming tool-calling and multimodal vision, hosted inside a lightweight **Edge WebView2 (`pywebview`) + Flask loopback (`127.0.0.1:5050`)** desktop shell.
+ARIA (**Autonomous Responsive Intelligent Agent**) integrates three cohesive responsibilities inside a single local-first Windows 11 desktop application powered by Ollama (`qwen3.5:4b` primary, `qwen3.5:2b` Eco fallback) and hosted via **Edge WebView2 (`pywebview`) + Flask loopback (`127.0.0.1:5050`)**:
+
+- **ARIA Intelligence:** Hybrid deterministic + compact JSON routing across 18 `IntentCategory` classes, exact entity preservation (`NamedEntity`), contextual polysemy disambiguation (`TaskContract`), and separated compact chat vs execution prompts (`core/prompts.py`).
+- **ARIA Operator:** Contract-constrained Windows desktop automation, visible/headless Chrome & Edge `BrowserControlTool` with DOM search/selection and HTML5 `<video>`/`<audio>` `currentTime` playback verification, deterministic Office document creation (`python-docx`, `openpyxl`, `python-pptx`, `reportlab`), C/C++/Python sandboxed execution, and objective outcome verification (`VerificationEngine`).
+- **ARIA Canvas:** Zero-CDN offline rendering suite (`web/vendor/` + `web/canvas/`, `~923 KB` total `web/`) providing streamed GFM Markdown (`marked`), sandboxed offline `KaTeX` equations, lazy `Prism` syntax highlighting (`Copy`/`Save`/`Run`), AST-sampled deterministic SVG math plots & data charts, topological cycle-aware SVG diagrams & flowcharts, and 13 zero-LLM interactive widgets persisted to SQLite message metadata.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
 │               Windows 11 Native Desktop Shell (main.py)                 │
 │   Edge WebView2 (pywebview) • Tray Icon (pystray) • Drag & Drop Bridge  │
 ├─────────────────────────────────────────────────────────────────────────┤
-│   Offline Static SPA (web/: index.html, style.css, app.js)              │
-│   Conversations Sidebar • Active-Task Banner • Inspector • Ctrl+K       │
+│   Offline Static SPA & ARIA Canvas (web/index.html, app.js, canvas/*)   │
+│   Editorial Prose • KaTeX • Lazy Prism • Native SVG Charts/Diagrams     │
+│   13 Interactive Widgets • Activity Accordion • Smart Artifacts         │
 └───────────────────────────────┬─────────────────────────────────────────┘
                                 │ Loopback HTTP / Sequenced SSE (?after_seq)
 ┌───────────────────────────────▼─────────────────────────────────────────┐
 │            Local API, Task & State Layer (server.py + task_manager)     │
-│  Intent Routing • Ambiguity Check • HITL Gate • Pause/Takeover/Stop     │
+│  Intent & TaskContract • Activity/Delta/Component Channels • HITL Gate  │
 ├──────────────────┬─────────────────────────────┬────────────────────────┤
 │  core/           │  models/                    │  safety/               │
-│  • orchestrator  │  • ollama_client (httpx)    │  • Sandbox & Path Rules│
+│  • contracts     │  • ollama_client (httpx)    │  • Sandbox & Path Rules│
 │  • intent        │  • inference_manager        │  • AST Python/C Guards │
-│  • document_schema (Eco/Balanced/Perf +        │  • Artifact Path Guard │
-│  • verifier      │     VRAM Idle Reaper)       │                        │
-│  • recovery      │                             │  memory/               │
-│  • content_validator (context-aware masking)   │  • database.py         │
-│  • task_manager  │  Ollama 127.0.0.1:11434     │    (SQLite WAL + FTS5  │
-│                  │  • qwen3.5:4b (Primary 4B)  │     + Conversations +  │
-│  tools/          │  • qwen3.5:2b (Eco 2B)      │     Windows DPAPI)     │
-│  • file_manager  │                             │  • logger.py (75MB cap)│
-│  • office_suite (python-docx + Win32 Word COM) │                        │
-│  • code_runner   │                             │                        │
-│  • browser_ctrl  │                             │                        │
-│  • desktop_auto  │                             │                        │
-│  • system_info   │                             │                        │
-│  • content_gen (single-call + sectioned retry) │                             │
+│  • prompts       │     (Eco/Balanced/Perf +    │  • Canvas Allowlist &  │
+│  • canvas_schema │     VRAM Idle Reaper)       │    SafeMathExpression  │
+│  • orchestrator  │                             │                        │
+│  • verifier      │  Ollama 127.0.0.1:11434     │  memory/               │
+│  • recovery      │  • qwen3.5:4b (Primary 4B)  │  • database.py         │
+│  • task_manager  │  • qwen3.5:2b (Eco 2B)      │    (SQLite WAL + FTS5  │
+│  tools/          │                             │     + Widget State +   │
+│  • browser_ctrl  │  desktop/office/code/files  │     Windows DPAPI)     │
 └──────────────────┴─────────────────────────────┴────────────────────────┘
 ```
 

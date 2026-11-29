@@ -166,7 +166,7 @@ class HardwareMonitor:
                 ],
                 capture_output=True,
                 text=True,
-                timeout=2.0,
+                timeout=3.5,
                 creationflags=creationflags,
             )
             if res.returncode == 0 and res.stdout.strip():

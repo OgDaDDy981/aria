@@ -548,3 +548,24 @@ class ContentValidator:
             topic_matched=True,
             details={"input_validated": True, "word_count": words, "section_count": sections},
         )
+
+
+_PROTOCOL_TOKEN_RE = re.compile(
+    r"(?:<\|(?:im_start|im_end|endoftext|end|assistant|user|system|start_of_turn|end_of_turn)[^|>]*\|>|<start_of_turn>(?:model|user)\s*|<end_of_turn>|<think>[\s\S]*?</think>)",
+    re.IGNORECASE,
+)
+
+
+def sanitize_model_output(text: str) -> str:
+    """
+    Strip internal chat-template tokens, leaked thinking blocks, or bare role markers
+    while strictly preserving math, LaTeX, Unicode, curly braces, and code indentation.
+    """
+    if not text:
+        return ""
+    cleaned = _PROTOCOL_TOKEN_RE.sub("", text)
+    cleaned = re.sub(r"^(?:\s*(?:assistant|model)\s*(?::\s*|\r?\n\s*))+", "", cleaned, flags=re.IGNORECASE)
+    stripped = cleaned.strip()
+    if stripped.lower() in ("assistant", "user", "system", "model"):
+        return ""
+    return stripped

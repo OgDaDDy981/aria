@@ -657,9 +657,13 @@ class TestComprehensiveAudit18(unittest.TestCase):
                 page.click("#btn-toggle-nav")
                 self.assertTrue("nav-collapsed" in page.get_attribute("#workspace-grid", "class"))
                 page.click("#btn-toggle-nav")
+                was_insp_collapsed = "insp-collapsed" in (page.get_attribute("#workspace-grid", "class") or "")
                 page.click("#btn-toggle-inspector")
-                self.assertTrue("insp-collapsed" in page.get_attribute("#workspace-grid", "class"))
+                after_first = "insp-collapsed" in (page.get_attribute("#workspace-grid", "class") or "")
+                self.assertNotEqual(was_insp_collapsed, after_first)
                 page.click("#btn-toggle-inspector")
+                after_second = "insp-collapsed" in (page.get_attribute("#workspace-grid", "class") or "")
+                self.assertEqual(was_insp_collapsed, after_second)
 
                 # Workflow Add + Delete via modal & confirm
                 page.click("#btn-add-workflow")

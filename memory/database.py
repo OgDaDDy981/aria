@@ -12,6 +12,7 @@ import ctypes.wintypes
 import json
 import os
 import re
+import shutil
 import sqlite3
 import threading
 import time
@@ -89,25 +90,81 @@ def dpapi_unprotect(encoded: str) -> str:
         return ""
 
 
-def derive_conversation_title(command: str) -> str:
-    """Generate a concise, meaningful conversation title from the initial prompt."""
+_GREETING_ONLY_RE = re.compile(
+    r"^(?:h[iey]+(?:\s+there|\s+aria)?|hello(?:\s+aria|\s+there)?|good\s+(?:morning|afternoon|evening)|"
+    r"thanks?(?:\s+you)?|ok(?:ay)?|yo|sup|how\s+are\s+you|who\s+are\s+you|test)[!?. ]*$",
+    re.IGNORECASE,
+)
+
+
+def _to_title_case(text: str) -> str:
+    """Format short conversation titles cleanly while preserving acronyms."""
+    small = {"a", "an", "and", "as", "at", "by", "for", "in", "of", "on", "or", "the", "to", "via", "with"}
+    words = text.split()
+    out: list[str] = []
+    for idx, w in enumerate(words):
+        if w.isupper() and len(w) >= 2:
+            out.append(w)
+        elif idx not in (0, len(words) - 1) and w.lower() in small:
+            out.append(w.lower())
+        else:
+            out.append(w[:1].upper() + w[1:])
+    return " ".join(out)
+
+
+def derive_conversation_title(command: str, allow_greeting_provisional: bool = True) -> str:
+    """Generate a concise, meaningful conversation title from the user's subject."""
     raw = re.sub(r"\s+", " ", (command or "").strip())
-    if not raw:
+    if not raw or raw.lower() in ("assistant", "user", "system", "model"):
         return "New Chat"
-    cleaned = re.sub(
-        r"^(?:can\s+you\s+|could\s+you\s+|please\s+|hey\s+aria[,]?\s*)",
+    if allow_greeting_provisional and _GREETING_ONLY_RE.match(raw):
+        return "New Chat"
+
+    # Collapse verbose directory paths to filename
+    cleaned = re.sub(r"(?:[A-Za-z]:\\|/)[^\s\"']+[\\/]([^\\/\s\"']+)", r"\1", raw)
+
+    # Strip conversational request filler prefixes cleanly
+    prefix_re = re.compile(
+        r"^(?:can\s+you\s+|could\s+you\s+|would\s+you\s+|please\s+|hey\s+aria[,]?\s*|"
+        r"tell\s+me\s+(?:and\s+)?|explain\s+(?:to\s+)?me\s+|the\s+concept\s+of\s+|"
+        r"explain\s+|describe\s+|show\s+me\s+|give\s+me\s+|create\s+|make\s+|build\s+|"
+        r"open\s+a\s+word\s+(?:blank\s+)?document\s+and\s+(?:inside\s+)?(?:add|write)\s+|"
+        r"detailed\s+notes\s+(?:for|on|about)\s+|notes\s+(?:for|on|about)\s+|"
+        r"plot\s+(?:an?\s+)?(?:example\s+)?(?:graph|chart|curve)\s+(?:of|for)\s+|what\s+is\s+|what\s+are\s+|how\s+does\s+)+",
+        re.IGNORECASE,
+    )
+    topic = prefix_re.sub("", cleaned).strip(" ?!.")
+    # Strip trailing fluff clauses
+    topic = re.sub(
+        r"\s+(?:with\s+the\s+help\s+of\s+.*|with\s+(?:equations|graphs|examples|diagrams).*|"
+        r"using\s+(?:equations|graphs).*|in\s+the\s+most\s+simple\s+way.*|i\s+want\s+to\s+understand.*|"
+        r"and\s+explain\s+why.*)$",
         "",
-        raw,
+        topic,
         flags=re.IGNORECASE,
-    ).strip(" ?!.")
-    # Collapse verbose directory paths to their filename so sidebar titles stay scannable
-    cleaned = re.sub(r"(?:[A-Za-z]:\\|/)[^\s\"']+[\\/]([^\\/\s\"']+)", r"\1", cleaned)
-    if not cleaned:
-        cleaned = raw
-    if len(cleaned) <= 52:
-        return cleaned[0].upper() + cleaned[1:]
-    cut = cleaned[:51].rsplit(" ", 1)[0]
-    return (cut[0].upper() + cut[1:] + "…") if cut else (cleaned[:51] + "…")
+    ).strip(" ?!.,;:")
+
+    if not topic or topic.lower() in ("this stuff", "this", "it", "that", "assistant", "user", "system"):
+        topic = cleaned
+    if topic.lower() in ("assistant", "user", "system", "model"):
+        return "New Chat"
+
+    # Contextual prefix when user asked to understand/explain vs plot
+    low_raw = raw.lower()
+    if re.search(r"\b(?:explain|understand|concept|what\s+is)\b", low_raw) and not topic.lower().startswith("understanding "):
+        if len(topic.split()) <= 5 and not any(k in low_raw for k in ("document", "notes", "plot ", "chart", "code")):
+            topic = f"Understanding {_to_title_case(topic)}"
+        else:
+            topic = _to_title_case(topic)
+    elif re.search(r"\bnotes\b", low_raw) and "notes" not in topic.lower() and len(topic.split()) <= 4:
+        topic = f"{_to_title_case(topic)} Notes"
+    else:
+        topic = _to_title_case(topic)
+
+    if len(topic) <= 52:
+        return topic
+    cut = topic[:51].rsplit(" ", 1)[0]
+    return (cut + "…") if cut else (topic[:51] + "…")
 
 
 # ─── SQLite Database ──────────────────────────────────────────────────────────
@@ -170,6 +227,46 @@ class AriaDatabase:
         cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
         if col not in cols:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
+    def _repair_malformed_history(self, conn: sqlite3.Connection) -> None:
+        """Back up DB if malformed role/title entries exist, then clean corrupt artifacts safely."""
+        bad_msgs = conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE lower(trim(role)) NOT IN ('user', 'assistant', 'system') "
+            "OR lower(trim(content)) IN ('assistant', 'user', 'system', 'model') OR trim(content) = ''"
+        ).fetchone()[0]
+        bad_convs = conn.execute(
+            "SELECT id, title FROM conversations WHERE lower(trim(title)) IN ('assistant', 'user', 'system', 'model', '')"
+        ).fetchall()
+        if not bad_msgs and not bad_convs:
+            return
+        try:
+            if self.db_path.exists():
+                bak = self.db_path.with_name(f"{self.db_path.stem}_pre_repair_{int(time.time())}.db.bak")
+                if not bak.exists():
+                    shutil.copy2(self.db_path, bak)
+        except Exception:
+            pass
+        if bad_msgs:
+            conn.execute(
+                "DELETE FROM messages WHERE lower(trim(role)) NOT IN ('user', 'assistant', 'system') "
+                "OR lower(trim(content)) IN ('assistant', 'user', 'system', 'model') OR trim(content) = ''"
+            )
+            logger.info(f"Removed {bad_msgs} malformed role/empty message row(s) from SQLite history.", "DB")
+        for cr in conn.execute("SELECT id, title, manual_title FROM conversations").fetchall():
+            tl = str(cr["title"] or "").strip().lower()
+            if tl in ("assistant", "user", "system", "model", "") or (tl == "new chat" and not cr["manual_title"]):
+                u_rows = conn.execute(
+                    "SELECT content FROM messages WHERE conversation_id = ? AND role = 'user' ORDER BY id ASC LIMIT 8",
+                    (cr["id"],),
+                ).fetchall()
+                for ur in u_rows:
+                    cand = derive_conversation_title(ur["content"], allow_greeting_provisional=True)
+                    if cand != "New Chat":
+                        conn.execute("UPDATE conversations SET title = ? WHERE id = ?", (cand, cr["id"]))
+                        break
+                else:
+                    if tl in ("assistant", "user", "system", "model", ""):
+                        conn.execute("UPDATE conversations SET title = 'New Chat' WHERE id = ?", (cr["id"],))
 
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:
@@ -326,6 +423,7 @@ class AriaDatabase:
             )
 
             # Safe incremental schema upgrades for existing aria.db databases
+            self._ensure_column(conn, "conversations", "manual_title", "INTEGER DEFAULT 0")
             self._ensure_column(conn, "tasks", "conversation_id", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "tasks", "current_operation", "TEXT DEFAULT ''")
             self._ensure_column(conn, "tasks", "verification_json", "TEXT DEFAULT '{}'")
@@ -338,6 +436,8 @@ class AriaDatabase:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_conv ON tasks(conversation_id, created_at)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_artifacts_conv ON artifacts(conversation_id, created_at)")
+
+            self._repair_malformed_history(conn)
 
             # Sanitize stale legacy llava preference if present
             row_vm = conn.execute("SELECT value FROM preferences WHERE key = 'vision_model'").fetchone()
@@ -536,6 +636,7 @@ class AriaDatabase:
         active_task_id: str | None = None,
         pending_clarification: dict | None = None,
         bump_activity: bool = True,
+        manual_title: bool | None = None,
     ) -> bool:
         if not conv_id:
             return False
@@ -546,8 +647,14 @@ class AriaDatabase:
             sets.append("last_activity_at = ?")
             vals.append(now)
         if title is not None:
+            clean_t = title.strip()[:80] or "New Chat"
+            if clean_t.lower() in ("assistant", "user", "system", "model"):
+                clean_t = "New Chat"
             sets.append("title = ?")
-            vals.append(title.strip()[:80] or "New Chat")
+            vals.append(clean_t)
+        if manual_title is not None:
+            sets.append("manual_title = ?")
+            vals.append(1 if manual_title else 0)
         if status is not None:
             sets.append("status = ?")
             vals.append(status)
@@ -637,6 +744,21 @@ class AriaDatabase:
         task_id: str = "",
         metadata: dict | None = None,
     ) -> int:
+        norm_role = str(role or "").strip().lower()
+        if norm_role not in ("user", "assistant", "system"):
+            raise ValueError(f"Invalid conversation message role: {role!r}")
+
+        text = str(content or "")
+        if norm_role == "assistant":
+            from core.content_validator import sanitize_model_output
+            text = sanitize_model_output(text)
+            has_comp = bool((metadata or {}).get("components") or (metadata or {}).get("artifacts"))
+            if not text:
+                if has_comp:
+                    text = "Generated the requested output below."
+                else:
+                    raise ValueError("Refusing to persist empty or bare role-marker assistant message.")
+
         now = time.time()
         with self._lock, self._connect() as conn:
             if conversation_id:
@@ -655,8 +777,8 @@ class AriaDatabase:
                     session_id,
                     conversation_id,
                     task_id,
-                    role,
-                    content,
+                    norm_role,
+                    text,
                     json.dumps(attachments or []),
                     json.dumps(metadata or {}),
                     now,
@@ -909,6 +1031,33 @@ class AriaDatabase:
             cur = conn.execute("DELETE FROM artifacts WHERE id = ?", (artifact_id,))
             return cur.rowcount > 0
 
+    def rename_artifact_record(self, artifact_id: str, new_name: str, new_path: str) -> dict | None:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE artifacts SET name = ?, file_path = ? WHERE id = ?",
+                (new_name, new_path, artifact_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute("SELECT * FROM artifacts WHERE id = ?", (artifact_id,)).fetchone()
+            return dict(row) if row else None
+
+    def update_message_metadata(self, message_id: int, patch: dict[str, Any]) -> bool:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT metadata_json FROM messages WHERE id = ?", (message_id,)).fetchone()
+            if not row:
+                return False
+            try:
+                cur_meta = json.loads(row["metadata_json"] or "{}")
+            except Exception:
+                cur_meta = {}
+            cur_meta.update(patch or {})
+            cur = conn.execute(
+                "UPDATE messages SET metadata_json = ? WHERE id = ?",
+                (json.dumps(cur_meta), message_id),
+            )
+            return cur.rowcount > 0
+
     def prune_missing_artifacts(self) -> int:
         removed = 0
         with self._lock, self._connect() as conn:
@@ -975,16 +1124,38 @@ class AriaDatabase:
             parts.append("SAVED PERSONAL MEMORY:\n" + "\n".join(mem_lines))
 
         if conversation_id:
-            recent_msgs = self.get_conversation_messages(conversation_id, limit=6)
+            recent_msgs = self.get_conversation_messages(conversation_id, limit=8)
             # Exclude duplicate trailing copy of the command just submitted
             cur_norm = (current_command or "").strip()
             if recent_msgs and recent_msgs[-1].get("role") == "user" and str(recent_msgs[-1].get("content", "")).strip() == cur_norm:
                 recent_msgs = recent_msgs[:-1]
+            recent_msgs = [m for m in recent_msgs if m.get("role") in ("user", "assistant", "system")][-6:]
             if recent_msgs:
-                msg_lines = [f"{m['role'].upper()}: {m['content'][:320]}" for m in recent_msgs]
+                msg_lines = []
+                for m in recent_msgs:
+                    meta = m.get("metadata") or {}
+                    t_hint = ""
+                    ctr = meta.get("contract") or {}
+                    if isinstance(ctr, dict) and ctr.get("topic"):
+                        t_hint = f" [Topic: {ctr['topic']}]"
+                    msg_lines.append(f"{m['role'].upper()}{t_hint}: {str(m['content'] or '')[:550]}")
                 parts.append("THREAD HISTORY:\n" + "\n".join(msg_lines))
 
         return "\n\n".join(parts)
+
+    def record_render_ack(self, message_id: int, rendered: bool, component_count: int = 0, error: str = "") -> bool:
+        """Persist independent frontend DOM render verification status on an assistant message."""
+        return self.update_message_metadata(
+            message_id,
+            {
+                "render_ack": {
+                    "rendered": bool(rendered),
+                    "component_count": int(component_count),
+                    "error": str(error or "")[:300],
+                    "timestamp": round(time.time(), 3),
+                }
+            },
+        )
 
     def export_memory_bundle(self) -> dict:
         return {

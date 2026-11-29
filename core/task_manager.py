@@ -71,6 +71,9 @@ class AriaTask:
     verification: dict[str, Any] = field(default_factory=dict)
     artifacts: list[dict[str, Any]] = field(default_factory=list)
     timings: dict[str, Any] = field(default_factory=dict)
+    components: list[dict[str, Any]] = field(default_factory=list)
+    activity: list[dict[str, Any]] = field(default_factory=list)
+    streamed_text: str = ""
     result: Optional[object] = None
     final_output: str = ""
     error: Optional[str] = None
@@ -130,6 +133,9 @@ class AriaTask:
                 "verification": dict(self.verification),
                 "artifacts": list(self.artifacts),
                 "timings": dict(self.timings),
+                "components": list(self.components),
+                "activity": list(self.activity),
+                "streamed_text": self.streamed_text,
                 "final_output": self.final_output,
                 "error": self.error or "",
                 "events": list(self.events[-60:]),
@@ -186,6 +192,14 @@ class AriaTask:
                 }
             elif event_type == "task_stage" and data.get("message"):
                 self.current_operation = str(data["message"])
+            elif event_type == "activity_update" and isinstance(data.get("items"), list):
+                self.activity = list(data["items"])
+            elif event_type == "visual_component" and isinstance(data.get("component"), dict):
+                self.components.append(data["component"])
+            elif event_type == "answer_delta" and data.get("delta"):
+                self.streamed_text += str(data["delta"])
+            elif event_type == "answer_completed" and data.get("content") is not None:
+                self.streamed_text = str(data["content"])
 
             self.seq += 1
             evt = {

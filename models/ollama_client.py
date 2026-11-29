@@ -24,6 +24,7 @@ import httpx
 os.environ["OLLAMA_NO_CLOUD"] = "1"
 
 from config import DEFAULT_MODEL, OLLAMA_BASE_URL
+from core.content_validator import _PROTOCOL_TOKEN_RE, sanitize_model_output
 from memory.logger import logger
 from models.base_client import BaseLLMClient, LLMResponse
 
@@ -233,9 +234,33 @@ class OllamaClient(BaseLLMClient):
         load_duration_ns = 0
         prompt_eval_duration_ns = 0
         t_first: float | None = None
+        stop_watch = threading.Event()
+        req_client: Optional[httpx.Client] = None
+        owns_client = False
+
+        if cancel_event is not None:
+            req_client = httpx.Client(
+                base_url=self._base_url,
+                timeout=self._http.timeout if self._http else httpx.Timeout(connect=3.0, read=180.0, write=30.0, pool=5.0),
+                headers={"User-Agent": "ARIA-Desktop/3.0"},
+            )
+            owns_client = True
+
+            def _watch_cancel() -> None:
+                while not stop_watch.is_set():
+                    if cancel_event.wait(0.04):
+                        try:
+                            req_client.close()
+                        except Exception:
+                            pass
+                        break
+
+            threading.Thread(target=_watch_cancel, daemon=True).start()
+        else:
+            req_client = self._http
 
         try:
-            with self._http.stream("POST", "/api/chat", json=payload) as resp:
+            with req_client.stream("POST", "/api/chat", json=payload) as resp:
                 if resp.status_code == 404:
                     err_body = resp.read().decode(errors="ignore")
                     return LLMResponse(
@@ -287,10 +312,15 @@ class OllamaClient(BaseLLMClient):
                     if delta:
                         if t_first is None:
                             t_first = time.perf_counter()
+                        # Scrub chat-template control tokens and accidental standalone role echoes live
+                        clean_delta = _PROTOCOL_TOKEN_RE.sub("", delta)
+                        if not collected_text and clean_delta.strip().lower() in ("assistant", "model", "user", "system"):
+                            collected_text.append(delta)
+                            continue
                         collected_text.append(delta)
                         tokens += 1
-                        if on_token:
-                            on_token(delta, tokens)
+                        if on_token and clean_delta:
+                            on_token(clean_delta, tokens)
 
                     tcs = msg.get("tool_calls") or []
                     if tcs:
@@ -316,7 +346,7 @@ class OllamaClient(BaseLLMClient):
                 tps = round(eff_tokens / total_s, 2)
 
             return LLMResponse(
-                text="".join(collected_text),
+                text=sanitize_model_output("".join(collected_text)),
                 thinking="".join(collected_thinking),
                 tool_calls=collected_tool_calls,
                 model=self.model,
@@ -344,10 +374,29 @@ class OllamaClient(BaseLLMClient):
                 error=f"Inference timed out on model '{self.model}'. Try a smaller context or Eco profile.",
             )
         except Exception as e:
+            if cancel_event and cancel_event.is_set():
+                return LLMResponse(
+                    text="".join(collected_text),
+                    thinking="".join(collected_thinking),
+                    model=self.model,
+                    provider="ollama",
+                    tokens_used=tokens,
+                    total_ms=int((time.perf_counter() - t0) * 1000),
+                    success=False,
+                    error="Cancelled by user",
+                    user_cancelled=True,
+                )
             return LLMResponse(
                 text="".join(collected_text), model=self.model, provider="ollama", success=False,
                 error=f"Ollama request error: {e}",
             )
+        finally:
+            stop_watch.set()
+            if owns_client and req_client is not None:
+                try:
+                    req_client.close()
+                except Exception:
+                    pass
 
     # ── Compatibility Convenience Methods ─────────────────────────────────────
 
