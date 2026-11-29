@@ -20,7 +20,18 @@
 | **Idle Ollama VRAM After Reaper/Unload** | Held until default 5m Ollama timer | **`50 MiB` system idle** (`/api/ps` empty cleanly) | Leaves full 6 GB VRAM free for gaming/CAD/IDE |
 | **Frontend Asset Weight** | Unbundled assets + external CDN fonts & icons | **`132.01 KB`** total (`web/`), **0 external network requests** | Offline-first startup; zero font/CDN hangs |
 | **Startup Latency (Headless Server)** | `1.345 s` (minimal) | `2.525 s` (with full SQLite schema + hardware detection) | Full UI interactive in `< 3 s` |
-| **Automated Test Coverage** | 29 mixed legacy tests (stale `test_local_ai`, `test_workflows`, desktop-hijacking `test_08`) | **46/46 passing tests (`0` failures, `0` skips, `67.24 s`)** | Covers unit, regression, security, UI & 18 acceptance paths |
+| **Automated Test Coverage** | 29 mixed legacy tests (stale `test_local_ai`, `test_workflows`, desktop-hijacking `test_08`) | **60 automated tests across 7 suites (`test_acceptance_18`, `test_comprehensive_audit_18`, unit, regression, safety, Playwright UI & live Office/Ollama E2E)** | Covers LaTeX/code validation, multi-chat UI, SSE replay & security |
+
+---
+
+## 1b. v5.1 Reliability & Pipeline Benchmarks (Observed on Target Laptop)
+
+| Scenario | Pre-Fix Failure / Baseline | v5.1 Verified Result |
+| :--- | :--- | :--- |
+| **Superposition Word Document (Reported Failure)** | `> 442 s`, repeated failed inference/recovery calls, failed on `{1}`, `{2}`, `{N}`, `{H}` | Clarified ambiguous topic in 1 turn -> **1 inference call**, `~50–71 s` (including live Word launch), `794–1020 words` verified `.docx` |
+| **Context-Resolved Superposition Quantum Notes** | False-positive template rejection + ReAct loop retries | **1 inference call**, `~38–43 s`, `712–787 words`, `$...$` equations preserved & verified on disk |
+| **Simple Deterministic Commands (`calclate`, `opne`)** | Misrouted typos to slow ReAct LLM calls | **`0` inference calls**, `< 500 ms` execution via typo normalization + deterministic router |
+| **Live RTX 3050 GPU Inference (`qwen3.5:4b`)** | Cold/untracked VRAM loading | Idle RSS `48.5 MB`, Warm TTFT **`124 ms`**, Speed **`37.72 tok/s`**, GPU VRAM `3737 / 6144 MiB` (`2266 MiB` free), `0 MiB` after unload (`unload_idle_models`) |
 
 ---
 

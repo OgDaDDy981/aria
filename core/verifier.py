@@ -1,5 +1,5 @@
 """
-ARIA — Independent Verification Engine (v5.0)
+ARIA — Independent Verification Engine (v5.1)
 Independently validates produced files, compiled binaries, file moves, active apps,
 and browser navigation using real on-disk / OS inspection — never trusting model claims alone.
 """
@@ -41,6 +41,7 @@ class VerificationEngine:
         command: str,
         step_records: list[dict[str, Any]],
         task_id: str = "",
+        conversation_id: str = "",
     ) -> VerificationReport:
         report = VerificationReport(verified=True)
         cmd_lower = (command or "").lower()
@@ -65,22 +66,33 @@ class VerificationEngine:
                         file_path=p,
                         artifact_type=p.suffix.lstrip(".").lower() or "file",
                         task_id=task_id,
+                        conversation_id=conversation_id,
                         verified=True,
                         verification_summary=chk["detail"],
                     )
                     report.artifacts.append(art)
 
         # 2. Enforce deliverable expectations implied by the user's request
-        wants_word = any(k in cmd_lower for k in ("word document", ".docx", "word doc"))
-        wants_excel = any(k in cmd_lower for k in ("excel", "spreadsheet", ".xlsx", "expense tracker"))
-        wants_ppt = any(k in cmd_lower for k in ("powerpoint", "presentation", ".pptx", "slides"))
-        wants_pdf = any(k in cmd_lower for k in ("pdf document", "create a pdf", "revision pdf", ".pdf")) and "read" not in cmd_lower and "summarize" not in cmd_lower
-        wants_c_test = bool(re.search(r"\b(?:c|c\+\+)\s+program\b", cmd_lower) and any(k in cmd_lower for k in ("test", "compile", "run")))
+        wants_word = bool(
+            re.search(r"\b(?:word\s+(?:blank\s+)?doc(?:ument)?|ms\s+word|\.docx|in\s+word)\b", cmd_lower)
+            or ("word" in cmd_lower and any(k in cmd_lower for k in ("document", "notes", "report", "essay", "blank")))
+        )
+        wants_excel = any(k in cmd_lower for k in ("excel", "spreadsheet", ".xlsx", "expense tracker", "workbook"))
+        wants_ppt = any(k in cmd_lower for k in ("powerpoint", "presentation", ".pptx", "slides", "deck"))
+        wants_pdf = any(k in cmd_lower for k in ("pdf document", "create a pdf", "revision pdf", ".pdf", "as pdf")) and "read" not in cmd_lower and "summarize" not in cmd_lower
+        wants_c_test = bool(re.search(r"\b(?:c|c\+\+)\s+(?:program|code|script)\b", cmd_lower) and any(k in cmd_lower for k in ("test", "compile", "run")))
         wants_organize = "organize" in cmd_lower and any(k in cmd_lower for k in ("folder", "downloads", "directory", "desktop", "documents"))
 
         exts_created = {Path(p).suffix.lower() for p in seen_paths}
+        # Also allow edit_active_word verified via COM
+        com_word_ok = any(
+            s.get("tool_name") == "office_suite"
+            and s.get("success")
+            and (s.get("params") or {}).get("mode") == "edit_active_word"
+            for s in step_records
+        )
 
-        if wants_word and ".docx" not in exts_created:
+        if wants_word and ".docx" not in exts_created and not com_word_ok:
             report.verified = False
             report.failures.append("Requested a Word (.docx) document, but none was created and verified.")
         if wants_excel and ".xlsx" not in exts_created:
@@ -139,12 +151,19 @@ class VerificationEngine:
                         for c in r.cells:
                             if c.text.strip():
                                 texts.append(c.text.strip())
-                joined = " ".join(texts)
+                joined = "\n".join(texts)
                 bad, reason = ContentValidator.is_placeholder(joined)
+                unresolved = ContentValidator.find_unresolved_templates(joined)
                 wc = len(joined.split())
-                if bad or wc < 20:
-                    return {"target": path.name, "passed": False, "detail": f"DOCX invalid ({reason or f'{wc} words'})"}
-                return {"target": path.name, "passed": True, "detail": f"DOCX verified ({wc} words, {len(doc.tables)} tables, {size:,} B)"}
+                headings = sum(1 for p in doc.paragraphs if p.style and p.style.name.startswith("Heading"))
+                if bad or unresolved or wc < 20:
+                    detail = reason or (f"Unresolved templates: {unresolved}" if unresolved else f"Too short ({wc} words)")
+                    return {"target": path.name, "passed": False, "detail": f"DOCX invalid ({detail})"}
+                return {
+                    "target": path.name,
+                    "passed": True,
+                    "detail": f"DOCX verified ({wc} words, {headings} headings, {len(doc.tables)} tables, {size:,} B)",
+                }
 
             if ext == ".xlsx":
                 import openpyxl

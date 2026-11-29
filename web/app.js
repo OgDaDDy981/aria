@@ -1,11 +1,18 @@
-/* ARIA Flagship Desktop Controller — 100% Local Offline Loopback SPA */
+/* ARIA Flagship Desktop Controller — 100% Local Offline Loopback SPA (v5.1) */
 "use strict";
 
 (() => {
+  const ACTIVE_STATES = new Set([
+    "CREATED", "QUEUED", "PLANNING", "EXECUTING", "RUNNING",
+    "AWAITING_APPROVAL", "WAITING_FOR_APPROVAL", "VERIFYING", "RECOVERING", "PAUSED",
+  ]);
+
   const state = {
     theme: "obsidian",
     view: "command",
     settingsSec: "sec-general",
+    activeConversationId: localStorage.getItem("aria_active_conv_id") || "",
+    activeTask: null,         // Authoritative running/paused backend task summary
     isExecuting: false,
     isPaused: false,
     isRecording: false,
@@ -13,6 +20,9 @@
     promptHistory: [],
     historyIndex: -1,
     activeEventSource: null,
+    activeStreamTaskId: "",
+    lastEventSeq: {},         // task_id -> last processed seq
+    reconnectAttempt: 0,
     logsEventSource: null,
     activePermId: null,
     taskStartTs: 0,
@@ -21,8 +31,13 @@
     diagTimer: null,
     previewPath: "",
     workflows: [],
-    tasks: [],
+    conversations: [],
     artifacts: [],
+    paletteActions: [],
+    paletteIdx: 0,
+    backendOnline: true,
+    userNavigated: false,
+    cancelPendingStart: false,
   };
 
   const $ = (sel) => document.querySelector(sel);
@@ -65,7 +80,6 @@
         const ln = lines[i].trim();
         if (!ln) { i++; continue; }
 
-        // Markdown Table
         if (ln.startsWith("|") && ln.endsWith("|") && i + 1 < lines.length && lines[i + 1].includes("---")) {
           const rows = [];
           while (i < lines.length && lines[i].trim().startsWith("|")) {
@@ -109,9 +123,25 @@
     return html || "<p></p>";
   }
 
-  // ── Network Helpers & Toast ────────────────────────────────────────────────
+  function formatRelTime(ts) {
+    if (!ts) return "";
+    const diff = Math.max(0, Math.floor(Date.now() / 1000 - Number(ts)));
+    if (diff < 60) return "just now";
+    if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+    return new Date(Number(ts) * 1000).toLocaleDateString();
+  }
+
+  // ── Network Helpers, Toast & Modals ────────────────────────────────────────
   async function api(url, opts = {}) {
-    const res = await fetch(url, opts);
+    let res;
+    try {
+      res = await fetch(url, opts);
+      state.backendOnline = true;
+    } catch (netErr) {
+      state.backendOnline = false;
+      throw new Error("Cannot reach ARIA local backend.");
+    }
     let data = {};
     try { data = await res.json(); } catch (_) {}
     if (!res.ok) {
@@ -125,7 +155,7 @@
     box.className = `toast ${kind}`;
     box.textContent = msg;
     $("#toast-region").appendChild(box);
-    setTimeout(() => box.remove(), 3400);
+    setTimeout(() => box.remove(), 3600);
   }
 
   let _confirmResolver = null;
@@ -146,6 +176,34 @@
     }
   }
 
+  let _inputDlgResolver = null;
+  function promptInputDialog({ title, label1, val1 = "", label2 = null, val2 = "" }) {
+    $("#input-dlg-title").textContent = title;
+    $("#input-dlg-label1").childNodes[0].textContent = label1 + " ";
+    $("#input-dlg-val1").value = val1;
+    if (label2) {
+      $("#input-dlg-label2").classList.remove("hidden");
+      $("#input-dlg-label2").childNodes[0].textContent = label2 + " ";
+      $("#input-dlg-val2").value = val2;
+    } else {
+      $("#input-dlg-label2").classList.add("hidden");
+      $("#input-dlg-val2").value = "";
+    }
+    $("#modal-input-dialog").classList.remove("hidden");
+    $("#input-dlg-val1").focus();
+    return new Promise((resolve) => {
+      _inputDlgResolver = resolve;
+    });
+  }
+
+  function closeInputDialog(result = null) {
+    $("#modal-input-dialog").classList.add("hidden");
+    if (_inputDlgResolver) {
+      _inputDlgResolver(result);
+      _inputDlgResolver = null;
+    }
+  }
+
   // ── Theme & Navigation ─────────────────────────────────────────────────────
   function applyTheme(theme) {
     state.theme = theme === "ivory" ? "ivory" : "obsidian";
@@ -162,9 +220,17 @@
       b.setAttribute("aria-selected", String(act));
     });
     $$(".view-panel").forEach((p) => p.classList.toggle("active", p.id === `view-${view}`));
-    if (view === "artifacts") loadArtifacts();
-    else if (view === "memory") loadMemories();
-    else if (view === "settings") refreshCurrentSettingsTab();
+    renderActiveTaskBanner();
+    if (view === "command" && state.activeConversationId) {
+      // Reconcile latest state when returning to Command
+      syncActiveStateAndUI();
+    } else if (view === "artifacts") {
+      loadArtifacts();
+    } else if (view === "memory") {
+      loadMemories();
+    } else if (view === "settings") {
+      refreshCurrentSettingsTab();
+    }
   }
 
   function switchSettingsSection(secId) {
@@ -184,6 +250,63 @@
     else if (state.settingsSec === "sec-logs") connectLogStream();
   }
 
+  // ── Persistent Active-Task Indicator & State Reconciliation ────────────────
+  function renderActiveTaskBanner() {
+    const banner = $("#active-task-banner");
+    const t = state.activeTask;
+    const isActive = Boolean(t && ACTIVE_STATES.has(String(t.state || "").toUpperCase()));
+    const viewingActiveChat = state.view === "command" && t && state.activeConversationId === t.conversation_id;
+
+    if (!isActive || viewingActiveChat) {
+      banner.classList.add("hidden");
+      return;
+    }
+
+    banner.classList.remove("hidden");
+    const conv = state.conversations.find((c) => c.id === t.conversation_id);
+    const convTitle = conv?.title && conv.title !== "New Chat" ? conv.title : "";
+    const title = convTitle || t.command || "Active Task";
+    const st = String(t.state || "EXECUTING").toUpperCase();
+    $("#atb-title").textContent = title.slice(0, 42);
+    const badge = $("#atb-state");
+    badge.textContent = st;
+    badge.className = `state-badge ${st.toLowerCase()}`;
+    $("#atb-op").textContent = t.current_operation || "Running...";
+
+    const paused = st === "PAUSED" || Boolean(t.is_paused);
+    $("#btn-atb-pause").classList.toggle("hidden", paused);
+    $("#btn-atb-resume").classList.toggle("hidden", !paused);
+  }
+
+  async function syncActiveStateAndUI() {
+    try {
+      const act = await api("/api/active_state");
+      state.activeTask = act.active_task || null;
+      state.isExecuting = Boolean(act.is_executing);
+      state.isPaused = Boolean(act.is_paused);
+
+      if (state.activeTask && ACTIVE_STATES.has(state.activeTask.state)) {
+        const after = state.lastEventSeq[state.activeTask.task_id] || 0;
+        if (state.activeStreamTaskId !== state.activeTask.task_id || !state.activeEventSource) {
+          connectTaskStream(state.activeTask.task_id, after);
+        }
+      }
+      renderActiveTaskBanner();
+
+      // If currently viewing the conversation that owns activeTask, ensure controls match
+      if (state.activeTask && state.activeTask.conversation_id === state.activeConversationId) {
+        applyTaskSnapshotToInspector(state.activeTask);
+        setExecutionUI(
+          ACTIVE_STATES.has(state.activeTask.state),
+          state.activeTask.state,
+          state.activeTask.state.toLowerCase(),
+          state.activeTask.started_at ? state.activeTask.started_at * 1000 : null
+        );
+        updateLiveChatProgress(state.activeTask.current_operation || "Working...", state.activeTask.state);
+      }
+    } catch (_) {}
+  }
+
   // ── Status & Diagnostics Polling (Zero Idle Overhead When Hidden) ──────────
   async function refreshStatus() {
     try {
@@ -198,12 +321,23 @@
       $$(".prof-btn").forEach((b) => b.classList.toggle("active", b.dataset.prof === eff));
       if (s.theme && s.theme !== state.theme) applyTheme(s.theme);
 
+      state.isExecuting = Boolean(s.is_executing);
+      state.isPaused = Boolean(s.is_paused);
+      if (s.active_task) {
+        state.activeTask = { ...(state.activeTask || {}), ...s.active_task };
+      } else if (!s.is_executing) {
+        state.activeTask = null;
+      }
+      renderActiveTaskBanner();
+
       const banner = $("#profile-adaptation-banner");
       if (banner) {
         banner.textContent = `Active Mode: ${eff.toUpperCase()} (${s.adaptation_reason || "Normal headroom"}) — Configured Model: ${s.current_model}`;
       }
       return s;
     } catch (_) {
+      $("#status-dot").className = "dot";
+      $("#status-tps").textContent = "Reconnecting…";
       return null;
     }
   }
@@ -220,7 +354,7 @@
     } catch (_) {}
   }
 
-  // ── Command Feed & Attachments ─────────────────────────────────────────────
+  // ── Command Feed, Live Progress & Attachments ──────────────────────────────
   function renderAttachments() {
     const tray = $("#attachments-tray");
     if (!state.attachments.length) {
@@ -242,14 +376,16 @@
 
   window.ariaHandleNativeDrop = function (paths) {
     if (!Array.isArray(paths)) return;
+    let added = 0;
     for (const p of paths) {
       const name = String(p).split(/[\\/]/).pop() || String(p);
       if (!state.attachments.some((a) => a.path === p)) {
         state.attachments.push({ name, path: String(p) });
+        added++;
       }
     }
     renderAttachments();
-    toast(`Attached ${paths.length} local file(s).`);
+    if (added) toast(`Attached ${added} local file(s).`);
   };
 
   async function uploadBrowserFiles(fileList) {
@@ -258,22 +394,58 @@
     for (const f of fileList) fd.append("files", f);
     try {
       const res = await api("/api/attachments", { method: "POST", body: fd });
-      for (const f of res.files || []) state.attachments.push(f);
+      for (const f of res.files || []) {
+        if (!state.attachments.some((a) => a.path === f.path)) {
+          state.attachments.push(f);
+        }
+      }
       renderAttachments();
-      toast(`Attached ${res.files.length} file(s).`);
+      toast(`Attached ${(res.files || []).length} file(s).`);
     } catch (e) {
       toast(`Attachment upload failed: ${e.message}`, "err");
     }
   }
 
-  function appendMessage(role, content, meta = "", artifacts = []) {
+  function removeLiveChatProgress() {
+    const existing = $("#live-chat-progress-card");
+    if (existing) existing.remove();
+  }
+
+  function updateLiveChatProgress(message, statusText = "EXECUTING") {
+    $("#empty-welcome").classList.add("hidden");
+    const list = $("#messages-list");
+    let card = $("#live-chat-progress-card");
+    if (!card) {
+      card = document.createElement("div");
+      card.id = "live-chat-progress-card";
+      card.className = "msg-card live-progress";
+      list.appendChild(card);
+    }
+    card.innerHTML = `
+      <div class="msg-meta">
+        <strong>ARIA</strong>
+        <span class="state-badge ${esc(String(statusText).toLowerCase())}">${esc(statusText)}</span>
+      </div>
+      <div class="live-status-line">
+        <span class="dot running"></span>
+        <span>${esc(message || "Working on your request...")}</span>
+      </div>
+    `;
+    const feed = $("#chat-feed");
+    feed.scrollTop = feed.scrollHeight;
+  }
+
+  function appendMessage(role, content, meta = "", artifacts = [], recoveryMeta = null) {
+    removeLiveChatProgress();
     $("#empty-welcome").classList.add("hidden");
     const list = $("#messages-list");
     const card = document.createElement("div");
     card.className = `msg-card ${role}`;
 
     const head = `<div class="msg-meta"><strong>${role === "user" ? "YOU" : "ARIA"}</strong><span>${esc(meta)}</span></div>`;
-    const bodyHtml = role === "user" ? `<div class="msg-body"><p>${esc(content)}</p></div>` : `<div class="msg-body">${renderMarkdown(content)}</div>`;
+    const bodyHtml = role === "user"
+      ? `<div class="msg-body"><p>${esc(content)}</p></div>`
+      : `<div class="msg-body">${renderMarkdown(content)}</div>`;
 
     let artHtml = "";
     if (Array.isArray(artifacts) && artifacts.length) {
@@ -282,7 +454,18 @@
         `</div>`;
     }
 
-    card.innerHTML = head + bodyHtml + artHtml;
+    let recHtml = "";
+    if (role === "assistant" && recoveryMeta && recoveryMeta.showRecovery) {
+      const cmd = recoveryMeta.command || "";
+      recHtml = `<div class="msg-recovery-strip">` +
+        (cmd ? `<button type="button" class="tiny-btn accent rec-retry" data-cmd="${esc(cmd)}">Retry Task</button>` : "") +
+        (cmd ? `<button type="button" class="tiny-btn rec-edit" data-cmd="${esc(cmd)}">Edit Instruction</button>` : "") +
+        (Array.isArray(artifacts) && artifacts.length ? `<button type="button" class="tiny-btn rec-open" data-path="${esc(artifacts[0].file_path)}">Open Partial Result</button>` : "") +
+        `<button type="button" class="tiny-btn rec-inspect">View Error Details</button>` +
+        `</div>`;
+    }
+
+    card.innerHTML = head + bodyHtml + artHtml + recHtml;
     card.querySelectorAll(".copy-code-btn").forEach((btn) => {
       btn.onclick = () => {
         const txt = btn.closest(".code-block-wrap").querySelector("code").textContent;
@@ -291,11 +474,18 @@
         setTimeout(() => (btn.textContent = "Copy"), 1500);
       };
     });
-    card.querySelectorAll(".art-open-inline").forEach((b) => {
-      b.onclick = () => openArtifactOnDisk(b.dataset.path);
+    card.querySelectorAll(".art-open-inline").forEach((b) => (b.onclick = () => openArtifactOnDisk(b.dataset.path)));
+    card.querySelectorAll(".art-reveal-inline").forEach((b) => (b.onclick = () => revealArtifactOnDisk(b.dataset.path)));
+    card.querySelectorAll(".rec-retry").forEach((b) => (b.onclick = () => executeCommand(b.dataset.cmd)));
+    card.querySelectorAll(".rec-edit").forEach((b) => {
+      b.onclick = () => {
+        $("#command-input").value = b.dataset.cmd;
+        $("#command-input").focus();
+      };
     });
-    card.querySelectorAll(".art-reveal-inline").forEach((b) => {
-      b.onclick = () => revealArtifactOnDisk(b.dataset.path);
+    card.querySelectorAll(".rec-open").forEach((b) => (b.onclick = () => openArtifactOnDisk(b.dataset.path)));
+    card.querySelectorAll(".rec-inspect").forEach((b) => {
+      b.onclick = () => $("#workspace-grid").classList.remove("insp-collapsed");
     });
 
     list.appendChild(card);
@@ -303,37 +493,56 @@
     feed.scrollTop = feed.scrollHeight;
   }
 
-  // ── Task Execution, Inspector Timeline & HITL Approval ─────────────────────
-  function setExecutionUI(running, badgeText = "IDLE", badgeClass = "idle") {
-    state.isExecuting = running;
+  // ── Execution Inspector & Task Stream Synchronization ──────────────────────
+  function setExecutionUI(running, badgeText = "IDLE", badgeClass = "idle", startMs = null) {
+    const hasActiveTaskAnywhere = Boolean(state.activeTask && ACTIVE_STATES.has(String(state.activeTask.state || "").toUpperCase()));
+    state.isExecuting = running || hasActiveTaskAnywhere;
     $("#btn-send").classList.toggle("hidden", running);
     $("#running-controls").classList.toggle("hidden", !running);
     const badge = $("#insp-state-badge");
     badge.textContent = badgeText;
     badge.className = `state-badge ${badgeClass}`;
 
+    const paused = String(badgeText).toUpperCase() === "PAUSED" || String(badgeText).toUpperCase() === "TAKEOVER";
+    $("#btn-pause").classList.toggle("hidden", paused);
+    $("#btn-resume").classList.toggle("hidden", !paused);
+
     if (running) {
-      state.taskStartTs = Date.now();
+      state.taskStartTs = startMs || state.taskStartTs || Date.now();
       clearInterval(state.timerHandle);
-      state.timerHandle = setInterval(() => {
-        $("#insp-timer").textContent = `${((Date.now() - state.taskStartTs) / 1000).toFixed(1)}s`;
-      }, 200);
+      const tick = () => {
+        const txt = `${Math.max(0, (Date.now() - state.taskStartTs) / 1000).toFixed(1)}s`;
+        $("#insp-timer").textContent = txt;
+        $("#atb-timer").textContent = txt;
+      };
+      tick();
+      state.timerHandle = setInterval(tick, 250);
     } else {
       clearInterval(state.timerHandle);
     }
   }
 
-  function resetInspector() {
+  function resetInspector(contextLabel = "") {
     $("#insp-plan-block").classList.add("hidden");
     $("#insp-plan-list").innerHTML = "";
-    $("#insp-steps-list").innerHTML = "";
+    $("#insp-steps-list").innerHTML = `<div class="empty-hint">Live tool calls, safety checks, recovery attempts, and disk verification results appear here.</div>`;
     $("#insp-verify-block").classList.add("hidden");
     $("#insp-verify-checks").innerHTML = "";
     $("#insp-timer").textContent = "0.0s";
+    const lbl = $("#insp-context-label");
+    if (contextLabel) {
+      lbl.textContent = `Task: ${contextLabel}`;
+      lbl.classList.remove("hidden");
+    } else {
+      lbl.classList.add("hidden");
+    }
   }
 
   function addStepCard(stepNum, tool, statusClass, detail) {
     const container = $("#insp-steps-list");
+    const emptyHint = container.querySelector(".empty-hint");
+    if (emptyHint) emptyHint.remove();
+
     let card = container.querySelector(`[data-step="${stepNum}"]`);
     if (!card) {
       card = document.createElement("div");
@@ -345,8 +554,220 @@
     container.scrollTop = container.scrollHeight;
   }
 
+  function applyTaskSnapshotToInspector(snap) {
+    if (!snap) {
+      resetInspector("");
+      setExecutionUI(false, "IDLE", "idle");
+      return;
+    }
+    resetInspector(snap.command || "");
+    if (Array.isArray(snap.plan) && snap.plan.length) {
+      $("#insp-plan-block").classList.remove("hidden");
+      $("#insp-plan-list").innerHTML = snap.plan.map((s) => `<li><strong>${esc(s.tool || "step")}:</strong> ${esc(s.title)}</li>`).join("");
+    }
+    if (Array.isArray(snap.steps) && snap.steps.length) {
+      for (const s of snap.steps) {
+        addStepCard(s.step, s.tool, s.status || "ok", s.detail || "");
+      }
+    }
+    if (snap.verification && Array.isArray(snap.verification.checks) && snap.verification.checks.length) {
+      $("#insp-verify-block").classList.remove("hidden");
+      $("#insp-verify-summary").textContent = snap.verification.summary || "";
+      $("#insp-verify-checks").innerHTML = snap.verification.checks
+        .map((c) => `<li>${c.passed ? "✓" : "✗"} <strong>${esc(c.target)}</strong>: ${esc(c.detail)}</li>`)
+        .join("");
+    }
+    const st = String(snap.state || "IDLE").toUpperCase();
+    const isActive = ACTIVE_STATES.has(st);
+    setExecutionUI(isActive, st, st.toLowerCase(), snap.started_at ? snap.started_at * 1000 : null);
+    if (!isActive && snap.elapsed_ms != null) {
+      $("#insp-timer").textContent = `${(Number(snap.elapsed_ms) / 1000).toFixed(1)}s`;
+    }
+  }
+
+  function connectTaskStream(taskId, afterSeq = 0) {
+    if (state.activeEventSource) {
+      state.activeEventSource.close();
+      state.activeEventSource = null;
+    }
+    state.activeStreamTaskId = taskId;
+    state.reconnectAttempt = 0;
+
+    const es = new EventSource(`/api/task_stream/${encodeURIComponent(taskId)}?after_seq=${afterSeq}`);
+    state.activeEventSource = es;
+
+    let latestFinalAnswer = "";
+    let latestArtifacts = [];
+    let completed = false;
+
+    es.onmessage = (ev) => {
+      let evt;
+      try { evt = JSON.parse(ev.data); } catch (_) { return; }
+
+      const seq = Number(evt.seq || 0);
+      const prevSeq = state.lastEventSeq[taskId] || 0;
+      if (seq > 0 && seq <= prevSeq) return;
+      if (seq > 0) state.lastEventSeq[taskId] = seq;
+
+      const convId = evt.conversation_id || state.activeTask?.conversation_id || "";
+      const isViewingThisConv = state.activeConversationId === convId;
+
+      if (state.activeTask && state.activeTask.task_id === taskId) {
+        state.activeTask.state = evt.state || state.activeTask.state;
+        if (evt.current_operation) state.activeTask.current_operation = evt.current_operation;
+        state.activeTask.is_paused = evt.state === "PAUSED";
+      }
+      renderActiveTaskBanner();
+
+      if (evt.type === "plan_ready" && Array.isArray(evt.steps) && evt.steps.length && isViewingThisConv) {
+        $("#insp-plan-block").classList.remove("hidden");
+        $("#insp-plan-list").innerHTML = evt.steps.map((s) => `<li><strong>${esc(s.tool || "step")}:</strong> ${esc(s.title)}</li>`).join("");
+      } else if (evt.type === "task_stage" && isViewingThisConv) {
+        updateLiveChatProgress(evt.message || evt.current_operation, evt.state || "EXECUTING");
+        setExecutionUI(true, evt.state || "EXECUTING", String(evt.state || "executing").toLowerCase());
+      } else if (evt.type === "tool_call" && isViewingThisConv) {
+        addStepCard(evt.step, evt.tool, "active", JSON.stringify(evt.params || {}).slice(0, 180));
+      } else if (evt.type === "step_progress" && isViewingThisConv) {
+        const last = $("#insp-steps-list").lastElementChild;
+        if (last && last.querySelector(".step-out")) last.querySelector(".step-out").textContent = evt.message || "";
+        updateLiveChatProgress(evt.message || "Working...", evt.state || "EXECUTING");
+      } else if (evt.type === "tool_result" && isViewingThisConv) {
+        addStepCard(
+          evt.step,
+          evt.tool,
+          evt.success ? "ok" : "err",
+          evt.success ? `${evt.output || "OK"} (${evt.duration_ms || 0} ms)` : `ERROR: ${evt.error}`
+        );
+      } else if (evt.type === "recovery_attempt" && isViewingThisConv) {
+        const note = document.createElement("div");
+        note.className = "step-card active";
+        note.innerHTML = `<div class="step-head"><span>Recovery</span><span>↻</span></div><div class="step-out">${esc(evt.note || "")}</div>`;
+        $("#insp-steps-list").appendChild(note);
+        updateLiveChatProgress(evt.note || "Recovering from error...", "RECOVERING");
+      } else if (evt.type === "permission_request") {
+        state.activePermId = evt.id;
+        $("#perm-risk-badge").textContent = `${String(evt.risk_level || "high").toUpperCase()} RISK`;
+        $("#perm-title").textContent = evt.title || "Approval Required";
+        $("#perm-message").textContent = evt.message || "";
+        $("#modal-permission").classList.remove("hidden");
+        if (isViewingThisConv) {
+          setExecutionUI(true, "AWAITING_APPROVAL", "awaiting_approval");
+          updateLiveChatProgress(`Waiting for your approval: ${evt.title}`, "AWAITING_APPROVAL");
+        }
+      } else if (evt.type === "permission_resolved") {
+        $("#modal-permission").classList.add("hidden");
+        state.activePermId = null;
+        if (isViewingThisConv) setExecutionUI(true, "EXECUTING", "executing");
+      } else if (evt.type === "execution_paused") {
+        state.isPaused = true;
+        if (isViewingThisConv) {
+          setExecutionUI(true, evt.takeover ? "TAKEOVER" : "PAUSED", "paused");
+          updateLiveChatProgress(evt.message || "Paused by user.", "PAUSED");
+        }
+      } else if (evt.type === "execution_resumed") {
+        state.isPaused = false;
+        if (isViewingThisConv) {
+          setExecutionUI(true, "EXECUTING", "executing");
+          updateLiveChatProgress("Resuming execution...", "EXECUTING");
+        }
+      } else if (evt.type === "verification_result" && isViewingThisConv) {
+        $("#insp-verify-block").classList.remove("hidden");
+        $("#insp-verify-summary").textContent = evt.summary || "";
+        $("#insp-verify-checks").innerHTML = (evt.checks || [])
+          .map((c) => `<li>${c.passed ? "✓" : "✗"} <strong>${esc(c.target)}</strong>: ${esc(c.detail)}</li>`)
+          .join("");
+      } else if (evt.type === "final_answer") {
+        latestFinalAnswer = evt.content || "";
+        latestArtifacts = evt.artifacts || [];
+      } else if (evt.type === "complete" || evt.type === "task_cancelled") {
+        completed = true;
+        es.close();
+        const modelLabel = evt.model || state.activeTask?.model_used || "ARIA";
+        const cmdLabel = evt.command || state.activeTask?.command || "";
+        state.activeEventSource = null;
+        state.activeStreamTaskId = "";
+        state.activeTask = null;
+        state.isExecuting = false;
+        state.isPaused = false;
+        $("#modal-permission").classList.add("hidden");
+        renderActiveTaskBanner();
+
+        if (isViewingThisConv) {
+          const out = evt.final_output || latestFinalAnswer || evt.message || "Completed.";
+          const arts = evt.artifacts || latestArtifacts || [];
+          const dur = evt.duration_ms ? `${(evt.duration_ms / 1000).toFixed(1)}s` : "";
+          const showRec = !evt.success && !evt.needs_clarification;
+          appendMessage("assistant", out, `${modelLabel}${dur ? " • " + dur : ""}`, arts, {
+            showRecovery: showRec,
+            command: cmdLabel,
+          });
+
+          if (evt.cancelled || evt.type === "task_cancelled" || String(evt.state || "").toUpperCase() === "CANCELLED") {
+            setExecutionUI(false, "CANCELLED", "cancelled");
+          } else if (evt.success) {
+            setExecutionUI(false, "COMPLETED", "completed");
+          } else if (evt.partial_success) {
+            setExecutionUI(false, "PARTIALLY_COMPLETED", "partially_completed");
+          } else {
+            setExecutionUI(false, "FAILED", "failed");
+          }
+        } else {
+          toast(evt.success ? "Background task completed." : "Background task finished with issues.", evt.success ? "ok" : "err");
+        }
+
+        loadConversations();
+        loadArtifactsCount();
+        refreshStatus();
+      }
+    };
+
+    es.onerror = async () => {
+      if (completed) return;
+      es.close();
+      state.activeEventSource = null;
+
+      // Attempt authoritative snapshot reconciliation & reconnect before giving up
+      const attempt = ++state.reconnectAttempt;
+      if (attempt <= 4) {
+        setTimeout(async () => {
+          try {
+            const snapRes = await api(`/api/tasks/${encodeURIComponent(taskId)}/snapshot`);
+            const snap = snapRes.snapshot;
+            if (!snap) return;
+            if (ACTIVE_STATES.has(snap.state)) {
+              connectTaskStream(taskId, state.lastEventSeq[taskId] || 0);
+            } else {
+              // Task finished while disconnected: reload conversation from backend!
+              state.activeTask = null;
+              state.isExecuting = false;
+              renderActiveTaskBanner();
+              if (state.activeConversationId === snap.conversation_id) {
+                await selectConversation(snap.conversation_id, false);
+              }
+              loadConversations();
+            }
+          } catch (_) {
+            if (state.activeConversationId === (state.activeTask?.conversation_id || "")) {
+              setExecutionUI(false, "DISCONNECTED", "failed");
+              updateLiveChatProgress("Connection to backend lost — reconnecting...", "DISCONNECTED");
+            }
+          }
+        }, Math.min(4000, attempt * 1000));
+      } else {
+        setExecutionUI(false, "DISCONNECTED", "failed");
+        toast("Lost connection to backend stream.", "err");
+      }
+    };
+  }
+
+  // ── Command Execution ──────────────────────────────────────────────────────
   async function executeCommand(explicitText = null) {
-    if (state.isExecuting) return;
+    if (state.isExecuting) {
+      toast("A task is already running. Pause or stop it first.", "err");
+      return;
+    }
+    state.userNavigated = true;
+    state.cancelPendingStart = false;
     const inputEl = $("#command-input");
     const cmd = (explicitText !== null ? explicitText : inputEl.value).trim();
     if (!cmd) return;
@@ -365,136 +786,218 @@
 
     const attLabel = atts.length ? `📎 ${atts.map((a) => a.name).join(", ")}` : "";
     appendMessage("user", cmd, attLabel);
-    resetInspector();
-    setExecutionUI(true, "RUNNING", "running");
+    updateLiveChatProgress("Understanding your request...", "QUEUED");
+    resetInspector(cmd);
+    setExecutionUI(true, "QUEUED", "queued", Date.now());
+    $("#btn-send").disabled = true;
 
     try {
       const start = await api("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ command: cmd, attachments: atts }),
+        body: JSON.stringify({
+          command: cmd,
+          conversation_id: state.activeConversationId,
+          attachments: atts,
+        }),
       });
-
-      if (state.activeEventSource) state.activeEventSource.close();
-      const es = new EventSource(`/api/task_stream/${start.task_id}`);
-      state.activeEventSource = es;
-
-      let latestFinalAnswer = "";
-      let latestArtifacts = [];
-      let completed = false;
-
-      es.onmessage = (ev) => {
-        let evt;
-        try { evt = JSON.parse(ev.data); } catch (_) { return; }
-
-        if (evt.type === "plan_ready" && Array.isArray(evt.steps) && evt.steps.length) {
-          $("#insp-plan-block").classList.remove("hidden");
-          $("#insp-plan-list").innerHTML = evt.steps.map((s) => `<li><strong>${esc(s.tool || "step")}:</strong> ${esc(s.title)}</li>`).join("");
-        } else if (evt.type === "tool_call") {
-          addStepCard(evt.step, evt.tool, "active", JSON.stringify(evt.params || {}).slice(0, 180));
-        } else if (evt.type === "step_progress") {
-          const last = $("#insp-steps-list").lastElementChild;
-          if (last) last.querySelector(".step-out").textContent = evt.message || "";
-        } else if (evt.type === "tool_result") {
-          addStepCard(
-            evt.step,
-            evt.tool,
-            evt.success ? "ok" : "err",
-            evt.success ? `${evt.output || "OK"} (${evt.duration_ms || 0} ms)` : `ERROR: ${evt.error}`
-          );
-        } else if (evt.type === "recovery_attempt") {
-          const note = document.createElement("div");
-          note.className = "step-card active";
-          note.innerHTML = `<div class="step-head"><span>Recovery</span><span>↻</span></div><div class="step-out">${esc(evt.note || "")}</div>`;
-          $("#insp-steps-list").appendChild(note);
-        } else if (evt.type === "permission_request") {
-          state.activePermId = evt.id;
-          $("#perm-risk-badge").textContent = `${String(evt.risk_level || "high").toUpperCase()} RISK`;
-          $("#perm-title").textContent = evt.title || "Approval Required";
-          $("#perm-message").textContent = evt.message || "";
-          $("#modal-permission").classList.remove("hidden");
-          setExecutionUI(true, "APPROVAL", "waiting");
-        } else if (evt.type === "permission_resolved") {
-          $("#modal-permission").classList.add("hidden");
-          state.activePermId = null;
-          setExecutionUI(true, "RUNNING", "running");
-        } else if (evt.type === "execution_paused") {
-          state.isPaused = true;
-          $("#btn-pause").classList.add("hidden");
-          $("#btn-resume").classList.remove("hidden");
-          setExecutionUI(true, evt.takeover ? "TAKEOVER" : "PAUSED", "paused");
-        } else if (evt.type === "execution_resumed") {
-          state.isPaused = false;
-          $("#btn-pause").classList.remove("hidden");
-          $("#btn-resume").classList.add("hidden");
-          setExecutionUI(true, "RUNNING", "running");
-        } else if (evt.type === "verification_result") {
-          $("#insp-verify-block").classList.remove("hidden");
-          $("#insp-verify-summary").textContent = evt.summary || "";
-          $("#insp-verify-checks").innerHTML = (evt.checks || [])
-            .map((c) => `<li>${c.passed ? "✓" : "✗"} <strong>${esc(c.target)}</strong>: ${esc(c.detail)}</li>`)
-            .join("");
-        } else if (evt.type === "final_answer") {
-          latestFinalAnswer = evt.content || "";
-          latestArtifacts = evt.artifacts || [];
-        } else if (evt.type === "complete" || evt.type === "task_cancelled") {
-          completed = true;
-          es.close();
-          state.activeEventSource = null;
-          $("#modal-permission").classList.add("hidden");
-          $("#btn-pause").classList.remove("hidden");
-          $("#btn-resume").classList.add("hidden");
-
-          const out = evt.final_output || latestFinalAnswer || evt.message || "Completed.";
-          const arts = evt.artifacts || latestArtifacts || [];
-          const dur = evt.duration_ms ? `${(evt.duration_ms / 1000).toFixed(1)}s` : "";
-          appendMessage("assistant", out, `${start.model} • ${dur}`, arts);
-
-          if (evt.cancelled) setExecutionUI(false, "CANCELLED", "failed");
-          else if (evt.success) setExecutionUI(false, "VERIFIED", "completed");
-          else setExecutionUI(false, "FAILED", "failed");
-
-          loadTaskHistory();
-          loadArtifactsCount();
-          refreshStatus();
-        }
+      state.activeConversationId = start.conversation_id;
+      localStorage.setItem("aria_active_conv_id", start.conversation_id);
+      state.activeTask = {
+        task_id: start.task_id,
+        conversation_id: start.conversation_id,
+        command: cmd,
+        state: "QUEUED",
+        current_operation: "Understanding your request...",
+        model_used: start.model,
+        started_at: Date.now() / 1000,
       };
-
-      es.onerror = () => {
-        if (!completed) {
-          es.close();
-          state.activeEventSource = null;
-          setExecutionUI(false, "DISCONNECTED", "failed");
-        }
-      };
+      // Immediately refresh sidebar so the active conversation appears right away!
+      loadConversations();
+      connectTaskStream(start.task_id, 0);
+      if (state.cancelPendingStart) {
+        state.cancelPendingStart = false;
+        api("/api/cancel", { method: "POST" }).catch(() => {});
+      }
     } catch (e) {
-      setExecutionUI(false, "ERROR", "failed");
-      appendMessage("assistant", `Could not start task: ${e.message}`, "Error");
+      removeLiveChatProgress();
+      setExecutionUI(false, "FAILED", "failed");
+      appendMessage("assistant", `Could not start task: ${e.message}`, "Error", [], { showRecovery: true, command: cmd });
       toast(e.message, "err");
+    } finally {
+      $("#btn-send").disabled = false;
     }
   }
 
-  // ── History, Workflows & Artifacts ─────────────────────────────────────────
-  async function loadTaskHistory() {
+  // ── Conversations, Workflows & Artifacts ───────────────────────────────────
+  async function loadConversations() {
     try {
-      const data = await api("/api/tasks");
-      state.tasks = data.tasks || [];
+      const q = ($("#conv-search")?.value || "").trim();
+      const data = await api(`/api/conversations?q=${encodeURIComponent(q)}`);
+      state.conversations = data.conversations || [];
+      if (!state.activeConversationId && data.active_conversation_id) {
+        state.activeConversationId = data.active_conversation_id;
+      }
+      renderActiveTaskBanner();
+
       const el = $("#tasks-history-list");
-      if (!state.tasks.length) {
-        el.innerHTML = `<div class="empty-hint">No tasks recorded yet.</div>`;
+      if (!state.conversations.length) {
+        el.innerHTML = `<div class="empty-hint">No conversations yet.</div>`;
         return;
       }
-      el.innerHTML = state.tasks
-        .map((t) => `<button type="button" class="rail-item" data-cmd="${esc(t.command)}" title="${esc(t.command)}"><span class="rail-item-title">${esc(t.command)}</span><span class="rail-item-meta">${esc(t.status === "completed" ? "✓" : t.status === "failed" ? "✗" : "•")}</span></button>`)
-        .join("");
-      el.querySelectorAll(".rail-item").forEach((btn) => {
-        btn.onclick = () => {
-          $("#command-input").value = btn.dataset.cmd;
-          switchView("command");
-          $("#command-input").focus();
+
+      el.innerHTML = state.conversations.map((c) => {
+        const st = String(c.latest_task_status || c.status || "IDLE").toUpperCase();
+        const isRun = Boolean(c.is_running) || ACTIVE_STATES.has(st);
+        const icon = isRun ? "●" : st === "COMPLETED" ? "✓" : st === "FAILED" ? "✗" : st === "CANCELLED" || st === "INTERRUPTED" ? "⊘" : "•";
+        const cls = isRun ? "running" : st === "COMPLETED" ? "ok" : (st === "FAILED" ? "err" : "");
+        const activeCls = c.id === state.activeConversationId ? "active-conv" : "";
+        return `
+          <div class="rail-item ${activeCls}" data-id="${esc(c.id)}">
+            <button type="button" class="conv-main open-conv" data-id="${esc(c.id)}" title="${esc(c.title)}">
+              <span class="rail-item-title">${esc(c.title)}</span>
+              <span class="conv-sub">
+                <span class="rail-item-meta ${cls}">${icon} ${esc(isRun ? st : formatRelTime(c.last_activity_at))}</span>
+              </span>
+            </button>
+            <div class="conv-actions">
+              <button type="button" class="tiny-btn ren-conv" data-id="${esc(c.id)}" data-title="${esc(c.title)}" title="Rename">✎</button>
+              <button type="button" class="tiny-btn del-conv" data-id="${esc(c.id)}" data-running="${isRun ? "1" : "0"}" title="Delete">✕</button>
+            </div>
+          </div>
+        `;
+      }).join("");
+
+      el.querySelectorAll(".open-conv").forEach((btn) => {
+        btn.onclick = () => selectConversation(btn.dataset.id, true);
+      });
+      el.querySelectorAll(".ren-conv").forEach((btn) => {
+        btn.onclick = async (ev) => {
+          ev.stopPropagation();
+          const res = await promptInputDialog({ title: "Rename Conversation", label1: "Title", val1: btn.dataset.title || "" });
+          if (!res || !res.val1.trim()) return;
+          try {
+            await api(`/api/conversations/${encodeURIComponent(btn.dataset.id)}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ title: res.val1.trim() }),
+            });
+            loadConversations();
+          } catch (e) { toast(e.message, "err"); }
+        };
+      });
+      el.querySelectorAll(".del-conv").forEach((btn) => {
+        btn.onclick = async (ev) => {
+          ev.stopPropagation();
+          const isRunning = btn.dataset.running === "1";
+          const ok = await confirmDialog(
+            isRunning ? "Delete Active Conversation?" : "Delete Conversation?",
+            isRunning
+              ? "This conversation has an active running task. Stop the task and delete this conversation permanently?"
+              : "Remove this conversation and its message history?"
+          );
+          if (!ok) return;
+          try {
+            const delRes = await api(`/api/conversations/${encodeURIComponent(btn.dataset.id)}?force=true`, { method: "DELETE" });
+            if (state.activeConversationId === btn.dataset.id) {
+              state.activeConversationId = delRes.active_conversation_id || "";
+              localStorage.setItem("aria_active_conv_id", state.activeConversationId);
+              if (state.activeConversationId) {
+                await selectConversation(state.activeConversationId, false);
+              } else {
+                $("#messages-list").innerHTML = "";
+                $("#empty-welcome").classList.remove("hidden");
+                resetInspector("");
+              }
+            }
+            loadConversations();
+            refreshStatus();
+          } catch (e) { toast(e.message, "err"); }
         };
       });
     } catch (_) {}
+  }
+
+  async function selectConversation(convId, switchToCommand = true) {
+    if (!convId) return;
+    if (switchToCommand) state.userNavigated = true;
+    try {
+      const res = await api(`/api/conversations/${encodeURIComponent(convId)}`);
+      const conv = res.conversation;
+      const snap = res.task_snapshot;
+      state.activeConversationId = conv.id;
+      localStorage.setItem("aria_active_conv_id", conv.id);
+
+      if (switchToCommand && state.view !== "command") {
+        switchView("command");
+      }
+
+      $("#messages-list").innerHTML = "";
+      const msgs = conv.messages || [];
+      if (!msgs.length) {
+        $("#empty-welcome").classList.remove("hidden");
+      } else {
+        $("#empty-welcome").classList.add("hidden");
+        for (const m of msgs) {
+          const meta = m.metadata || {};
+          const arts = meta.artifacts || [];
+          const infoParts = [];
+          if (meta.model) infoParts.push(meta.model);
+          if (meta.duration_ms) infoParts.push(`${(Number(meta.duration_ms) / 1000).toFixed(1)}s`);
+          const isFailed = m.role === "assistant" && meta.success === false && !meta.needs_clarification;
+          appendMessage(
+            m.role,
+            m.content,
+            infoParts.join(" • "),
+            arts,
+            isFailed ? { showRecovery: true, command: meta.command || "" } : null
+          );
+        }
+      }
+
+      applyTaskSnapshotToInspector(snap);
+
+      if (snap && ACTIVE_STATES.has(snap.state)) {
+        state.activeTask = snap;
+        updateLiveChatProgress(snap.current_operation || "Task is running...", snap.state);
+        if (state.activeStreamTaskId !== snap.task_id || !state.activeEventSource) {
+          connectTaskStream(snap.task_id, state.lastEventSeq[snap.task_id] || 0);
+        }
+      } else {
+        removeLiveChatProgress();
+      }
+
+      renderActiveTaskBanner();
+      loadConversations();
+    } catch (e) {
+      toast(`Could not load conversation: ${e.message}`, "err");
+    }
+  }
+
+  async function createNewChat() {
+    state.userNavigated = true;
+    try {
+      const res = await api("/api/conversations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "New Chat" }),
+      });
+      const conv = res.conversation;
+      state.activeConversationId = conv.id;
+      localStorage.setItem("aria_active_conv_id", conv.id);
+      switchView("command");
+      $("#messages-list").innerHTML = "";
+      $("#empty-welcome").classList.remove("hidden");
+      resetInspector("");
+      if (!state.isExecuting) {
+        setExecutionUI(false, "IDLE", "idle");
+      }
+      renderActiveTaskBanner();
+      loadConversations();
+      $("#command-input").focus();
+    } catch (e) {
+      toast(e.message, "err");
+    }
   }
 
   async function loadWorkflows() {
@@ -507,15 +1010,19 @@
         return;
       }
       el.innerHTML = state.workflows
-        .map((w) => `<div class="rail-item"><button type="button" class="rail-item-title run-wf" style="background:none;border:none;color:inherit;text-align:left;cursor:pointer" data-cmd="${esc(w.command_template)}" title="${esc(w.description || w.command_template)}">${esc(w.name)}</button><button type="button" class="tiny-btn del-wf" data-id="${esc(w.id)}" title="Delete">✕</button></div>`)
+        .map((w) => `<div class="rail-item"><button type="button" class="rail-item-title run-wf" style="background:none;border:none;color:inherit;text-align:left;cursor:pointer" data-cmd="${esc(w.command_template)}" title="${esc(w.description || w.command_template)}">${esc(w.name)}</button><button type="button" class="tiny-btn del-wf" data-id="${esc(w.id)}" data-name="${esc(w.name)}" title="Delete">✕</button></div>`)
         .join("");
       el.querySelectorAll(".run-wf").forEach((b) => {
         b.onclick = () => executeCommand(b.dataset.cmd);
       });
       el.querySelectorAll(".del-wf").forEach((b) => {
         b.onclick = async () => {
-          await api(`/api/workflows/${b.dataset.id}`, { method: "DELETE" });
-          loadWorkflows();
+          if (!(await confirmDialog("Delete Workflow", `Delete saved workflow '${b.dataset.name}'?`))) return;
+          try {
+            await api(`/api/workflows/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
+            loadWorkflows();
+            toast("Workflow removed.");
+          } catch (e) { toast(e.message, "err"); }
         };
       });
     } catch (_) {}
@@ -565,10 +1072,11 @@
             </div>
             <div class="art-verified">${a.verified ? "✓ " + esc(a.verification_summary || "Verified") : "Unverified"}</div>
             <div class="art-actions">
-              <button type="button" class="tiny-btn prev-art" data-id="${esc(a.id)}" data-name="${esc(a.name)}" data-path="${esc(a.file_path)}">Preview</button>
+              ${a.exists ? `<button type="button" class="tiny-btn prev-art" data-id="${esc(a.id)}" data-name="${esc(a.name)}" data-path="${esc(a.file_path)}">Preview</button>
               <button type="button" class="tiny-btn open-art" data-path="${esc(a.file_path)}">Open</button>
               <button type="button" class="tiny-btn reveal-art" data-path="${esc(a.file_path)}">Folder</button>
-              <button type="button" class="tiny-btn attach-art" data-name="${esc(a.name)}" data-path="${esc(a.file_path)}">Follow Up</button>
+              <button type="button" class="tiny-btn attach-art" data-name="${esc(a.name)}" data-path="${esc(a.file_path)}">Follow Up</button>` : ""}
+              <button type="button" class="tiny-btn danger del-art" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Remove</button>
             </div>
           </div>
         `).join("");
@@ -577,7 +1085,9 @@
       grid.querySelectorAll(".reveal-art").forEach((b) => (b.onclick = () => revealArtifactOnDisk(b.dataset.path)));
       grid.querySelectorAll(".attach-art").forEach((b) => {
         b.onclick = () => {
-          state.attachments.push({ name: b.dataset.name, path: b.dataset.path });
+          if (!state.attachments.some((a) => a.path === b.dataset.path)) {
+            state.attachments.push({ name: b.dataset.name, path: b.dataset.path });
+          }
           renderAttachments();
           switchView("command");
           $("#command-input").focus();
@@ -586,7 +1096,7 @@
       grid.querySelectorAll(".prev-art").forEach((b) => {
         b.onclick = async () => {
           try {
-            const p = await api(`/api/artifacts/preview/${b.dataset.id}`);
+            const p = await api(`/api/artifacts/preview/${encodeURIComponent(b.dataset.id)}`);
             state.previewPath = b.dataset.path;
             $("#preview-title").textContent = b.dataset.name;
             $("#preview-content").textContent = p.content || "(Empty preview)";
@@ -594,10 +1104,20 @@
           } catch (e) { toast(e.message, "err"); }
         };
       });
+      grid.querySelectorAll(".del-art").forEach((b) => {
+        b.onclick = async () => {
+          if (!(await confirmDialog("Remove Artifact Entry", `Remove '${b.dataset.name}' from the ARIA Artifacts list? (The file on disk is not deleted.)`))) return;
+          try {
+            await api(`/api/artifacts/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
+            loadArtifacts();
+            loadArtifactsCount();
+          } catch (e) { toast(e.message, "err"); }
+        };
+      });
     } catch (e) { toast(e.message, "err"); }
   }
 
-  // ── Memory CRUD ────────────────────────────────────────────────────────────
+  // ── Memory CRUD (with Edit + Confirmation) ─────────────────────────────────
   async function loadMemories() {
     const q = ($("#memory-search")?.value || "").trim();
     try {
@@ -616,14 +1136,40 @@
               <span class="mem-val">${esc(m.content)}</span>
             </div>
             <div class="row-actions">
-              <button type="button" class="tiny-btn del-mem" data-id="${m.id}">Delete</button>
+              <button type="button" class="tiny-btn edit-mem" data-id="${m.id}" data-cat="${esc(m.category)}" data-key="${esc(m.key)}" data-content="${esc(m.content)}">Edit</button>
+              <button type="button" class="tiny-btn danger del-mem" data-id="${m.id}" data-key="${esc(m.key)}">Delete</button>
             </div>
           </div>
         `).join("");
+      list.querySelectorAll(".edit-mem").forEach((b) => {
+        b.onclick = async () => {
+          const res = await promptInputDialog({
+            title: "Edit Memory Fact",
+            label1: "Key",
+            val1: b.dataset.key || "",
+            label2: "Details",
+            val2: b.dataset.content || "",
+          });
+          if (!res || !res.val1.trim() || !res.val2.trim()) return;
+          try {
+            await api(`/api/memory/${b.dataset.id}`, {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ key: res.val1.trim(), content: res.val2.trim(), category: b.dataset.cat || "fact" }),
+            });
+            loadMemories();
+            toast("Memory updated.");
+          } catch (e) { toast(e.message, "err"); }
+        };
+      });
       list.querySelectorAll(".del-mem").forEach((b) => {
         b.onclick = async () => {
-          await api(`/api/memory/${b.dataset.id}`, { method: "DELETE" });
-          loadMemories();
+          if (!(await confirmDialog("Delete Memory", `Remove memory '${b.dataset.key}'?`))) return;
+          try {
+            await api(`/api/memory/${b.dataset.id}`, { method: "DELETE" });
+            loadMemories();
+            toast("Memory deleted.");
+          } catch (e) { toast(e.message, "err"); }
         };
       });
     } catch (e) { toast(e.message, "err"); }
@@ -644,6 +1190,11 @@
       $("#set-voice-rate").value = s.voice_rate || 1.0;
       $("#voice-rate-val").textContent = `${Number(s.voice_rate || 1.0).toFixed(1)}x`;
       $("#tts-pill-status").textContent = s.voice_tts_enabled ? "TTS On" : "TTS Off";
+      const micSel = $("#set-mic-device");
+      if (micSel && s.voice_mic_device !== undefined) {
+        micSel.dataset.saved = String(s.voice_mic_device || "");
+        if (micSel.options.length) micSel.value = micSel.dataset.saved;
+      }
     } catch (_) {}
   }
 
@@ -685,10 +1236,12 @@
         b.onclick = async () => {
           const ok = await confirmDialog("Remove Local Model", `Delete Ollama model '${b.dataset.model}' from disk?`);
           if (!ok) return;
-          await api("/api/models/delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model: b.dataset.model }) });
-          toast(`Removed ${b.dataset.model}`);
-          loadModelsSection();
-          refreshStatus();
+          try {
+            await api("/api/models/delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model: b.dataset.model }) });
+            toast(`Removed ${b.dataset.model}`);
+            loadModelsSection();
+            refreshStatus();
+          } catch (e) { toast(e.message, "err"); }
         };
       });
     } catch (e) { toast(e.message, "err"); }
@@ -696,10 +1249,12 @@
 
   async function loadVoiceSection() {
     try {
-      const [vs, pk] = await Promise.all([api("/api/voice/status"), api("/api/packs")]);
+      const [vs, pk, st] = await Promise.all([api("/api/voice/status"), api("/api/packs"), api("/api/settings")]);
       const micSel = $("#set-mic-device");
       micSel.innerHTML = `<option value="">System Default Microphone</option>` +
         (vs.microphones || []).map((mic) => `<option value="${mic.index}">${esc(mic.name)}</option>`).join("");
+      micSel.value = String(st.voice_mic_device || "");
+
       $("#packs-list").innerHTML = (pk.packs || []).map((p) => `
         <div class="data-row">
           <div class="mem-meta">
@@ -708,7 +1263,7 @@
           </div>
           <div class="row-actions">
             ${p.installed
-              ? `<button type="button" class="btn-danger-outline rm-pack" data-id="${esc(p.id)}">Remove</button>`
+              ? `<button type="button" class="btn-danger-outline rm-pack" data-id="${esc(p.id)}" data-name="${esc(p.name)}">Remove</button>`
               : `<button type="button" class="btn-primary inst-pack" data-id="${esc(p.id)}">Install Pack</button>`}
           </div>
         </div>
@@ -725,9 +1280,12 @@
       });
       $("#packs-list").querySelectorAll(".rm-pack").forEach((b) => {
         b.onclick = async () => {
-          await api("/api/packs/remove", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: b.dataset.id }) });
-          toast("Voice pack removed.");
-          loadVoiceSection();
+          if (!(await confirmDialog("Remove Voice Pack", `Delete local files for '${b.dataset.name}'?`))) return;
+          try {
+            await api("/api/packs/remove", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: b.dataset.id }) });
+            toast("Voice pack removed.");
+            loadVoiceSection();
+          } catch (e) { toast(e.message, "err"); }
         };
       });
     } catch (_) {}
@@ -789,24 +1347,33 @@
   function connectLogStream() {
     if (state.logsEventSource) return;
     const pre = $("#live-logs-box");
+    pre.textContent = "";
     const es = new EventSource("/api/stream_logs");
     state.logsEventSource = es;
     es.onmessage = (ev) => {
       try {
         const l = JSON.parse(ev.data);
-        const line = `[${l.time || ""}] [${l.level || ""}] ${l.module || ""}: ${l.message || ""}\n`;
+        const ts = l.timestamp || l.time || "";
+        const lvl = l.level || "INFO";
+        const cat = l.category || l.module || "SYSTEM";
+        const line = `[${ts}] [${lvl}] ${cat}: ${l.message || ""}\n`;
         pre.textContent += line;
         if (pre.textContent.length > 24000) pre.textContent = pre.textContent.slice(-18000);
         pre.scrollTop = pre.scrollHeight;
       } catch (_) {}
     };
+    es.onerror = () => {
+      es.close();
+      state.logsEventSource = null;
+    };
   }
 
-  // ── Command Palette (Ctrl+K) ───────────────────────────────────────────────
+  // ── Command Palette (Ctrl+K with keyboard navigation) ──────────────────────
   function openPalette() {
     $("#modal-palette").classList.remove("hidden");
     const inp = $("#palette-input");
     inp.value = "";
+    state.paletteIdx = 0;
     renderPaletteItems("");
     inp.focus();
   }
@@ -814,19 +1381,23 @@
   function renderPaletteItems(query) {
     const q = query.toLowerCase().trim();
     const actions = [
+      { label: "New Chat Conversation", hint: "Reset", run: createNewChat },
       { label: "Switch to Command Center", hint: "Alt+1", run: () => switchView("command") },
       { label: "Open Artifacts Workspace", hint: "Alt+2", run: () => switchView("artifacts") },
       { label: "Open Memory & Workflows", hint: "Alt+3", run: () => switchView("memory") },
       { label: "Open Settings & Hardware Diagnostics", hint: "Alt+4", run: () => switchView("settings") },
       { label: "Toggle Theme (Obsidian / Ivory)", hint: "Theme", run: () => saveSettingsPatch({ theme: state.theme === "obsidian" ? "ivory" : "obsidian" }) },
-      { label: "Unload AI Model from GPU VRAM", hint: "VRAM", run: () => api("/api/models/unload", { method: "POST" }).then(() => { toast("GPU VRAM released."); refreshMiniTelemetry(); }) },
+      { label: "Unload AI Model from GPU VRAM", hint: "VRAM", run: () => api("/api/models/unload", { method: "POST" }).then(() => { toast("GPU VRAM released."); refreshMiniTelemetry(); }).catch((e) => toast(e.message, "err")) },
       { label: "Clean Temporary Files & Cache", hint: "Storage", run: () => { switchView("settings"); switchSettingsSection("sec-storage"); } },
-      { label: "New Chat Session", hint: "Reset", run: () => $("#btn-new-session").click() },
       ...state.workflows.map((w) => ({ label: `Run Workflow: ${w.name}`, hint: "Workflow", run: () => executeCommand(w.command_template) })),
+      ...state.conversations.slice(0, 8).map((c) => ({ label: `Open Chat: ${c.title}`, hint: c.is_running ? "Running" : "Chat", run: () => selectConversation(c.id, true) })),
     ].filter((a) => !q || a.label.toLowerCase().includes(q));
 
+    state.paletteActions = actions;
+    if (state.paletteIdx >= actions.length) state.paletteIdx = 0;
+
     const container = $("#palette-results");
-    container.innerHTML = actions.map((a, idx) => `<button type="button" class="palette-item" data-idx="${idx}"><span>${esc(a.label)}</span><span class="rail-item-meta">${esc(a.hint)}</span></button>`).join("");
+    container.innerHTML = actions.map((a, idx) => `<button type="button" class="palette-item ${idx === state.paletteIdx ? "selected" : ""}" data-idx="${idx}"><span>${esc(a.label)}</span><span class="rail-item-meta">${esc(a.hint)}</span></button>`).join("");
     container.querySelectorAll(".palette-item").forEach((el) => {
       el.onclick = () => {
         $("#modal-palette").classList.add("hidden");
@@ -912,25 +1483,22 @@
       saveSettingsPatch({ theme: next });
     };
 
-    $("#btn-new-session").onclick = async () => {
-      await api("/api/reset", { method: "POST" });
-      $("#messages-list").innerHTML = "";
-      $("#empty-welcome").classList.remove("hidden");
-      resetInspector();
-      toast("Session cleared.");
-    };
+    $("#btn-new-session").onclick = createNewChat;
+    $("#conv-search").addEventListener("input", loadConversations);
 
     $$(".prof-btn").forEach((b) => {
       b.onclick = async () => {
-        await saveSettingsPatch({ performance_profile: b.dataset.prof });
-        toast(`Profile switched to ${b.dataset.prof}`);
+        const res = await saveSettingsPatch({ performance_profile: b.dataset.prof });
+        if (res) toast(`Profile switched to ${b.dataset.prof}`);
       };
     });
 
     $("#btn-unload-vram").onclick = async () => {
-      const r = await api("/api/models/unload", { method: "POST" });
-      toast((r.unloaded || []).length ? `Unloaded: ${r.unloaded.join(", ")}` : "VRAM already clean.");
-      refreshMiniTelemetry();
+      try {
+        const r = await api("/api/models/unload", { method: "POST" });
+        toast((r.unloaded || []).length ? `Unloaded: ${r.unloaded.join(", ")}` : "VRAM already clean.");
+        refreshMiniTelemetry();
+      } catch (e) { toast(e.message, "err"); }
     };
 
     // Composer & Shortcuts
@@ -943,33 +1511,111 @@
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
         executeCommand();
-      } else if (e.key === "ArrowUp" && !cmdInput.value && state.promptHistory.length) {
+      } else if (e.key === "ArrowUp" && (!cmdInput.value || state.historyIndex >= 0) && state.promptHistory.length) {
+        e.preventDefault();
         state.historyIndex = Math.min(state.historyIndex + 1, state.promptHistory.length - 1);
         cmdInput.value = state.promptHistory[state.historyIndex];
+      } else if (e.key === "ArrowDown" && state.historyIndex >= 0) {
+        e.preventDefault();
+        state.historyIndex--;
+        cmdInput.value = state.historyIndex >= 0 ? state.promptHistory[state.historyIndex] : "";
       }
     });
 
+    const handleStop = async () => {
+      if (!state.activeTask && state.isExecuting) {
+        state.cancelPendingStart = true;
+        toast("Stopping task as soon as it starts...");
+        return;
+      }
+      try {
+        await api("/api/cancel", { method: "POST" });
+        toast("Stopping task...");
+        loadConversations();
+      } catch (e) { toast(e.message, "err"); }
+    };
+    const handlePause = async () => {
+      try {
+        await api("/api/pause", { method: "POST" });
+        state.isPaused = true;
+        if (state.activeTask) {
+          state.activeTask.state = "PAUSED";
+          state.activeTask.is_paused = true;
+          state.activeTask.current_operation = "Paused by user";
+        }
+        setExecutionUI(true, "PAUSED", "paused");
+        renderActiveTaskBanner();
+        loadConversations();
+      } catch (e) { toast(e.message, "err"); }
+    };
+    const handleResume = async () => {
+      try {
+        await api("/api/resume", { method: "POST" });
+        state.isPaused = false;
+        if (state.activeTask) {
+          state.activeTask.state = "EXECUTING";
+          state.activeTask.is_paused = false;
+          state.activeTask.current_operation = "Resuming...";
+        }
+        setExecutionUI(true, "EXECUTING", "executing");
+        renderActiveTaskBanner();
+        loadConversations();
+      } catch (e) { toast(e.message, "err"); }
+    };
+    const handleTakeover = async () => {
+      try {
+        await api("/api/takeover", { method: "POST" });
+        state.isPaused = true;
+        if (state.activeTask) {
+          state.activeTask.state = "PAUSED";
+          state.activeTask.is_paused = true;
+          state.activeTask.current_operation = "Manual take-over active";
+        }
+        setExecutionUI(true, "TAKEOVER", "paused");
+        renderActiveTaskBanner();
+        loadConversations();
+      } catch (e) { toast(e.message, "err"); }
+    };
+
     $("#btn-send").onclick = () => executeCommand();
-    $("#btn-stop").onclick = () => api("/api/cancel", { method: "POST" });
-    $("#btn-pause").onclick = () => api("/api/pause", { method: "POST" });
-    $("#btn-resume").onclick = () => api("/api/resume", { method: "POST" });
-    $("#btn-takeover").onclick = () => api("/api/takeover", { method: "POST" });
+    $("#btn-stop").onclick = handleStop;
+    $("#btn-pause").onclick = handlePause;
+    $("#btn-resume").onclick = handleResume;
+    $("#btn-takeover").onclick = handleTakeover;
+
+    // Persistent Active-Task Banner controls
+    $("#btn-atb-pause").onclick = handlePause;
+    $("#btn-atb-resume").onclick = handleResume;
+    $("#btn-atb-stop").onclick = handleStop;
+    $("#btn-atb-return").onclick = () => {
+      if (state.activeTask?.conversation_id) {
+        selectConversation(state.activeTask.conversation_id, true);
+      } else {
+        switchView("command");
+      }
+    };
 
     // Attachments
     $("#btn-attach").onclick = async () => {
-      if (window.pywebview?.api?.pick_files) {
-        const files = await window.pywebview.api.pick_files();
-        if (files && files.length) {
-          state.attachments.push(...files);
-          renderAttachments();
-          return;
+      try {
+        if (window.pywebview?.api?.pick_files) {
+          const files = await window.pywebview.api.pick_files();
+          if (files && files.length) {
+            for (const f of files) {
+              if (!state.attachments.some((a) => a.path === f.path)) state.attachments.push(f);
+            }
+            renderAttachments();
+            return;
+          }
         }
-      }
-      $("#file-picker-input").click();
+        $("#file-picker-input").click();
+      } catch (e) { toast(e.message, "err"); }
     };
-    $("#file-picker-input").onchange = (e) => uploadBrowserFiles(e.target.files);
+    $("#file-picker-input").onchange = (e) => {
+      uploadBrowserFiles(e.target.files);
+      e.target.value = "";
+    };
 
-    // Drag & drop in browser
     const center = $("#center-stage");
     center.addEventListener("dragover", (e) => { e.preventDefault(); $("#drop-overlay").classList.remove("hidden"); });
     center.addEventListener("dragleave", (e) => { if (e.target === $("#drop-overlay")) $("#drop-overlay").classList.add("hidden"); });
@@ -986,16 +1632,27 @@
     // Permission modal
     $("#btn-perm-approve").onclick = async () => {
       if (!state.activePermId) return;
-      await api("/api/permission_response", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: state.activePermId, approved: true }) });
+      try {
+        await api("/api/permission_response", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: state.activePermId, approved: true }) });
+      } catch (e) { toast(e.message, "err"); }
     };
     $("#btn-perm-deny").onclick = async () => {
       if (!state.activePermId) return;
-      await api("/api/permission_response", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: state.activePermId, approved: false }) });
+      try {
+        await api("/api/permission_response", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: state.activePermId, approved: false }) });
+      } catch (e) { toast(e.message, "err"); }
     };
 
-    // Modals & Confirm
+    // Modals & Confirm & Input Dialog
     $("#btn-confirm-cancel").onclick = () => resolveConfirm(false);
     $("#btn-confirm-ok").onclick = () => resolveConfirm(true);
+    $("#btn-input-dlg-close").onclick = () => closeInputDialog(null);
+    $("#btn-input-dlg-cancel").onclick = () => closeInputDialog(null);
+    $("#form-input-dlg").onsubmit = (e) => {
+      e.preventDefault();
+      closeInputDialog({ val1: $("#input-dlg-val1").value, val2: $("#input-dlg-val2").value });
+    };
+
     $("#btn-close-preview").onclick = () => $("#modal-preview").classList.add("hidden");
     $("#btn-preview-copy").onclick = () => { navigator.clipboard?.writeText($("#preview-content").textContent); toast("Copied preview text."); };
     $("#btn-preview-open").onclick = () => state.previewPath && openArtifactOnDisk(state.previewPath);
@@ -1005,45 +1662,61 @@
     $("#btn-cancel-wf").onclick = () => $("#modal-workflow").classList.add("hidden");
     $("#form-workflow").onsubmit = async (e) => {
       e.preventDefault();
-      await api("/api/workflows", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: $("#wf-name").value, description: $("#wf-desc").value, command_template: $("#wf-cmd").value }),
-      });
-      $("#form-workflow").reset();
-      $("#modal-workflow").classList.add("hidden");
-      loadWorkflows();
-      toast("Workflow saved.");
+      try {
+        await api("/api/workflows", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: $("#wf-name").value, description: $("#wf-desc").value, command_template: $("#wf-cmd").value }),
+        });
+        $("#form-workflow").reset();
+        $("#modal-workflow").classList.add("hidden");
+        loadWorkflows();
+        toast("Workflow saved.");
+      } catch (err) { toast(err.message, "err"); }
     };
 
     // Artifacts & Memory
     $("#artifact-search").addEventListener("input", loadArtifacts);
     $("#btn-refresh-artifacts").onclick = loadArtifacts;
+    $("#btn-prune-artifacts").onclick = async () => {
+      try {
+        const r = await api("/api/artifacts/prune", { method: "POST" });
+        toast(`Removed ${r.removed || 0} missing artifact record(s).`);
+        loadArtifacts();
+        loadArtifactsCount();
+      } catch (e) { toast(e.message, "err"); }
+    };
     $("#memory-search").addEventListener("input", loadMemories);
     $("#form-add-memory").onsubmit = async (e) => {
       e.preventDefault();
-      await api("/api/memory", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ category: $("#mem-category").value, key: $("#mem-key").value, content: $("#mem-content").value }),
-      });
-      $("#mem-key").value = ""; $("#mem-content").value = "";
-      loadMemories();
-      toast("Memory saved.");
+      try {
+        await api("/api/memory", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ category: $("#mem-category").value, key: $("#mem-key").value, content: $("#mem-content").value }),
+        });
+        $("#mem-key").value = ""; $("#mem-content").value = "";
+        loadMemories();
+        toast("Memory saved.");
+      } catch (err) { toast(err.message, "err"); }
     };
     $("#btn-export-memory").onclick = async () => {
-      const b = await api("/api/memory/export");
-      const blob = new Blob([JSON.stringify(b, null, 2)], { type: "application/json" });
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = "aria_memory_export.json";
-      a.click();
+      try {
+        const b = await api("/api/memory/export");
+        const blob = new Blob([JSON.stringify(b, null, 2)], { type: "application/json" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = "aria_memory_export.json";
+        a.click();
+      } catch (e) { toast(e.message, "err"); }
     };
     $("#btn-clear-memory").onclick = async () => {
-      if (!(await confirmDialog("Clear All Memory", "Permanently remove all stored facts in SQLite memory?"))) return;
-      await api("/api/memory/clear", { method: "POST" });
-      loadMemories();
-      toast("Memory cleared.");
+      if (!(await confirmDialog("Clear All Memory", "Permanently remove all stored personal memory facts? (Your conversations will not be deleted.)"))) return;
+      try {
+        await api("/api/memory/clear", { method: "POST" });
+        loadMemories();
+        toast("Personal memory cleared.");
+      } catch (e) { toast(e.message, "err"); }
     };
 
     // Settings Handlers
@@ -1057,6 +1730,7 @@
     $("#set-voice-lang").onchange = (e) => saveSettingsPatch({ voice_language: e.target.value });
     $("#set-voice-rate").oninput = (e) => ($("#voice-rate-val").textContent = `${Number(e.target.value).toFixed(1)}x`);
     $("#set-voice-rate").onchange = (e) => saveSettingsPatch({ voice_rate: Number(e.target.value) });
+    $("#set-mic-device").onchange = (e) => saveSettingsPatch({ voice_mic_device: e.target.value });
     $("#set-model").onchange = (e) => saveSettingsPatch({ model: e.target.value }).then(loadModelsSection);
 
     $("#btn-gen-token").onclick = async () => {
@@ -1068,57 +1742,93 @@
       }
     };
     $("#btn-test-model").onclick = async () => {
+      const btn = $("#btn-test-model");
       const bn = $("#model-test-output");
+      btn.disabled = true;
       bn.textContent = "Testing local Ollama model response...";
       bn.classList.remove("hidden");
       try {
         const res = await api("/api/test_connection", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model: $("#set-model").value }) });
         bn.textContent = res.message;
       } catch (e) { bn.textContent = `Test failed: ${e.message}`; }
+      finally { btn.disabled = false; }
     };
     $("#btn-settings-unload").onclick = () => $("#btn-unload-vram").click();
     $("#btn-pull-model").onclick = async () => {
+      const btn = $("#btn-pull-model");
       const tag = $("#input-pull-model").value.trim();
       if (!tag) return;
+      btn.disabled = true;
+      btn.textContent = "Pulling...";
       toast(`Pulling ${tag} in Ollama...`);
       try {
         const res = await api("/api/models/pull", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model: tag }) });
         toast(res.message);
         loadModelsSection();
       } catch (e) { toast(e.message, "err"); }
+      finally { btn.disabled = false; btn.textContent = "Pull Model"; }
     };
-    $("#btn-test-tts").onclick = () => api("/api/voice/speak", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: "ARIA local voice output is ready." }) });
-    $("#btn-stop-tts").onclick = () => api("/api/voice/stop_speak", { method: "POST" });
+    $("#btn-test-tts").onclick = () => api("/api/voice/speak", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: "ARIA local voice output is ready." }) }).catch((e) => toast(e.message, "err"));
+    $("#btn-stop-tts").onclick = () => api("/api/voice/stop_speak", { method: "POST" }).catch((e) => toast(e.message, "err"));
 
     $("#btn-storage-dryrun").onclick = async () => {
-      const r = await api("/api/storage/cleanup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ dry_run: true }) });
-      const bn = $("#storage-cleanup-result");
-      bn.textContent = `Preview: ${r.files_affected} reclaimable temporary file(s) (${r.reclaimed_mb} MB).`;
-      bn.classList.remove("hidden");
+      try {
+        const r = await api("/api/storage/cleanup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ dry_run: true }) });
+        const bn = $("#storage-cleanup-result");
+        bn.textContent = `Preview: ${r.files_affected} reclaimable temporary file(s) (${r.reclaimed_mb} MB).`;
+        bn.classList.remove("hidden");
+      } catch (e) { toast(e.message, "err"); }
     };
     $("#btn-storage-clean").onclick = async () => {
-      const r = await api("/api/storage/cleanup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ dry_run: false }) });
-      const bn = $("#storage-cleanup-result");
-      bn.textContent = `Cleaned ${r.files_affected} temporary file(s), freed ${r.reclaimed_mb} MB.`;
-      bn.classList.remove("hidden");
-      loadStorage();
+      if (!(await confirmDialog("Clean Temporary Files", "Delete cached temporary files and screenshots? Active task uploads are preserved."))) return;
+      try {
+        const r = await api("/api/storage/cleanup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ dry_run: false }) });
+        const bn = $("#storage-cleanup-result");
+        bn.textContent = `Cleaned ${r.files_affected} temporary file(s), freed ${r.reclaimed_mb} MB.`;
+        bn.classList.remove("hidden");
+        loadStorage();
+      } catch (e) { toast(e.message, "err"); }
     };
     $("#btn-refresh-diag").onclick = loadDiagnostics;
     $("#btn-refresh-audit").onclick = loadAudit;
-    $("#btn-refresh-tasks").onclick = loadTaskHistory;
+    $("#btn-refresh-tasks").onclick = loadConversations;
 
     // Onboarding
     $("#btn-launch-onboarding").onclick = () => maybeShowOnboarding(true);
     const closeOnboard = async (markComplete) => {
       $("#modal-onboarding").classList.add("hidden");
-      if (markComplete) await api("/api/onboarding/complete", { method: "POST" });
+      if (markComplete) {
+        try { await api("/api/onboarding/complete", { method: "POST" }); } catch (_) {}
+      }
     };
     $("#btn-onboard-skip").onclick = () => closeOnboard(true);
     $("#btn-onboard-later").onclick = () => closeOnboard(true);
     $("#btn-onboard-finish").onclick = () => closeOnboard(true);
 
-    // Palette Search + Global Keyboard Shortcuts
-    $("#palette-input").addEventListener("input", (e) => renderPaletteItems(e.target.value));
+    // Palette Search & Keyboard Nav + Global Keyboard Shortcuts
+    const palInp = $("#palette-input");
+    palInp.addEventListener("input", (e) => {
+      state.paletteIdx = 0;
+      renderPaletteItems(e.target.value);
+    });
+    palInp.addEventListener("keydown", (e) => {
+      if (!state.paletteActions.length) return;
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        state.paletteIdx = (state.paletteIdx + 1) % state.paletteActions.length;
+        renderPaletteItems(palInp.value);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        state.paletteIdx = (state.paletteIdx - 1 + state.paletteActions.length) % state.paletteActions.length;
+        renderPaletteItems(palInp.value);
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        const act = state.paletteActions[state.paletteIdx];
+        $("#modal-palette").classList.add("hidden");
+        if (act) act.run();
+      }
+    });
+
     document.addEventListener("keydown", (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
@@ -1134,8 +1844,10 @@
       else if (e.altKey && e.key.toLowerCase() === "i") { $("#btn-toggle-inspector").click(); }
       else if (e.key === "Escape") {
         if (!$("#modal-palette").classList.contains("hidden")) $("#modal-palette").classList.add("hidden");
+        else if (!$("#modal-input-dialog").classList.contains("hidden")) closeInputDialog(null);
         else if (!$("#modal-preview").classList.contains("hidden")) $("#modal-preview").classList.add("hidden");
         else if (!$("#modal-workflow").classList.contains("hidden")) $("#modal-workflow").classList.add("hidden");
+        else if (!$("#modal-onboarding").classList.contains("hidden")) closeOnboard(true);
         else if (!$("#modal-confirm").classList.contains("hidden")) resolveConfirm(false);
         else if (state.activePermId) $("#btn-perm-deny").click();
         else if (state.isExecuting) $("#btn-stop").click();
@@ -1146,24 +1858,31 @@
   // ── Bootstrap ──────────────────────────────────────────────────────────────
   async function init() {
     bindEvents();
-    await refreshStatus();
-    await Promise.all([loadTaskHistory(), loadWorkflows(), loadArtifactsCount(), refreshMiniTelemetry()]);
+    const [st] = await Promise.all([refreshStatus(), loadConversations()]);
 
-    // Restore prior messages only if user has active chat messages
-    try {
-      const d = await api("/api/tasks");
-      const msgs = d.messages || [];
-      if (msgs.length) {
-        for (const m of msgs) appendMessage(m.role, m.content);
+    // Fire slow secondary telemetry & lists without blocking initial chat readiness
+    loadWorkflows();
+    loadArtifactsCount();
+    refreshMiniTelemetry();
+
+    if (!state.userNavigated) {
+      let targetConv = st?.active_conversation_id || state.activeConversationId || "";
+      if (targetConv && !state.conversations.some((c) => c.id === targetConv)) {
+        targetConv = "";
       }
-    } catch (_) {}
+      if (!targetConv && state.conversations.length) {
+        targetConv = state.conversations[0].id;
+      }
+      if (targetConv && !state.userNavigated) {
+        await selectConversation(targetConv, false);
+      }
+    }
+    await syncActiveStateAndUI();
+    maybeShowOnboarding(false);
 
-    await maybeShowOnboarding(false);
-
-    // Low-overhead polling when visible
     state.statusTimer = setInterval(() => {
       if (!document.hidden) refreshStatus();
-    }, 10000);
+    }, 8000);
     state.diagTimer = setInterval(() => {
       if (!document.hidden) {
         refreshMiniTelemetry();

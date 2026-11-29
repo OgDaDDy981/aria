@@ -86,11 +86,12 @@
 
         <div class="rail-section rail-grow">
           <div class="rail-header">
-            <span>RECENT TASKS</span>
-            <button id="btn-refresh-tasks" class="tiny-btn" title="Refresh history">↻</button>
+            <span>CONVERSATIONS</span>
+            <button id="btn-refresh-tasks" class="tiny-btn" title="Refresh conversation history">↻</button>
           </div>
+          <input id="conv-search" type="search" class="input-field rail-search" placeholder="Search conversations..." aria-label="Search conversations" />
           <div id="tasks-history-list" class="rail-list scrollable">
-            <div class="empty-hint">No completed tasks yet.</div>
+            <div class="empty-hint">No conversations yet.</div>
           </div>
         </div>
 
@@ -124,6 +125,23 @@
 
       <!-- Primary Dynamic Center Stage -->
       <main id="center-stage" class="center-stage" role="main">
+        <!-- Persistent Compact Active-Task Indicator -->
+        <div id="active-task-banner" class="active-task-banner hidden" role="status" aria-live="polite">
+          <div class="atb-left">
+            <span id="atb-dot" class="dot running"></span>
+            <strong id="atb-title" class="atb-title">Active Task</strong>
+            <span id="atb-state" class="state-badge running">EXECUTING</span>
+            <span id="atb-op" class="atb-op">Running...</span>
+          </div>
+          <div class="atb-actions">
+            <span id="atb-timer" class="mono-timer">0.0s</span>
+            <button id="btn-atb-pause" type="button" class="tiny-btn">Pause</button>
+            <button id="btn-atb-resume" type="button" class="tiny-btn hidden">Resume</button>
+            <button id="btn-atb-stop" type="button" class="tiny-btn danger">Stop</button>
+            <button id="btn-atb-return" type="button" class="tiny-btn accent">Return to Chat</button>
+          </div>
+        </div>
+
         <!-- VIEW 1: COMMAND CENTER -->
         <section id="view-command" class="view-panel active">
           <div id="chat-feed" class="chat-feed scrollable">
@@ -207,6 +225,7 @@
             </div>
             <div class="view-toolbar">
               <input id="artifact-search" type="search" class="input-field" placeholder="Filter by filename or extension (.pptx, .c, .xlsx)..." />
+              <button id="btn-prune-artifacts" class="btn-ghost" title="Remove missing file entries">Clean Missing</button>
               <button id="btn-refresh-artifacts" class="btn-ghost">Refresh</button>
             </div>
           </div>
@@ -481,6 +500,7 @@
           </div>
           <span id="insp-timer" class="mono-timer">0.0s</span>
         </div>
+        <div id="insp-context-label" class="insp-context-label hidden"></div>
 
         <div id="insp-plan-block" class="insp-block hidden">
           <div class="block-label">EXECUTION PLAN</div>
@@ -589,6 +609,24 @@
         <button id="btn-onboard-later" class="btn-ghost">Skip for Now</button>
         <button id="btn-onboard-finish" class="btn-primary">Finish Setup &amp; Start</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Rename / Edit Prompt Modal -->
+  <div id="modal-input-dialog" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="input-dlg-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="input-dlg-title">Edit</h3>
+        <button id="btn-input-dlg-close" type="button" class="tiny-btn">✕</button>
+      </div>
+      <form id="form-input-dlg" class="stack-form">
+        <label id="input-dlg-label1">Title <input id="input-dlg-val1" type="text" class="input-field" required /></label>
+        <label id="input-dlg-label2" class="hidden">Details <textarea id="input-dlg-val2" rows="3" class="input-field"></textarea></label>
+        <div class="modal-actions">
+          <button type="button" id="btn-input-dlg-cancel" class="btn-ghost">Cancel</button>
+          <button type="submit" class="btn-primary">Save</button>
+        </div>
+      </form>
     </div>
   </div>
 

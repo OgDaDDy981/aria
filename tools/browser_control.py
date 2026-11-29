@@ -315,6 +315,8 @@ class BrowserControlTool:
         url = str(params.get("url") or "").strip()
         if not url:
             return ToolResult(success=False, error="Download URL is required.")
+        if not url.startswith(("http://", "https://")):
+            return ToolResult(success=False, error="Only http:// and https:// download URLs are permitted.")
         try:
             import requests
             fname = Path(urllib.parse.urlparse(url).path).name or "downloaded_file"

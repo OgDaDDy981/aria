@@ -1,7 +1,7 @@
 """
-ARIA — SQLite + FTS5 Persistent Memory & DPAPI Credential Store (v5.0)
-Stores preferences, task history, conversation summaries, personal memories,
-artifacts, reusable workflows, and redacted audit events with FTS5 keyword search.
+ARIA — SQLite + FTS5 Persistent Memory, Conversations, Tasks & DPAPI Store (v5.1)
+Separates Conversations and Task Executions cleanly while preserving existing
+preferences, memories, workflows, artifacts, and DPAPI-encrypted secrets.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import ctypes
 import ctypes.wintypes
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -88,6 +89,27 @@ def dpapi_unprotect(encoded: str) -> str:
         return ""
 
 
+def derive_conversation_title(command: str) -> str:
+    """Generate a concise, meaningful conversation title from the initial prompt."""
+    raw = re.sub(r"\s+", " ", (command or "").strip())
+    if not raw:
+        return "New Chat"
+    cleaned = re.sub(
+        r"^(?:can\s+you\s+|could\s+you\s+|please\s+|hey\s+aria[,]?\s*)",
+        "",
+        raw,
+        flags=re.IGNORECASE,
+    ).strip(" ?!.")
+    # Collapse verbose directory paths to their filename so sidebar titles stay scannable
+    cleaned = re.sub(r"(?:[A-Za-z]:\\|/)[^\s\"']+[\\/]([^\\/\s\"']+)", r"\1", cleaned)
+    if not cleaned:
+        cleaned = raw
+    if len(cleaned) <= 52:
+        return cleaned[0].upper() + cleaned[1:]
+    cut = cleaned[:51].rsplit(" ", 1)[0]
+    return (cut[0].upper() + cut[1:] + "…") if cut else (cleaned[:51] + "…")
+
+
 # ─── SQLite Database ──────────────────────────────────────────────────────────
 
 DEFAULT_PREFERENCES: dict[str, Any] = {
@@ -113,8 +135,14 @@ DEFAULT_PREFERENCES: dict[str, Any] = {
     "remote_access_enabled": False,
     "global_shortcut": "ctrl+shift+space",
     "onboarding_completed": False,
+    "active_conversation_id": "",
     "installed_packs": [],
 }
+
+_ACTIVE_DB_STATES = (
+    "CREATED", "QUEUED", "PLANNING", "RUNNING", "EXECUTING",
+    "WAITING_FOR_APPROVAL", "AWAITING_APPROVAL", "VERIFYING", "RECOVERING", "PAUSED",
+)
 
 
 class AriaDatabase:
@@ -124,15 +152,24 @@ class AriaDatabase:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._wal_initialized = False
         self._init_schema()
         self._migrate_legacy_files()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
+        if not self._wal_initialized:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            self._wal_initialized = True
         conn.execute("PRAGMA foreign_keys=ON;")
         return conn
+
+    @staticmethod
+    def _ensure_column(conn: sqlite3.Connection, table: str, col: str, ddl: str) -> None:
+        cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if col not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
 
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:
@@ -150,16 +187,31 @@ class AriaDatabase:
                     updated_at REAL NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS conversations (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT 'New Chat',
+                    status TEXT NOT NULL DEFAULT 'IDLE',
+                    active_task_id TEXT DEFAULT '',
+                    pending_clarification_json TEXT DEFAULT '{}',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    last_activity_at REAL NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS tasks (
                     id TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL DEFAULT '',
                     command TEXT NOT NULL,
                     status TEXT NOT NULL,
+                    current_operation TEXT DEFAULT '',
                     profile TEXT DEFAULT 'balanced',
                     model TEXT DEFAULT '',
                     plan_json TEXT DEFAULT '[]',
                     summary TEXT DEFAULT '',
                     final_output TEXT DEFAULT '',
                     error TEXT DEFAULT '',
+                    verification_json TEXT DEFAULT '{}',
+                    timings_json TEXT DEFAULT '{}',
                     duration_ms INTEGER DEFAULT 0,
                     created_at REAL NOT NULL,
                     completed_at REAL
@@ -182,15 +234,19 @@ class AriaDatabase:
                 CREATE TABLE IF NOT EXISTS messages (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     session_id TEXT NOT NULL DEFAULT 'default',
+                    conversation_id TEXT NOT NULL DEFAULT '',
+                    task_id TEXT NOT NULL DEFAULT '',
                     role TEXT NOT NULL,
                     content TEXT NOT NULL,
                     attachments_json TEXT DEFAULT '[]',
+                    metadata_json TEXT DEFAULT '{}',
                     created_at REAL NOT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS artifacts (
                     id TEXT PRIMARY KEY,
                     task_id TEXT DEFAULT '',
+                    conversation_id TEXT DEFAULT '',
                     name TEXT NOT NULL,
                     file_path TEXT NOT NULL UNIQUE,
                     artifact_type TEXT NOT NULL,
@@ -268,6 +324,44 @@ class AriaDatabase:
                 END;
                 """
             )
+
+            # Safe incremental schema upgrades for existing aria.db databases
+            self._ensure_column(conn, "tasks", "conversation_id", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "tasks", "current_operation", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "tasks", "verification_json", "TEXT DEFAULT '{}'")
+            self._ensure_column(conn, "tasks", "timings_json", "TEXT DEFAULT '{}'")
+            self._ensure_column(conn, "messages", "conversation_id", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "messages", "task_id", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "messages", "metadata_json", "TEXT DEFAULT '{}'")
+            self._ensure_column(conn, "artifacts", "conversation_id", "TEXT DEFAULT ''")
+
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_conv ON tasks(conversation_id, created_at)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_artifacts_conv ON artifacts(conversation_id, created_at)")
+
+            # Sanitize stale legacy llava preference if present
+            row_vm = conn.execute("SELECT value FROM preferences WHERE key = 'vision_model'").fetchone()
+            if row_vm and ("llava" in str(row_vm["value"]).lower()):
+                conn.execute(
+                    "UPDATE preferences SET value = ?, updated_at = ? WHERE key = 'vision_model'",
+                    (json.dumps(DEFAULT_VISION_MODEL), time.time()),
+                )
+
+            # Migrate orphan 'default' messages without conversation_id into a preserved conversation
+            orphans = conn.execute(
+                "SELECT id, content, created_at FROM messages WHERE conversation_id = '' ORDER BY id ASC"
+            ).fetchall()
+            if orphans:
+                cid = f"conv-{uuid.uuid4().hex[:8]}"
+                first_ts = float(orphans[0]["created_at"])
+                last_ts = float(orphans[-1]["created_at"])
+                title = derive_conversation_title(orphans[0]["content"])
+                conn.execute(
+                    "INSERT OR IGNORE INTO conversations(id, title, status, created_at, updated_at, last_activity_at) VALUES (?, ?, 'IDLE', ?, ?, ?)",
+                    (cid, title, first_ts, last_ts, last_ts),
+                )
+                conn.execute("UPDATE messages SET conversation_id = ? WHERE conversation_id = ''", (cid,))
+
             # Seed starter workflows if empty
             cnt = conn.execute("SELECT COUNT(*) FROM workflows").fetchone()[0]
             if cnt == 0:
@@ -295,7 +389,9 @@ class AriaDatabase:
                         for k, v in raw.items():
                             if k == "remote_token" and v:
                                 self.set_secret("remote_token", str(v))
-                            elif k != "model" or v not in ("llava", "llava:latest"):
+                            elif k in ("model", "vision_model") and str(v) in ("llava", "llava:latest"):
+                                continue
+                            else:
                                 self.set_pref(k, v)
                     except Exception:
                         pass
@@ -319,6 +415,34 @@ class AriaDatabase:
                     except Exception:
                         pass
                 self.set_pref("_legacy_migrated", True)
+
+    # ── Startup Reconciliation ────────────────────────────────────────────────
+
+    def reconcile_interrupted_tasks(self) -> int:
+        """Mark any tasks still marked active from a previous run as INTERRUPTED."""
+        now = time.time()
+        placeholders = ",".join("?" for _ in _ACTIVE_DB_STATES)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                f"""
+                UPDATE tasks
+                SET status = 'INTERRUPTED',
+                    current_operation = 'Interrupted by restart',
+                    error = CASE WHEN error = '' THEN 'Task interrupted when ARIA closed before completion.' ELSE error END,
+                    completed_at = COALESCE(completed_at, ?)
+                WHERE status IN ({placeholders})
+                """,
+                (now, *_ACTIVE_DB_STATES),
+            )
+            conn.execute(
+                f"""
+                UPDATE conversations
+                SET status = 'INTERRUPTED', active_task_id = '', updated_at = ?
+                WHERE status IN ({placeholders}) OR active_task_id != ''
+                """,
+                (now, *_ACTIVE_DB_STATES),
+            )
+            return int(cur.rowcount)
 
     # ── Preferences & Secrets ─────────────────────────────────────────────────
 
@@ -376,20 +500,201 @@ class AriaDatabase:
                 return default
             return dpapi_unprotect(row["ciphertext"]) or default
 
+    # ── Conversations ─────────────────────────────────────────────────────────
+
+    def create_conversation(self, title: str = "New Chat", conv_id: str | None = None) -> dict[str, Any]:
+        now = time.time()
+        cid = conv_id or f"conv-{uuid.uuid4().hex[:8]}"
+        clean_title = (title or "New Chat").strip()[:80] or "New Chat"
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO conversations(id, title, status, active_task_id, pending_clarification_json, created_at, updated_at, last_activity_at) "
+                "VALUES (?, ?, 'IDLE', '', '{}', ?, ?, ?)",
+                (cid, clean_title, now, now, now),
+            )
+            row = conn.execute("SELECT * FROM conversations WHERE id = ?", (cid,)).fetchone()
+            return self._row_to_conv(row) if row else {
+                "id": cid, "title": clean_title, "status": "IDLE",
+                "active_task_id": "", "pending_clarification": {},
+                "created_at": now, "updated_at": now, "last_activity_at": now,
+            }
+
+    @staticmethod
+    def _row_to_conv(r: sqlite3.Row) -> dict[str, Any]:
+        d = dict(r)
+        try:
+            d["pending_clarification"] = json.loads(d.pop("pending_clarification_json", "{}") or "{}")
+        except Exception:
+            d["pending_clarification"] = {}
+        return d
+
+    def update_conversation(
+        self,
+        conv_id: str,
+        title: str | None = None,
+        status: str | None = None,
+        active_task_id: str | None = None,
+        pending_clarification: dict | None = None,
+        bump_activity: bool = True,
+    ) -> bool:
+        if not conv_id:
+            return False
+        now = time.time()
+        sets: list[str] = ["updated_at = ?"]
+        vals: list[Any] = [now]
+        if bump_activity:
+            sets.append("last_activity_at = ?")
+            vals.append(now)
+        if title is not None:
+            sets.append("title = ?")
+            vals.append(title.strip()[:80] or "New Chat")
+        if status is not None:
+            sets.append("status = ?")
+            vals.append(status)
+        if active_task_id is not None:
+            sets.append("active_task_id = ?")
+            vals.append(active_task_id)
+        if pending_clarification is not None:
+            sets.append("pending_clarification_json = ?")
+            vals.append(json.dumps(pending_clarification))
+        vals.append(conv_id)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(f"UPDATE conversations SET {', '.join(sets)} WHERE id = ?", vals)
+            return cur.rowcount > 0
+
+    def list_conversations(self, query: str = "", limit: int = 60) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            sql = """
+                SELECT c.*,
+                    (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count,
+                    (SELECT content FROM messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) AS last_message,
+                    (SELECT status FROM tasks t WHERE t.conversation_id = c.id ORDER BY t.created_at DESC LIMIT 1) AS latest_task_status,
+                    (SELECT id FROM tasks t WHERE t.conversation_id = c.id ORDER BY t.created_at DESC LIMIT 1) AS latest_task_id,
+                    (SELECT COUNT(*) FROM artifacts a WHERE a.conversation_id = c.id) AS artifact_count
+                FROM conversations c
+            """
+            params: list[Any] = []
+            if query.strip():
+                sql += " WHERE c.title LIKE ? OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.content LIKE ?)"
+                like = f"%{query.strip()}%"
+                params.extend([like, like])
+            sql += " ORDER BY (CASE WHEN c.active_task_id != '' THEN 0 ELSE 1 END), c.last_activity_at DESC LIMIT ?"
+            params.append(limit)
+            rows = conn.execute(sql, params).fetchall()
+            out = []
+            for r in rows:
+                d = self._row_to_conv(r)
+                d["is_running"] = bool(d.get("active_task_id")) or d.get("status") in _ACTIVE_DB_STATES
+                out.append(d)
+            return out
+
+    def get_conversation(self, conv_id: str) -> dict[str, Any] | None:
+        if not conv_id:
+            return None
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM conversations WHERE id = ?", (conv_id,)).fetchone()
+            if not row:
+                return None
+            conv = self._row_to_conv(row)
+            conv["messages"] = self.get_conversation_messages(conv_id, limit=200)
+            t_rows = conn.execute(
+                "SELECT * FROM tasks WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 30",
+                (conv_id,),
+            ).fetchall()
+            tasks = []
+            for tr in t_rows:
+                td = dict(tr)
+                for jf, key_out in (("plan_json", "plan"), ("verification_json", "verification"), ("timings_json", "timings")):
+                    try:
+                        td[key_out] = json.loads(td.pop(jf, "{}") or "{}")
+                    except Exception:
+                        td[key_out] = [] if key_out == "plan" else {}
+                td["steps"] = [dict(sr) for sr in conn.execute("SELECT * FROM task_steps WHERE task_id = ? ORDER BY step_num ASC", (td["id"],)).fetchall()]
+                tasks.append(td)
+            conv["tasks"] = tasks
+            conv["artifacts"] = self.list_artifacts(conversation_id=conv_id, limit=50)
+            return conv
+
+    def delete_conversation(self, conv_id: str) -> bool:
+        if not conv_id:
+            return False
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conv_id,))
+            conn.execute("DELETE FROM tasks WHERE conversation_id = ?", (conv_id,))
+            conn.execute("UPDATE artifacts SET conversation_id = '' WHERE conversation_id = ?", (conv_id,))
+            cur = conn.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
+            return cur.rowcount > 0
+
     # ── Conversation Messages ─────────────────────────────────────────────────
 
-    def add_message(self, role: str, content: str, session_id: str = "default", attachments: list | None = None) -> int:
+    def add_message(
+        self,
+        role: str,
+        content: str,
+        session_id: str = "default",
+        attachments: list | None = None,
+        conversation_id: str = "",
+        task_id: str = "",
+        metadata: dict | None = None,
+    ) -> int:
+        now = time.time()
         with self._lock, self._connect() as conn:
+            if conversation_id:
+                conn.execute(
+                    "INSERT OR IGNORE INTO conversations(id, title, status, created_at, updated_at, last_activity_at) VALUES (?, 'New Chat', 'IDLE', ?, ?, ?)",
+                    (conversation_id, now, now, now),
+                )
+                conn.execute(
+                    "UPDATE conversations SET updated_at = ?, last_activity_at = ? WHERE id = ?",
+                    (now, now, conversation_id),
+                )
             cur = conn.execute(
-                "INSERT INTO messages(session_id, role, content, attachments_json, created_at) VALUES (?, ?, ?, ?, ?)",
-                (session_id, role, content, json.dumps(attachments or []), time.time()),
+                "INSERT INTO messages(session_id, conversation_id, task_id, role, content, attachments_json, metadata_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    session_id,
+                    conversation_id,
+                    task_id,
+                    role,
+                    content,
+                    json.dumps(attachments or []),
+                    json.dumps(metadata or {}),
+                    now,
+                ),
             )
             return int(cur.lastrowid)
 
-    def get_recent_messages(self, limit: int = 12, session_id: str = "default") -> list[dict]:
+    def get_conversation_messages(self, conversation_id: str, limit: int = 100) -> list[dict]:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, role, content, attachments_json, created_at FROM messages "
+                "SELECT id, conversation_id, task_id, role, content, attachments_json, metadata_json, created_at "
+                "FROM messages WHERE conversation_id = ? ORDER BY id DESC LIMIT ?",
+                (conversation_id, limit),
+            ).fetchall()
+            out = []
+            for r in reversed(rows):
+                try:
+                    meta = json.loads(r["metadata_json"] or "{}")
+                except Exception:
+                    meta = {}
+                out.append({
+                    "id": r["id"],
+                    "conversation_id": r["conversation_id"],
+                    "task_id": r["task_id"],
+                    "role": r["role"],
+                    "content": r["content"],
+                    "attachments": json.loads(r["attachments_json"] or "[]"),
+                    "metadata": meta,
+                    "created_at": r["created_at"],
+                })
+            return out
+
+    def get_recent_messages(self, limit: int = 12, session_id: str = "default", conversation_id: str = "") -> list[dict]:
+        if conversation_id:
+            return self.get_conversation_messages(conversation_id, limit=limit)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, conversation_id, task_id, role, content, attachments_json, metadata_json, created_at FROM messages "
                 "WHERE session_id = ? ORDER BY id DESC LIMIT ?",
                 (session_id, limit),
             ).fetchall()
@@ -397,6 +702,8 @@ class AriaDatabase:
             for r in reversed(rows):
                 out.append({
                     "id": r["id"],
+                    "conversation_id": r["conversation_id"],
+                    "task_id": r["task_id"],
                     "role": r["role"],
                     "content": r["content"],
                     "attachments": json.loads(r["attachments_json"] or "[]"),
@@ -404,9 +711,12 @@ class AriaDatabase:
                 })
             return out
 
-    def clear_messages(self, session_id: str = "default") -> None:
+    def clear_messages(self, session_id: str = "default", conversation_id: str = "") -> None:
         with self._lock, self._connect() as conn:
-            conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
+            if conversation_id:
+                conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conversation_id,))
+            else:
+                conn.execute("DELETE FROM messages WHERE session_id = ? AND conversation_id = ''", (session_id,))
 
     # ── Tasks & Steps ─────────────────────────────────────────────────────────
 
@@ -424,32 +734,44 @@ class AriaDatabase:
         duration_ms: int = 0,
         created_at: float | None = None,
         completed_at: float | None = None,
+        conversation_id: str = "",
+        current_operation: str = "",
+        verification: dict | None = None,
+        timings: dict | None = None,
     ) -> None:
         now = time.time()
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO tasks(id, command, status, profile, model, plan_json, summary, final_output, error, duration_ms, created_at, completed_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO tasks(id, conversation_id, command, status, current_operation, profile, model, plan_json, summary, final_output, error, verification_json, timings_json, duration_ms, created_at, completed_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
+                    conversation_id = CASE WHEN excluded.conversation_id != '' THEN excluded.conversation_id ELSE tasks.conversation_id END,
                     status = excluded.status,
-                    plan_json = excluded.plan_json,
+                    current_operation = CASE WHEN excluded.current_operation != '' THEN excluded.current_operation ELSE tasks.current_operation END,
+                    plan_json = CASE WHEN excluded.plan_json != '[]' THEN excluded.plan_json ELSE tasks.plan_json END,
                     summary = excluded.summary,
                     final_output = excluded.final_output,
                     error = excluded.error,
+                    verification_json = CASE WHEN excluded.verification_json != '{}' THEN excluded.verification_json ELSE tasks.verification_json END,
+                    timings_json = CASE WHEN excluded.timings_json != '{}' THEN excluded.timings_json ELSE tasks.timings_json END,
                     duration_ms = excluded.duration_ms,
                     completed_at = excluded.completed_at
                 """,
                 (
                     task_id,
+                    conversation_id,
                     command,
                     status,
+                    current_operation,
                     profile,
                     model,
                     json.dumps(plan or []),
                     summary,
                     final_output,
                     error,
+                    json.dumps(verification or {}),
+                    json.dumps(timings or {}),
                     duration_ms,
                     created_at or now,
                     completed_at,
@@ -470,7 +792,7 @@ class AriaDatabase:
     ) -> None:
         with self._lock, self._connect() as conn:
             conn.execute(
-                "INSERT OR IGNORE INTO tasks(id, command, status, created_at) VALUES (?, '', 'running', ?)",
+                "INSERT OR IGNORE INTO tasks(id, command, status, created_at) VALUES (?, '', 'EXECUTING', ?)",
                 (task_id, time.time()),
             )
             conn.execute(
@@ -491,10 +813,25 @@ class AriaDatabase:
                 ),
             )
 
+    def get_task_record(self, task_id: str) -> dict | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if not row:
+                return None
+            td = dict(row)
+            for jf, key_out in (("plan_json", "plan"), ("verification_json", "verification"), ("timings_json", "timings")):
+                try:
+                    td[key_out] = json.loads(td.pop(jf, "{}") or "{}")
+                except Exception:
+                    td[key_out] = [] if key_out == "plan" else {}
+            td["steps"] = [dict(r) for r in conn.execute("SELECT * FROM task_steps WHERE task_id = ? ORDER BY step_num ASC", (task_id,)).fetchall()]
+            td["artifacts"] = [dict(r) for r in conn.execute("SELECT * FROM artifacts WHERE task_id = ? ORDER BY created_at DESC", (task_id,)).fetchall()]
+            return td
+
     def get_recent_tasks(self, limit: int = 40) -> list[dict]:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, command, status, profile, model, summary, final_output, error, duration_ms, created_at, completed_at "
+                "SELECT id, conversation_id, command, status, current_operation, profile, model, summary, final_output, error, duration_ms, created_at, completed_at "
                 "FROM tasks WHERE TRIM(command) != '' ORDER BY created_at DESC LIMIT ?",
                 (limit,),
             ).fetchall()
@@ -509,6 +846,7 @@ class AriaDatabase:
         task_id: str = "",
         verified: bool = False,
         verification_summary: str = "",
+        conversation_id: str = "",
     ) -> dict:
         p = Path(file_path).resolve()
         size = p.stat().st_size if p.exists() else 0
@@ -517,20 +855,22 @@ class AriaDatabase:
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO artifacts(id, task_id, name, file_path, artifact_type, size_bytes, verified, verification_summary, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO artifacts(id, task_id, conversation_id, name, file_path, artifact_type, size_bytes, verified, verification_summary, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(file_path) DO UPDATE SET
                     task_id = excluded.task_id,
+                    conversation_id = CASE WHEN excluded.conversation_id != '' THEN excluded.conversation_id ELSE artifacts.conversation_id END,
                     size_bytes = excluded.size_bytes,
                     verified = excluded.verified,
                     verification_summary = excluded.verification_summary,
                     created_at = excluded.created_at
                 """,
-                (art_id, task_id, p.name, str(p), artifact_type, size, 1 if verified else 0, verification_summary, now),
+                (art_id, task_id, conversation_id, p.name, str(p), artifact_type, size, 1 if verified else 0, verification_summary, now),
             )
         return {
             "id": art_id,
             "task_id": task_id,
+            "conversation_id": conversation_id,
             "name": p.name,
             "file_path": str(p),
             "artifact_type": artifact_type,
@@ -540,16 +880,23 @@ class AriaDatabase:
             "created_at": now,
         }
 
-    def list_artifacts(self, query: str = "", limit: int = 100) -> list[dict]:
+    def list_artifacts(self, query: str = "", limit: int = 100, conversation_id: str = "") -> list[dict]:
         with self._lock, self._connect() as conn:
+            where = []
+            params: list[Any] = []
+            if conversation_id:
+                where.append("conversation_id = ?")
+                params.append(conversation_id)
             if query.strip():
                 like = f"%{query.strip()}%"
-                rows = conn.execute(
-                    "SELECT * FROM artifacts WHERE name LIKE ? OR file_path LIKE ? ORDER BY created_at DESC LIMIT ?",
-                    (like, like, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute("SELECT * FROM artifacts ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+                where.append("(name LIKE ? OR file_path LIKE ?)")
+                params.extend([like, like])
+            sql = "SELECT * FROM artifacts"
+            if where:
+                sql += " WHERE " + " AND ".join(where)
+            sql += " ORDER BY created_at DESC LIMIT ?"
+            params.append(limit)
+            rows = conn.execute(sql, params).fetchall()
             items = []
             for r in rows:
                 d = dict(r)
@@ -561,6 +908,15 @@ class AriaDatabase:
         with self._lock, self._connect() as conn:
             cur = conn.execute("DELETE FROM artifacts WHERE id = ?", (artifact_id,))
             return cur.rowcount > 0
+
+    def prune_missing_artifacts(self) -> int:
+        removed = 0
+        with self._lock, self._connect() as conn:
+            for r in conn.execute("SELECT id, file_path FROM artifacts").fetchall():
+                if not Path(r["file_path"]).exists():
+                    conn.execute("DELETE FROM artifacts WHERE id = ?", (r["id"],))
+                    removed += 1
+        return removed
 
     # ── Personal Memory + FTS5 Retrieval ──────────────────────────────────────
 
@@ -610,18 +966,23 @@ class AriaDatabase:
                 pass
         return results
 
-    def get_selective_prompt_context(self, current_command: str) -> str:
-        """Build a compact, token-efficient context snippet from relevant memories + last 3 turns."""
+    def get_selective_prompt_context(self, current_command: str, conversation_id: str = "") -> str:
+        """Build a compact, conversation-isolated context snippet from relevant memories + current thread."""
         parts: list[str] = []
         relevant = self.search_relevant_context(current_command, limit=4)
         if relevant:
-            mem_lines = [f"- [{m['category']}] {m['key']}: {m['content'][:220]}" for m in relevant]
+            mem_lines = [f"- [{m['category']}] {m['key']}: {m['content'][:240]}" for m in relevant]
             parts.append("SAVED PERSONAL MEMORY:\n" + "\n".join(mem_lines))
 
-        recent_msgs = self.get_recent_messages(limit=4)
-        if recent_msgs:
-            msg_lines = [f"{m['role'].upper()}: {m['content'][:260]}" for m in recent_msgs]
-            parts.append("RECENT CONVERSATION:\n" + "\n".join(msg_lines))
+        if conversation_id:
+            recent_msgs = self.get_conversation_messages(conversation_id, limit=6)
+            # Exclude duplicate trailing copy of the command just submitted
+            cur_norm = (current_command or "").strip()
+            if recent_msgs and recent_msgs[-1].get("role") == "user" and str(recent_msgs[-1].get("content", "")).strip() == cur_norm:
+                recent_msgs = recent_msgs[:-1]
+            if recent_msgs:
+                msg_lines = [f"{m['role'].upper()}: {m['content'][:320]}" for m in recent_msgs]
+                parts.append("THREAD HISTORY:\n" + "\n".join(msg_lines))
 
         return "\n\n".join(parts)
 
@@ -631,14 +992,15 @@ class AriaDatabase:
             "preferences": self.get_all_prefs(),
             "memories": self.list_memories(500),
             "workflows": self.list_workflows(),
+            "conversations": self.list_conversations(limit=100),
             "tasks": self.get_recent_tasks(100),
             "artifacts": self.list_artifacts(limit=200),
         }
 
     def clear_all_memories(self) -> None:
+        """Clear saved personal memories ONLY (never deletes conversations or messages)."""
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM memories")
-            conn.execute("DELETE FROM messages")
 
     # ── Workflows ─────────────────────────────────────────────────────────────
 

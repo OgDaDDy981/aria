@@ -164,26 +164,29 @@ class DesktopAutomationTool:
 
         exe = self._resolve_app_executable(app_name)
         logger.info(f"Launching '{app_name}' -> {exe}", "DESKTOP")
+        pid = 0
         try:
-            if exe.endswith(":"):
-                os.startfile(exe)
-                pid = 0
-            else:
-                proc = subprocess.Popen([exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                pid = proc.pid
-        except FileNotFoundError:
+            os.startfile(exe)
+        except Exception as start_err:
             try:
-                os.startfile(exe)
-                pid = 0
+                flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
+                proc = subprocess.Popen(
+                    [exe],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                    close_fds=True,
+                    creationflags=flags,
+                )
+                pid = proc.pid
             except Exception as e:
-                return ToolResult(success=False, error=f"Could not launch '{app_name}' ({exe}): {e}")
-        except Exception as e:
-            return ToolResult(success=False, error=f"Failed to launch '{app_name}': {e}")
+                return ToolResult(success=False, error=f"Could not launch '{app_name}' ({exe}): {e} ({start_err})")
 
         # Verify window appears (or process exists for UWP apps like Calculator)
-        patterns = TITLE_PATTERNS.get(app_name.lower(), [app_name])
-        deadline = time.time() + 10.0
+        target_stem = Path(exe).stem.lower()
+        deadline = time.time() + 12.0
         win_title = ""
+        proc_found = False
         while time.time() < deadline:
             if self._cancel_event and self._cancel_event.is_set():
                 return ToolResult(success=False, error="Cancelled while waiting for application window.")
@@ -192,12 +195,9 @@ class DesktopAutomationTool:
                 win_title = w.title
                 force_activate_window(w)
                 break
-            time.sleep(0.3)
+            time.sleep(0.35)
 
-        # Verify process presence via psutil even if UWP window title differs slightly
-        proc_found = bool(win_title)
-        if not proc_found:
-            target_stem = Path(exe).stem.lower()
+        if not win_title:
             for p in psutil.process_iter(["name"]):
                 try:
                     pname = (p.info["name"] or "").lower()
@@ -229,20 +229,21 @@ class DesktopAutomationTool:
         exe = APP_REGISTRY.get(app_name.lower(), app_name)
         target_stem = Path(exe).stem.lower().rstrip(":")
 
-        terminated = 0
+        terminated_procs = []
         for p in psutil.process_iter(["pid", "name"]):
             try:
                 pname = (p.info["name"] or "").lower()
                 if target_stem and target_stem in pname:
                     p.terminate()
-                    terminated += 1
+                    terminated_procs.append(p)
             except Exception:
                 pass
-        if terminated:
+        if terminated_procs:
+            psutil.wait_procs(terminated_procs, timeout=2.0)
             return ToolResult(
                 success=True,
-                output=f"Closed {terminated} process(es) for '{app_name}'.",
-                data={"terminated": terminated},
+                output=f"Closed {len(terminated_procs)} process(es) for '{app_name}'.",
+                data={"terminated": len(terminated_procs)},
                 verified=True,
             )
         return ToolResult(success=False, error=f"No running process found matching '{app_name}'.")

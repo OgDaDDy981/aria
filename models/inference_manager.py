@@ -245,12 +245,16 @@ class InferenceManager:
                     if len(self._ttft_samples) > 30:
                         self._ttft_samples.pop(0)
                     self._stats["avg_ttft_ms"] = int(sum(self._ttft_samples) / len(self._ttft_samples))
-                if resp.tokens_per_sec > 0:
+                if resp.tokens_per_sec > 0 and resp.tokens_used >= 5:
                     self._stats["last_tokens_per_sec"] = resp.tokens_per_sec
                     self._tps_samples.append(resp.tokens_per_sec)
                     if len(self._tps_samples) > 30:
                         self._tps_samples.pop(0)
                     self._stats["avg_tokens_per_sec"] = round(sum(self._tps_samples) / len(self._tps_samples), 2)
+                if getattr(resp, "load_ms", 0) > 0:
+                    self._stats["last_load_ms"] = resp.load_ms
+                if getattr(resp, "prompt_eval_ms", 0) > 0:
+                    self._stats["last_prompt_eval_ms"] = resp.prompt_eval_ms
 
     def chat_with_tools(
         self,

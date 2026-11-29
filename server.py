@@ -1,11 +1,11 @@
 """
-ARIA — Local Loopback Server & Desktop API (v5.0)
+ARIA — Local Loopback Server & Desktop API (v5.1)
 Exposes REST + SSE endpoints for the native WebView2 desktop shell and local API.
+Maintains authoritative conversation, task, artifact, and execution-state persistence.
 """
 
 from __future__ import annotations
 
-import datetime
 import json
 import os
 import queue
@@ -34,7 +34,6 @@ from config import (
     DEFAULT_MODEL,
     LOGS_DIR,
     PERFORMANCE_PROFILES,
-    PROJECT_DIR,
     SCREENSHOT_TEMP_DIR,
     SERVER_HOST,
     SERVER_PORT,
@@ -45,9 +44,9 @@ from config import (
 )
 from core.hardware import hardware_monitor
 from core.orchestrator import Orchestrator
-from core.task_manager import TaskState, task_manager
+from core.task_manager import ACTIVE_TASK_STATES, TERMINAL_TASK_STATES, TaskState, task_manager
 from core.voice import voice_manager
-from memory.database import db
+from memory.database import db, derive_conversation_title
 from memory.logger import logger
 from models.inference_manager import InferenceManager
 from models.ollama_client import OllamaClient
@@ -63,9 +62,6 @@ from tools.system_info import SystemInfoTool
 
 app = Flask(__name__, static_folder=str(WEB_DIR))
 CORS(app, resources={r"/api/*": {"origins": ["http://127.0.0.1:*", "http://localhost:*"]}})
-
-# Session token used when non-loopback remote access is explicitly enabled
-_LOCAL_SESSION_SECRET = secrets.token_urlsafe(24)
 
 
 def _clean_stale_temp_files() -> int:
@@ -87,10 +83,14 @@ def _clean_stale_temp_files() -> int:
 
 
 class AriaBackend:
-    """Central runtime coordinating inference, tools, security, voice, and storage."""
+    """Central runtime coordinating inference, tools, security, voice, tasks, and storage."""
 
     def __init__(self) -> None:
         _clean_stale_temp_files()
+        reconciled = db.reconcile_interrupted_tasks()
+        if reconciled:
+            logger.info(f"Reconciled {reconciled} interrupted task(s) from prior session.", "SYSTEM")
+
         self.security = SecurityEngine()
         self.inference = InferenceManager()
 
@@ -109,6 +109,7 @@ class AriaBackend:
 
         self.is_executing = False
         self._current_task_id: str | None = None
+        self._active_worker: threading.Thread | None = None
         self._exec_lock = threading.Lock()
 
         self._ensure_ollama_running()
@@ -140,7 +141,6 @@ class AriaBackend:
             if DEFAULT_MODEL in installed:
                 self.inference.set_preferred("ollama", DEFAULT_MODEL)
             else:
-                # Prefer qwen3.5 family over legacy llava if available
                 preferred = next((m for m in installed if "qwen3.5:4b" in m), None) or next(
                     (m for m in installed if "qwen3.5" in m), installed[0]
                 )
@@ -156,31 +156,63 @@ class AriaBackend:
             "event": ev,
             "approved": False,
         }
-        task = task_manager.get_current_task()
+        task = task_manager.get_active_task() or task_manager.get_current_task()
         if task:
             task.emit_event(
                 "permission_request",
                 {"id": req_id, "title": title, "message": message, "risk_level": risk_level},
-                new_state=TaskState.WAITING_FOR_APPROVAL,
+                new_state=TaskState.AWAITING_APPROVAL,
+                current_operation=f"Waiting for approval: {title}",
+            )
+            db.save_task_record(
+                task_id=task.task_id,
+                command=task.command,
+                status=TaskState.AWAITING_APPROVAL,
+                current_operation=f"Waiting for approval: {title}",
+                conversation_id=task.conversation_id,
             )
         ev.wait(timeout=120)
         perm = self._pending_permissions.pop(req_id, {})
-        if task and task.state == TaskState.WAITING_FOR_APPROVAL:
-            task.emit_event("permission_resolved", {"id": req_id, "approved": bool(perm.get("approved"))}, new_state=TaskState.RUNNING)
-        return bool(perm.get("approved", False))
+        approved = bool(perm.get("approved", False))
+        if task and task.state == TaskState.AWAITING_APPROVAL:
+            task.emit_event(
+                "permission_resolved",
+                {"id": req_id, "approved": approved},
+                new_state=TaskState.EXECUTING,
+                current_operation="Continuing execution...",
+            )
+        return approved
 
-    def emergency_stop(self) -> bool:
-        self.orchestrator.cancel()
+    def emergency_stop(self, wait_timeout: float = 1.2) -> bool:
+        task = task_manager.get_active_task()
+        tid = task.task_id if task else None
+        self.orchestrator.cancel(tid)
         for req in list(self._pending_permissions.values()):
             req["approved"] = False
             req["event"].set()
         self._pending_permissions.clear()
-        cancelled = task_manager.cancel_active_task("Emergency Stop activated by user.")
-        self.is_executing = False
+        cancelled = task_manager.cancel_active_task("Stopped by user.")
+        if task:
+            db.save_task_record(
+                task_id=task.task_id,
+                command=task.command,
+                status=TaskState.CANCELLED,
+                current_operation="Stopped",
+                error="Stopped by user.",
+                completed_at=time.time(),
+                conversation_id=task.conversation_id,
+            )
+            if task.conversation_id:
+                db.update_conversation(task.conversation_id, status=TaskState.CANCELLED, active_task_id="")
+        worker = self._active_worker
+        if worker and worker.is_alive() and worker is not threading.current_thread():
+            worker.join(timeout=wait_timeout)
+        if not (worker and worker.is_alive()):
+            self.is_executing = False
         return cancelled
 
     def shutdown(self) -> None:
-        self.emergency_stop()
+        self.emergency_stop(wait_timeout=1.0)
         try:
             browser = self.tools.get_tool("browser_control")
             if browser:
@@ -224,19 +256,22 @@ def serve_static(path: str):
     return send_from_directory(str(WEB_DIR), path)
 
 
-# ── Health, Diagnostics & Hardware API ────────────────────────────────────────
+# ── Health, Diagnostics & Authoritative Active State ──────────────────────────
 
 @app.route("/api/status", methods=["GET"])
 def api_status():
     inf = backend.inference.get_diagnostics()
     installed = backend.inference.get_installed_models_detailed()
     prefs = db.get_all_prefs()
+    active_task = task_manager.get_active_task()
     return jsonify({
         "app_name": APP_NAME,
         "version": APP_VERSION,
         "ready": not backend.is_executing,
         "is_executing": backend.is_executing,
-        "is_paused": backend.orchestrator.is_paused(),
+        "is_paused": active_task.pause_event.is_set() if active_task else backend.orchestrator.is_paused(),
+        "active_conversation_id": prefs.get("active_conversation_id", ""),
+        "active_task": active_task.to_dict() if active_task else None,
         "ollama_online": inf["online"],
         "current_model": inf["configured_model"],
         "models": [m["name"] for m in installed] or [inf["configured_model"]],
@@ -251,6 +286,18 @@ def api_status():
     })
 
 
+@app.route("/api/active_state", methods=["GET"])
+def api_active_state():
+    active_task = task_manager.get_active_task()
+    active_conv_id = db.get_pref("active_conversation_id", "")
+    return jsonify({
+        "is_executing": backend.is_executing,
+        "is_paused": active_task.pause_event.is_set() if active_task else False,
+        "active_conversation_id": active_conv_id,
+        "active_task": active_task.to_snapshot() if active_task else None,
+    })
+
+
 @app.route("/api/diagnostics", methods=["GET"])
 def api_diagnostics():
     return jsonify({
@@ -262,6 +309,112 @@ def api_diagnostics():
     })
 
 
+# ── Conversation Management ───────────────────────────────────────────────────
+
+@app.route("/api/conversations", methods=["GET", "POST"])
+def api_conversations():
+    if request.method == "GET":
+        q = request.args.get("q", "").strip()
+        convs = db.list_conversations(query=q, limit=60)
+        return jsonify({
+            "conversations": convs,
+            "active_conversation_id": db.get_pref("active_conversation_id", ""),
+        })
+
+    data = request.json or {}
+    title = str(data.get("title") or "New Chat").strip()
+    conv = db.create_conversation(title=title)
+    db.set_pref("active_conversation_id", conv["id"])
+    return jsonify({"success": True, "conversation": conv})
+
+
+@app.route("/api/conversations/<conv_id>", methods=["GET", "PATCH", "DELETE"])
+def api_conversation_detail(conv_id: str):
+    if request.method == "GET":
+        conv = db.get_conversation(conv_id)
+        if not conv:
+            return jsonify({"success": False, "error": "Conversation not found"}), 404
+        db.set_pref("active_conversation_id", conv_id)
+
+        # Attach authoritative live task snapshot if a task is running or recently cached in TaskManager
+        live_task = task_manager.get_task_for_conversation(conv_id)
+        if live_task:
+            task_snapshot = live_task.to_snapshot()
+        elif conv.get("tasks"):
+            latest = conv["tasks"][0]
+            task_snapshot = {
+                "task_id": latest["id"],
+                "conversation_id": conv_id,
+                "command": latest["command"],
+                "state": latest["status"],
+                "current_operation": latest.get("current_operation") or latest["status"],
+                "model_used": latest.get("model", ""),
+                "profile": latest.get("profile", "balanced"),
+                "is_active": False,
+                "is_paused": False,
+                "elapsed_ms": latest.get("duration_ms", 0),
+                "last_seq": 0,
+                "plan": latest.get("plan") or [],
+                "steps": [
+                    {
+                        "step": s["step_num"],
+                        "tool": s["tool_name"],
+                        "status": "ok" if s["success"] else "err",
+                        "detail": (f"{s.get('output') or 'OK'} ({s.get('duration_ms', 0)} ms)" if s["success"] else f"ERROR: {s.get('error', '')}"),
+                    }
+                    for s in (latest.get("steps") or [])
+                ],
+                "verification": latest.get("verification") or {},
+                "artifacts": [a for a in (conv.get("artifacts") or []) if a.get("task_id") == latest["id"]],
+                "timings": latest.get("timings") or {},
+                "final_output": latest.get("final_output") or "",
+                "error": latest.get("error") or "",
+            }
+        else:
+            task_snapshot = None
+
+        return jsonify({
+            "success": True,
+            "conversation": conv,
+            "task_snapshot": task_snapshot,
+        })
+
+    if request.method == "PATCH":
+        data = request.json or {}
+        conv = db.get_conversation(conv_id)
+        if not conv:
+            return jsonify({"success": False, "error": "Conversation not found"}), 404
+        if data.get("select"):
+            db.set_pref("active_conversation_id", conv_id)
+        if "title" in data:
+            new_title = str(data.get("title") or "").strip()
+            if not new_title:
+                return jsonify({"success": False, "error": "Title cannot be empty"}), 400
+            db.update_conversation(conv_id, title=new_title, bump_activity=False)
+        return jsonify({"success": True, "conversation": db.get_conversation(conv_id)})
+
+    # DELETE
+    conv = db.get_conversation(conv_id)
+    if not conv:
+        return jsonify({"success": False, "error": "Conversation not found"}), 404
+    live_task = task_manager.get_task_for_conversation(conv_id)
+    has_active = bool(live_task and live_task.is_active) or bool(conv.get("active_task_id"))
+    force = str(request.args.get("force", "false")).lower() == "true" or bool((request.json or {}).get("force", False))
+    if has_active and not force:
+        return jsonify({
+            "success": False,
+            "requires_confirmation": True,
+            "error": "This conversation has an active task running. Stop and delete it?",
+        }), 409
+    if has_active and live_task and live_task.is_active:
+        backend.emergency_stop()
+    db.delete_conversation(conv_id)
+    if db.get_pref("active_conversation_id", "") == conv_id:
+        remaining = db.list_conversations(limit=1)
+        db.set_pref("active_conversation_id", remaining[0]["id"] if remaining else "")
+    return jsonify({"success": True, "active_conversation_id": db.get_pref("active_conversation_id", "")})
+
+
 # ── Chat & Autonomous Task Execution ──────────────────────────────────────────
 
 @app.route("/api/chat", methods=["POST"])
@@ -269,102 +422,282 @@ def api_chat():
     data = request.json or {}
     command = str(data.get("command") or "").strip()
     attachments = data.get("attachments") or []
+    conv_id = str(data.get("conversation_id") or "").strip()
 
     if not command:
         return jsonify({"success": False, "error": "Please enter a command."}), 400
-    if backend.is_executing:
-        return jsonify({"success": False, "error": "A task is currently running. Wait, pause, or stop it first."}), 409
 
-    db.add_message("user", command, attachments=attachments)
-    _, active_model = backend.inference.get_preferred_info()
-    eff_profile, _, _ = backend.inference.get_profile_config()
+    with backend._exec_lock:
+        if backend.is_executing:
+            return jsonify({"success": False, "error": "A task is currently running. Wait, pause, or stop it first."}), 409
 
-    task = task_manager.create_task(command, model_used=active_model)
-    db.save_task_record(task_id=task.task_id, command=command, status=TaskState.CREATED, profile=eff_profile, model=active_model)
+        # Ensure conversation exists and persist immediately BEFORE launching worker
+        conv = db.get_conversation(conv_id) if conv_id else None
+        if not conv:
+            conv = db.create_conversation(title=derive_conversation_title(command), conv_id=conv_id or None)
+            conv_id = conv["id"]
+        elif conv.get("title") in ("New Chat", "") and not conv.get("messages"):
+            db.update_conversation(conv_id, title=derive_conversation_title(command))
 
-    backend.is_executing = True
-    backend._current_task_id = task.task_id
+        pending_clar = conv.get("pending_clarification") or {}
+        db.set_pref("active_conversation_id", conv_id)
 
-    def run_task():
+        # Save user message immediately so restart/navigation never loses it
+        db.add_message("user", command, conversation_id=conv_id, attachments=attachments)
+
+        _, active_model = backend.inference.get_preferred_info()
+        eff_profile, _, _ = backend.inference.get_profile_config()
+
+        task = task_manager.create_task(command, model_used=active_model, conversation_id=conv_id, profile=eff_profile)
+        db.save_task_record(
+            task_id=task.task_id,
+            conversation_id=conv_id,
+            command=command,
+            status=TaskState.QUEUED,
+            current_operation="Understanding your request...",
+            profile=eff_profile,
+            model=active_model,
+        )
+        db.update_conversation(conv_id, status=TaskState.QUEUED, active_task_id=task.task_id)
+
+        backend.is_executing = True
+        backend._current_task_id = task.task_id
+
+    def run_task() -> None:
         task.started_at = time.time()
-        task.emit_event("task_started", {"model": active_model, "profile": eff_profile}, new_state=TaskState.RUNNING)
-        db.save_task_record(task_id=task.task_id, command=command, status=TaskState.RUNNING, profile=eff_profile, model=active_model)
+        task.emit_event(
+            "task_started",
+            {"model": active_model, "profile": eff_profile, "conversation_id": conv_id},
+            new_state=TaskState.EXECUTING,
+            current_operation="Understanding your request...",
+        )
+        db.save_task_record(
+            task_id=task.task_id,
+            conversation_id=conv_id,
+            command=command,
+            status=TaskState.EXECUTING,
+            current_operation="Understanding your request...",
+            profile=eff_profile,
+            model=active_model,
+        )
+        db.update_conversation(conv_id, status=TaskState.EXECUTING, active_task_id=task.task_id)
 
         def on_event(evt: dict[str, Any]) -> None:
             etype = evt.get("type", "update")
-            task.emit_event(etype, evt)
+            new_state = None
+            cur_op = None
+            if etype == "plan_ready":
+                new_state = TaskState.PLANNING
+                cur_op = "Prepared execution plan"
+            elif etype == "task_stage":
+                cur_op = str(evt.get("message") or "")
+                st_name = str(evt.get("stage") or "").lower()
+                if st_name == "verifying":
+                    new_state = TaskState.VERIFYING
+                elif st_name in ("generating", "rendering", "executing", "tool", "opening"):
+                    new_state = TaskState.EXECUTING
+            elif etype == "recovery_attempt":
+                new_state = TaskState.RECOVERING
+                cur_op = str(evt.get("note") or "Attempting recovery...")
+            elif etype == "execution_paused":
+                new_state = TaskState.PAUSED
+                cur_op = str(evt.get("message") or "Paused")
+            elif etype == "execution_resumed":
+                new_state = TaskState.EXECUTING
+                cur_op = "Resuming..."
+            elif etype == "task_cancelled":
+                new_state = TaskState.CANCELLED
+                cur_op = "Stopped"
+
+            emitted = task.emit_event(etype, evt, new_state=new_state, current_operation=cur_op)
+            if new_state or cur_op:
+                db.save_task_record(
+                    task_id=task.task_id,
+                    conversation_id=conv_id,
+                    command=command,
+                    status=emitted["state"],
+                    current_operation=emitted["current_operation"],
+                    plan=task.plan,
+                    profile=eff_profile,
+                    model=active_model,
+                )
+                if new_state:
+                    db.update_conversation(conv_id, status=emitted["state"], active_task_id=task.task_id)
 
         try:
             res = backend.orchestrator.execute_command(
                 command=command,
                 task_id=task.task_id,
+                conversation_id=conv_id,
                 attachments=attachments,
                 event_callback=on_event,
+                cancel_event=task.cancel_event,
+                pause_event=task.pause_event,
+                pending_clarification=pending_clar if pending_clar else None,
             )
             task.final_output = res.final_output or res.summary
             task.completed_at = time.time()
-            final_state = (
-                TaskState.CANCELLED if res.cancelled else (TaskState.COMPLETED if res.success else TaskState.FAILED)
+            task.artifacts = list(res.artifacts or [])
+            task.verification = dict(res.verification or {})
+            task.timings = dict(res.timings or {})
+
+            if res.cancelled or task.cancel_event.is_set():
+                final_state = TaskState.CANCELLED
+            elif res.success:
+                final_state = TaskState.COMPLETED
+            elif res.partial_success:
+                final_state = TaskState.PARTIALLY_COMPLETED
+            else:
+                final_state = TaskState.FAILED
+
+            if not (final_state == TaskState.CANCELLED and any(e.get("type") == "task_cancelled" for e in task.events)):
+                pass
+
+            msg_meta = {
+                "success": res.success,
+                "cancelled": final_state == TaskState.CANCELLED,
+                "partial_success": res.partial_success,
+                "needs_clarification": res.needs_clarification,
+                "error": res.error,
+                "command": command,
+                "artifacts": res.artifacts,
+                "verification": res.verification,
+                "timings": res.timings,
+                "model": active_model,
+                "duration_ms": res.total_duration_ms,
+            }
+            db.add_message(
+                "assistant",
+                task.final_output,
+                conversation_id=conv_id,
+                task_id=task.task_id,
+                metadata=msg_meta,
             )
-            db.add_message("assistant", task.final_output)
+
             db.save_task_record(
                 task_id=task.task_id,
+                conversation_id=conv_id,
                 command=command,
                 status=final_state,
+                current_operation="Completed" if final_state == TaskState.COMPLETED else final_state.title(),
                 profile=eff_profile,
                 model=active_model,
+                plan=task.plan,
                 summary=res.summary,
                 final_output=task.final_output,
                 error=res.error,
+                verification=res.verification,
+                timings=res.timings,
                 duration_ms=res.total_duration_ms,
                 completed_at=task.completed_at,
             )
-            if db.get_pref("voice_tts_enabled", False) and task.final_output and not res.cancelled:
+            db.update_conversation(
+                conv_id,
+                status=final_state,
+                active_task_id="",
+                pending_clarification=res.pending_clarification if res.needs_clarification else {},
+            )
+
+            if db.get_pref("voice_tts_enabled", False) and task.final_output and final_state != TaskState.CANCELLED:
                 voice_manager.speak(task.final_output)
 
             task.emit_event(
                 "complete",
                 {
+                    "command": command,
+                    "model": active_model,
                     "success": res.success,
-                    "cancelled": res.cancelled,
+                    "cancelled": final_state == TaskState.CANCELLED,
+                    "partial_success": res.partial_success,
+                    "needs_clarification": res.needs_clarification,
                     "summary": res.summary,
                     "final_output": task.final_output,
                     "error": res.error,
                     "verification": res.verification,
                     "artifacts": res.artifacts,
+                    "timings": res.timings,
                     "duration_ms": res.total_duration_ms,
                 },
                 new_state=final_state,
+                current_operation=final_state.title(),
             )
         except Exception as e:
             logger.error(f"Task crashed: {e}", "SERVER")
             task.error = str(e)
             task.completed_at = time.time()
+            err_out = f"An unexpected error occurred while executing the task: {e}"
+            task.final_output = err_out
+            db.add_message(
+                "assistant",
+                err_out,
+                conversation_id=conv_id,
+                task_id=task.task_id,
+                metadata={"success": False, "error": str(e), "command": command},
+            )
             db.save_task_record(
                 task_id=task.task_id,
+                conversation_id=conv_id,
                 command=command,
                 status=TaskState.FAILED,
+                current_operation="Failed",
                 error=str(e),
+                final_output=err_out,
                 completed_at=task.completed_at,
             )
+            db.update_conversation(conv_id, status=TaskState.FAILED, active_task_id="")
             task.emit_event(
                 "complete",
-                {"success": False, "summary": f"Execution error: {e}", "final_output": f"Execution error: {e}", "error": str(e)},
+                {"success": False, "summary": err_out, "final_output": err_out, "error": str(e)},
                 new_state=TaskState.FAILED,
+                current_operation="Failed",
             )
         finally:
             backend.is_executing = False
 
-    threading.Thread(target=run_task, daemon=True).start()
-    return jsonify({"success": True, "type": "stream", "task_id": task.task_id, "model": active_model, "profile": eff_profile})
+    t = threading.Thread(target=run_task, daemon=True, name=f"ARIA-Task-{task.task_id}")
+    backend._active_worker = t
+    t.start()
+    return jsonify({
+        "success": True,
+        "type": "stream",
+        "task_id": task.task_id,
+        "conversation_id": conv_id,
+        "model": active_model,
+        "profile": eff_profile,
+    })
 
 
 @app.route("/api/task_stream/<task_id>", methods=["GET"])
 def api_task_stream(task_id: str):
+    after_seq = int(request.args.get("after_seq", 0) or 0)
     task = task_manager.get_task(task_id)
     if not task:
-        return jsonify({"error": f"Task {task_id} not found"}), 404
-    event_q, unsubscribe = task.subscribe()
+        # Check persistent SQLite record if task completed in a previous session
+        rec = db.get_task_record(task_id)
+        if not rec:
+            return jsonify({"error": f"Task {task_id} not found"}), 404
+
+        def single_done():
+            evt = {
+                "seq": 1,
+                "task_id": task_id,
+                "conversation_id": rec.get("conversation_id", ""),
+                "type": "complete",
+                "state": rec.get("status", TaskState.COMPLETED),
+                "success": rec.get("status") == TaskState.COMPLETED,
+                "cancelled": rec.get("status") == TaskState.CANCELLED,
+                "summary": rec.get("summary", ""),
+                "final_output": rec.get("final_output", ""),
+                "error": rec.get("error", ""),
+                "verification": rec.get("verification") or {},
+                "artifacts": rec.get("artifacts") or [],
+                "duration_ms": rec.get("duration_ms", 0),
+            }
+            yield f"data: {json.dumps(evt)}\n\n"
+
+        return Response(single_done(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    event_q, unsubscribe = task.subscribe(after_seq=after_seq)
 
     def gen():
         try:
@@ -372,9 +705,7 @@ def api_task_stream(task_id: str):
                 try:
                     evt = event_q.get(timeout=4.0)
                     yield f"data: {json.dumps(evt)}\n\n"
-                    if evt.get("type") in ("complete", "task_cancelled") and task.state in (
-                        TaskState.COMPLETED, TaskState.FAILED, TaskState.CANCELLED
-                    ):
+                    if evt.get("type") in ("complete", "task_cancelled") and task.state in TERMINAL_TASK_STATES:
                         while not event_q.empty():
                             try:
                                 yield f"data: {json.dumps(event_q.get_nowait())}\n\n"
@@ -382,13 +713,24 @@ def api_task_stream(task_id: str):
                                 break
                         return
                 except queue.Empty:
-                    if task.state in (TaskState.COMPLETED, TaskState.FAILED, TaskState.CANCELLED):
+                    if task.state in TERMINAL_TASK_STATES:
                         return
                     yield ": keep-alive\n\n"
         finally:
             unsubscribe()
 
     return Response(gen(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.route("/api/tasks/<task_id>/snapshot", methods=["GET"])
+def api_task_snapshot(task_id: str):
+    task = task_manager.get_task(task_id)
+    if task:
+        return jsonify({"success": True, "snapshot": task.to_snapshot()})
+    rec = db.get_task_record(task_id)
+    if rec:
+        return jsonify({"success": True, "snapshot": rec})
+    return jsonify({"success": False, "error": "Task not found"}), 404
 
 
 @app.route("/api/cancel", methods=["POST"])
@@ -399,24 +741,38 @@ def api_cancel():
 
 @app.route("/api/pause", methods=["POST"])
 def api_pause():
-    if not backend.is_executing:
-        return jsonify({"success": False, "error": "No active task"}), 400
-    backend.orchestrator.pause()
-    return jsonify({"success": True, "paused": True})
+    task = task_manager.pause_active_task(takeover=False)
+    if not task:
+        return jsonify({"success": False, "error": "No active task to pause"}), 400
+    backend.orchestrator.pause(task.task_id)
+    db.save_task_record(task_id=task.task_id, command=task.command, status=TaskState.PAUSED, current_operation="Paused by user", conversation_id=task.conversation_id)
+    if task.conversation_id:
+        db.update_conversation(task.conversation_id, status=TaskState.PAUSED, active_task_id=task.task_id)
+    return jsonify({"success": True, "paused": True, "task_id": task.task_id})
 
 
 @app.route("/api/resume", methods=["POST"])
 def api_resume():
-    backend.orchestrator.resume()
-    return jsonify({"success": True, "paused": False})
+    task = task_manager.resume_active_task()
+    if not task:
+        return jsonify({"success": False, "error": "No paused task to resume"}), 400
+    backend.orchestrator.resume(task.task_id)
+    db.save_task_record(task_id=task.task_id, command=task.command, status=TaskState.EXECUTING, current_operation="Resuming...", conversation_id=task.conversation_id)
+    if task.conversation_id:
+        db.update_conversation(task.conversation_id, status=TaskState.EXECUTING, active_task_id=task.task_id)
+    return jsonify({"success": True, "paused": False, "task_id": task.task_id})
 
 
 @app.route("/api/takeover", methods=["POST"])
 def api_takeover():
-    if not backend.is_executing:
+    task = task_manager.pause_active_task(takeover=True)
+    if not task:
         return jsonify({"success": False, "error": "No active task"}), 400
-    backend.orchestrator.enable_takeover()
-    return jsonify({"success": True, "takeover": True})
+    backend.orchestrator.enable_takeover(task.task_id)
+    db.save_task_record(task_id=task.task_id, command=task.command, status=TaskState.PAUSED, current_operation="Manual take-over active", conversation_id=task.conversation_id)
+    if task.conversation_id:
+        db.update_conversation(task.conversation_id, status=TaskState.PAUSED, active_task_id=task.task_id)
+    return jsonify({"success": True, "takeover": True, "task_id": task.task_id})
 
 
 @app.route("/api/permission_response", methods=["POST"])
@@ -434,16 +790,37 @@ def api_permission_response():
 
 @app.route("/api/tasks", methods=["GET"])
 def api_tasks():
-    return jsonify({"tasks": db.get_recent_tasks(50), "messages": db.get_recent_messages(40)})
+    active_conv = db.get_pref("active_conversation_id", "")
+    msgs = db.get_conversation_messages(active_conv, limit=100) if active_conv else db.get_recent_messages(40)
+    return jsonify({
+        "tasks": db.get_recent_tasks(50),
+        "messages": msgs,
+        "conversations": db.list_conversations(limit=50),
+        "active_conversation_id": active_conv,
+    })
 
 
 @app.route("/api/reset", methods=["POST"])
 def api_reset():
-    db.clear_messages()
-    return jsonify({"success": True, "message": "Session context cleared."})
+    """Start a fresh conversation cleanly WITHOUT deleting existing conversation history."""
+    conv = db.create_conversation(title="New Chat")
+    db.set_pref("active_conversation_id", conv["id"])
+    return jsonify({"success": True, "conversation": conv, "message": "Started new conversation."})
 
 
 # ── Attachments & Artifacts ───────────────────────────────────────────────────
+
+def _is_authorized_artifact_path(path: Path) -> bool:
+    try:
+        resolved = path.resolve()
+        ok, _ = backend.security.sandbox.validate_path(str(resolved), "open")
+        if ok:
+            return True
+        known = db.list_artifacts(limit=500)
+        return any(Path(a["file_path"]).resolve() == resolved for a in known)
+    except Exception:
+        return False
+
 
 @app.route("/api/attachments", methods=["POST"])
 def api_upload_attachment():
@@ -463,13 +840,28 @@ def api_upload_attachment():
 @app.route("/api/artifacts", methods=["GET"])
 def api_artifacts():
     q = request.args.get("q", "")
-    return jsonify({"artifacts": db.list_artifacts(query=q, limit=100)})
+    conv_id = request.args.get("conversation_id", "")
+    return jsonify({"artifacts": db.list_artifacts(query=q, limit=100, conversation_id=conv_id)})
+
+
+@app.route("/api/artifacts/<artifact_id>", methods=["DELETE"])
+def api_artifact_delete(artifact_id: str):
+    ok = db.delete_artifact_record(artifact_id)
+    return jsonify({"success": ok}), (200 if ok else 404)
+
+
+@app.route("/api/artifacts/prune", methods=["POST"])
+def api_artifacts_prune():
+    removed = db.prune_missing_artifacts()
+    return jsonify({"success": True, "removed": removed})
 
 
 @app.route("/api/artifacts/open", methods=["POST"])
 def api_artifact_open():
     data = request.json or {}
     path = Path(str(data.get("file_path") or ""))
+    if not _is_authorized_artifact_path(path):
+        return jsonify({"success": False, "error": "Access denied: path is outside authorized directories."}), 403
     if not path.exists():
         return jsonify({"success": False, "error": "File no longer exists on disk."}), 404
     try:
@@ -483,10 +875,12 @@ def api_artifact_open():
 def api_artifact_reveal():
     data = request.json or {}
     path = Path(str(data.get("file_path") or ""))
+    if not _is_authorized_artifact_path(path):
+        return jsonify({"success": False, "error": "Access denied: path is outside authorized directories."}), 403
     if not path.exists():
         return jsonify({"success": False, "error": "File not found."}), 404
     try:
-        subprocess.Popen(["explorer", "/select,", str(path)])
+        subprocess.Popen(["explorer", "/select,", str(path)], close_fds=True)
         return jsonify({"success": True})
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
@@ -510,7 +904,10 @@ def api_artifact_preview(artifact_id: str):
             import docx
             d = docx.Document(str(p))
             lines = [par.text for par in d.paragraphs if par.text.strip()]
-            return jsonify({"success": True, "kind": "text", "content": "\n\n".join(lines[:60])})
+            for t in d.tables:
+                for row in t.rows:
+                    lines.append(" | ".join(c.text.strip() for c in row.cells))
+            return jsonify({"success": True, "kind": "text", "content": "\n\n".join(lines[:100])})
         if ext == ".pptx":
             import pptx
             prs = pptx.Presentation(str(p))
@@ -552,6 +949,8 @@ def api_models():
 
 @app.route("/api/models/unload", methods=["POST"])
 def api_models_unload():
+    if backend.is_executing:
+        return jsonify({"success": False, "error": "Cannot unload model while a task is actively running."}), 409
     unloaded = backend.inference.unload_idle_models()
     return jsonify({"success": True, "unloaded": unloaded})
 
@@ -573,6 +972,9 @@ def api_models_delete():
     model = str(data.get("model") or "").strip()
     if not model:
         return jsonify({"success": False, "error": "Model name required"}), 400
+    _, active = backend.inference.get_preferred_info()
+    if model == active:
+        return jsonify({"success": False, "error": "Cannot delete the currently active primary model."}), 400
     ok, msg = OllamaClient.delete_model(model)
     backend.inference.get_installed_models_detailed(force_refresh=True)
     return jsonify({"success": ok, "message": msg}), (200 if ok else 500)
@@ -580,6 +982,8 @@ def api_models_delete():
 
 @app.route("/api/test_connection", methods=["POST"])
 def api_test_connection():
+    if backend.is_executing:
+        return jsonify({"success": False, "error": "Inference busy with active task. Wait or stop first."}), 409
     data = request.json or {}
     model = str(data.get("model") or backend.inference.get_preferred_info()[1]).strip()
     if not backend.inference.is_online(force_refresh=True):
@@ -587,7 +991,7 @@ def api_test_connection():
     client = OllamaClient("ollama", model)
     client.initialize()
     t0 = time.perf_counter()
-    resp = client.generate("Reply with exactly: OK", "Test assistant.", max_tokens=20, think=False)
+    resp = client.generate("Reply with exactly: SYSTEM READY", "Test assistant.", max_tokens=20, think=False)
     dt = round(time.perf_counter() - t0, 2)
     client.close()
     if resp.success:
@@ -654,16 +1058,26 @@ def api_storage_cleanup():
         "screenshots": SCREENSHOT_TEMP_DIR,
         "cache": CACHE_DIR,
     }
+    now = time.time()
     for t in targets:
         d = target_dirs.get(t)
         if not d or not d.exists():
             continue
-        for p in d.rglob("*"):
+        for p in list(d.rglob("*")):
             if p.is_file():
+                # Protect active uploads from last 30 min while executing
+                if backend.is_executing and "uploads" in p.parts and (now - p.stat().st_mtime) < 1800:
+                    continue
                 sz = p.stat().st_size
                 candidates.append({"path": str(p), "size_bytes": sz, "category": t})
                 if not dry_run:
                     p.unlink(missing_ok=True)
+        if not dry_run:
+            for sub in sorted((x for x in d.rglob("*") if x.is_dir()), reverse=True):
+                try:
+                    sub.rmdir()
+                except OSError:
+                    pass
 
     total_bytes = sum(c["size_bytes"] for c in candidates)
     return jsonify({
@@ -700,15 +1114,15 @@ def api_memory_add():
 def api_memory_item(memory_id: int):
     if request.method == "DELETE":
         ok = db.delete_memory(memory_id)
-        return jsonify({"success": ok})
+        return jsonify({"success": ok}), (200 if ok else 404)
     data = request.json or {}
-    ok = db.update_memory(
-        memory_id,
-        str(data.get("key") or ""),
-        str(data.get("content") or ""),
-        str(data.get("category") or "fact"),
-    )
-    return jsonify({"success": ok})
+    key = str(data.get("key") or "").strip()
+    content = str(data.get("content") or "").strip()
+    cat = str(data.get("category") or "fact").strip()
+    if not key or not content:
+        return jsonify({"success": False, "error": "Both key and content are required"}), 400
+    ok = db.update_memory(memory_id, key, content, cat)
+    return jsonify({"success": ok}), (200 if ok else 404)
 
 
 @app.route("/api/memory/export", methods=["GET"])
@@ -727,13 +1141,19 @@ def api_workflows():
     if request.method == "GET":
         return jsonify({"workflows": db.list_workflows()})
     data = request.json or {}
-    wf = db.save_workflow(str(data.get("name") or ""), str(data.get("description") or ""), str(data.get("command_template") or ""))
+    name = str(data.get("name") or "").strip()
+    desc = str(data.get("description") or "").strip()
+    cmd = str(data.get("command_template") or "").strip()
+    if not name or not cmd:
+        return jsonify({"success": False, "error": "Workflow name and command template are required"}), 400
+    wf = db.save_workflow(name, desc, cmd)
     return jsonify({"success": True, "workflow": wf})
 
 
 @app.route("/api/workflows/<wf_id>", methods=["DELETE"])
 def api_workflow_delete(wf_id: str):
-    return jsonify({"success": db.delete_workflow(wf_id)})
+    ok = db.delete_workflow(wf_id)
+    return jsonify({"success": ok}), (200 if ok else 404)
 
 
 @app.route("/api/audit", methods=["GET"])
@@ -773,7 +1193,12 @@ def api_voice_status():
 def api_voice_record_start():
     data = request.json or {}
     dev = data.get("device_index")
-    ok, msg = voice_manager.start_recording(device_index=int(dev) if dev is not None else None)
+    if dev is None or dev == "":
+        saved_dev = db.get_pref("voice_mic_device", "")
+        dev = int(saved_dev) if str(saved_dev).strip().lstrip("-").isdigit() else None
+    else:
+        dev = int(dev)
+    ok, msg = voice_manager.start_recording(device_index=dev)
     return jsonify({"success": ok, "message": msg}), (200 if ok else 400)
 
 

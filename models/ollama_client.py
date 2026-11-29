@@ -230,6 +230,8 @@ class OllamaClient(BaseLLMClient):
         prompt_tokens = 0
         completion_tokens = 0
         eval_duration_ns = 0
+        load_duration_ns = 0
+        prompt_eval_duration_ns = 0
         t_first: float | None = None
 
         try:
@@ -300,6 +302,8 @@ class OllamaClient(BaseLLMClient):
                         prompt_tokens = int(chunk.get("prompt_eval_count", 0) or 0)
                         completion_tokens = int(chunk.get("eval_count", 0) or 0)
                         eval_duration_ns = int(chunk.get("eval_duration", 0) or 0)
+                        load_duration_ns = int(chunk.get("load_duration", 0) or 0)
+                        prompt_eval_duration_ns = int(chunk.get("prompt_eval_duration", 0) or 0)
                         break
 
             total_s = max(time.perf_counter() - t0, 0.001)
@@ -321,6 +325,9 @@ class OllamaClient(BaseLLMClient):
                 prompt_tokens=prompt_tokens,
                 completion_tokens=eff_tokens,
                 ttft_ms=ttft_ms,
+                load_ms=int(load_duration_ns / 1_000_000),
+                prompt_eval_ms=int(prompt_eval_duration_ns / 1_000_000),
+                eval_ms=int(eval_duration_ns / 1_000_000),
                 total_ms=total_ms,
                 tokens_per_sec=tps,
                 success=True,

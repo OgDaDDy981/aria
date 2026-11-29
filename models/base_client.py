@@ -21,6 +21,9 @@ class LLMResponse:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     ttft_ms: int = 0
+    load_ms: int = 0
+    prompt_eval_ms: int = 0
+    eval_ms: int = 0
     total_ms: int = 0
     tokens_per_sec: float = 0.0
     thinking: str = ""

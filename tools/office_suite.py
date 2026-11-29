@@ -1,10 +1,10 @@
 """
-ARIA — Office & Document Generation Suite (v5.0)
-Generates and independently verifies:
-  - Word (.docx) via python-docx
+ARIA — Office & Document Generation Suite (v5.1)
+Deterministically renders StructuredDocument / Markdown / tabular data into:
+  - Word (.docx) via python-docx (create, append existing, or edit active Word via COM)
   - Excel (.xlsx) via openpyxl (formulas + BarChart/LineChart/PieChart + styling)
   - PowerPoint (.pptx) via python-pptx (exact requested slide count, editorial styling)
-  - PDF (.pdf) via ReportLab
+  - PDF (.pdf) via ReportLab (headings, formatted prose, code blocks, tables)
 Every output is reopened from disk after saving to verify structure, integrity,
 and absence of placeholders/ellipses before returning success.
 """
@@ -14,19 +14,28 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
+import winreg
 from pathlib import Path
 from typing import Any
 
 from config import DOCUMENTS_DIR
 from core.content_validator import ContentValidator
+from core.document_schema import (
+    DocumentBlock,
+    StructuredDocument,
+    parse_markdown_to_structured_doc,
+    strip_inline_markdown,
+)
 from memory.logger import logger
 from safety.security import Sandbox
 from tools.registry import ToolResult
+from tools.window_patterns import find_window_by_pattern, force_activate_window
 
 
 class OfficeSuiteTool:
     DESCRIPTION = (
-        "Create and verify professional Word (.docx), Excel (.xlsx with formulas & charts), "
+        "Create, append, or edit professional Word (.docx), Excel (.xlsx with formulas & charts), "
         "PowerPoint (.pptx with exact slide_count), and PDF (.pdf) files."
     )
     PARAMETERS_SCHEMA = {
@@ -36,9 +45,14 @@ class OfficeSuiteTool:
             "doc_type": {
                 "type": "string",
                 "enum": ["docx", "xlsx", "pptx", "pdf"],
-                "description": "Document format to create.",
+                "description": "Document format to create or edit.",
             },
-            "filename": {"type": "string", "description": "Output filename (e.g. Documents/AI_Deck.pptx)."},
+            "filename": {"type": "string", "description": "Output filename (e.g. Documents/Superposition_Notes.docx)."},
+            "mode": {
+                "type": "string",
+                "enum": ["create", "append", "edit_active_word"],
+                "description": "Operation mode: create new file, append to existing docx, or edit currently open Word document.",
+            },
             "title": {"type": "string", "description": "Document or presentation title."},
             "content": {"type": "string", "description": "Full structured Markdown, table, or slide content. Never pass placeholders or '...'."},
             "slide_count": {"type": "integer", "description": "Exact total slide count requested for PowerPoint."},
@@ -92,8 +106,8 @@ class OfficeSuiteTool:
                 doc_type = "pdf"
 
         dispatch = {
-            "docx": self._create_docx,
-            "word": self._create_docx,
+            "docx": self._handle_docx,
+            "word": self._handle_docx,
             "xlsx": self._create_xlsx,
             "excel": self._create_xlsx,
             "pptx": self._create_pptx,
@@ -105,15 +119,228 @@ class OfficeSuiteTool:
             return ToolResult(success=False, error=f"Unsupported document type: {doc_type}")
         return handler(params)
 
-    # ── Word (.docx) ──────────────────────────────────────────────────────────
+    # ── Open Desktop Helper & Verification ────────────────────────────────────
 
-    def _create_docx(self, params: dict[str, Any]) -> ToolResult:
+    @staticmethod
+    def _find_office_exe(exe_name: str) -> str | None:
+        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            try:
+                with winreg.OpenKey(hive, rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}") as k:
+                    val = winreg.QueryValue(k, None)
+                    if val and os.path.exists(val):
+                        return val
+            except OSError:
+                continue
+        return None
+
+    @staticmethod
+    def _open_file_and_verify(path: Path, app_pattern: str) -> tuple[bool, str]:
+        try:
+            os.startfile(str(path))
+        except Exception as ex:
+            logger.warning(f"os.startfile failed for {path.name}: {ex}", "OFFICE")
+            return False, ""
+
+        deadline = time.time() + 4.5
+        while time.time() < deadline:
+            w = find_window_by_pattern(app_pattern)
+            if w:
+                force_activate_window(w)
+                return True, w.title
+            time.sleep(0.3)
+        return True, ""
+
+    # ── Word (.docx) Create / Append / Active COM Edit ────────────────────────
+
+    def _handle_docx(self, params: dict[str, Any]) -> ToolResult:
+        mode = str(params.get("mode") or "create").lower().strip()
+        if mode == "edit_active_word":
+            return self._edit_active_word_com(params)
+        return self._create_or_append_docx(params, append=(mode == "append"))
+
+    @staticmethod
+    def _add_inline_runs(paragraph: Any, text: str, base_size_pt: float = 10.5, base_color: Any = None, bold_default: bool = False) -> None:
+        from docx.shared import Pt, RGBColor
+        color = base_color or RGBColor(32, 36, 32)
+        parts = re.split(r"(\*\*[^*\n]+?\*\*|\*[^*\n]+?\*|`[^`\n]+?`)", str(text or ""))
+        for pt in parts:
+            if not pt:
+                continue
+            if pt.startswith("**") and pt.endswith("**") and len(pt) >= 5:
+                r = paragraph.add_run(pt[2:-2])
+                r.bold = True
+                r.font.name = "Segoe UI"
+            elif pt.startswith("*") and pt.endswith("*") and len(pt) >= 3:
+                r = paragraph.add_run(pt[1:-1])
+                r.italic = True
+                r.bold = bold_default
+                r.font.name = "Segoe UI"
+            elif pt.startswith("`") and pt.endswith("`") and len(pt) >= 3:
+                r = paragraph.add_run(pt[1:-1])
+                r.font.name = "Consolas"
+                r.bold = bold_default
+            else:
+                r = paragraph.add_run(pt)
+                r.font.name = "Segoe UI"
+                r.bold = bold_default
+            r.font.size = Pt(base_size_pt)
+            r.font.color.rgb = color
+
+    def _render_structured_to_docx(self, doc: Any, sdoc: StructuredDocument, include_title: bool = True) -> None:
+        from docx.enum.table import WD_TABLE_ALIGNMENT
+        from docx.oxml import parse_xml
+        from docx.oxml.ns import nsdecls
+        from docx.shared import Inches, Pt, RGBColor
+
+        if include_title:
+            tp = doc.add_paragraph()
+            tp.paragraph_format.space_after = Pt(4)
+            tr = tp.add_run(sdoc.title)
+            tr.font.name = "Segoe UI"
+            tr.font.size = Pt(22)
+            tr.font.bold = True
+            tr.font.color.rgb = RGBColor(20, 22, 20)
+
+            rule = doc.add_paragraph()
+            rule.paragraph_format.space_after = Pt(12)
+            rule._p.get_or_add_pPr().append(
+                parse_xml(
+                    '<w:pBdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                    '<w:bottom w:val="single" w:sz="10" w:space="1" w:color="C8AA76"/>'
+                    "</w:pBdr>"
+                )
+            )
+
+        for sec in sdoc.sections:
+            if sec.heading:
+                lvl = max(1, min(sec.level, 4))
+                h = doc.add_heading("", level=lvl)
+                color_map = {
+                    1: RGBColor(20, 22, 20),
+                    2: RGBColor(44, 52, 44),
+                    3: RGBColor(70, 78, 70),
+                    4: RGBColor(85, 92, 85),
+                }
+                size_map = {1: 16.0, 2: 13.5, 3: 11.5, 4: 10.5}
+                self._add_inline_runs(
+                    h,
+                    sec.heading,
+                    base_size_pt=size_map.get(lvl, 13.0),
+                    base_color=color_map.get(lvl, RGBColor(44, 52, 44)),
+                    bold_default=True,
+                )
+
+            for blk in sec.blocks:
+                if blk.kind == "paragraph":
+                    p = doc.add_paragraph()
+                    p.paragraph_format.space_after = Pt(5)
+                    p.paragraph_format.line_spacing = 1.15
+                    self._add_inline_runs(p, blk.text, base_size_pt=10.5)
+
+                elif blk.kind == "bullet_list":
+                    for item in blk.items:
+                        p = doc.add_paragraph(style="List Bullet")
+                        p.paragraph_format.space_after = Pt(3)
+                        self._add_inline_runs(p, item, base_size_pt=10.5)
+
+                elif blk.kind == "numbered_list":
+                    for item in blk.items:
+                        p = doc.add_paragraph(style="List Number")
+                        p.paragraph_format.space_after = Pt(3)
+                        self._add_inline_runs(p, item, base_size_pt=10.5)
+
+                elif blk.kind == "callout":
+                    p = doc.add_paragraph()
+                    p.paragraph_format.left_indent = Inches(0.35)
+                    p.paragraph_format.space_before = Pt(4)
+                    p.paragraph_format.space_after = Pt(6)
+                    p._p.get_or_add_pPr().append(
+                        parse_xml(
+                            '<w:pBdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                            '<w:left w:val="single" w:sz="16" w:space="6" w:color="C8AA76"/>'
+                            "</w:pBdr>"
+                        )
+                    )
+                    self._add_inline_runs(p, blk.text, base_size_pt=10.0, base_color=RGBColor(55, 60, 55))
+
+                elif blk.kind == "code_block":
+                    cp = doc.add_paragraph()
+                    cp.paragraph_format.left_indent = Inches(0.3)
+                    cp.paragraph_format.space_before = Pt(4)
+                    cp.paragraph_format.space_after = Pt(6)
+                    cp._p.get_or_add_pPr().append(
+                        parse_xml(f'<w:shd {nsdecls("w")} w:val="clear" w:fill="F4F1EA"/>')
+                    )
+                    r = cp.add_run(blk.text)
+                    r.font.name = "Consolas"
+                    r.font.size = Pt(9.5)
+                    r.font.color.rgb = RGBColor(32, 36, 32)
+
+                elif blk.kind == "math_block":
+                    mp = doc.add_paragraph()
+                    mp.paragraph_format.left_indent = Inches(0.4)
+                    mp.paragraph_format.space_before = Pt(4)
+                    mp.paragraph_format.space_after = Pt(6)
+                    mr = mp.add_run(blk.text)
+                    mr.font.name = "Cambria Math"
+                    mr.font.size = Pt(11)
+                    mr.font.italic = True
+                    mr.font.color.rgb = RGBColor(24, 28, 24)
+
+                elif blk.kind == "divider":
+                    dp = doc.add_paragraph()
+                    dp.paragraph_format.space_before = Pt(4)
+                    dp.paragraph_format.space_after = Pt(6)
+                    dp._p.get_or_add_pPr().append(
+                        parse_xml(
+                            '<w:pBdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                            '<w:bottom w:val="single" w:sz="6" w:space="1" w:color="D6D0C4"/>'
+                            "</w:pBdr>"
+                        )
+                    )
+
+                elif blk.kind == "table" and blk.rows:
+                    ncols = max(len(r) for r in blk.rows)
+                    tbl = doc.add_table(rows=len(blk.rows), cols=ncols)
+                    tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+                    tbl.autofit = True
+                    tbl._tbl.tblPr.append(
+                        parse_xml(
+                            '<w:tblBorders xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                            '<w:top w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>'
+                            '<w:bottom w:val="single" w:sz="6" w:space="0" w:color="64748B"/>'
+                            '<w:insideH w:val="single" w:sz="4" w:space="0" w:color="E2E8F0"/>'
+                            '<w:left w:val="none"/><w:right w:val="none"/><w:insideV w:val="none"/>'
+                            "</w:tblBorders>"
+                        )
+                    )
+                    for r_i, row in enumerate(blk.rows):
+                        is_hdr = r_i == 0
+                        for c_i in range(ncols):
+                            val_txt = row[c_i] if c_i < len(row) else ""
+                            cell = tbl.cell(r_i, c_i)
+                            cell.text = ""
+                            cp = cell.paragraphs[0]
+                            cp.paragraph_format.space_before = Pt(3)
+                            cp.paragraph_format.space_after = Pt(3)
+                            self._add_inline_runs(
+                                cp,
+                                val_txt,
+                                base_size_pt=9.5,
+                                base_color=RGBColor(233, 229, 219) if is_hdr else RGBColor(32, 36, 32),
+                                bold_default=is_hdr,
+                            )
+                            tcPr = cell._tc.get_or_add_tcPr()
+                            if is_hdr:
+                                tcPr.append(parse_xml(f'<w:shd {nsdecls("w")} w:fill="202420"/>'))
+                            elif r_i % 2 == 0:
+                                tcPr.append(parse_xml(f'<w:shd {nsdecls("w")} w:fill="F5F3EE"/>'))
+                    doc.add_paragraph()
+
+    def _create_or_append_docx(self, params: dict[str, Any], append: bool = False) -> ToolResult:
         try:
             from docx import Document
-            from docx.enum.table import WD_TABLE_ALIGNMENT
             from docx.enum.text import WD_ALIGN_PARAGRAPH
-            from docx.oxml import parse_xml
-            from docx.oxml.ns import nsdecls
             from docx.shared import Inches, Pt, RGBColor
         except ImportError:
             return ToolResult(success=False, error="python-docx is not installed.")
@@ -144,176 +371,25 @@ class OfficeSuiteTool:
         path = self.sandbox.resolve_safe_path(filename, default_dir=DOCUMENTS_DIR)
         path.parent.mkdir(parents=True, exist_ok=True)
 
-        doc = Document()
-        for sec in doc.sections:
-            sec.top_margin = Inches(0.95)
-            sec.bottom_margin = Inches(0.95)
-            sec.left_margin = Inches(1.0)
-            sec.right_margin = Inches(1.0)
-            fp = sec.footer.paragraphs[0]
-            fp.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-            fr = fp.add_run(f"ARIA Document • {title}")
-            fr.font.name = "Segoe UI"
-            fr.font.size = Pt(8.5)
-            fr.font.color.rgb = RGBColor(120, 125, 118)
+        sdoc = parse_markdown_to_structured_doc(content, fallback_title=title, subject=title)
 
-        tp = doc.add_paragraph()
-        tp.paragraph_format.space_after = Pt(4)
-        tr = tp.add_run(title)
-        tr.font.name = "Segoe UI"
-        tr.font.size = Pt(22)
-        tr.font.bold = True
-        tr.font.color.rgb = RGBColor(20, 22, 20)
-
-        rule = doc.add_paragraph()
-        rule.paragraph_format.space_after = Pt(12)
-        rule._p.get_or_add_pPr().append(
-            parse_xml(
-                '<w:pBdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
-                '<w:bottom w:val="single" w:sz="10" w:space="1" w:color="C8AA76"/>'
-                "</w:pBdr>"
-            )
-        )
-
-        in_code = False
-        code_buf: list[str] = []
-        table_buf: list[str] = []
-
-        def flush_table(t_lines: list[str]) -> None:
-            rows = []
-            for tl in t_lines:
-                inner = tl.strip().strip("|")
-                if re.match(r"^[\s\-\|\:]+$", inner):
-                    continue
-                cells = [c.strip() for c in tl.strip().strip("|").split("|")]
-                if cells:
-                    rows.append(cells)
-            if not rows:
-                return
-            ncols = max(len(r) for r in rows)
-            tbl = doc.add_table(rows=len(rows), cols=ncols)
-            tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-            tbl.autofit = True
-            tbl._tbl.tblPr.append(
-                parse_xml(
-                    '<w:tblBorders xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
-                    '<w:top w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>'
-                    '<w:bottom w:val="single" w:sz="6" w:space="0" w:color="64748B"/>'
-                    '<w:insideH w:val="single" w:sz="4" w:space="0" w:color="E2E8F0"/>'
-                    '<w:left w:val="none"/><w:right w:val="none"/><w:insideV w:val="none"/>'
-                    "</w:tblBorders>"
-                )
-            )
-            for r_i, row in enumerate(rows):
-                is_hdr = r_i == 0
-                for c_i, val_txt in enumerate(row[:ncols]):
-                    cell = tbl.cell(r_i, c_i)
-                    cell.text = val_txt
-                    tcPr = cell._tc.get_or_add_tcPr()
-                    if is_hdr:
-                        tcPr.append(parse_xml(f'<w:shd {nsdecls("w")} w:fill="202420"/>'))
-                    elif r_i % 2 == 0:
-                        tcPr.append(parse_xml(f'<w:shd {nsdecls("w")} w:fill="F5F3EE"/>'))
-                    for p in cell.paragraphs:
-                        p.paragraph_format.space_before = Pt(3)
-                        p.paragraph_format.space_after = Pt(3)
-                        for run in p.runs:
-                            run.font.name = "Segoe UI"
-                            run.font.size = Pt(9.5)
-                            run.font.bold = is_hdr
-                            run.font.color.rgb = RGBColor(233, 229, 219) if is_hdr else RGBColor(32, 36, 32)
-            doc.add_paragraph()
-
-        for line in content.split("\n"):
-            s = line.strip()
-            if s.startswith("```"):
-                if in_code:
-                    cp = doc.add_paragraph()
-                    cp.paragraph_format.left_indent = Inches(0.35)
-                    cp.paragraph_format.space_before = Pt(4)
-                    cp.paragraph_format.space_after = Pt(6)
-                    r = cp.add_run("\n".join(code_buf))
-                    r.font.name = "Consolas"
-                    r.font.size = Pt(9.5)
-                    r.font.color.rgb = RGBColor(40, 44, 40)
-                    code_buf.clear()
-                    in_code = False
-                else:
-                    in_code = True
-                continue
-            if in_code:
-                code_buf.append(line)
-                continue
-            if s.startswith("|") and s.endswith("|"):
-                table_buf.append(s)
-                continue
-            if table_buf:
-                flush_table(table_buf)
-                table_buf.clear()
-            if not s:
-                continue
-
-            if s.startswith("# "):
-                h = doc.add_heading(s[2:], level=1)
-                for r in h.runs:
-                    r.font.name = "Segoe UI"
-                    r.font.color.rgb = RGBColor(20, 22, 20)
-            elif s.startswith("## "):
-                h = doc.add_heading(s[3:], level=2)
-                for r in h.runs:
-                    r.font.name = "Segoe UI"
-                    r.font.color.rgb = RGBColor(50, 58, 50)
-            elif s.startswith("### "):
-                h = doc.add_heading(s[4:], level=3)
-                for r in h.runs:
-                    r.font.name = "Segoe UI"
-                    r.font.color.rgb = RGBColor(75, 82, 75)
-            elif s.startswith("- ") or s.startswith("* "):
-                p = doc.add_paragraph(s[2:], style="List Bullet")
-                for r in p.runs:
-                    r.font.name = "Segoe UI"
-                    r.font.size = Pt(10.5)
-            elif re.match(r"^\d+\.\s+", s):
-                p = doc.add_paragraph(re.sub(r"^\d+\.\s+", "", s), style="List Number")
-                for r in p.runs:
-                    r.font.name = "Segoe UI"
-                    r.font.size = Pt(10.5)
-            elif s.startswith("> "):
-                p = doc.add_paragraph()
-                p.paragraph_format.left_indent = Inches(0.35)
-                p._p.get_or_add_pPr().append(
-                    parse_xml(
-                        '<w:pBdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
-                        '<w:left w:val="single" w:sz="16" w:space="6" w:color="C8AA76"/>'
-                        "</w:pBdr>"
-                    )
-                )
-                r = p.add_run(s[2:])
-                r.font.name = "Segoe UI"
-                r.font.size = Pt(10)
-                r.font.italic = True
-            else:
-                p = doc.add_paragraph()
-                p.paragraph_format.space_after = Pt(5)
-                p.paragraph_format.line_spacing = 1.15
-                for pt in re.split(r"(\*\*.*?\*\*|\*.*?\*|`.*?`)", s):
-                    if pt.startswith("**") and pt.endswith("**") and len(pt) >= 4:
-                        r = p.add_run(pt[2:-2])
-                        r.bold = True
-                    elif pt.startswith("*") and pt.endswith("*") and len(pt) >= 3:
-                        r = p.add_run(pt[1:-1])
-                        r.italic = True
-                    elif pt.startswith("`") and pt.endswith("`") and len(pt) >= 3:
-                        r = p.add_run(pt[1:-1])
-                        r.font.name = "Consolas"
-                        continue
-                    else:
-                        r = p.add_run(pt)
-                    r.font.name = "Segoe UI"
-                    r.font.size = Pt(10.5)
-
-        if table_buf:
-            flush_table(table_buf)
+        if append and path.exists():
+            doc = Document(str(path))
+            self._render_structured_to_docx(doc, sdoc, include_title=False)
+        else:
+            doc = Document()
+            for sec in doc.sections:
+                sec.top_margin = Inches(0.95)
+                sec.bottom_margin = Inches(0.95)
+                sec.left_margin = Inches(1.0)
+                sec.right_margin = Inches(1.0)
+                fp = sec.footer.paragraphs[0]
+                fp.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+                fr = fp.add_run(f"ARIA Document • {sdoc.title}")
+                fr.font.name = "Segoe UI"
+                fr.font.size = Pt(8.5)
+                fr.font.color.rgb = RGBColor(120, 125, 118)
+            self._render_structured_to_docx(doc, sdoc, include_title=True)
 
         doc.save(str(path))
         file_size = path.stat().st_size
@@ -331,7 +407,8 @@ class OfficeSuiteTool:
         heading_count = sum(1 for p in verify_doc.paragraphs if p.style and p.style.name.startswith("Heading"))
         bad_post, post_reason = ContentValidator.is_placeholder(combined)
         if bad_post or word_count < 20:
-            path.unlink(missing_ok=True)
+            if not append:
+                path.unlink(missing_ok=True)
             return ToolResult(
                 success=False,
                 error=f"Post-save DOCX verification failed: {post_reason or f'word count too low ({word_count})'}",
@@ -339,16 +416,16 @@ class OfficeSuiteTool:
             )
 
         app_opened = False
+        window_title = ""
         if open_after:
-            try:
-                os.startfile(str(path))
-                app_opened = True
-            except Exception as ex:
-                logger.warning(f"Could not open Word: {ex}", "OFFICE")
+            app_opened, window_title = self._open_file_and_verify(path, "word")
 
         return ToolResult(
             success=True,
-            output=f"Created and verified Word document '{path.name}' at {path} ({word_count} words, {heading_count} headings, {len(verify_doc.tables)} tables, {file_size:,} bytes).",
+            output=(
+                f"{'Updated' if append else 'Created'} and verified Word document '{path.name}' at {path} "
+                f"({word_count} words, {heading_count} headings, {len(verify_doc.tables)} tables, {file_size:,} bytes)."
+            ),
             data={
                 "file_path": str(path),
                 "filename": path.name,
@@ -358,10 +435,85 @@ class OfficeSuiteTool:
                 "table_count": len(verify_doc.tables),
                 "validation_status": "PASSED",
                 "app_opened": app_opened,
+                "window_title": window_title,
             },
             verified=True,
             verification_summary=f"Reopened DOCX on disk: {word_count} words, {heading_count} headings, {len(verify_doc.tables)} tables.",
         )
+
+    def _edit_active_word_com(self, params: dict[str, Any]) -> ToolResult:
+        """Edit an already-open Microsoft Word document safely via Win32 COM automation."""
+        content = str(params.get("content") or "")
+        title = str(params.get("title") or "Notes").strip()
+        val = ContentValidator.validate_office_input(content, title=title, doc_type="docx")
+        if not val.is_valid:
+            return ToolResult(success=False, error=f"Rejected Word content: {'; '.join(val.detected_issues)}")
+
+        sdoc = parse_markdown_to_structured_doc(content, fallback_title=title, subject=title)
+        try:
+            import pythoncom
+            import win32com.client
+
+            pythoncom.CoInitialize()
+            try:
+                try:
+                    word = win32com.client.GetActiveObject("Word.Application")
+                except Exception:
+                    return ToolResult(
+                        success=False,
+                        error="Microsoft Word is not currently running with an open document.",
+                        data={"failure_kind": "no_active_word"},
+                    )
+                if word.Documents.Count < 1:
+                    doc = word.Documents.Add()
+                else:
+                    doc = word.ActiveDocument
+                word.Visible = True
+                rng = doc.Content
+                rng.Collapse(0)  # wdCollapseEnd
+
+                if sdoc.title:
+                    rng.InsertAfter(sdoc.title + "\r")
+                    rng.Style = "Heading 1"
+                    rng.Collapse(0)
+
+                for sec in sdoc.sections:
+                    if sec.heading:
+                        rng.InsertAfter(sec.heading + "\r")
+                        rng.Style = f"Heading {min(max(sec.level, 1), 3)}"
+                        rng.Collapse(0)
+                    for blk in sec.blocks:
+                        if blk.kind in ("paragraph", "callout", "math_block", "code_block"):
+                            rng.InsertAfter(strip_inline_markdown(blk.text) + "\r")
+                            rng.Style = "Normal"
+                            rng.Collapse(0)
+                        elif blk.kind in ("bullet_list", "numbered_list"):
+                            for idx, it in enumerate(blk.items, 1):
+                                prefix = "• " if blk.kind == "bullet_list" else f"{idx}. "
+                                rng.InsertAfter(prefix + strip_inline_markdown(it) + "\r")
+                                rng.Collapse(0)
+                        elif blk.kind == "table" and blk.rows:
+                            for row in blk.rows:
+                                rng.InsertAfter(" | ".join(strip_inline_markdown(c) for c in row) + "\r")
+                                rng.Collapse(0)
+
+                full_text = str(doc.Content.Text or "").strip()
+                wc = len(full_text.split())
+                if wc < 20:
+                    return ToolResult(success=False, error="COM verification failed: active Word document has insufficient text.")
+
+                saved_path = str(getattr(doc, "FullName", "") or "")
+                return ToolResult(
+                    success=True,
+                    output=f"Inserted {wc} words into open Word document '{doc.Name}'.",
+                    data={"filename": doc.Name, "file_path": saved_path, "word_count": wc, "app_opened": True, "validation_status": "PASSED"},
+                    verified=True,
+                    verification_summary=f"Verified {wc} words inside active Microsoft Word document '{doc.Name}'.",
+                )
+            finally:
+                pythoncom.CoUninitialize()
+        except Exception as e:
+            return ToolResult(success=False, error=f"Word COM edit failed: {e}")
 
     # ── Excel (.xlsx) ─────────────────────────────────────────────────────────
 
@@ -397,6 +549,11 @@ class OfficeSuiteTool:
         rows_data: list[list[Any]] = []
         if isinstance(rows_input, list) and rows_input:
             rows_data = [list(r) for r in rows_input if isinstance(r, (list, tuple))]
+            # Validate rows against placeholders
+            flat_cells = " ".join(str(c) for r in rows_data for c in r if c is not None)
+            bad_ph, ph_reason = ContentValidator.is_placeholder(flat_cells)
+            if bad_ph:
+                return ToolResult(success=False, error=f"Rejected Excel rows: {ph_reason}", data={"validation_status": "REJECTED"})
         else:
             bad_ph, ph_reason = ContentValidator.is_placeholder(content)
             if bad_ph:
@@ -484,7 +641,6 @@ class OfficeSuiteTool:
 
         ws.freeze_panes = "A2"
 
-        # Auto-fit column widths
         for col in ws.columns:
             max_len = 0
             col_letter = get_column_letter(col[0].column)
@@ -495,7 +651,6 @@ class OfficeSuiteTool:
                 max_len = max(max_len, len(s_val))
             ws.column_dimensions[col_letter].width = min(max(max_len + 4, 12), 42)
 
-        # Optional Chart Generation
         if chart_cfg or (params.get("add_chart") and numeric_cols):
             cfg = chart_cfg if isinstance(chart_cfg, dict) else {}
             ctype = str(cfg.get("type", "bar")).lower()
@@ -504,7 +659,6 @@ class OfficeSuiteTool:
             raw_data_col = cfg.get("data_col")
             default_data_col = max(numeric_cols, key=numeric_cols.get) if numeric_cols else 2
             data_col = int(raw_data_col) if raw_data_col is not None else default_data_col
-            # Handle LLMs passing 0-indexed columns (cat_col=0, data_col=1)
             if cat_col == 0:
                 cat_col = 1
                 if raw_data_col is not None and data_col <= num_cols - 1:
@@ -519,7 +673,6 @@ class OfficeSuiteTool:
             default_max_r = len(rows_data) - (1 if formula_count else 0)
             max_r = int(cfg.get("max_row") or default_max_r)
             max_r = max(2, min(max_r, len(rows_data)))
-            # Exclude trailing Total/formula row from chart series so Totals don't dwarf items
             if max_r > 2 and any(isinstance(c, str) and c.strip().startswith("=") for c in rows_data[max_r - 1]):
                 max_r -= 1
 
@@ -537,7 +690,6 @@ class OfficeSuiteTool:
         wb.save(str(path))
         file_size = path.stat().st_size
 
-        # Independent disk verification
         verify_wb = load_workbook(str(path), data_only=False)
         v_ws = verify_wb.active
         v_formulas = sum(
@@ -552,12 +704,9 @@ class OfficeSuiteTool:
             return ToolResult(success=False, error="Post-save Excel verification failed: fewer than 2 rows.")
 
         app_opened = False
+        window_title = ""
         if open_after:
-            try:
-                os.startfile(str(path))
-                app_opened = True
-            except Exception as ex:
-                logger.warning(f"Could not open Excel: {ex}", "OFFICE")
+            app_opened, window_title = self._open_file_and_verify(path, "excel")
 
         return ToolResult(
             success=True,
@@ -572,6 +721,7 @@ class OfficeSuiteTool:
                 "size": file_size,
                 "validation_status": "PASSED",
                 "app_opened": app_opened,
+                "window_title": window_title,
             },
             verified=True,
             verification_summary=f"Reopened XLSX on disk: {v_ws.max_row} rows, {v_formulas} formulas, {v_charts} charts.",
@@ -608,8 +758,8 @@ class OfficeSuiteTool:
             for item in slides_input:
                 if isinstance(item, dict):
                     slides_data.append({
-                        "title": str(item.get("title") or "").strip(),
-                        "points": [str(p).strip() for p in (item.get("bullets") or item.get("points") or []) if str(p).strip()],
+                        "title": strip_inline_markdown(str(item.get("title") or "").strip()),
+                        "points": [strip_inline_markdown(str(p).strip()) for p in (item.get("bullets") or item.get("points") or []) if str(p).strip()],
                         "notes": str(item.get("notes") or "").strip(),
                     })
         else:
@@ -626,19 +776,19 @@ class OfficeSuiteTool:
                     if curr["title"] or curr["points"]:
                         slides_data.append(curr)
                     header = re.sub(r"^(##\s*|Slide\s*\d+\s*[:\-]\s*)", "", s, flags=re.I) if s != "---" else ""
-                    curr = {"title": header.strip(), "points": [], "notes": ""}
+                    curr = {"title": strip_inline_markdown(header.strip()), "points": [], "notes": ""}
                 elif s.startswith("# "):
                     if not params.get("title"):
-                        title = s[2:].strip()
+                        title = strip_inline_markdown(s[2:].strip())
                 elif s.startswith("- ") or s.startswith("* "):
-                    curr["points"].append(s[2:].strip())
+                    curr["points"].append(strip_inline_markdown(s[2:].strip()))
                 elif re.match(r"^\d+\.\s+", s):
-                    curr["points"].append(re.sub(r"^\d+\.\s+", "", s).strip())
+                    curr["points"].append(strip_inline_markdown(re.sub(r"^\d+\.\s+", "", s).strip()))
                 else:
                     if not curr["title"]:
-                        curr["title"] = s
+                        curr["title"] = strip_inline_markdown(s)
                     else:
-                        curr["points"].append(s)
+                        curr["points"].append(strip_inline_markdown(s))
             if curr["title"] or curr["points"]:
                 slides_data.append(curr)
 
@@ -647,10 +797,15 @@ class OfficeSuiteTool:
             return ToolResult(success=False, error="No slide sections could be parsed from presentation content.", data={"validation_status": "REJECTED"})
 
         if requested_slides and isinstance(requested_slides, int) and requested_slides >= 2:
-            # Title slide is 1, so we want requested_slides - 1 content slides
             target_content_slides = requested_slides - 1
             if len(slides_data) > target_content_slides:
                 slides_data = slides_data[:target_content_slides]
+            elif len(slides_data) < target_content_slides:
+                return ToolResult(
+                    success=False,
+                    error=f"PowerPoint slide count mismatch: requested {requested_slides} slides (need {target_content_slides} content slides + cover), parsed {len(slides_data)}.",
+                    data={"requested_slides": requested_slides, "parsed_content_slides": len(slides_data), "validation_status": "COUNT_MISMATCH"},
+                )
 
         path = self.sandbox.resolve_safe_path(filename, default_dir=DOCUMENTS_DIR)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -659,13 +814,12 @@ class OfficeSuiteTool:
         prs.slide_width = Inches(13.333)
         prs.slide_height = Inches(7.5)
 
-        BG = RGBColor(20, 22, 20)         # Obsidian #141614
-        SURFACE = RGBColor(32, 36, 32)    # Graphite #202420
-        ACCENT = RGBColor(200, 170, 118)  # Champagne #C8AA76
-        IVORY = RGBColor(233, 229, 219)   # Warm Ivory #E9E5DB
-        MUTED = RGBColor(146, 151, 143)   # Secondary #92978F
-        BORDER = RGBColor(52, 58, 52)     # Border #343A34
-
+        BG = RGBColor(20, 22, 20)
+        SURFACE = RGBColor(32, 36, 32)
+        ACCENT = RGBColor(200, 170, 118)
+        IVORY = RGBColor(233, 229, 219)
+        MUTED = RGBColor(146, 151, 143)
+        BORDER = RGBColor(52, 58, 52)
         blank = prs.slide_layouts[6]
 
         # Slide 1: Cover
@@ -705,7 +859,6 @@ class OfficeSuiteTool:
             bg.fill.fore_color.rgb = BG
             bg.line.fill.background()
 
-            # Slide number & top accent rule
             num_box = slide.shapes.add_textbox(Inches(1.0), Inches(0.45), Inches(11.3), Inches(0.35))
             np = num_box.text_frame.paragraphs[0]
             np.text = f"{idx - 1:02d} / {len(slides_data):02d}  •  {title}"
@@ -754,7 +907,6 @@ class OfficeSuiteTool:
         prs.save(str(path))
         file_size = path.stat().st_size
 
-        # Independent disk verification
         verify_prs = Presentation(str(path))
         total_slides = len(verify_prs.slides)
         all_slide_text = []
@@ -774,21 +926,10 @@ class OfficeSuiteTool:
                 data={"validation_status": "FAILED"},
             )
 
-        count_mismatch = bool(requested_slides and isinstance(requested_slides, int) and total_slides != requested_slides)
-        if count_mismatch:
-            return ToolResult(
-                success=False,
-                error=f"PowerPoint slide count mismatch: requested {requested_slides}, generated {total_slides} slides (file saved at {path}).",
-                data={"file_path": str(path), "slides": total_slides, "requested_slides": requested_slides, "validation_status": "COUNT_MISMATCH"},
-            )
-
         app_opened = False
+        window_title = ""
         if open_after:
-            try:
-                os.startfile(str(path))
-                app_opened = True
-            except Exception as ex:
-                logger.warning(f"Could not open PowerPoint: {ex}", "OFFICE")
+            app_opened, window_title = self._open_file_and_verify(path, "powerpoint")
 
         return ToolResult(
             success=True,
@@ -800,6 +941,7 @@ class OfficeSuiteTool:
                 "size": file_size,
                 "validation_status": "PASSED",
                 "app_opened": app_opened,
+                "window_title": window_title,
             },
             verified=True,
             verification_summary=f"Reopened PPTX on disk: {total_slides} verified non-empty slides.",
@@ -807,13 +949,22 @@ class OfficeSuiteTool:
 
     # ── PDF (.pdf) via ReportLab ──────────────────────────────────────────────
 
+    @staticmethod
+    def _pdf_markup(text: str) -> str:
+        """Safely escape XML entities first, then apply ReportLab <b>/<i>/<font> inline tags."""
+        esc = str(text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        esc = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", esc)
+        esc = re.sub(r"(?<!\*)\*([^\*\n]+?)\*(?!\*)", r"<i>\1</i>", esc)
+        esc = re.sub(r"`([^`\n]+)`", r"<font name='Courier'>\1</font>", esc)
+        return esc
+
     def _create_pdf(self, params: dict[str, Any]) -> ToolResult:
         try:
             from reportlab.lib import colors
             from reportlab.lib.pagesizes import letter
             from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
             from reportlab.lib.units import inch
-            from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+            from reportlab.platypus import Paragraph, Preformatted, SimpleDocTemplate, Spacer, Table, TableStyle
         except ImportError:
             return ToolResult(success=False, error="reportlab is not installed.")
 
@@ -831,63 +982,66 @@ class OfficeSuiteTool:
         path = self.sandbox.resolve_safe_path(filename, default_dir=DOCUMENTS_DIR)
         path.parent.mkdir(parents=True, exist_ok=True)
 
+        sdoc = parse_markdown_to_structured_doc(content, fallback_title=title, subject=title)
+
         styles = getSampleStyleSheet()
         title_style = ParagraphStyle("AriaTitle", parent=styles["Heading1"], fontSize=20, leading=24, spaceAfter=14, textColor=colors.HexColor("#141614"))
         h2_style = ParagraphStyle("AriaH2", parent=styles["Heading2"], fontSize=14, leading=18, spaceBefore=10, spaceAfter=6, textColor=colors.HexColor("#202420"))
+        h3_style = ParagraphStyle("AriaH3", parent=styles["Heading3"], fontSize=12, leading=15, spaceBefore=7, spaceAfter=4, textColor=colors.HexColor("#3A403A"))
         body_style = ParagraphStyle("AriaBody", parent=styles["BodyText"], fontSize=10.5, leading=15, spaceAfter=6, textColor=colors.HexColor("#222222"))
+        cell_style = ParagraphStyle("AriaCell", parent=styles["BodyText"], fontSize=9.0, leading=12, textColor=colors.HexColor("#222222"))
+        hdr_cell_style = ParagraphStyle("AriaHdrCell", parent=styles["BodyText"], fontSize=9.0, leading=12, textColor=colors.HexColor("#E9E5DB"))
+        code_style = ParagraphStyle("AriaCode", parent=styles["Code"], fontName="Courier", fontSize=8.5, leading=11.5, leftIndent=12, backColor=colors.HexColor("#F4F1EA"))
 
-        def esc(s: str) -> str:
-            return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        def safe_para(raw: str, st: ParagraphStyle) -> Paragraph:
+            try:
+                return Paragraph(self._pdf_markup(raw), st)
+            except Exception:
+                plain = str(raw or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                return Paragraph(plain, st)
 
-        story: list[Any] = [Paragraph(esc(title), title_style), Spacer(1, 0.1 * inch)]
-        table_buf: list[str] = []
+        story: list[Any] = [safe_para(sdoc.title, title_style), Spacer(1, 0.1 * inch)]
 
-        def flush_pdf_table(lines: list[str]) -> None:
-            rows = []
-            for tl in lines:
-                inner = tl.strip().strip("|")
-                if re.match(r"^[\s\-\|\:]+$", inner):
-                    continue
-                rows.append([esc(c.strip()) for c in tl.strip().strip("|").split("|")])
-            if rows:
-                t = Table(rows, repeatRows=1)
-                t.setStyle(TableStyle([
-                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#202420")),
-                    ("TEXTCOLOR", (0, 0), (-1, 0), colors.HexColor("#E9E5DB")),
-                    ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                    ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
-                    ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F5F3EE")]),
-                    ("PADDING", (0, 0), (-1, -1), 5),
-                ]))
-                story.append(t)
-                story.append(Spacer(1, 0.12 * inch))
+        for sec in sdoc.sections:
+            if sec.heading:
+                st = h2_style if sec.level <= 2 else h3_style
+                story.append(safe_para(sec.heading, st))
+            for blk in sec.blocks:
+                if blk.kind == "paragraph":
+                    story.append(safe_para(blk.text, body_style))
+                elif blk.kind == "bullet_list":
+                    for item in blk.items:
+                        story.append(safe_para(f"• {item}", body_style))
+                elif blk.kind == "numbered_list":
+                    for idx, item in enumerate(blk.items, 1):
+                        story.append(safe_para(f"{idx}. {item}", body_style))
+                elif blk.kind == "callout":
+                    story.append(safe_para(f"<i>{blk.text}</i>", body_style))
+                elif blk.kind in ("code_block", "math_block"):
+                    story.append(Preformatted(blk.text, code_style))
+                    story.append(Spacer(1, 0.08 * inch))
+                elif blk.kind == "table" and blk.rows:
+                    ncols = max(len(r) for r in blk.rows)
+                    col_w = (6.5 * inch) / max(ncols, 1)
+                    wrapped_rows = [
+                        [safe_para(r[c] if c < len(r) else "", hdr_cell_style if r_i == 0 else cell_style) for c in range(ncols)]
+                        for r_i, r in enumerate(blk.rows)
+                    ]
+                    t = Table(wrapped_rows, colWidths=[col_w] * ncols, repeatRows=1)
+                    t.setStyle(TableStyle([
+                        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#202420")),
+                        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F5F3EE")]),
+                        ("PADDING", (0, 0), (-1, -1), 5),
+                        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ]))
+                    story.append(t)
+                    story.append(Spacer(1, 0.12 * inch))
 
-        for line in content.split("\n"):
-            s = line.strip()
-            if s.startswith("|") and s.endswith("|"):
-                table_buf.append(s)
-                continue
-            if table_buf:
-                flush_pdf_table(table_buf)
-                table_buf.clear()
-            if not s:
-                continue
-            if s.startswith("# "):
-                story.append(Paragraph(esc(s[2:]), title_style))
-            elif s.startswith("## ") or s.startswith("### "):
-                story.append(Paragraph(esc(s.lstrip("# ")), h2_style))
-            elif s.startswith("- ") or s.startswith("* "):
-                story.append(Paragraph(f"• {esc(s[2:])}", body_style))
-            else:
-                story.append(Paragraph(esc(s), body_style))
-        if table_buf:
-            flush_pdf_table(table_buf)
-
-        doc = SimpleDocTemplate(str(path), pagesize=letter, title=title)
+        doc = SimpleDocTemplate(str(path), pagesize=letter, title=sdoc.title)
         doc.build(story)
         file_size = path.stat().st_size
 
-        # Independent disk verification via pypdf
         import pypdf
         reader = pypdf.PdfReader(str(path))
         pages = len(reader.pages)
@@ -896,16 +1050,18 @@ class OfficeSuiteTool:
             path.unlink(missing_ok=True)
             return ToolResult(success=False, error="Post-save PDF verification failed: empty or unreadable PDF.")
 
+        app_opened = False
         if open_after:
             try:
                 os.startfile(str(path))
+                app_opened = True
             except Exception:
                 pass
 
         return ToolResult(
             success=True,
             output=f"Created and verified PDF '{path.name}' at {path} ({pages} pages, {len(extracted.split())} words, {file_size:,} bytes).",
-            data={"file_path": str(path), "filename": path.name, "pages": pages, "size": file_size, "validation_status": "PASSED"},
+            data={"file_path": str(path), "filename": path.name, "pages": pages, "size": file_size, "validation_status": "PASSED", "app_opened": app_opened},
             verified=True,
             verification_summary=f"Reopened PDF on disk: {pages} pages, {len(extracted.split())} words.",
         )
