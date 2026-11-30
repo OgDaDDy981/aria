@@ -605,8 +605,9 @@
     }
   }
 
-  function sendRenderAck(taskId, messageId, rendered, count, errors = [], msgCard = null) {
+  function sendRenderAck(taskId, messageId, rendered, count, errors = [], msgCard = null, totalCount = null, failedComponents = []) {
     if (!taskId && typeof messageId !== "number") return;
+    const tot = Number(totalCount ?? count ?? 0);
     fetch("/api/messages/render_ack", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -614,12 +615,27 @@
         task_id: taskId || "",
         message_id: typeof messageId === "number" ? messageId : undefined,
         rendered: Boolean(rendered),
-        component_count: Number(count || 0),
+        component_count: tot,
+        rendered_count: Number(count || 0),
+        failed_components: Array.isArray(failedComponents) ? failedComponents : [],
         error: Array.isArray(errors) ? errors.join("; ") : String(errors || ""),
       }),
     })
       .then((r) => (r.ok ? r.json() : null))
       .then((res) => {
+        if (msgCard) {
+          const strip = msgCard.querySelector(".exec-summary-strip");
+          if (strip && res?.verification) {
+            const st = String(res.verification.overall_status || "").toLowerCase();
+            if (!rendered || res.verification.frontend_render_error) {
+              strip.className = "exec-summary-strip tone-failed";
+              strip.innerHTML = `<strong>Render Failed</strong><span>• ${esc(res.verification.summary || "Component failed to mount")}</span>`;
+            } else if (res.verification.verified && st !== "failed") {
+              strip.className = "exec-summary-strip tone-verified";
+              strip.innerHTML = `<strong>Verified Output</strong><span>• ${tot} visual${tot > 1 ? "s" : ""}</span>`;
+            }
+          }
+        }
         if (!rendered && res && msgCard) {
           const bodyEl = msgCard.querySelector(".msg-body");
           if (bodyEl && !msgCard.querySelector(".render-fail-banner")) {
@@ -668,6 +684,7 @@
     };
     let okCount = 0;
     const errs = [];
+    const failedComps = [];
     components.forEach((comp) => {
       const wKey = comp?.data?.widget_type || comp?.data?.template || comp?.type || "";
       const wState = wByKey[wKey] || (savedWidgetState && !savedWidgetState.template ? savedWidgetState : null);
@@ -676,11 +693,15 @@
         onSaveWidgetState: (nextState) => renderCtx.onSaveWidgetState(nextState, wKey),
       });
       if (renderedCard && renderedCard.dataset.renderOk === "true") okCount += 1;
-      else errs.push(renderedCard?.dataset?.renderError || `Failed to render ${comp?.type || "component"}`);
+      else {
+        const compLabel = String(comp?.title || comp?.type || "component");
+        failedComps.push(compLabel);
+        errs.push(renderedCard?.dataset?.renderError || `Failed to render ${compLabel}`);
+      }
     });
     if (components.length > 0 && !card.dataset.renderAckSent) {
       card.dataset.renderAckSent = "1";
-      sendRenderAck(taskId, messageId, okCount > 0 && errs.length === 0, okCount, errs, card);
+      sendRenderAck(taskId, messageId, okCount > 0 && errs.length === 0, okCount, errs, card, components.length, failedComps);
     }
   }
 
@@ -719,7 +740,7 @@
     card.appendChild(body);
 
     if (role === "assistant") {
-      populateCanvasComponents(card, richOpts.components || [], richOpts.messageId || null, richOpts.widgetState || null);
+      populateCanvasComponents(card, richOpts.components || [], richOpts.messageId || null, richOpts.widgetState || null, richOpts.taskId || "");
     }
     renderArtifactsIntoCard(card, artifacts);
 
@@ -1051,6 +1072,7 @@
         state.activeTask = null;
         state.isExecuting = false;
         state.isPaused = false;
+        removeLiveChatProgress();
         $("#modal-permission").classList.add("hidden");
         renderActiveTaskBanner();
 
@@ -1093,6 +1115,11 @@
               components: comps,
               activity: act,
               messageId: msgDbId,
+              taskId,
+              contract: evt.contract || null,
+              verification: evt.verification || null,
+              sources: evt.verification?.sources || evt.contract?.sources || [],
+              coverage: evt.verification?.coverage || evt.contract?.coverage || null,
               command: cmdLabel,
             });
             window.AriaAtelier?.refreshTimeline?.();
@@ -1105,8 +1132,12 @@
               components: comps,
               activity: act,
               messageId: msgDbId,
-              command: cmdLabel,
               taskId,
+              contract: evt.contract || null,
+              verification: evt.verification || null,
+              sources: evt.verification?.sources || evt.contract?.sources || [],
+              coverage: evt.verification?.coverage || evt.contract?.coverage || null,
+              command: cmdLabel,
             });
           }
 
@@ -1409,8 +1440,13 @@
               components: meta.components || [],
               activity: meta.activity || [],
               messageId: m.id,
+              taskId: m.task_id || "",
               widgetState: meta.widget_state || null,
               contract: meta.contract || null,
+              verification: meta.verification || null,
+              renderAck: meta.render_ack || null,
+              sources: meta.verification?.sources || meta.contract?.sources || [],
+              coverage: meta.verification?.coverage || meta.contract?.coverage || null,
               command: meta.command || "",
             }
           );

@@ -765,8 +765,9 @@ class BrowserControlTool:
             return ToolResult(
                 success=dst.exists() and dst.stat().st_size > 0,
                 output=f"Downloaded {dst.name} ({dst.stat().st_size:,} bytes) to {dst}",
-                data={"file_path": str(dst), "size": dst.stat().st_size},
+                data={"file_path": str(dst), "size": dst.stat().st_size, "source_role": "created_artifact"},
                 verified=dst.exists() and dst.stat().st_size > 0,
+                source_role="created_artifact",
             )
         except Exception as e:
             return ToolResult(success=False, error=f"Download failed: {e}")
@@ -780,8 +781,9 @@ class BrowserControlTool:
         return ToolResult(
             success=out_path.exists(),
             output=f"Captured temporary browser screenshot at {out_path}",
-            data={"file_path": str(out_path), "temporary": True},
+            data={"file_path": str(out_path), "temporary": True, "source_role": "temp_file"},
             verified=out_path.exists(),
+            source_role="temp_file",
         )
 
     def _close_browser(self, params: dict[str, Any] | None = None) -> ToolResult:

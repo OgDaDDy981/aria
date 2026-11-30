@@ -187,9 +187,21 @@
       const sy = (y) => M.top + ph - ((y - yMin) / (yMax - yMin)) * ph;
 
       const yTicks = niceTicks(yMin, yMax, 5);
+      const isIntDiscrete = Boolean(
+        data.discrete
+        && (xMax - xMin) <= 40
+        && Math.abs(xMin - Math.round(xMin)) < 1e-6
+        && Math.abs(xMax - Math.round(xMax)) < 1e-6
+      );
       const xTicks = (type === "bar_chart" || type === "histogram") && labels.length
         ? labels.map((_, i) => i)
-        : niceTicks(xMin, xMax, 6);
+        : isIntDiscrete
+          ? (() => {
+              const allInts = Array.from({ length: Math.round(xMax - xMin) + 1 }, (_, i) => Math.round(xMin) + i);
+              const step = allInts.length > 16 ? Math.ceil(allInts.length / 12) : 1;
+              return allInts.filter((_, i) => i % step === 0);
+            })()
+          : niceTicks(xMin, xMax, 6);
 
       let g = "";
       for (const yt of yTicks) {
@@ -325,7 +337,8 @@
             return nearest !== null ? `${s.label || s.name}: ${fmtNum(Number(nearest))}` : "";
           }).filter(Boolean);
           if (vals.length) {
-            tip.textContent = `x=${fmtNum(xVal)} | ${vals.join(" • ")}`;
+            const xDisp = data.discrete ? `${data.variable || "k"}=${Math.round(xVal)}` : `${data.variable || "x"}=${fmtNum(xVal)}`;
+            tip.textContent = `${xDisp} | ${vals.join(" • ")}`;
             tip.classList.remove("hidden");
             return;
           }

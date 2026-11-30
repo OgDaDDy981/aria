@@ -392,6 +392,84 @@ def _normpdf(x: float, mu: float = 0.0, sigma: float = 1.0) -> float:
     return math.exp(-0.5 * z * z) / (sigma * math.sqrt(2.0 * math.pi))
 
 
+def _safe_factorial(n: float) -> float:
+    if not math.isfinite(n) or n < 0 or n > 170 or abs(n - round(n)) > 1e-6:
+        raise ValueError("factorial requires integer in [0, 170]")
+    return float(math.factorial(int(round(n))))
+
+
+def _safe_comb(n: float, k: float) -> float:
+    if not (math.isfinite(n) and math.isfinite(k)) or abs(n - round(n)) > 1e-6 or abs(k - round(k)) > 1e-6:
+        raise ValueError("comb requires integer arguments")
+    ni, ki = int(round(n)), int(round(k))
+    if ni < 0 or ni > 500:
+        raise ValueError("comb n must be in [0, 500]")
+    if ki < 0 or ki > ni:
+        return 0.0
+    return float(math.comb(ni, ki))
+
+
+def _safe_gamma(z: float) -> float:
+    if not math.isfinite(z) or z <= 0 or z > 170:
+        raise ValueError("gamma domain error")
+    return math.gamma(z)
+
+
+def _safe_lgamma(z: float) -> float:
+    if not math.isfinite(z) or z <= 0 or z > 1e6:
+        raise ValueError("lgamma domain error")
+    return math.lgamma(z)
+
+
+def _poisson_pmf(k: float, lam: float = 1.0) -> float:
+    if not (math.isfinite(k) and math.isfinite(lam)) or lam < 0 or abs(k - round(k)) > 1e-6:
+        return math.nan
+    ki = int(round(k))
+    if ki < 0 or ki > 5000:
+        return 0.0
+    if lam == 0.0:
+        return 1.0 if ki == 0 else 0.0
+    return math.exp(ki * math.log(lam) - lam - math.lgamma(ki + 1))
+
+
+def _binomial_pmf(k: float, n: float = 10.0, p: float = 0.5) -> float:
+    if not (math.isfinite(k) and math.isfinite(n) and math.isfinite(p)):
+        return math.nan
+    if abs(k - round(k)) > 1e-6 or abs(n - round(n)) > 1e-6 or n < 0 or n > 5000 or p < 0 or p > 1:
+        return math.nan
+    ni, ki = int(round(n)), int(round(k))
+    if ki < 0 or ki > ni:
+        return 0.0
+    if p == 0.0:
+        return 1.0 if ki == 0 else 0.0
+    if p == 1.0:
+        return 1.0 if ki == ni else 0.0
+    return math.exp(math.lgamma(ni + 1) - math.lgamma(ki + 1) - math.lgamma(ni - ki + 1) + ki * math.log(p) + (ni - ki) * math.log(1.0 - p))
+
+
+def _geometric_pmf(k: float, p: float = 0.5) -> float:
+    if not (math.isfinite(k) and math.isfinite(p)) or abs(k - round(k)) > 1e-6 or p <= 0 or p > 1:
+        return math.nan
+    ki = int(round(k))
+    if ki < 1 or ki > 10000:
+        return 0.0
+    if p == 1.0:
+        return 1.0 if ki == 1 else 0.0
+    return math.exp((ki - 1) * math.log(1.0 - p) + math.log(p))
+
+
+def _exponential_pdf(x: float, lam: float = 1.0) -> float:
+    if not (math.isfinite(x) and math.isfinite(lam)) or lam <= 0:
+        return math.nan
+    return lam * math.exp(-lam * x) if x >= 0 else 0.0
+
+
+def _normal_cdf(x: float, mu: float = 0.0, sigma: float = 1.0) -> float:
+    if not (math.isfinite(x) and math.isfinite(mu) and math.isfinite(sigma)) or sigma <= 0:
+        return math.nan
+    return 0.5 * (1.0 + math.erf((x - mu) / (sigma * math.sqrt(2.0))))
+
+
 _SAFE_FUNCS: dict[str, Any] = {
     "sin": math.sin,
     "cos": math.cos,
@@ -411,10 +489,23 @@ _SAFE_FUNCS: dict[str, Any] = {
     "abs": abs,
     "floor": math.floor,
     "ceil": math.ceil,
+    "round": round,
     "max": max,
     "min": min,
     "pow": pow,
+    "factorial": _safe_factorial,
+    "comb": _safe_comb,
+    "gamma": _safe_gamma,
+    "lgamma": _safe_lgamma,
+    "erf": math.erf,
     "normpdf": _normpdf,
+    "normal_pdf": _normpdf,
+    "normcdf": _normal_cdf,
+    "normal_cdf": _normal_cdf,
+    "poisson_pmf": _poisson_pmf,
+    "binomial_pmf": _binomial_pmf,
+    "geometric_pmf": _geometric_pmf,
+    "exponential_pdf": _exponential_pdf,
     "sinc": lambda x: 1.0 if abs(x) < 1e-12 else math.sin(math.pi * x) / (math.pi * x),
     "step": lambda x: 1.0 if x >= 0 else 0.0,
     "rect": lambda x: 1.0 if abs(x) <= 0.5 else 0.0,
@@ -1322,6 +1413,7 @@ def _validate_function_explorer_data(data: dict[str, Any], title: str) -> tuple[
         "x_unit": sanitize_plain_text(data.get("x_unit") or var_unit_fallback, 24),
         "y_unit": sanitize_plain_text(data.get("y_unit") or "", 24),
         "sample_count": sc,
+        "discrete": bool(data.get("discrete", False)),
         "analysis": analysis,
         "parameters": clean_params_list,
         "params": param_defaults,
@@ -1424,6 +1516,7 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
             "y_label": sanitize_plain_text(data.get("y_label") or "y", 40),
             "x_unit": sanitize_plain_text(data.get("x_unit") or "", 20),
             "y_unit": sanitize_plain_text(data.get("y_unit") or "", 20),
+            "source_note": sanitize_plain_text(data.get("source_note") or "", 160),
             **({"constants": const_map} if const_map else {}),
             **sampled,
         }
@@ -1461,7 +1554,7 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
             "unit": sanitize_plain_text(data.get("unit") or "", 24),
             "center_label": sanitize_plain_text(data.get("center_label") or "", 24),
             "illustrative": bool(data.get("illustrative", False)),
-            "source_note": sanitize_plain_text(data.get("source_note") or "", 120),
+            "source_note": sanitize_plain_text(data.get("source_note") or "", 180),
             "labels": labels,
             "series": clean_series,
         }

@@ -203,9 +203,10 @@ class VisualizationTool:
                 if not norm_exprs:
                     return ToolResult(success=False, error="plot_function requires at least one valid mathematical expression.")
 
-                x_min = float(params.get("x_min") if params.get("x_min") is not None else -6.283185)
-                x_max = float(params.get("x_max") if params.get("x_max") is not None else 6.283185)
-                discrete = bool(params.get("discrete") or action == "plot_signal" and params.get("discrete"))
+                x_min = float(params.get("x_min") if params.get("x_min") is not None else (-0 if params.get("discrete") else -6.283185))
+                x_max = float(params.get("x_max") if params.get("x_max") is not None else (15 if params.get("discrete") else 6.283185))
+                discrete = bool(params.get("discrete"))
+                default_samples = max(2, min(200, int(round(x_max - x_min)) + 1)) if discrete else 360
                 raw_components.append({
                     "version": COMPONENT_SCHEMA_VERSION,
                     "type": "math_graph",
@@ -217,10 +218,10 @@ class VisualizationTool:
                         "constants": params.get("constants") or {},
                         "x_min": x_min,
                         "x_max": x_max,
-                        "samples": int(params.get("samples") or 360),
+                        "samples": int(params.get("samples") or default_samples),
                         "discrete": discrete,
-                        "x_label": str(params.get("x_label") or ("n" if discrete else "x")),
-                        "y_label": str(params.get("y_label") or ("x[n]" if discrete else "y")),
+                        "x_label": str(params.get("x_label") or ("k" if discrete else "x")),
+                        "y_label": str(params.get("y_label") or ("P(X = k)" if discrete else "y")),
                         "x_unit": str(params.get("x_unit") or ""),
                         "y_unit": str(params.get("y_unit") or ""),
                         "source_note": str(params.get("source_note") or ""),
@@ -315,6 +316,7 @@ class VisualizationTool:
                             "x_unit": str(params.get("x_unit") or ""),
                             "y_unit": str(params.get("y_unit") or ""),
                             "sample_count": int(params.get("sample_count") or params.get("samples") or 240),
+                            "discrete": bool(params.get("discrete", False)),
                             "analysis": str(params.get("analysis") or ""),
                             "constants": params.get("constants") or {},
                             "parameters": params.get("parameters") or [],

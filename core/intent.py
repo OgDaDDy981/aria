@@ -427,6 +427,48 @@ def detect_domain_ambiguity(command: str, context_text: str = "") -> tuple[bool,
     return False, "", ""
 
 
+def _has_explicit_office_creation_intent(cmd_l: str, has_attachments: bool = False) -> bool:
+    """True only when user requests creating, editing, or exporting an Office/PDF artifact (never reading/analyzing an attachment or matching 'representation')."""
+    if not cmd_l:
+        return False
+    create_or_edit_verb = bool(re.search(
+        r"\b(?:create|make|build|generate|prepare|draft|write|export|save|produce|convert|add|edit|append|update|insert|format)\b",
+        cmd_l,
+    ))
+    analysis_only_cue = bool(re.search(
+        r"\b(?:solve|answer|explain|summar(?:y|ize)|extract|read|inspect|analy[sz]e|list|from\s+(?:the\s+)?(?:attached|uploaded|this|that)\s+(?:pdf|docx|xlsx|file|document))\b",
+        cmd_l,
+    ))
+    explicit_output_phrase = bool(re.search(
+        r"(?:\b(?:create|make|build|generate|prepare|draft|export|save|produce|convert)\b[^.!?\n]{0,40}"
+        r"\b(?:word|docx|powerpoint|presentation|pptx|excel|xlsx|pdf|slides|slide\s*deck|workbook|spreadsheet|report|document)\b"
+        r"|\b(?:save|export|write|output)\s+(?:it\s+|the\s+\w+\s+)?(?:as|to|into)\s+(?:a\s+)?(?:new\s+)?(?:pdf|word|docx|pptx|xlsx|powerpoint|spreadsheet)\b"
+        r"|\b(?:blank\s+word|revision\s+pdf|expense\s+tracker|pdf\s+document|word\s+document)\b)",
+        cmd_l,
+    ))
+    if has_attachments and analysis_only_cue and not explicit_output_phrase:
+        return False
+
+    has_word = bool(
+        re.search(r"\b(?:word\s+(?:blank\s+)?doc(?:ument)?|microsoft\s+word|blank\s+word|\.docx)\b", cmd_l)
+        or (re.search(r"\bword\b", cmd_l) and re.search(r"\b(?:document|notes|report|essay|guide|sheet)\b", cmd_l) and create_or_edit_verb)
+    )
+    has_excel = bool(
+        re.search(r"\b(?:excel|spreadsheet|\.xlsx|expense\s+tracker|workbook)\b", cmd_l)
+        and (create_or_edit_verb or "expense tracker" in cmd_l or "budget" in cmd_l)
+    )
+    has_ppt = bool(
+        re.search(r"\b(?:powerpoint|presentation|\.pptx|slide\s*deck|slides)\b", cmd_l)
+        and (create_or_edit_verb or re.search(r"\b(?:\d+\s*[-\s]?\s*slides?|powerpoint|\.pptx)\b", cmd_l))
+        and not analysis_only_cue
+    )
+    has_pdf = bool(
+        re.search(r"\b(?:pdf\s+doc(?:ument)?|create\s+(?:a\s+)?pdf|revision\s+pdf|save\s+as\s+pdf|export\s+(?:to|as)\s+pdf|generate\s+(?:a\s+)?pdf)\b", cmd_l)
+        or (".pdf" in cmd_l and create_or_edit_verb and not has_attachments)
+    )
+    return has_word or has_excel or has_ppt or has_pdf
+
+
 def detect_document_request(command: str, has_attachments: bool = False) -> DocumentRequestSpec | None:
     """
     Identify self-contained Word/PDF document creation or open-Word edit requests
@@ -438,15 +480,14 @@ def detect_document_request(command: str, has_attachments: bool = False) -> Docu
     cmd = normalize_informal_command(command)
     cmd_l = cmd.lower()
 
-    # Multi-tool / non-prose workflows stay on the full ReAct orchestrator
-    multi_tool_signals = (
-        "search", "research", "online", "web", "browser", "youtube", "url", "http",
-        "organize", "folder", "directory", "compile", "gcc", "g++", "test case",
-        "c program", "c++ program", "python script", "screenshot", "whatsapp",
-        "excel", "spreadsheet", ".xlsx", "powerpoint", "presentation", ".pptx", "slides",
-        "read ", "summarize the file", "from my ", "attached",
-    )
-    if has_attachments or any(sig in cmd_l for sig in multi_tool_signals):
+    # Multi-tool / non-prose workflows stay on the full ReAct orchestrator (word-bounded so 'representation' never matches 'presentation')
+    if has_attachments or re.search(
+        r"\b(?:search|research|online|web|browser|youtube|url|http|organize|folder|directory|"
+        r"compile|gcc|g\+\+|test\s+case|c\s+program|c\+\+\s+program|python\s+script|screenshot|whatsapp|"
+        r"excel|spreadsheet|powerpoint|presentation|slides|read|summarize\s+the\s+file|from\s+my|attached)\b"
+        r"|\.(?:xlsx|pptx)\b",
+        cmd_l,
+    ):
         return None
 
     wants_word = bool(
@@ -699,17 +740,23 @@ def extract_named_entities(command: str) -> list[NamedEntity]:
 _ANAPHORIC_REF_RE = re.compile(
     r"\b(?:this\s+stuff|this\s+concept|that\s+concept|this\s+topic|that\s+topic|"
     r"that\s+formula|this\s+formula|this\s+equation|that\s+equation|"
-    r"same\s+graph|same\s+plot|for\s+this|for\s+it|of\s+this|of\s+it|about\s+it|"
-    r"show\s+it|plot\s+it|graph\s+it|visuali[sz]e\s+it|draw\s+it|"
-    r"render\s+(?:the\s+|this\s+|that\s+)?graph)\b",
+    r"this\s+distribution|that\s+distribution|the\s+distribution|same\s+distribution|its\s+distribution|"
+    r"this\s+function|that\s+function|this\s+curve|that\s+curve|this\s+relationship|that\s+relationship|"
+    r"this\s+dataset|that\s+dataset|this\s+data|that\s+data|these\s+values|this\s+table|"
+    r"this\s+problem|that\s+problem|this\s+question|that\s+question|the\s+above|above\s+(?:formula|equation|distribution)|"
+    r"same\s+graph|same\s+plot|for\s+this|for\s+it|of\s+this|of\s+it|about\s+it|from\s+it|"
+    r"show\s+it|plot\s+it|graph\s+it|visuali[sz]e\s+it|draw\s+it|re-?plot\s+it|"
+    r"render\s+(?:the\s+|this\s+|that\s+)?(?:graph|chart|plot|diagram))\b",
     re.IGNORECASE,
 )
 
 _UNDERSPECIFIED_VISUAL_RE = re.compile(
-    r"^(?:please\s+|can\s+you\s+)?(?:plot|graph|draw|visuali[sz]e|render|show)\s+"
-    r"(?:an?\s+)?(?:example\s+)?(?:graph|chart|plot|curve|diagram|waveform|figure)\s*"
-    r"(?:(?:for|of|about)\s+(?:this|that|it)(?:\s+(?:stuff|topic|concept|one))?)?"
-    r"(?:\s+(?:in\s+(?:the\s+)?chat|here|please))?(?:\s*,?\s*(?:i\s+don'?t\s+want\s+code|no\s+code))?[?!. ]*$",
+    r"^(?:i\s+(?:also\s+)?(?:need|want|would\s+like)\s+|please\s+|can\s+you\s+|could\s+you\s+)?"
+    r"(?:(?:give|show|make|create|draw|plot|graph|visuali[sz]e|render)\s+(?:me\s+)?)?"
+    r"(?:a|an|the)?\s*(?:example\s+)?(?:graph|chart|plot|curve|diagram|waveform|figure|visual)?\s*"
+    r"(?:representation|visual(?:ization)?|graph|chart|plot|curve|diagram|waveform|figure)\s*"
+    r"(?:(?:of|for|about|showing|depicting)\s+(?:this|that|it|the)(?:\s+(?:stuff|topic|concept|one|distribution|function|equation|formula|relation(?:ship)?|dataset|data))?)?"
+    r"(?:\s+(?:in\s+(?:the\s+)?chat|here|please|now))?(?:\s*,?\s*(?:i\s+don'?t\s+want\s+code|no\s+code))?[?!. ]*$",
     re.IGNORECASE,
 )
 
@@ -780,20 +827,27 @@ def _extract_subject_from_turn(text: str) -> str:
 
 
 _TOPIC_ACTION_STRIP_RE = re.compile(
-    r"\b(?:yes|yeah|ok|okay|please|pls|plz|can|could|would|will|you|u|me|us|i|want|need|to|do|show|tell|"
+    r"\b(?:yes|yeah|ok|okay|please|pls|plz|can|could|would|will|you|u|me|us|i|want|need|like|to|do|show|tell|"
     r"explain|teach|help|understand|give|make|create|build|generate|render|draw|plot|graph|chart|diagram|"
-    r"flowchart|visuali[sz]e|illustrate|sketch|interactive|dynamic|slider|sliders|widget|explorer|simulator|"
+    r"flowchart|visuali[sz]e|illustrate|sketch|represent|representation|interactive|dynamic|slider|sliders|widget|explorer|simulator|"
     r"example|sample|simple|basic|easy|ez|an|a|the|of|for|on|about|with|using|via|from|in|and|or|"
-    r"another|new|previous|prior|earlier|same|above|this|that|it|stuff|thing|one|version|mode|"
-    r"change|adjust|modify|update|increase|decrease|double|halve|tune|set|make)\b",
+    r"another|new|previous|prior|earlier|same|above|this|that|these|those|it|its|stuff|thing|one|version|mode|"
+    r"change|adjust|modify|update|increase|decrease|double|halve|tune|set|solve|answer|summar(?:y|ize)|read|extract)\b",
     re.IGNORECASE,
 )
 
 _ANAPHORIC_FOLLOWUP_TOKENS = frozenset({
-    "this", "that", "it", "stuff", "thing", "same", "previous", "prior", "earlier", "above", "one",
-    "graph", "plot", "chart", "curve", "diagram", "flowchart", "widget", "explorer", "interactive",
+    "this", "that", "these", "those", "it", "its", "stuff", "thing", "same", "previous", "prior", "earlier", "above", "one",
+    "graph", "plot", "chart", "curve", "diagram", "flowchart", "widget", "explorer", "interactive", "representation", "visual", "visualization",
     "version", "example", "frequency", "amplitude", "phase", "rate", "parameter", "parameters", "slider",
     "sliders", "range", "domain", "color", "scale", "axes", "axis",
+})
+
+_GENERIC_ANAPHORIC_HEAD_NOUNS = frozenset({
+    "distribution", "distributions", "equation", "equations", "formula", "formulas", "function", "functions",
+    "relation", "relationship", "dataset", "data", "values", "numbers", "table", "problem", "problems",
+    "question", "questions", "tutorial", "section", "chapter", "document", "file", "attachment", "pdf",
+    "figure", "model", "process", "concept", "topic", "subject", "result", "results",
 })
 
 
@@ -813,7 +867,7 @@ def _has_explicit_new_subject(cmd: str) -> bool:
     if not s:
         return False
     # Explicit mathematical expression or equation in the turn (e.g. y = x^2, PV = nRT, sin(x))
-    if "=" in s or re.search(r"\b(?:sin|cos|tan|exp|log|sqrt)\s*\(|[a-zA-Z]\s*\^\s*[-+]?\d", s):
+    if "=" in s or re.search(r"\b(?:sin|cos|tan|exp|log|ln|sqrt|erf|factorial|comb)\s*\(|[a-zA-Z]\s*\^\s*[-+]?\d", s):
         return True
 
     stripped = _NON_SUBJECT_DELIVERY_RE.sub(" ", s)
@@ -823,24 +877,41 @@ def _has_explicit_new_subject(cmd: str) -> bool:
         for t in re.findall(r"[a-zA-Z0-9][a-zA-Z0-9_'-]*", stripped)
         if t.lower() not in _ANAPHORIC_FOLLOWUP_TOKENS and len(t) >= 2
     ]
-    return bool(rem_tokens)
+    if not rem_tokens:
+        return False
+    if all(t in _GENERIC_ANAPHORIC_HEAD_NOUNS for t in rem_tokens):
+        return False
+    return True
 
 
-def resolve_contextual_topic(command: str, context_text: str = "") -> str:
+def resolve_contextual_topic(
+    command: str,
+    context_text: str = "",
+    attachments: list[dict[str, Any]] | None = None,
+) -> str:
     """
-    Resolve anaphoric follow-ups ('Plot that', 'Make the previous graph interactive',
-    'Change the frequency', 'plot an example graph for this stuff') from valid prior context.
-
-    Precedence:
-    1. Explicit subject or mathematical expression in current request -> DO NOT overwrite (return '').
-    2. Referenced artifact / prior topic tag in clean thread context.
-    3. Clean prior user turn subject / clean assistant heading.
+    Resolve anaphoric follow-ups ('Plot that', 'I need a graph representation of this distribution',
+    'Make the previous graph interactive', 'Change the frequency') cleanly:
+    1. Explicit document attachment reference in current turn -> do not hijack with unrelated history.
+    2. Explicit concrete subject or math formula in current turn -> do not overwrite (return '').
+    3. Immediately preceding valid exchange subject / [Topic: ...] / artifact tag in thread history.
     """
     cmd = (command or "").strip()
-    if not cmd or not (context_text or "").strip():
+    if not cmd:
         return ""
 
-    # 1. Explicit subject or formula in current request NEVER gets replaced by old context
+    # 1. Active attachment solving/summarization overrides prior unrelated thread topics
+    if attachments and re.search(
+        r"\b(?:attached|uploaded|file|pdf|document|docx|xlsx|tutorial|question|questions|problem|page|section|summar(?:y|ize)|solve|extract)\b",
+        cmd,
+        re.IGNORECASE,
+    ):
+        return ""
+
+    if not (context_text or "").strip():
+        return ""
+
+    # 2. Explicit subject or formula in current request NEVER gets replaced by old context
     if _has_explicit_new_subject(cmd):
         return ""
 
@@ -848,7 +919,7 @@ def resolve_contextual_topic(command: str, context_text: str = "") -> str:
         _ANAPHORIC_REF_RE.search(cmd)
         or _UNDERSPECIFIED_VISUAL_RE.match(cmd)
         or re.search(
-            r"\b(?:plot|graph|draw|visuali[sz]e|interactive|render|slider|frequency|amplitude|phase|adjust|change)\b",
+            r"\b(?:plot|graph|draw|visuali[sz]e|represent|representation|interactive|render|slider|frequency|amplitude|phase|adjust|change|distribution|equation|formula)\b",
             cmd,
             re.IGNORECASE,
         )
@@ -857,46 +928,62 @@ def resolve_contextual_topic(command: str, context_text: str = "") -> str:
         return ""
 
     lines = [ln.strip() for ln in context_text.splitlines() if ln.strip()]
-    # Ignore any residual failed/error lines
+    # Ignore any residual failed/error/refusal lines
     clean_lines = [
         ln
         for ln in lines
-        if not re.search(r"(?:An unexpected error occurred|Task failed|Response stopped by user)", ln, re.IGNORECASE)
+        if not re.search(
+            r"(?:An unexpected error occurred|Task failed|Response stopped by user|don'?t have file[\s\-]?upload|cannot read (?:the )?(?:pdf|file))",
+            ln,
+            re.IGNORECASE,
+        )
     ]
 
-    # 2. Explicit [Topic: ...] or artifact tag (newest first)
-    for ln in reversed(clean_lines):
-        m_tag = re.search(r"\[Topic:\s*([^\]]+)\]", ln, re.IGNORECASE)
-        if m_tag:
-            cand = m_tag.group(1).strip(" .,!?;:")
-            if cand and cand.lower() not in ("this stuff", "this", "it", "that", "new chat"):
-                return cand
-        m_art = re.match(r"^-\s*\[(?:component|artifact)\]\s*(.+?)(?:\s*\([^)]+\))?$", ln, re.IGNORECASE)
-        if m_art:
-            cand = m_art.group(1).strip(" .,!?;:")
-            if cand and cand.lower() not in ("visualization", "interactive graph"):
-                return cand
+    # Prefer immediately preceding thread history turns (USER/ASSISTANT newest first) over older artifact blocks
+    thread_lines: list[str] = []
+    other_lines: list[str] = []
+    in_thread = False
+    for ln in clean_lines:
+        if ln.upper().startswith("THREAD HISTORY"):
+            in_thread = True
+            continue
+        if in_thread:
+            thread_lines.append(ln)
+        else:
+            other_lines.append(ln)
 
-    # 3. Prior user turns (newest first, skipping greetings and other anaphoric follow-ups)
-    for ln in reversed(clean_lines):
-        m_usr = re.match(r"^(?:-\s*)?(?:user|you)\s*:\s*(.+)$", ln, re.IGNORECASE)
-        if m_usr:
-            raw_prev = m_usr.group(1)
-            if not _has_explicit_new_subject(raw_prev):
-                continue
-            cand = _extract_subject_from_turn(raw_prev)
-            if cand and len(cand.split()) <= 10:
-                return cand
+    def _scan_lines(seq: list[str]) -> str:
+        # Walk newest-first so immediate prior turn wins over stale earlier turns
+        for ln in reversed(seq):
+            m_tag = re.search(r"\[Topic:\s*([^\]]+)\]", ln, re.IGNORECASE)
+            if m_tag:
+                cand = m_tag.group(1).strip(" .,!?;:")
+                if cand and cand.lower() not in ("this stuff", "this", "it", "that", "new chat") and _has_explicit_new_subject(cand):
+                    return cand[:80]
+            m_usr = re.match(r"^(?:-\s*)?(?:user|you)(?:\s*\[[^\]]+\])?\s*:\s*(.+)$", ln, re.IGNORECASE)
+            if m_usr:
+                raw_prev = m_usr.group(1)
+                if _has_explicit_new_subject(raw_prev):
+                    cand = _extract_subject_from_turn(raw_prev)
+                    if cand and len(cand.split()) <= 10:
+                        return cand[:80]
+            if re.match(r"^(?:-\s*)?assistant\b", ln, re.IGNORECASE):
+                cleaned_asst = re.sub(r"^(?:-\s*)?assistant(?:\s*\[[^\]]+\])?\s*:\s*", "", ln, flags=re.IGNORECASE)
+                cand = _extract_subject_from_turn(cleaned_asst)
+                if cand and _has_explicit_new_subject(cand):
+                    return cand[:80]
+            m_art = re.match(r"^-\s*\[(?:component|artifact)\]\s*(.+?)(?:\s*\([^)]+\))?$", ln, re.IGNORECASE)
+            if m_art:
+                cand = m_art.group(1).strip(" .,!?;:")
+                if cand and cand.lower() not in ("visualization", "interactive graph") and _has_explicit_new_subject(cand):
+                    return cand[:80]
+        return ""
 
-    # 4. Prior clean assistant lines mentioning concrete subjects
-    for ln in reversed(clean_lines):
-        if re.match(r"^(?:-\s*)?assistant\b", ln, re.IGNORECASE):
-            cleaned_asst = re.sub(r"^(?:-\s*)?assistant(?:\s*\[[^\]]+\])?\s*:\s*", "", ln, flags=re.IGNORECASE)
-            cand = _extract_subject_from_turn(cleaned_asst)
-            if cand and _has_explicit_new_subject(cand):
-                return cand[:80]
-
-    return ""
+    if thread_lines:
+        hit = _scan_lines(thread_lines)
+        if hit:
+            return hit
+    return _scan_lines(other_lines)
 
 
 _EXPLICIT_FLOWCHART_RE = re.compile(
@@ -1347,7 +1434,30 @@ def classify_deliverables(
 
     clean_topic = resolved_topic or _extract_subject_from_turn(cmd) or cmd[:80]
 
-    # Source provenance determination
+    # Source provenance determination:
+    # - Attached/inline/illustrative take priority.
+    # - Broad general-knowledge world/demographic reference comparisons (without live prices, private records,
+    #   specific multi-year series "2010 to 2024", or exact annual commodity/sector data "in 2023") allow
+    #   ordered resolution (Vault -> local files -> clearly qualified model-estimated historical figures).
+    # - Specific empirical datasets & live stats default to `unavailable_offline` unless Vault/file data exists.
+    is_live_volatile_or_empirical_series = bool(re.search(
+        r"\b(?:today'?s?|right\s+now|live|real[\s\-]?time|yesterday'?s?|this\s+(?:week|month|morning|afternoon)|"
+        r"current\s+(?:stock|share|crypto|bitcoin|eth|exchange|weather|temperature|score|price)|"
+        r"my\s+(?:bank|account|personal|recent\s+expenses|downloads)|"
+        r"(?:from|between)\s+(?:19|20)\d{2}\s+(?:to|and|-|–)\s+(?:19|20)\d{2}|"
+        r"\b(?:in|for|during)\s+(?:19|20)\d{2}\b|"
+        r"quarterly|annual\s+(?:trends?|rainfall|exports?|imports?|output|sales|revenue|inflation)|"
+        r"mining|rainfall|exports?|imports?|survey|census|revenue|budget|profit)\b",
+        low,
+    ))
+    is_general_macro_comparison = bool(
+        re.search(
+            r"\b(?:largest\s+economies|top\s+\d+\s+(?:economies|countries)|most\s+populous|"
+            r"five\s+largest|top\s+five|g7|g20|continents|planets|oceans|mountains|"
+            r"world\s+population|population\s+(?:of|by)\s+(?:the\s+)?(?:largest|top|major|countries|continents))\b",
+            low,
+        )
+    )
     if has_spreadsheet_att or has_image_att:
         provenance = "attached_file"
     elif inline_dataset is not None or inline_formula:
@@ -1355,7 +1465,10 @@ def classify_deliverables(
     elif _ILLUSTRATIVE_EXAMPLE_RE.search(low):
         provenance = "illustrative_example"
     elif is_data_chart and not inline_dataset:
-        provenance = "unavailable_offline"
+        if is_general_macro_comparison and not is_live_volatile_or_empirical_series:
+            provenance = "model_estimated_historical"
+        else:
+            provenance = "unavailable_offline"
     elif is_math_graph or is_prob_dist or is_interactive:
         provenance = "mathematical_definition"
     else:
@@ -2133,7 +2246,7 @@ def build_task_contract(
         mode_hint = "auto"
     entities = extract_named_entities(raw)
     decision = classify_intent(raw, has_attachments=has_att)
-    resolved_topic = resolve_contextual_topic(raw, context_text)
+    resolved_topic = resolve_contextual_topic(raw, context_text, attachments=attachments)
     deliverables, code_requested, clean_topic, code_only_visual = classify_deliverables(raw, resolved_topic, attachments=attachments)
 
     # 1. Deterministic Time / Math / SysInfo / App Open
@@ -2275,9 +2388,9 @@ def build_task_contract(
     has_visual_deliverable = any(d.required and d.type in VISUAL_DELIVERABLE_TYPES for d in deliverables)
     canvas_req = None if code_only_visual else detect_canvas_request(raw, resolved_topic, attachments=attachments)
     is_desktop_doc_or_file = (
-        bool(re.search(r"\b(?:word\s+(?:blank\s+)?doc(?:ument)?|microsoft\s+word|ms\s+word|\.docx|\.pptx|\.pdf|save\s+file|organize)\b", cmd_l))
-        or any(w in cmd_l for w in ("create excel", "create spreadsheet", "new spreadsheet", "write to excel"))
-        or (".xlsx" in cmd_l and not canvas_req)
+        _has_explicit_office_creation_intent(cmd_l, has_attachments=has_att)
+        or bool(re.search(r"\b(?:save\s+file|organize)\b", cmd_l))
+        or (bool(re.search(r"\.xlsx\b", cmd_l)) and not canvas_req and not has_att)
     )
     if (canvas_req or has_visual_deliverable) and not code_only_visual and not is_desktop_doc_or_file:
         comp = (canvas_req or {}).get("component") or (((canvas_req or {}).get("components") or [{}])[0])
@@ -2475,8 +2588,53 @@ def build_task_contract(
             ],
         )
 
-    # 9. PowerPoint / Excel / Document Creation
-    if any(w in cmd_l for w in ("powerpoint", "presentation", ".pptx", "slides", "excel", "spreadsheet", ".xlsx", "expense tracker", "word", ".docx", ".pdf")):
+    # 8b. Attached Document Analysis / Problem-Solving / Summarization (NOT document creation)
+    if has_att and not _has_explicit_office_creation_intent(cmd_l, has_attachments=True):
+        att_sources: list[dict[str, Any]] = []
+        for att in (attachments or [])[:8]:
+            ap = str(att.get("path") or "").strip()
+            aname = str(att.get("name") or (Path(ap).name if ap else "attachment")).strip()
+            att_sources.append({
+                "kind": "attached_file",
+                "name": aname,
+                "path": ap,
+                "status": "pending_extraction",
+                "role": "input_source",
+            })
+        fmt_match = re.search(r"(?:using\s+(?:the\s+)?following\s+format|format\s*:)\s*([^\n]+)", raw, re.IGNORECASE)
+        formatting_pref = fmt_match.group(1).strip() if fmt_match else ""
+        has_math_solve = bool(re.search(r"\b(?:solve|calculate|derive|formula|prove|tutorial|question|problem|equation)\b", cmd_l))
+        doc_delivs = list(deliverables) if deliverables else [
+            DeliverableSpec(type=DeliverableType.MARKDOWN, required=True, detail="Structured grounded response from attached document")
+        ]
+        if has_math_solve and not any(d.type == DeliverableType.MATHEMATICS for d in doc_delivs):
+            doc_delivs.append(DeliverableSpec(type=DeliverableType.MATHEMATICS, required=True, detail="LaTeX formulas and step-by-step derivations"))
+        rmode = ResponseMode.MATH_SOLUTION if has_math_solve else ResponseMode.DETAILED_EXPLANATION
+        return TaskContract(
+            raw_command=raw,
+            normalized_command=cmd,
+            intent=IntentCategory.INFORMATION_RETRIEVAL if not has_math_solve else IntentCategory.MATHEMATICAL_COMPUTATION,
+            response_mode=rmode,
+            objective=f"Analyze attached document(s) and fulfill request accurately: {raw[:110]}",
+            topic=clean_topic or (att_sources[0]["name"] if att_sources else ""),
+            entities=entities,
+            deliverables=doc_delivs,
+            code_requested=code_requested,
+            resolved_context_topic=resolved_topic,
+            constraints={"grounded_in_attachments": True, "preserve_response_format": bool(formatting_pref)},
+            allowed_tools=["file_manager"] + (["code_runner"] if code_requested else []),
+            forbidden_tools=["office_suite", "content_generator", "browser_control", "desktop_automation"] + ([] if code_requested else ["code_runner"]),
+            required_outcomes=[
+                OutcomeRequirement("source_accessed", "Attached document(s) extracted and grounded"),
+                OutcomeRequirement("document_covered", "All requested sections/questions in attached document(s) covered"),
+                OutcomeRequirement("explanation_delivered", "Complete formatted solution delivered from grounded source"),
+            ],
+            sources=att_sources,
+            formatting=formatting_pref,
+        )
+
+    # 9. PowerPoint / Excel / Document Creation (strict word-bounded & creation-intent check)
+    if _has_explicit_office_creation_intent(cmd_l, has_attachments=has_att):
         return TaskContract(
             raw_command=raw,
             normalized_command=cmd,
@@ -2593,20 +2751,52 @@ def build_task_contract(
                             DeliverableType.DIAGRAM,
                             DeliverableType.FLOWCHART,
                         }
+                        existing_by_type = {d.type: d for d in deliverables}
                         mapped_delivs = []
+                        seen_dt: set[str] = set()
                         for dt in raw_delivs:
                             canon_dt = deliv_alias.get(str(dt).strip().lower(), str(dt).strip())
-                            if canon_dt in valid_deliv_types:
-                                mapped_delivs.append(DeliverableSpec(type=canon_dt, required=True, detail="Classified deliverable"))
+                            if canon_dt in valid_deliv_types and canon_dt not in seen_dt:
+                                seen_dt.add(canon_dt)
+                                if canon_dt in existing_by_type:
+                                    mapped_delivs.append(existing_by_type[canon_dt])
+                                else:
+                                    mapped_delivs.append(DeliverableSpec(type=canon_dt, required=True, detail="Classified deliverable"))
+                        for orig_d in deliverables:
+                            if orig_d.required and orig_d.type not in seen_dt and (
+                                orig_d.equation_or_dataset or orig_d.visualization_family or orig_d.source_provenance
+                            ):
+                                mapped_delivs.append(orig_d)
                         if mapped_delivs:
                             c_delivs = mapped_delivs
 
                     c_forbidden = sorted(t for t in known_tools if t not in set(c_allowed))
                     c_obj = str(parsed.get("objective") or raw[:160])[:180]
-                    c_outcomes = (
-                        [OutcomeRequirement("answer_streamed", "Relevant direct response delivered")]
-                        if not c_allowed
-                        else [OutcomeRequirement("objective_done", f"Accomplish cleanly: {c_obj[:90]}")]
+                    c_outcomes: list[OutcomeRequirement] = []
+                    if any(d.required and d.type in VISUAL_DELIVERABLE_TYPES for d in c_delivs):
+                        c_outcomes.append(OutcomeRequirement("visual_rendered", "Validated visual component rendered cleanly in ARIA Canvas"))
+                    if any(d.required and d.type == DeliverableType.DOCUMENT for d in c_delivs) or "office_suite" in c_allowed:
+                        c_outcomes.append(OutcomeRequirement("file_verified", "Requested output artifact saved and verified on disk"))
+                    if has_att or "file_manager" in c_allowed:
+                        c_outcomes.append(OutcomeRequirement("source_accessed", "Input source content inspected/grounded"))
+                    if "code_runner" in c_allowed:
+                        c_outcomes.append(OutcomeRequirement("code_ran", "Code compiled/executed cleanly"))
+                    if not c_outcomes:
+                        c_outcomes.append(OutcomeRequirement("answer_streamed" if not c_allowed else "explanation_delivered", "Relevant formatted response delivered"))
+                    primary_c_dv = next((d for d in c_delivs if d.required and d.type in VISUAL_DELIVERABLE_TYPES), None)
+                    c_vis = (
+                        {
+                            "family": primary_c_dv.visualization_family,
+                            "exact_component_type": primary_c_dv.exact_component_type,
+                            "subject": primary_c_dv.subject or clean_topic,
+                            "equation_or_dataset": primary_c_dv.equation_or_dataset,
+                            "required_labels_units": dict(primary_c_dv.required_labels_units or {}),
+                            "interactivity_required": bool(primary_c_dv.interactivity_required),
+                            "source_provenance": primary_c_dv.source_provenance,
+                            "necessity": primary_c_dv.necessity,
+                        }
+                        if primary_c_dv
+                        else {}
                     )
                     return TaskContract(
                         raw_command=raw,
@@ -2622,6 +2812,7 @@ def build_task_contract(
                         allowed_tools=c_allowed,
                         forbidden_tools=c_forbidden,
                         required_outcomes=c_outcomes,
+                        visualization=c_vis,
                     )
         except Exception:
             pass

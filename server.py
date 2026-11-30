@@ -1006,12 +1006,14 @@ def api_canvas_registry():
 
 @app.route("/api/messages/render_ack", methods=["POST"])
 def api_message_render_ack():
-    """Confirm independent frontend DOM visual rendering status back to task/message."""
+    """Confirm independent frontend DOM visual rendering status back to specific task/message."""
     data = request.json or {}
     rendered = bool(data.get("rendered", False))
     component_count = int(data.get("component_count", 0) or 0)
+    rendered_count = int(data.get("rendered_count", component_count if rendered else 0) or 0)
+    failed_components = [str(x)[:80] for x in (data.get("failed_components") or [])[:8]]
+    expected_msg_id = data.get("message_id")
     err = str(data.get("error") or "")[:300]
-    msg_id = data.get("message_id")
     task_id = str(data.get("task_id") or "").strip()
 
     updated_ver: dict[str, Any] | None = None
@@ -1019,21 +1021,35 @@ def api_message_render_ack():
         t = task_manager.get_task(task_id)
         if t:
             with t._lock:
-                t.verification["frontend_rendered"] = rendered
+                bound_msg_id = t.verification.get("message_id")
+                if bound_msg_id and expected_msg_id and str(bound_msg_id) != str(expected_msg_id):
+                    return jsonify({"success": False, "error": "Mismatched message_id for task render acknowledgment."}), 409
+                if expected_msg_id and not bound_msg_id:
+                    t.verification["message_id"] = int(expected_msg_id) if str(expected_msg_id).isdigit() else expected_msg_id
+                t.verification["frontend_rendered"] = rendered and not failed_components
                 t.verification["frontend_component_count"] = component_count
+                t.verification["frontend_rendered_count"] = rendered_count
+                if failed_components:
+                    t.verification["failed_components"] = failed_components
                 if err:
                     t.verification["frontend_render_error"] = err
-                if not rendered:
+                if not rendered or failed_components:
+                    has_partial = rendered_count > 0 and component_count > rendered_count
                     t.verification["verified"] = False
-                    t.verification["overall_status"] = "failed"
-                    t.verification["summary"] = f"Frontend rendering failed: {err or 'visual component failed to mount in ARIA Canvas.'}"
+                    t.verification["overall_status"] = "partial" if has_partial else "failed"
+                    t.verification["summary"] = (
+                        f"Rendered {rendered_count}/{component_count} visual components ({err or 'partial render failure'})."
+                        if has_partial
+                        else f"Frontend rendering failed: {err or 'visual component failed to mount in ARIA Canvas.'}"
+                    )
                     for o in t.verification.get("outcomes") or []:
                         if str(o.get("key") or "") == "visual_rendered":
-                            o["status"] = "failed"
-                            o["detail"] = err or "Frontend failed to render the visual component cleanly in ARIA Canvas."
-                    t.state = TaskState.FAILED
-                    t.current_operation = "Failed"
-                    t.error = err or "Frontend visual rendering failed"
+                            o["status"] = "partial" if has_partial else "failed"
+                            o["detail"] = err or "Frontend failed to render all visual components cleanly in ARIA Canvas."
+                    if not has_partial:
+                        t.state = TaskState.FAILED
+                        t.current_operation = "Failed"
+                        t.error = err or "Frontend visual rendering failed"
                 updated_ver = dict(t.verification)
                 db.save_task_record(
                     task_id=t.task_id,
@@ -1053,8 +1069,8 @@ def api_message_render_ack():
                     completed_at=t.completed_at,
                 )
     ok_db = True
-    if msg_id is not None and str(msg_id).isdigit():
-        ok_db = db.record_render_ack(int(msg_id), rendered=rendered, component_count=component_count, error=err)
+    if expected_msg_id is not None and str(expected_msg_id).isdigit():
+        ok_db = db.record_render_ack(int(expected_msg_id), rendered=rendered and not failed_components, component_count=component_count, error=err)
     return jsonify({"success": ok_db, "rendered": rendered, "component_count": component_count, "verification": updated_ver})
 
 
@@ -1584,26 +1600,14 @@ def _index_vault_folder(folder_id: str, folder_path: str) -> dict[str, Any]:
                 if existing_mtimes.get(str(fpath)) == float(st.st_mtime):
                     skipped_files += 1
                     continue
-                if ext == ".pdf":
-                    import pypdf
-                    reader = pypdf.PdfReader(str(fpath))
-                    any_txt = False
-                    for idx, page in enumerate(reader.pages[:120], start=1):
-                        txt = (page.extract_text() or "").strip()
-                        if txt:
-                            db.upsert_vault_doc(folder_id, str(fpath), fname, idx, float(st.st_mtime), txt[:32000])
-                            any_txt = True
-                    if any_txt:
-                        indexed_files += 1
-                    else:
-                        skipped_files += 1
+                from core.document_intel import extract_plain_text_for_vault
+                slices = extract_plain_text_for_vault(fpath)
+                if slices:
+                    for idx, txt in slices[:120]:
+                        db.upsert_vault_doc(folder_id, str(fpath), fname, idx, float(st.st_mtime), txt[:32000])
+                    indexed_files += 1
                 else:
-                    txt = fpath.read_text(encoding="utf-8", errors="replace").strip()
-                    if txt:
-                        db.upsert_vault_doc(folder_id, str(fpath), fname, 1, float(st.st_mtime), txt[:120000])
-                        indexed_files += 1
-                    else:
-                        skipped_files += 1
+                    skipped_files += 1
             except Exception:
                 skipped_files += 1
         if seen_files >= _MAX_VAULT_FILES:

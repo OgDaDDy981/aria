@@ -424,6 +424,7 @@ class OfficeSuiteTool:
         if open_after:
             app_opened, window_title = self._open_file_and_verify(path, "word")
 
+        role = "modified_artifact" if append else "created_artifact"
         return ToolResult(
             success=True,
             output=(
@@ -440,9 +441,11 @@ class OfficeSuiteTool:
                 "validation_status": "PASSED",
                 "app_opened": app_opened,
                 "window_title": window_title,
+                "source_role": role,
             },
             verified=True,
             verification_summary=f"Reopened DOCX on disk: {word_count} words, {heading_count} headings, {len(verify_doc.tables)} tables.",
+            source_role=role,
         )
 
     def _edit_active_word_com(self, params: dict[str, Any]) -> ToolResult:
@@ -510,9 +513,10 @@ class OfficeSuiteTool:
                 return ToolResult(
                     success=True,
                     output=f"Inserted {wc} words into open Word document '{doc.Name}'.",
-                    data={"filename": doc.Name, "file_path": saved_path, "word_count": wc, "app_opened": True, "validation_status": "PASSED"},
+                    data={"filename": doc.Name, "file_path": saved_path, "word_count": wc, "app_opened": True, "validation_status": "PASSED", "source_role": "modified_artifact"},
                     verified=True,
                     verification_summary=f"Verified {wc} words inside active Microsoft Word document '{doc.Name}'.",
+                    source_role="modified_artifact",
                 )
             finally:
                 pythoncom.CoUninitialize()
@@ -726,8 +730,10 @@ class OfficeSuiteTool:
                 "validation_status": "PASSED",
                 "app_opened": app_opened,
                 "window_title": window_title,
+                "source_role": "created_artifact",
             },
             verified=True,
+            source_role="created_artifact",
             verification_summary=f"Reopened XLSX on disk: {v_ws.max_row} rows, {v_formulas} formulas, {v_charts} charts.",
         )
 
@@ -946,9 +952,11 @@ class OfficeSuiteTool:
                 "validation_status": "PASSED",
                 "app_opened": app_opened,
                 "window_title": window_title,
+                "source_role": "created_artifact",
             },
             verified=True,
             verification_summary=f"Reopened PPTX on disk: {total_slides} verified non-empty slides.",
+            source_role="created_artifact",
         )
 
     # ── PDF (.pdf) via ReportLab ──────────────────────────────────────────────
@@ -1065,7 +1073,8 @@ class OfficeSuiteTool:
         return ToolResult(
             success=True,
             output=f"Created and verified PDF '{path.name}' at {path} ({pages} pages, {len(extracted.split())} words, {file_size:,} bytes).",
-            data={"file_path": str(path), "filename": path.name, "pages": pages, "size": file_size, "validation_status": "PASSED", "app_opened": app_opened},
+            data={"file_path": str(path), "filename": path.name, "pages": pages, "size": file_size, "validation_status": "PASSED", "app_opened": app_opened, "source_role": "created_artifact"},
             verified=True,
             verification_summary=f"Reopened PDF on disk: {pages} pages, {len(extracted.split())} words.",
+            source_role="created_artifact",
         )

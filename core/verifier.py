@@ -201,6 +201,59 @@ def verify_visual_contract_alignment(
     ):
         return False, "A flowchart cannot satisfy a probability distribution / density curve explanation."
 
+    # 3b. Discrete vs Continuous mathematical distribution & probability mass invariants
+    is_discrete_dist_req = bool(re.search(
+        r"\b(?:poisson|binomial|geometric|hypergeometric|bernoulli|negative\s+binomial|probability\s+mass\s+function|\bpmf\b|discrete\s+(?:probability|distribution))\b",
+        cmd_low,
+    ))
+    is_continuous_dist_req = bool(re.search(
+        r"\b(?:normal\s+distribution|gaussian|bell\s+curve|standard\s+normal|student'?s?\s+t|chi[\s\-]?square|exponential\s+distribution|\bpdf\b|\bcdf\b|continuous\s+(?:probability|density))\b",
+        cmd_low,
+    )) and not is_discrete_dist_req
+
+    if ctype in ("math_graph", "interactive_widget", "interactive_demo") and is_discrete_dist_req:
+        if not bool(data.get("discrete", False)):
+            return False, (
+                f"Discrete distribution ('{subj_req}') must render with discrete=True stem points "
+                "rather than a continuous smooth curve."
+            )
+        expr_blob = " ".join(
+            [str(data.get("expression") or "")]
+            + [str(e.get("expr") if isinstance(e, dict) else e) for e in (data.get("expressions") or [])]
+            + [str(s.get("expr") or "") for s in (data.get("series") or []) if isinstance(s, dict)]
+        ).lower()
+        allows_normal_cmp = bool(re.search(r"\b(?:normal|gaussian)\b", (contract.raw_command if contract else "").lower()))
+        if not allows_normal_cmp and re.search(r"\b(?:normpdf|normal_pdf)\b", expr_blob):
+            return False, "Gaussian probability density substituted for discrete probability mass distribution."
+        if ctype == "math_graph":
+            for s in (data.get("series") or []):
+                if not isinstance(s, dict):
+                    continue
+                pts = s.get("points") or []
+                mass_sum = 0.0
+                for pt in pts:
+                    if not isinstance(pt, dict) or pt.get("y") is None:
+                        continue
+                    px = float(pt.get("x", 0.0))
+                    py = float(pt["y"])
+                    if abs(px - round(px)) > 1e-3:
+                        return False, f"Discrete distribution sample x={px} must be integer-aligned."
+                    if py < -1e-6 or py > 1.0 + 1e-6:
+                        return False, f"Probability mass value P(X={int(round(px))})={py} out of valid [0, 1] bounds."
+                    mass_sum += py
+                if mass_sum > 1.02:
+                    return False, f"Discrete PMF probability sum ({mass_sum:.3f}) exceeds 1.0."
+
+    if ctype == "math_graph" and is_continuous_dist_req:
+        for s in (data.get("series") or []):
+            if not isinstance(s, dict):
+                continue
+            for pt in (s.get("points") or []):
+                if isinstance(pt, dict) and pt.get("y") is not None:
+                    py = float(pt["y"])
+                    if py < -1e-6:
+                        return False, f"Continuous distribution density/CDF cannot be negative ({py})."
+
     # 4. Exact dataset fidelity (category-to-value mapping, ordering, duplicates, units, series, scatter pairs)
     if provenance in ("user_supplied", "attached_file") and isinstance(eq_or_data, dict):
         exp_labels = [str(x).strip() for x in (eq_or_data.get("labels") or []) if str(x).strip()]
@@ -393,10 +446,13 @@ def verify_visual_contract_alignment(
             except ValueError as ve:
                 return False, f"Equation compilation failed verification: {ve}"
 
-    # 6. Offline ungrounded empirical chart guard
+    # 6. Offline ungrounded empirical chart & provenance guard
     if provenance == "unavailable_offline" and ctype in ("bar_chart", "line_chart", "pie_chart", "donut_chart", "scatter_plot", "histogram"):
         if not bool(data.get("illustrative", False)):
-            return False, "Unverified empirical statistics cannot be charted offline without supplied data or explicit illustrative framing."
+            return False, "Unverified offline empirical statistics cannot be charted without supplied data, Vault source, or explicit illustrative framing."
+    if provenance in ("reference_or_vault", "model_estimated_historical") and ctype in ("bar_chart", "line_chart", "pie_chart", "donut_chart", "scatter_plot", "histogram"):
+        if not str(data.get("source_note") or "").strip():
+            return False, f"Reference chart ({ctype}) must declare a clear 'source_note' (Vault file or qualified historical reference period/metric)."
 
     # 7. Subject relevance & anti-placeholder-sine guard
     corpus = _collect_component_corpus(comp)
@@ -527,12 +583,23 @@ class VerificationEngine:
             report.verified = False
             report.failures.append("Response contained invalid protocol/role token leakage.")
 
-        # 1. Inspect every produced file artifact independently on disk
+        # 1. Inspect every produced file artifact independently on disk (NEVER register read-only inputs or temp screenshots!)
+        _READ_ONLY_OPS = {"read", "read_pdf", "exists", "list", "search", "find", "inspect", "duplicates", "organize_preview"}
         seen_paths: set[str] = set()
         for step in step_records:
             if not step.get("success"):
                 continue
             data = step.get("data") or {}
+            tname = str(step.get("tool_name") or "").lower()
+            op = str((step.get("params") or {}).get("operation") or data.get("operation") or "").lower()
+            src_role = str(data.get("source_role") or step.get("source_role") or "").strip().lower()
+            if (
+                src_role in ("input_source", "read_only", "temp_file", "executed_source")
+                or data.get("temporary")
+                or (tname == "file_manager" and op in _READ_ONLY_OPS)
+                or tname == "code_runner"
+            ):
+                continue
             fpath = data.get("file_path") or data.get("dst")
             if fpath and str(fpath) not in seen_paths:
                 seen_paths.add(str(fpath))
@@ -553,16 +620,41 @@ class VerificationEngine:
                     )
                     report.artifacts.append(art)
 
-        # 2. Enforce deliverable expectations implied by the user's request
-        wants_word = bool(
-            re.search(r"\b(?:word\s+(?:blank\s+)?doc(?:ument)?|ms\s+word|\.docx|in\s+word)\b", cmd_lower)
-            or ("word" in cmd_lower and any(k in cmd_lower for k in ("document", "notes", "report", "essay", "blank")))
+        # 2. Enforce deliverable expectations from authoritative TaskContract (word-bounded creation fallbacks only)
+        contract_delivs = list(getattr(contract, "deliverables", []) or []) if contract is not None else []
+        contract_has_doc_req = any(getattr(d, "type", "") == "document" and getattr(d, "required", False) for d in contract_delivs)
+        contract_suppresses_implicit_files = (
+            contract is not None
+            and not contract_has_doc_req
+            and str(getattr(contract, "intent", "")) not in ("document_creation", "document_modification", "combined_workflow")
         )
-        wants_excel = any(k in cmd_lower for k in ("excel", "spreadsheet", ".xlsx", "expense tracker", "workbook"))
-        wants_ppt = any(k in cmd_lower for k in ("powerpoint", "presentation", ".pptx", "slides", "deck"))
-        wants_pdf = any(k in cmd_lower for k in ("pdf document", "create a pdf", "revision pdf", ".pdf", "as pdf")) and "read" not in cmd_lower and "summarize" not in cmd_lower
-        wants_c_test = bool(re.search(r"\b(?:c|c\+\+)\s+(?:program|code|script)\b", cmd_lower) and any(k in cmd_lower for k in ("test", "compile", "run")))
-        wants_organize = "organize" in cmd_lower and any(k in cmd_lower for k in ("folder", "downloads", "directory", "desktop", "documents"))
+        create_verb = bool(re.search(r"\b(?:create|make|build|generate|prepare|draft|write|export|save|produce)\b", cmd_lower))
+        analysis_verb = bool(re.search(r"\b(?:read|solve|answer|summar(?:y|ize)|extract|inspect|analy[sz]e|explain|from\s+(?:the\s+)?(?:attached|uploaded))\b", cmd_lower))
+        wants_word = (
+            False if contract_suppresses_implicit_files else bool(
+                re.search(r"\b(?:word\s+(?:blank\s+)?doc(?:ument)?|microsoft\s+word|blank\s+word|\.docx|in\s+word)\b", cmd_lower)
+                or (re.search(r"\bword\b", cmd_lower) and re.search(r"\b(?:document|notes|report|essay|blank)\b", cmd_lower) and create_verb)
+            )
+        )
+        wants_excel = (
+            False if contract_suppresses_implicit_files else bool(
+                re.search(r"\b(?:excel|spreadsheet|\.xlsx|expense\s+tracker|workbook)\b", cmd_lower) and (create_verb or "expense tracker" in cmd_lower)
+            )
+        )
+        wants_ppt = (
+            False if contract_suppresses_implicit_files else bool(
+                re.search(r"\b(?:powerpoint|presentation|\.pptx|slide\s*deck|slides)\b", cmd_lower)
+                and (create_verb or re.search(r"\b(?:\d+\s*[-\s]?\s*slides?|powerpoint|\.pptx)\b", cmd_lower))
+                and not analysis_verb
+            )
+        )
+        wants_pdf = (
+            False if contract_suppresses_implicit_files else bool(
+                re.search(r"\b(?:pdf\s+document|create\s+(?:a\s+)?pdf|revision\s+pdf|save\s+as\s+pdf|export\s+(?:to|as)\s+pdf|generate\s+(?:a\s+)?pdf)\b", cmd_lower)
+            )
+        )
+        wants_c_test = bool(re.search(r"\b(?:c|c\+\+)\s+(?:program|code|script)\b", cmd_lower) and re.search(r"\b(?:test|compile|run)\b", cmd_lower))
+        wants_organize = bool(re.search(r"\borganize\b", cmd_lower) and re.search(r"\b(?:folder|downloads|directory|desktop|documents)\b", cmd_lower))
 
         exts_created = {Path(p).suffix.lower() for p in seen_paths}
         # Also allow edit_active_word verified via COM
@@ -624,11 +716,18 @@ class VerificationEngine:
                 frontend_render_ok=frontend_render_ok,
             )
 
+        partial_outcomes = any(o.get("status") == OutcomeStatus.PARTIAL for o in report.outcomes)
+        failed_outcomes = any(o.get("status") == OutcomeStatus.FAILED for o in report.outcomes)
+        if failed_outcomes or partial_outcomes:
+            report.verified = False
         if not report.verified:
-            any_ok = any(o.get("status") == OutcomeStatus.VERIFIED for o in report.outcomes) or any(
-                c.get("passed") for c in report.checks
-            ) or any(s.get("success") for s in step_records)
-            report.overall_status = "partially_completed" if any_ok else "failed"
+            any_ok = (
+                partial_outcomes
+                or any(o.get("status") == OutcomeStatus.VERIFIED for o in report.outcomes)
+                or any(c.get("passed") for c in report.checks)
+                or any(s.get("success") for s in step_records)
+            )
+            report.overall_status = "partial" if partial_outcomes else ("partially_completed" if any_ok else "failed")
         else:
             report.overall_status = "completed"
 
@@ -782,13 +881,69 @@ class VerificationEngine:
 
             elif key in ("explanation_delivered", "answer_streamed"):
                 txt = (final_output or "").strip()
-                ans_ok = bool(txt) and txt.lower() not in ("assistant", "user", "system", "model")
-                if ans_ok or key == "answer_streamed" and any(s.get("success") for s in step_records):
+                txt_low = txt.lower()
+                capability_denial = bool(re.search(
+                    r"\b(?:don'?t\s+have\s+(?:file[\s\-]?upload|access\s+to\s+(?:the\s+)?(?:attached|pdf|file))|"
+                    r"cannot\s+(?:read|access|view|open)\s+(?:attached\s+|uploaded\s+)?(?:files?|pdfs?|documents?|attachments?)|"
+                    r"can'?t\s+(?:read|access|view|open)\s+(?:attached\s+|uploaded\s+)?(?:files?|pdfs?|documents?|attachments?)|"
+                    r"no\s+file[\s\-]?upload\s+capability|"
+                    r"as\s+an\s+ai[^.\n]{0,40}cannot\s+(?:read|access|see)\s+(?:files?|pdfs?|attachments?))\b",
+                    txt_low,
+                ))
+                requires_grounding = bool(getattr(contract, "sources", None)) or any(
+                    str(getattr(r, "key", "")) in ("source_accessed", "document_covered")
+                    for r in (getattr(contract, "required_outcomes", []) or [])
+                )
+                ans_ok = bool(txt) and txt_low not in ("assistant", "user", "system", "model")
+                if capability_denial and requires_grounding:
+                    status = OutcomeStatus.FAILED
+                    detail = "Response falsely claimed inability to access or read the grounded attached document."
+                elif ans_ok or (key == "answer_streamed" and any(s.get("success") for s in step_records) and not capability_denial):
                     status = OutcomeStatus.VERIFIED
                     detail = "Clean formatted response delivered"
                 else:
                     status = OutcomeStatus.FAILED
                     detail = "Response text was empty or contained invalid role leakage."
+
+            elif key == "source_accessed":
+                srcs = list(getattr(contract, "sources", []) or [])
+                readable_srcs = [s for s in srcs if s.get("status") in ("extracted", "loaded", "vault", "inline", "historical_reference")]
+                txt_low = (final_output or "").lower()
+                denied = bool(re.search(r"\b(?:don'?t\s+have\s+file[\s\-]?upload|cannot\s+read\s+(?:the\s+)?(?:pdf|file|document)|unable\s+to\s+access)\b", txt_low))
+                if readable_srcs and not denied:
+                    status = OutcomeStatus.VERIFIED
+                    detail = f"Grounded {len(readable_srcs)} source(s): {', '.join(str(s.get('label') or s.get('name') or 'source')[:32] for s in readable_srcs[:3])}"
+                elif any(s.get("status") == "unreadable_scan" for s in srcs):
+                    status = OutcomeStatus.FAILED
+                    detail = "Attached document is an image/scanned file with no readable text layer."
+                else:
+                    status = OutcomeStatus.FAILED
+                    detail = "Requested source content was not successfully accessed or grounded."
+
+            elif key == "document_covered":
+                cov = dict(getattr(contract, "coverage", {}) or {})
+                expected = list(cov.get("expected_items") or [])
+                covered = list(cov.get("covered_items") or [])
+                missing = list(cov.get("missing_items") or [])
+                if expected:
+                    if not missing and len(covered) >= len(expected):
+                        status = OutcomeStatus.VERIFIED
+                        detail = f"All {len(expected)} requested document item(s)/section(s) covered."
+                    elif covered:
+                        status = OutcomeStatus.PARTIAL
+                        detail = f"Partial coverage ({len(covered)}/{len(expected)}): missing {', '.join(str(x) for x in missing[:6])}"
+                    else:
+                        status = OutcomeStatus.FAILED
+                        detail = f"Requested document items were not covered (missing {', '.join(str(x) for x in missing[:6])})."
+                else:
+                    # Fallback when no explicit itemized manifest exists
+                    srcs = list(getattr(contract, "sources", []) or [])
+                    if srcs and any(s.get("status") in ("extracted", "loaded") for s in srcs) and len((final_output or "").strip()) >= 40:
+                        status = OutcomeStatus.VERIFIED
+                        detail = "Document content addressed in response."
+                    else:
+                        status = OutcomeStatus.UNVERIFIED
+                        detail = "Document section coverage could not be independently confirmed."
 
             else:
                 any_ok = any(s.get("success") for s in step_records)

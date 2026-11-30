@@ -59,12 +59,41 @@
   // Safe recursive-descent AST evaluator (zero eval(), zero new Function())
   const CONSTS = { pi: Math.PI, e: Math.E, tau: Math.PI * 2 };
   const BAD_SYMS = new Set(["eval", "function", "window", "document", "globalthis", "constructor", "__proto__", "prototype"]);
+  const _lgamma = (z) => {
+    if (!Number.isFinite(z) || z <= 0) return NaN;
+    const g = 7;
+    const p = [0.99999999999980993, 676.5203681218851, -1259.1392167224028, 771.32342877765313, -176.61502916214059, 12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7];
+    if (z < 0.5) return Math.log(Math.PI / Math.sin(Math.PI * z)) - _lgamma(1 - z);
+    z -= 1;
+    let x = p[0];
+    for (let i = 1; i < g + 2; i++) x += p[i] / (z + i);
+    const t = z + g + 0.5;
+    return 0.5 * Math.log(2 * Math.PI) + (z + 0.5) * Math.log(t) - t + Math.log(x);
+  };
+  const _erf = (x) => {
+    if (!Number.isFinite(x)) return NaN;
+    const sign = x < 0 ? -1 : 1, ax = Math.abs(x), t = 1 / (1 + 0.3275911 * ax);
+    const y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-ax * ax);
+    return sign * y;
+  };
   const FNS = {
     sin: Math.sin, cos: Math.cos, tan: Math.tan, asin: Math.asin, acos: Math.acos, atan: Math.atan,
     sinh: Math.sinh, cosh: Math.cosh, tanh: Math.tanh, exp: Math.exp, log: Math.log, ln: Math.log,
-    log10: Math.log10, log2: Math.log2, sqrt: Math.sqrt, abs: Math.abs, floor: Math.floor, ceil: Math.ceil,
+    log10: Math.log10, log2: Math.log2, sqrt: Math.sqrt, abs: Math.abs, floor: Math.floor, ceil: Math.ceil, round: Math.round,
     max: Math.max, min: Math.min, pow: Math.pow, sinc: (x) => Math.abs(x) < 1e-12 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x),
+    factorial: (n) => { if (!Number.isFinite(n) || n < 0 || n > 170 || Math.abs(n - Math.round(n)) > 1e-6) return NaN; let r = 1; for (let i = 2; i <= Math.round(n); i++) r *= i; return r; },
+    comb: (n, k) => { if (!Number.isFinite(n) || !Number.isFinite(k) || Math.abs(n - Math.round(n)) > 1e-6 || Math.abs(k - Math.round(k)) > 1e-6) return NaN; const ni = Math.round(n), ki = Math.round(k); if (ni < 0 || ni > 500) return NaN; if (ki < 0 || ki > ni) return 0; let r = 1; for (let i = 1; i <= Math.min(ki, ni - ki); i++) r = (r * (ni - i + 1)) / i; return Math.round(r); },
+    gamma: (z) => z > 0 && z <= 170 ? Math.exp(_lgamma(z)) : NaN,
+    lgamma: _lgamma,
+    erf: _erf,
     normpdf: (x, m = 0, s = 1) => s > 0 ? Math.exp(-0.5 * ((x - m) / s) ** 2) / (s * Math.sqrt(2 * Math.PI)) : NaN,
+    normal_pdf: (x, m = 0, s = 1) => s > 0 ? Math.exp(-0.5 * ((x - m) / s) ** 2) / (s * Math.sqrt(2 * Math.PI)) : NaN,
+    normcdf: (x, m = 0, s = 1) => s > 0 ? 0.5 * (1 + _erf((x - m) / (s * Math.sqrt(2)))) : NaN,
+    normal_cdf: (x, m = 0, s = 1) => s > 0 ? 0.5 * (1 + _erf((x - m) / (s * Math.sqrt(2)))) : NaN,
+    poisson_pmf: (k, lam = 1) => { if (!Number.isFinite(k) || !Number.isFinite(lam) || lam < 0 || Math.abs(k - Math.round(k)) > 1e-6) return NaN; const ki = Math.round(k); if (ki < 0 || ki > 5000) return 0; if (lam === 0) return ki === 0 ? 1 : 0; return Math.exp(ki * Math.log(lam) - lam - _lgamma(ki + 1)); },
+    binomial_pmf: (k, n = 10, p = 0.5) => { if (!Number.isFinite(k) || !Number.isFinite(n) || !Number.isFinite(p) || n < 0 || n > 5000 || p < 0 || p > 1 || Math.abs(k - Math.round(k)) > 1e-6 || Math.abs(n - Math.round(n)) > 1e-6) return NaN; const ni = Math.round(n), ki = Math.round(k); if (ki < 0 || ki > ni) return 0; if (p === 0) return ki === 0 ? 1 : 0; if (p === 1) return ki === ni ? 1 : 0; return Math.exp(_lgamma(ni + 1) - _lgamma(ki + 1) - _lgamma(ni - ki + 1) + ki * Math.log(p) + (ni - ki) * Math.log(1 - p)); },
+    geometric_pmf: (k, p = 0.5) => { if (!Number.isFinite(k) || !Number.isFinite(p) || p <= 0 || p > 1 || Math.abs(k - Math.round(k)) > 1e-6) return NaN; const ki = Math.round(k); if (ki < 1 || ki > 10000) return 0; return p === 1 ? (ki === 1 ? 1 : 0) : Math.exp((ki - 1) * Math.log(1 - p) + Math.log(p)); },
+    exponential_pdf: (x, lam = 1) => (!Number.isFinite(x) || !Number.isFinite(lam) || lam <= 0) ? NaN : (x >= 0 ? lam * Math.exp(-lam * x) : 0),
     step: (x) => x >= 0 ? 1 : 0, rect: (x) => Math.abs(x) <= 0.5 ? 1 : 0, sign: (x) => x > 0 ? 1 : x < 0 ? -1 : 0,
     square: (x) => Math.sin(x) >= 0 ? 1 : -1, sawtooth: (x) => ((((x / Math.PI) + 1) % 2 + 2) % 2) - 1,
     triangle: (x) => (2 / Math.PI) * Math.asin(Math.sin(x)),
@@ -262,6 +291,7 @@
         selectedPoints: Array.isArray(st.selected_points) ? st.selected_points : [],
         assumptions: Array.isArray(st.assumptions) ? st.assumptions : [],
         dom: d,
+        discrete: Boolean(st.discrete),
         analysis: st.analysis || "general",
         sc: Math.max(40, Math.min(400, Number(st.sample_count || 200))),
       };
@@ -330,7 +360,12 @@
     const draw = () => {
       cfg.params.forEach((p) => { const el = qEl(root, `.fe-pval[data-p="${CSS.escape(p.id)}"]`); if (el) el.textContent = fmtN(vals[p.id]); });
       const evalEnv = { ...cfg.constVals, ...vals };
-      const sPts = fns.map((s) => Array.from({ length: cfg.sc + 1 }, (_, i) => { const x = xMin + (i / cfg.sc) * (xMax - xMin); return { x, y: s.fn(x, evalEnv) }; }));
+      const discreteXs = cfg.discrete
+        ? Array.from({ length: Math.min(180, Math.max(2, Math.floor(xMax) - Math.ceil(xMin) + 1)) }, (_, i) => Math.ceil(xMin) + i)
+        : null;
+      const sPts = fns.map((s) => discreteXs
+        ? discreteXs.map((x) => ({ x, y: s.fn(x, evalEnv) }))
+        : Array.from({ length: cfg.sc + 1 }, (_, i) => { const x = xMin + (i / cfg.sc) * (xMax - xMin); return { x, y: s.fn(x, evalEnv) }; }));
       const fin = sPts.flat().map((p) => p.y).filter(Number.isFinite);
       const minFin = fin.length ? Math.min(...fin) : refLo;
       const maxFin = fin.length ? Math.max(...fin) : refHi;
@@ -345,9 +380,17 @@
       const axisLabelsSvg = `<text x="${(ox + gw / 2).toFixed(1)}" y="250" text-anchor="middle" class="chart-tick" style="font-weight:600">${esc(xAxisTitle)}</text>` +
         `<text x="14" y="${(oyT + gh / 2).toFixed(1)}" text-anchor="middle" transform="rotate(-90 14 ${(oyT + gh / 2).toFixed(1)})" class="chart-tick" style="font-weight:600">${esc(yAxisTitle)}</text>`;
       const paths = sPts.map((pts, si) => {
+        const col = cols[si % cols.length];
+        if (cfg.discrete) {
+          const y0 = toY(Math.max(yLo, Math.min(yHi, 0))).toFixed(1);
+          return pts.filter((pt) => Number.isFinite(pt.y)).map((pt) => {
+            const px = toX(pt.x).toFixed(1), py = toY(pt.y).toFixed(1);
+            return `<line x1="${px}" y1="${y0}" x2="${px}" y2="${py}" stroke="${col}" stroke-width="2" opacity="0.88"/><circle cx="${px}" cy="${py}" r="3.6" fill="${col}"/>`;
+          }).join("");
+        }
         const d = []; let pY = NaN;
         pts.forEach((pt) => { if (!Number.isFinite(pt.y)) { pY = NaN; return; } d.push(`${!Number.isFinite(pY) || Math.abs(pt.y - pY) > (yHi - yLo) * 0.85 ? "M" : "L"}${toX(pt.x).toFixed(1)},${toY(pt.y).toFixed(1)}`); pY = pt.y; });
-        return d.length ? `<path class="fe-curve" data-series="${si}" d="${d.join(" ")}" fill="none" stroke="${cols[si % cols.length]}" stroke-width="2.5"/>` : "";
+        return d.length ? `<path class="fe-curve" data-series="${si}" d="${d.join(" ")}" fill="none" stroke="${col}" stroke-width="2.5"/>` : "";
       }).join("");
       let selMarkers = "", selBoxes = "";
       (cfg.selectedPoints || []).forEach((sp, si) => {
@@ -387,10 +430,10 @@
     qEl(root, ".fe-reset-btn").onclick = () => { cfg.params.forEach((p) => { vals[p.id] = p.default; root.querySelectorAll(`[data-param="${CSS.escape(p.id)}"]`).forEach((pr) => { pr.value = p.default; }); }); draw(); };
     const svg = qEl(root, ".fe-svg"), tip = qEl(root, ".fe-hover-readout");
     svg.onmousemove = (e) => {
-      const r = svg.getBoundingClientRect(), sx = Math.max(ox, Math.min(ox + gw, ((e.clientX - r.left) / r.width) * 640)), xv = xMin + ((sx - ox) / gw) * (xMax - xMin), yv = fns[0].fn(xv, { ...cfg.constVals, ...vals });
-      const xStr = `${cfg.variable}=${fmtN(xv)}${cfg.xUnit ? " " + cfg.xUnit : ""}`, yStr = Number.isFinite(yv) ? `${cfg.yLabel}=${fmtN(yv)}${cfg.yUnit ? " " + cfg.yUnit : ""}` : "undef";
+      const r = svg.getBoundingClientRect(), sx = Math.max(ox, Math.min(ox + gw, ((e.clientX - r.left) / r.width) * 640)), rawX = xMin + ((sx - ox) / gw) * (xMax - xMin), xv = cfg.discrete ? Math.round(rawX) : rawX, yv = fns[0].fn(xv, { ...cfg.constVals, ...vals });
+      const xStr = `${cfg.variable}=${cfg.discrete ? xv : fmtN(xv)}${cfg.xUnit ? " " + cfg.xUnit : ""}`, yStr = Number.isFinite(yv) ? `${cfg.yLabel}=${fmtN(yv)}${cfg.yUnit ? " " + cfg.yUnit : ""}` : "undef";
       tip.textContent = `${xStr}, ${yStr}`; tip.classList.add("active");
-      const dot = svg.querySelector(".fe-hover-dot"); if (dot && Number.isFinite(yv) && root._toY) { dot.setAttribute("cx", sx.toFixed(1)); dot.setAttribute("cy", root._toY(yv).toFixed(1)); dot.style.display = "block"; }
+      const dot = svg.querySelector(".fe-hover-dot"); if (dot && Number.isFinite(yv) && root._toY) { dot.setAttribute("cx", (cfg.discrete ? ox + ((xv - xMin) / (xMax - xMin)) * gw : sx).toFixed(1)); dot.setAttribute("cy", root._toY(yv).toFixed(1)); dot.style.display = "block"; }
     };
     svg.onmouseleave = () => { tip.classList.remove("active"); const d = svg.querySelector(".fe-hover-dot"); if (d) d.style.display = "none"; };
     draw();

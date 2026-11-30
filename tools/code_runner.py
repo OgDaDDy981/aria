@@ -135,14 +135,16 @@ class CodeRunnerTool:
                 return ToolResult(
                     success=True,
                     output=stdout or "Python script exited with code 0 (no stdout).",
-                    data={"file_path": str(script_path), "stdout": stdout, "stderr": stderr, "return_code": 0},
+                    data={"file_path": str(script_path), "stdout": stdout, "stderr": stderr, "return_code": 0, "source_role": "executed_source"},
                     verified=True,
                     verification_summary=f"Executed {script_path.name} with exit code 0.",
+                    source_role="executed_source",
                 )
             return ToolResult(
                 success=False,
                 error=f"Runtime error (exit {res.returncode}): {stderr or stdout}",
-                data={"file_path": str(script_path), "stdout": stdout, "stderr": stderr, "return_code": res.returncode},
+                data={"file_path": str(script_path), "stdout": stdout, "stderr": stderr, "return_code": res.returncode, "source_role": "executed_source"},
+                source_role="executed_source",
             )
         except subprocess.TimeoutExpired:
             return ToolResult(success=False, error=f"Script timed out after {SCRIPT_TIMEOUT_SECONDS}s")
@@ -210,14 +212,17 @@ class CodeRunnerTool:
                         "stdout": stdout,
                         "stderr": stderr,
                         "return_code": 0,
+                        "source_role": "executed_source",
                     },
                     verified=True,
                     verification_summary=f"Compiled and ran {src_path.name} (exit 0).",
+                    source_role="executed_source",
                 )
             return ToolResult(
                 success=False,
                 error=f"Compiled binary exited with {run_res.returncode}: {stderr or stdout}",
-                data={"file_path": str(src_path), "exe_path": str(exe_path), "compiled": True, "return_code": run_res.returncode},
+                data={"file_path": str(src_path), "exe_path": str(exe_path), "compiled": True, "return_code": run_res.returncode, "source_role": "executed_source"},
+                source_role="executed_source",
             )
         except subprocess.TimeoutExpired:
             return ToolResult(success=False, error=f"Execution timed out after {SCRIPT_TIMEOUT_SECONDS}s")

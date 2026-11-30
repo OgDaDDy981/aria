@@ -1407,7 +1407,30 @@ class AriaDatabase:
         memories = self.search_relevant_context(cmd, limit=4)
         history_messages: list[dict[str, Any]] = []
         referenced_artifacts: list[dict[str, Any]] = []
+        active_attachments: list[dict[str, Any]] = []
         last_valid_topic = ""
+        token_budget = max(300, max_history_chars // 4)
+
+        def _clip_preserving_structure(text: str, max_chars: int) -> str:
+            if len(text) <= max_chars:
+                return text
+            slice_txt = text[:max_chars]
+            # Avoid tearing LaTeX display math $$...$$ or fenced code blocks in half
+            if slice_txt.count("$$") % 2 == 1:
+                idx = slice_txt.rfind("$$")
+                if idx > max_chars // 3:
+                    return slice_txt[:idx].rstrip() + "\n[...]"
+            if slice_txt.count("```") % 2 == 1:
+                idx = slice_txt.rfind("```")
+                if idx > max_chars // 3:
+                    return slice_txt[:idx].rstrip() + "\n[...]"
+            para = slice_txt.rfind("\n\n")
+            if para > max_chars // 2:
+                return slice_txt[:para].rstrip() + "\n[...]"
+            nl = slice_txt.rfind("\n")
+            if nl > max_chars // 2:
+                return slice_txt[:nl].rstrip() + "\n[...]"
+            return slice_txt.rstrip() + "..."
 
         if conversation_id:
             with self._lock:
@@ -1445,13 +1468,31 @@ class AriaDatabase:
                 if not isinstance(meta, dict):
                     meta = {}
 
+                try:
+                    raw_atts = json.loads(r["attachments_json"] or "[]")
+                except Exception:
+                    raw_atts = []
+                if not isinstance(raw_atts, list):
+                    raw_atts = []
+
                 tid = str(r["task_id"] or "")
                 t_status = str(r["task_status"] or "").upper()
+                ver_meta = meta.get("verification") if isinstance(meta.get("verification"), dict) else {}
+                refusal_leak = bool(
+                    role == "assistant"
+                    and re.search(
+                        r"\b(?:don'?t\s+have\s+file[\s\-]?upload|cannot\s+read\s+(?:the\s+)?(?:pdf|attached\s+file)|unable\s+to\s+access\s+attached)\b",
+                        content,
+                        re.IGNORECASE,
+                    )
+                )
                 is_bad_msg = (
                     t_status in ("FAILED", "CANCELLED", "CRASHED", "REJECTED")
                     or meta.get("success") is False
                     or bool(meta.get("cancelled"))
                     or bool(meta.get("failed"))
+                    or refusal_leak
+                    or (ver_meta and ver_meta.get("overall_status") == "failed" and t_status == "FAILED")
                     or (
                         role == "assistant"
                         and (
@@ -1468,6 +1509,7 @@ class AriaDatabase:
                         "task_id": tid,
                         "role": role,
                         "content": content,
+                        "attachments": [a for a in raw_atts if isinstance(a, dict)],
                         "metadata": meta,
                         "is_bad": is_bad_msg,
                     }
@@ -1491,17 +1533,26 @@ class AriaDatabase:
                 clean_rows.append(item)
 
             selected_rev: list[dict[str, Any]] = []
-            total_chars = 0
+            used_tokens = 0
             for item in reversed(clean_rows):
-                limit_per_msg = 650 if item["role"] == "user" else 900
-                snippet = item["content"][:limit_per_msg]
-                if len(selected_rev) >= max_history_turns or (total_chars + len(snippet) > max_history_chars and selected_rev):
+                limit_per_msg = 720 if item["role"] == "user" else 1100
+                snippet = _clip_preserving_structure(item["content"], limit_per_msg)
+                est_tokens = max(1, (len(snippet) + 3) // 4)
+                if len(selected_rev) >= max_history_turns or (used_tokens + est_tokens > token_budget and selected_rev):
                     break
                 meta = item["metadata"]
                 ctr = meta.get("contract") or {}
                 topic_hint = str(ctr.get("topic") or "").strip() if isinstance(ctr, dict) else ""
                 if topic_hint and not last_valid_topic:
                     last_valid_topic = topic_hint
+                if not active_attachments and item.get("attachments"):
+                    for att in item["attachments"][:4]:
+                        ap = str(att.get("path") or "").strip()
+                        active_attachments.append({
+                            "name": str(att.get("name") or (Path(ap).name if ap else "")),
+                            "path": ap,
+                            "exists": bool(ap and Path(ap).is_file()),
+                        })
                 selected_rev.append(
                     {
                         "id": item["id"],
@@ -1509,9 +1560,10 @@ class AriaDatabase:
                         "content": snippet,
                         "topic": topic_hint,
                         "task_id": item["task_id"],
+                        "attachments": item.get("attachments") or [],
                     }
                 )
-                total_chars += len(snippet)
+                used_tokens += est_tokens
 
                 if item["role"] == "assistant" and not referenced_artifacts:
                     for comp in (meta.get("components") or [])[:2]:
@@ -1539,7 +1591,9 @@ class AriaDatabase:
             "memories": memories,
             "history_messages": history_messages,
             "referenced_artifacts": referenced_artifacts,
+            "active_attachments": active_attachments,
             "last_valid_topic": last_valid_topic,
+            "token_budget": token_budget,
         }
 
     def get_selective_prompt_context(

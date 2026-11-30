@@ -54,9 +54,31 @@ class ResponseMode:
 class OutcomeStatus:
     PENDING = "pending"
     VERIFIED = "verified"
+    PARTIAL = "partial"
     FAILED = "failed"
     UNVERIFIED = "unverified"
     NOT_APPLICABLE = "not_applicable"
+
+
+class SourceRole:
+    INPUT_SOURCE = "input_source"
+    READ_ONLY = "read_only"
+    CREATED_ARTIFACT = "created_artifact"
+    MODIFIED_ARTIFACT = "modified_artifact"
+    EXECUTED_SOURCE = "executed_source"
+    TEMP_FILE = "temp_file"
+
+
+class FailureCategory:
+    INTENT = "intent"
+    CONTEXT = "context"
+    SOURCE = "source"
+    EXTRACTION = "extraction"
+    GENERATION = "generation"
+    SCHEMA = "schema"
+    MATH = "math"
+    RENDER = "render"
+    VERIFY = "verify"
 
 
 class DeliverableType:
@@ -252,6 +274,10 @@ class TaskContract:
     canvas_hint: dict[str, Any] = field(default_factory=dict)
     visualization: dict[str, Any] = field(default_factory=dict)
     fast_path: dict[str, Any] = field(default_factory=dict)
+    sources: list[dict[str, Any]] = field(default_factory=list)
+    coverage: dict[str, Any] = field(default_factory=dict)
+    formatting: str = ""
+    authorization_required: bool = False
     contract_id: str = field(default_factory=lambda: f"ctr-{uuid.uuid4().hex[:8]}")
 
     def required_visual_deliverables(self) -> list[DeliverableSpec]:
@@ -332,4 +358,8 @@ class TaskContract:
             "plan_steps": [p.to_dict() for p in self.plan_steps],
             "canvas_hint": dict(self.canvas_hint or {}),
             "visualization": dict(self.visualization or {}),
+            "sources": list(self.sources or []),
+            "coverage": dict(self.coverage or {}),
+            "formatting": self.formatting,
+            "authorization_required": bool(self.authorization_required),
         }

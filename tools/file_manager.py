@@ -183,12 +183,14 @@ class FileManagerTool:
                 reversible=(not existed) or bool(bak),
                 detail=f"{'Overwrote' if existed else 'Created'} {p.name}",
             )
+            role = "modified_artifact" if existed else "created_artifact"
             return ToolResult(
                 success=True,
                 output=f"Created and verified '{p}' ({len(written)} chars, {p.stat().st_size} bytes).",
-                data={"file_path": str(p), "filename": p.name, "size": p.stat().st_size, "exists": True},
+                data={"file_path": str(p), "filename": p.name, "size": p.stat().st_size, "exists": True, "source_role": role},
                 verified=True,
                 verification_summary=f"Verified file on disk ({p.stat().st_size} bytes).",
+                source_role=role,
             )
         except Exception as e:
             return ToolResult(success=False, error=f"Failed to create '{p}': {e}")
@@ -208,8 +210,9 @@ class FileManagerTool:
             return ToolResult(
                 success=True,
                 output=preview,
-                data={"content": text, "file_path": str(p), "size": p.stat().st_size},
+                data={"content": text, "file_path": str(p), "size": p.stat().st_size, "source_role": "input_source", "operation": "read"},
                 verified=True,
+                source_role="input_source",
             )
         except Exception as e:
             return ToolResult(success=False, error=f"Failed to read '{p}': {e}")
@@ -235,14 +238,16 @@ class FileManagerTool:
                 return ToolResult(
                     success=False,
                     error=f"PDF '{p.name}' ({num_pages} pages) contains no extractable text (possibly scanned image-only PDF).",
-                    data={"pages": num_pages, "file_path": str(p), "empty_text": True},
+                    data={"pages": num_pages, "file_path": str(p), "empty_text": True, "source_role": "input_source", "operation": "read_pdf"},
+                    source_role="input_source",
                 )
             preview = full_text[:10000] + (f"\n\n[... Truncated ({len(full_text)} chars total) ...]" if len(full_text) > 10000 else "")
             return ToolResult(
                 success=True,
                 output=f"Extracted text from {p.name} ({num_pages} pages):\n\n{preview}",
-                data={"content": full_text, "pages": num_pages, "file_path": str(p)},
+                data={"content": full_text, "pages": num_pages, "file_path": str(p), "source_role": "input_source", "operation": "read_pdf"},
                 verified=True,
+                source_role="input_source",
             )
         except Exception as e:
             return ToolResult(success=False, error=f"Failed to read PDF '{p}': {e}")
@@ -310,8 +315,9 @@ class FileManagerTool:
         return ToolResult(
             success=exists,
             output=f"Verified exists: {p} ({size:,} bytes)" if exists else f"Does not exist: {p}",
-            data={"exists": exists, "file_path": str(p), "size": size},
+            data={"exists": exists, "file_path": str(p), "size": size, "source_role": "read_only"},
             verified=exists,
+            source_role="read_only",
         )
 
     def _copy(self, params: dict[str, Any]) -> ToolResult:
@@ -493,8 +499,9 @@ class FileManagerTool:
             return ToolResult(
                 success=dst.exists(),
                 output=f"Created zip archive {dst} ({file_count} file(s), {dst.stat().st_size:,} bytes)",
-                data={"file_path": str(dst), "files_archived": file_count, "size": dst.stat().st_size},
+                data={"file_path": str(dst), "files_archived": file_count, "size": dst.stat().st_size, "source_role": "created_artifact"},
                 verified=dst.exists(),
+                source_role="created_artifact",
             )
         except Exception as e:
             return ToolResult(success=False, error=f"Archive creation failed: {e}")

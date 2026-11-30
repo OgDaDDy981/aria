@@ -24,6 +24,7 @@ class ToolResult:
     context_updates: dict[str, Any] = field(default_factory=dict)
     verified: bool = False
     verification_summary: str = ""
+    source_role: str = ""
 
     def __str__(self) -> str:
         return f"[OK] {self.output}" if self.success else f"[ERR] {self.error}"

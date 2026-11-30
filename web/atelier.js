@@ -545,8 +545,14 @@
   function refreshTimeline() {
     const tl = $("#conv-timeline");
     const list = $("#messages-list");
+    const welcome = $("#empty-welcome");
     if (!tl || !list) return;
-    const cards = Array.from(list.querySelectorAll(".msg-card"));
+    if (welcome && !welcome.classList.contains("hidden")) {
+      tl.classList.add("hidden");
+      tl.innerHTML = "";
+      return;
+    }
+    const cards = Array.from(list.querySelectorAll(".msg-card")).filter((c) => !c.classList.contains("hidden") && c.id !== "live-chat-progress-card");
     if (cards.length < 2) {
       tl.classList.add("hidden");
       tl.innerHTML = "";
@@ -688,20 +694,149 @@
     if (!card) return;
     if (richOpts.messageId) card.dataset.msgId = String(richOpts.messageId);
 
-    // Subtle inline execution summary strip (never noisy raw telemetry!)
+    // Honest execution/verification summary strip bound strictly to backend verification + render ack state
     const actCount = Array.isArray(richOpts.activity) ? richOpts.activity.length : 0;
     const compCount = Array.isArray(richOpts.components) ? richOpts.components.length : 0;
+    const rawVer = (richOpts.verification && typeof richOpts.verification === "object") ? richOpts.verification : null;
+    const renderAck = (richOpts.renderAck && typeof richOpts.renderAck === "object") ? richOpts.renderAck : null;
+    const ver = rawVer ? { ...rawVer } : null;
+    if (ver && renderAck && typeof renderAck.rendered === "boolean") {
+      if (renderAck.rendered === false) {
+        ver.frontend_rendered = false;
+        ver.frontend_render_error = renderAck.error || ver.frontend_render_error || "Render failed";
+      } else if (renderAck.rendered === true && ver.frontend_rendered !== false) {
+        ver.frontend_rendered = true;
+      }
+    }
     const existingStrip = card.querySelector(".exec-summary-strip");
     if (existingStrip) existingStrip.remove();
-    if (actCount > 0 || compCount > 0) {
+    let badgeTone = "neutral";
+    if (ver || actCount > 0 || compCount > 0) {
+      let badgeLabel = "Response Delivered";
+      if (ver) {
+        const st = String(ver.overall_status || "").toLowerCase();
+        if (ver.frontend_render_error || (compCount > 0 && ver.frontend_rendered === false)) {
+          badgeLabel = "Render Failed";
+          badgeTone = "failed";
+        } else if (st === "partial" || st === "partially_completed") {
+          badgeLabel = "Partially Completed";
+          badgeTone = "partial";
+        } else if (ver.verified === true && st !== "failed") {
+          badgeLabel = "Verified Output";
+          badgeTone = "verified";
+        } else if (st === "failed" || ver.verified === false) {
+          badgeLabel = "Verification Failed";
+          badgeTone = "failed";
+        } else if (compCount > 0 && ver.frontend_rendered !== true) {
+          badgeLabel = "Awaiting Render";
+          badgeTone = "pending";
+        } else if (st === "completed") {
+          badgeLabel = "Completed";
+          badgeTone = "verified";
+        }
+      } else if (compCount > 0) {
+        badgeLabel = "Rendered Draft";
+      }
       const parts = [];
-      if (compCount > 0) parts.push(`${compCount} interactive visual${compCount > 1 ? "s" : ""}`);
-      if (actCount > 0) parts.push(`${actCount} checked step${actCount > 1 ? "s" : ""}`);
+      if (compCount > 0) parts.push(`${compCount} visual${compCount > 1 ? "s" : ""}`);
+      if (actCount > 0) parts.push(`${actCount} step${actCount > 1 ? "s" : ""}`);
+      if (ver && ver.summary && badgeTone !== "verified") {
+        parts.push(String(ver.summary).slice(0, 72));
+      }
       const strip = document.createElement("div");
-      strip.className = "exec-summary-strip";
-      strip.innerHTML = `<strong>Verified Output</strong><span>• ${esc(parts.join(" • "))}</span>`;
+      strip.className = `exec-summary-strip tone-${badgeTone}`;
+      strip.innerHTML = `<strong>${esc(badgeLabel)}</strong>${parts.length ? `<span>• ${esc(parts.join(" • "))}</span>` : ""}`;
       const body = card.querySelector(".msg-body");
       if (body) card.insertBefore(strip, body);
+    }
+
+    // Source Inspector (concise grounded provenance disclosure)
+    const oldSrc = card.querySelector(".source-inspector-strip");
+    if (oldSrc) oldSrc.remove();
+    const sources = Array.isArray(richOpts.sources) && richOpts.sources.length
+      ? richOpts.sources
+      : (Array.isArray(ver?.sources) && ver.sources.length ? ver.sources : (Array.isArray(richOpts.contract?.sources) ? richOpts.contract.sources : []));
+    if (sources.length) {
+      const srcEl = document.createElement("details");
+      srcEl.className = "source-inspector-strip";
+      const pills = sources.slice(0, 4).map((s) => {
+        const st = String(s.status || "loaded");
+        const tag = s.kind === "vault_doc" ? "Vault" : (s.kind === "model_estimated_historical" ? "Historical Est." : "Source");
+        const nm = String(s.name || s.label || tag).slice(0, 32);
+        return `<span class="source-chip-pill status-${esc(st)}">${esc(tag)}: ${esc(nm)}</span>`;
+      }).join("");
+      const itemsHtml = sources.map((s) => {
+        const bits = [s.name || s.kind || "source"];
+        if (s.page_count) bits.push(`${s.page_count} page(s)`);
+        if (s.page) bits.push(`p.${s.page}`);
+        if (Array.isArray(s.sections) && s.sections.length) bits.push(`sections: ${s.sections.slice(0, 4).join(", ")}`);
+        if (s.note) bits.push(s.note);
+        if (s.error) bits.push(`error: ${s.error}`);
+        return `<li>${esc(bits.join(" • "))}</li>`;
+      }).join("");
+      srcEl.innerHTML = `<summary>Sources (${sources.length}) ${pills}</summary><ul class="source-detail-list">${itemsHtml}</ul>`;
+      card.appendChild(srcEl);
+    }
+
+    // Compact Coverage Manifest Strip
+    const oldCov = card.querySelector(".coverage-manifest-strip");
+    if (oldCov) oldCov.remove();
+    const cov = (richOpts.coverage && typeof richOpts.coverage === "object")
+      ? richOpts.coverage
+      : (ver?.coverage && typeof ver.coverage === "object" ? ver.coverage : (richOpts.contract?.coverage || null));
+    if (cov && Number(cov.expected_count || 0) > 0) {
+      const covEl = document.createElement("div");
+      const covStatus = String(cov.status || "pending");
+      covEl.className = `coverage-manifest-strip cov-${esc(covStatus)}`;
+      const secText = Array.isArray(cov.target_sections) && cov.target_sections.length ? ` (${cov.target_sections.join(", ")})` : "";
+      const miss = Array.isArray(cov.missing_items) ? cov.missing_items : [];
+      covEl.innerHTML = `<span><strong>Coverage${esc(secText)}:</strong> ${Number(cov.covered_count || 0)} / ${Number(cov.expected_count || 0)} item(s)</span>`
+        + (miss.length ? `<span class="cov-missing-list">Missing: ${esc(miss.slice(0, 8).join(", "))}</span>` : "");
+      card.appendChild(covEl);
+    }
+
+    // Targeted Actionable Recovery & Diagnostics Bar (only on failed/partial outputs)
+    const oldRecBar = card.querySelector(".targeted-recovery-bar");
+    if (oldRecBar) oldRecBar.remove();
+    const failCat = String(ver?.failure_category || "");
+    const traceId = String(ver?.trace_id || richOpts.taskId || "");
+    const covMissing = Array.isArray(cov?.missing_items) ? cov.missing_items : [];
+    const needsRecoveryBtns = badgeTone === "failed" || badgeTone === "partial" || covMissing.length > 0;
+    if (needsRecoveryBtns && ctx?.executeCommand) {
+      const rBar = document.createElement("div");
+      rBar.className = "targeted-recovery-bar";
+      const origCmd = String(richOpts.command || "");
+      if (covMissing.length > 0) {
+        const cBtn = document.createElement("button");
+        cBtn.type = "button";
+        cBtn.className = "tiny-btn accent";
+        cBtn.textContent = `Continue Missing (${covMissing.length})`;
+        cBtn.onclick = () => ctx.executeCommand(`Continue and solve ONLY the missing questions (${covMissing.join(", ")}) from the attached document, preserving exact format.`);
+        rBar.appendChild(cBtn);
+      }
+      if (failCat === "extraction") {
+        const eBtn = document.createElement("button");
+        eBtn.type = "button";
+        eBtn.className = "tiny-btn";
+        eBtn.textContent = "Retry Extraction";
+        eBtn.onclick = () => { if (origCmd) ctx.executeCommand(origCmd); };
+        rBar.appendChild(eBtn);
+      }
+      if ((compCount > 0 || ver?.frontend_render_error || ver?.frontend_rendered === false) && badgeTone === "failed" && origCmd) {
+        const vBtn = document.createElement("button");
+        vBtn.type = "button";
+        vBtn.className = "tiny-btn";
+        vBtn.textContent = "Repair Visual";
+        vBtn.onclick = () => ctx.executeCommand(origCmd);
+        rBar.appendChild(vBtn);
+      }
+      if (failCat || traceId) {
+        const diag = document.createElement("span");
+        diag.className = "diag-trace-meta";
+        diag.textContent = [failCat ? `stage: ${failCat}` : "", traceId ? `trace: ${traceId}` : ""].filter(Boolean).join(" • ");
+        rBar.appendChild(diag);
+      }
+      if (rBar.children.length > 0) card.appendChild(rBar);
     }
 
     // Add Bookmark button cleanly inside existing .msg-action-bar
