@@ -68,8 +68,8 @@ MAX_METRICS = 12
 MAX_COMPARISON_ITEMS = 6
 MAX_CHART_POINTS = 1000
 MAX_CHART_SERIES = 8
-MAX_DIAGRAM_NODES = 40
-MAX_DIAGRAM_EDGES = 80
+MAX_DIAGRAM_NODES = 60
+MAX_DIAGRAM_EDGES = 120
 MAX_TEXT_LEN = 12000
 
 COMPONENT_REGISTRY: dict[str, dict[str, Any]] = {
@@ -123,7 +123,7 @@ COMPONENT_REGISTRY: dict[str, dict[str, Any]] = {
     },
     "line_chart": {
         "type": "line_chart",
-        "capabilities": ["data_chart", "mathematical_graph"],
+        "capabilities": ["data_chart"],
         "required_fields": ["series|values"],
         "limits": {"max_points": MAX_CHART_POINTS, "max_series": MAX_CHART_SERIES},
         "persistence": "static",
@@ -171,7 +171,7 @@ COMPONENT_REGISTRY: dict[str, dict[str, Any]] = {
     },
     "math_graph": {
         "type": "math_graph",
-        "capabilities": ["mathematical_graph", "data_chart"],
+        "capabilities": ["mathematical_graph"],
         "required_fields": ["series|expressions"],
         "limits": {"max_points": MAX_CHART_POINTS, "max_series": MAX_CHART_SERIES},
         "persistence": "static",
@@ -180,7 +180,7 @@ COMPONENT_REGISTRY: dict[str, dict[str, Any]] = {
     "educational_diagram": {
         "type": "educational_diagram",
         "aliases": ["diagram"],
-        "capabilities": ["diagram", "flowchart"],
+        "capabilities": ["diagram"],
         "required_fields": ["kind"],
         "limits": {"max_nodes": MAX_DIAGRAM_NODES, "max_edges": MAX_DIAGRAM_EDGES},
         "persistence": "static",
@@ -188,7 +188,7 @@ COMPONENT_REGISTRY: dict[str, dict[str, Any]] = {
     },
     "flowchart": {
         "type": "flowchart",
-        "capabilities": ["flowchart", "diagram"],
+        "capabilities": ["flowchart"],
         "required_fields": ["nodes"],
         "limits": {"max_nodes": MAX_DIAGRAM_NODES, "max_edges": MAX_DIAGRAM_EDGES},
         "persistence": "static",
@@ -223,7 +223,7 @@ COMPONENT_REGISTRY: dict[str, dict[str, Any]] = {
     },
     "comparison": {
         "type": "comparison",
-        "capabilities": ["comparison", "diagram"],
+        "capabilities": ["comparison"],
         "required_fields": ["items(>=2)"],
         "limits": {"max_items": MAX_COMPARISON_ITEMS},
         "persistence": "static",
@@ -303,6 +303,49 @@ def get_component_capabilities(comp: dict[str, Any]) -> set[str]:
             if tpl in templates:
                 caps.add(cap_name)
     return caps
+
+
+def get_component_visualization_families(comp: dict[str, Any]) -> set[str]:
+    """Return the visualization taxonomy families accurately represented by a validated component."""
+    from core.contracts import VisualizationFamily
+
+    if not isinstance(comp, dict):
+        return set()
+    ctype = normalize_component_type(comp.get("type"))
+    data = comp.get("data") if isinstance(comp.get("data"), dict) else {}
+    if ctype == "bar_chart":
+        return {VisualizationFamily.CATEGORICAL_COMPARISON}
+    if ctype == "line_chart":
+        return {VisualizationFamily.TIME_SERIES, VisualizationFamily.CATEGORICAL_COMPARISON}
+    if ctype in ("pie_chart", "donut_chart"):
+        return {VisualizationFamily.PROPORTIONAL_BREAKDOWN}
+    if ctype == "histogram":
+        return {VisualizationFamily.FREQUENCY_DISTRIBUTION}
+    if ctype == "scatter_plot":
+        return {VisualizationFamily.CORRELATION_SCATTER}
+    if ctype == "math_graph":
+        return {VisualizationFamily.CONTINUOUS_FUNCTION, VisualizationFamily.PROBABILITY_DISTRIBUTION}
+    if ctype == "flowchart":
+        return {VisualizationFamily.PROCESS_FLOWCHART, VisualizationFamily.HIERARCHICAL_DIAGRAM}
+    if ctype == "educational_diagram":
+        kind = str(data.get("kind") or "").strip().lower()
+        if kind in ("binary_tree", "bst", "avl_tree", "heap", "memory_hierarchy", "layers"):
+            return {VisualizationFamily.HIERARCHICAL_DIAGRAM, VisualizationFamily.STRUCTURAL_DIAGRAM}
+        return {VisualizationFamily.STRUCTURAL_DIAGRAM, VisualizationFamily.HIERARCHICAL_DIAGRAM}
+    if ctype == "comparison":
+        return {VisualizationFamily.CATEGORICAL_COMPARISON}
+    if ctype in ("interactive_widget", "interactive_demo", "interactive_calculator"):
+        tpl = str(data.get("widget_type") or data.get("template") or "").strip().lower()
+        if tpl in INTERACTIVE_MATH_WIDGET_TEMPLATES:
+            return {
+                VisualizationFamily.INTERACTIVE_EXPLORER,
+                VisualizationFamily.CONTINUOUS_FUNCTION,
+                VisualizationFamily.PROBABILITY_DISTRIBUTION,
+            }
+        return {VisualizationFamily.EDUCATIONAL_SIMULATION, VisualizationFamily.INTERACTIVE_EXPLORER}
+    if ctype in ("quiz", "flashcards"):
+        return {VisualizationFamily.EDUCATIONAL_SIMULATION}
+    return set()
 
 
 def get_public_component_registry() -> dict[str, Any]:
@@ -692,61 +735,350 @@ def compute_fourier_series(
     }
 
 
-def parse_mermaid_to_flowchart_spec(src: str) -> dict[str, Any] | None:
-    """
-    Safely parse simple Mermaid flowchart (`flowchart TD|LR`) syntax into structured nodes & edges
-    with strict caps and zero HTML/script injection.
-    """
-    lines = [ln.strip() for ln in (src or "").splitlines() if ln.strip() and not ln.strip().startswith("%%")]
+_UNSUPPORTED_MERMAID_HEADERS = (
+    "xychart",
+    "pie",
+    "gantt",
+    "sequencediagram",
+    "classdiagram",
+    "erdiagram",
+    "statediagram",
+    "journey",
+    "gitgraph",
+    "mindmap",
+    "quadrantchart",
+    "timeline",
+    "sankey",
+    "requirementdiagram",
+    "c4context",
+    "c4container",
+    "c4component",
+    "block-beta",
+    "packet-beta",
+    "kanban",
+    "architecture-beta",
+)
+
+_MERMAID_SKIP_DIRECTIVES = (
+    "click ",
+    "classdef ",
+    "class ",
+    "style ",
+    "linkstyle ",
+    "acctitle",
+    "accdescr",
+    "<script",
+)
+
+
+def _strip_mermaid_frontmatter_and_comments(src: str) -> list[str]:
+    text = str(src or "").replace("\r\n", "\n").strip()
+    if text.startswith("---"):
+        parts = text.split("---", 2)
+        if len(parts) == 3:
+            text = parts[2].strip()
+    out: list[str] = []
+    for raw_ln in text.splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.startswith("%%"):
+            continue
+        # Strip inline %% comments
+        if "%%" in ln:
+            ln = ln.split("%%", 1)[0].strip()
+        if ln:
+            out.append(ln)
+    return out
+
+
+def _split_mermaid_statements(line: str) -> list[str]:
+    """Split semicolon-separated statements outside quotes/brackets."""
+    parts: list[str] = []
+    cur: list[str] = []
+    quote = ""
+    depth = 0
+    for ch in line:
+        if quote:
+            cur.append(ch)
+            if ch == quote:
+                quote = ""
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            cur.append(ch)
+        elif ch in "([{":
+            depth += 1
+            cur.append(ch)
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == ";" and depth == 0:
+            seg = "".join(cur).strip()
+            if seg:
+                parts.append(seg)
+            cur = []
+        else:
+            cur.append(ch)
+    seg = "".join(cur).strip()
+    if seg:
+        parts.append(seg)
+    return parts
+
+
+def _clean_mermaid_label(raw: str) -> str:
+    txt = str(raw or "").strip()
+    if len(txt) >= 2 and ((txt[0] == '"' and txt[-1] == '"') or (txt[0] == "'" and txt[-1] == "'")):
+        txt = txt[1:-1].strip()
+    txt = re.sub(r"<br\s*/?>", "\n", txt, flags=re.IGNORECASE)
+    return sanitize_plain_text(txt, 160)
+
+
+def parse_mermaid_pie_spec(src: str) -> dict[str, Any] | None:
+    """Parse Mermaid `pie` chart syntax into validated pie_chart data when strictly valid."""
+    lines = _strip_mermaid_frontmatter_and_comments(src)
     if not lines:
         return None
     first = lines[0].lower()
-    if not (first.startswith("flowchart ") or first.startswith("graph ")):
+    if not (first == "pie" or first.startswith("pie ")):
         return None
-    direction = "LR" if "lr" in first or "rl" in first else "TD"
+    title = "Distribution"
+    m_inline_t = re.search(r"\btitle\s+(.+)$", lines[0], re.IGNORECASE)
+    if m_inline_t:
+        title = _clean_mermaid_label(m_inline_t.group(1))
+    labels: list[str] = []
+    values: list[float] = []
+    for ln in lines[1:]:
+        if ln.lower().startswith("title "):
+            title = _clean_mermaid_label(ln[6:])
+            continue
+        m = re.match(r'^"([^"]+)"\s*:\s*(-?\d+(?:\.\d+)?)\s*$', ln) or re.match(r"^([^:]+?)\s*:\s*(-?\d+(?:\.\d+)?)\s*$", ln)
+        if m:
+            lbl = _clean_mermaid_label(m.group(1))
+            val = float(m.group(2))
+            if lbl and val >= 0:
+                labels.append(lbl[:60])
+                values.append(val)
+    if len(labels) < 2:
+        return None
+    return {"title": title, "labels": labels, "series": [{"name": title, "values": values}]}
+
+
+def parse_mermaid_to_flowchart_spec(src: str) -> dict[str, Any] | None:
+    """
+    Safely parse Mermaid flowchart (`flowchart TD|LR` / `graph TD|LR`) syntax into structured
+    nodes, edges, and subgraph groups while rejecting unsupported diagram types and preventing
+    structural directives (`subgraph`, `end`, `direction`) from becoming diagram nodes.
+    """
+    lines = _strip_mermaid_frontmatter_and_comments(src)
+    if not lines:
+        return None
+    first = lines[0].lower().rstrip(";")
+    if any(first == h or first.startswith(h + " ") or first.startswith(h + "\t") for h in _UNSUPPORTED_MERMAID_HEADERS):
+        return None
+    if not (first == "flowchart" or first.startswith("flowchart ") or first == "graph" or first.startswith("graph ")):
+        return None
+    # Reject confused chart bodies inside graph/flowchart fences
+    body_low = "\n".join(lines[1:]).lower()
+    if re.search(r"^\s*(?:xychart-beta|x-axis|y-axis)\b", body_low, re.MULTILINE):
+        return None
+
+    dir_tokens = first.split()
+    raw_dir = dir_tokens[1].upper() if len(dir_tokens) > 1 else "TD"
+    direction = "LR" if raw_dir in ("LR", "RL") else "TD"
 
     nodes: dict[str, dict[str, Any]] = {}
     edges: list[dict[str, str]] = []
+    groups: list[dict[str, Any]] = []
+    group_stack: list[dict[str, Any]] = []
+
+    def _strip_class_suffix(tok: str) -> str:
+        return re.sub(r":::[A-Za-z0-9_-]+$", "", tok.strip()).strip()
 
     def _register_node(raw_tok: str) -> str:
-        tok = raw_tok.strip()
-        # Match ID[Label], ID(Label), ID{Decision}, ID((Start))
-        m = re.match(r"^([A-Za-z0-9_]+)\s*(?:\(\((.+?)\)\)|\[(.+?)\]|\{(.+?)\}|\((.+?)\))?$", tok)
-        if not m:
-            nid = re.sub(r"[^A-Za-z0-9_]", "_", tok)[:24] or f"n{len(nodes)+1}"
-            lbl = tok
+        tok = _strip_class_suffix(raw_tok)
+        if not tok:
+            return ""
+        # Match ID with stadium ([..]), double-circle ((..)), subroutine [[..]], db [(..)],
+        # hexagon {{..}}, diamond {..}, rounded (..), or rect [..]
+        patterns = [
+            (r"^([A-Za-z0-9_-]+)\s*\(\[(.+?)\]\)$", "pill"),
+            (r"^([A-Za-z0-9_-]+)\s*\(\((.+?)\)\)$", "pill"),
+            (r"^([A-Za-z0-9_-]+)\s*\{\{(.+?)\}\}$", "diamond"),
+            (r"^([A-Za-z0-9_-]+)\s*\{(.+?)\}$", "diamond"),
+            (r"^([A-Za-z0-9_-]+)\s*\[\[(.+?)\]\]$", "rect"),
+            (r"^([A-Za-z0-9_-]+)\s*\[\((.+?)\)\]$", "rounded"),
+            (r"^([A-Za-z0-9_-]+)\s*\[(.+?)\]$", "rect"),
+            (r"^([A-Za-z0-9_-]+)\s*\((.+?)\)$", "rounded"),
+            (r"^([A-Za-z0-9_-]+)$", "bare"),
+        ]
+        nid = ""
+        lbl = ""
+        shape = "rect"
+        explicit_def = False
+        for pat, shp in patterns:
+            m = re.match(pat, tok)
+            if m:
+                nid = m.group(1)[:32]
+                if shp == "bare":
+                    lbl = nid
+                    shape = "rect"
+                else:
+                    lbl = _clean_mermaid_label(m.group(2)) or nid
+                    shape = shp
+                    explicit_def = True
+                break
+        if not nid:
+            nid = re.sub(r"[^A-Za-z0-9_-]", "_", tok)[:32] or f"n{len(nodes) + 1}"
+            lbl = _clean_mermaid_label(tok) or nid
             shape = "rect"
-        else:
-            nid = m.group(1)[:24]
-            if m.group(2):
-                lbl, shape = m.group(2), "pill"
-            elif m.group(4):
-                lbl, shape = m.group(4), "diamond"
-            elif m.group(5):
-                lbl, shape = m.group(5), "rounded"
-            else:
-                lbl, shape = m.group(3) or nid, "rect"
-        if nid not in nodes and len(nodes) < MAX_DIAGRAM_NODES:
-            nodes[nid] = {"id": nid, "label": sanitize_plain_text(lbl, 64), "shape": shape}
+
+        if nid not in nodes:
+            nodes[nid] = {"id": nid, "label": lbl, "shape": shape}
+        elif explicit_def:
+            # Upgrade bare node reference when full label/shape definition appears later
+            nodes[nid]["label"] = lbl
+            nodes[nid]["shape"] = shape
+        if group_stack:
+            grp = group_stack[-1]
+            if nid not in grp["node_ids"]:
+                grp["node_ids"].append(nid)
         return nid
 
-    edge_re = re.compile(r"^(.+?)\s*(?:--+>\s*(?:\|([^|]+)\|\s*)?|-\.->\s*(?:\|([^|]+)\|\s*)?|-->\s*)(.+)$")
-    for ln in lines[1:]:
-        low = ln.lower()
-        if low.startswith(("click ", "classdef ", "style ", "linkstyle ", "<script")):
-            continue
-        em = edge_re.match(ln)
-        if em and len(edges) < MAX_DIAGRAM_EDGES:
-            src_id = _register_node(em.group(1))
-            dst_id = _register_node(em.group(4))
-            elbl = sanitize_plain_text(em.group(2) or em.group(3) or "", 36)
-            edges.append({"from": src_id, "to": dst_id, "label": elbl})
-        elif "[" in ln or "{" in ln or "(" in ln:
-            _register_node(ln)
+    # Match edges: -->|lbl|, -.->|lbl|, ==>|lbl|, -- lbl -->, -. lbl .->, == lbl ==>, -->, -.->, ==>, ---
+    edge_sep_re = re.compile(
+        r"\s*(?:"
+        r"--+>\s*(?:\|([^|]+)\|\s*)?"
+        r"|-\.+->\s*(?:\|([^|]+)\|\s*)?"
+        r"|==+>\s*(?:\|([^|]+)\|\s*)?"
+        r"|--\s+([^-\n]+?)\s+--+>"
+        r"|-\.\s+([^.\n]+?)\s+\.-+>"
+        r"|==\s+([^=\n]+?)\s+==+>"
+        r"|---\s*"
+        r")\s*"
+    )
+
+    def _split_parallel_endpoints(chunk: str) -> list[str]:
+        parts: list[str] = []
+        cur: list[str] = []
+        quote = ""
+        depth = 0
+        for ch in chunk:
+            if quote:
+                cur.append(ch)
+                if ch == quote:
+                    quote = ""
+            elif ch in ('"', "'"):
+                quote = ch
+                cur.append(ch)
+            elif ch in "([{":
+                depth += 1
+                cur.append(ch)
+            elif ch in ")]}":
+                depth = max(0, depth - 1)
+                cur.append(ch)
+            elif ch == "&" and depth == 0:
+                p = "".join(cur).strip()
+                if p:
+                    parts.append(p)
+                cur = []
+            else:
+                cur.append(ch)
+        p = "".join(cur).strip()
+        if p:
+            parts.append(p)
+        return parts
+
+    def _split_edge_chain(stmt: str) -> tuple[list[str], list[str]]:
+        """Split 'A -->|x| B --> C' respecting quotes and node brackets."""
+        segments: list[str] = []
+        labels: list[str] = []
+        pos = 0
+        quote = ""
+        depth = 0
+        i = 0
+        while i < len(stmt):
+            ch = stmt[i]
+            if quote:
+                if ch == quote:
+                    quote = ""
+                i += 1
+                continue
+            if ch in ('"', "'"):
+                quote = ch
+                i += 1
+                continue
+            if ch in "([{":
+                depth += 1
+                i += 1
+                continue
+            if ch in ")]}":
+                depth = max(0, depth - 1)
+                i += 1
+                continue
+            if depth == 0:
+                m = edge_sep_re.match(stmt, i)
+                if m:
+                    segments.append(stmt[pos:i].strip())
+                    elbl = next((g for g in m.groups() if g is not None), "")
+                    labels.append(_clean_mermaid_label(elbl)[:64])
+                    i = m.end()
+                    pos = i
+                    continue
+            i += 1
+        segments.append(stmt[pos:].strip())
+        return segments, labels
+
+    for raw_ln in lines[1:]:
+        for ln in _split_mermaid_statements(raw_ln):
+            low = ln.lower()
+            if not ln or low.startswith(_MERMAID_SKIP_DIRECTIVES):
+                continue
+            if re.match(r"^direction\s+(?:tb|td|bt|rl|lr)\s*$", low):
+                continue
+            if low == "end":
+                if group_stack:
+                    finished = group_stack.pop()
+                    if finished["node_ids"]:
+                        groups.append(finished)
+                continue
+            m_sub = re.match(r"^subgraph\s+(.+)$", ln, re.IGNORECASE)
+            if m_sub:
+                sub_raw = m_sub.group(1).strip()
+                m_sub_id = re.match(r"^([A-Za-z0-9_-]+)\s*\[(.+?)\]$", sub_raw)
+                if m_sub_id:
+                    gid = m_sub_id.group(1)[:32]
+                    glabel = _clean_mermaid_label(m_sub_id.group(2)) or gid
+                else:
+                    glabel = _clean_mermaid_label(sub_raw) or f"Group {len(groups) + len(group_stack) + 1}"
+                    gid = re.sub(r"[^A-Za-z0-9_-]", "_", glabel)[:32] or f"g{len(groups) + 1}"
+                group_stack.append({"id": gid, "label": glabel, "node_ids": []})
+                continue
+
+            segs, lbls = _split_edge_chain(ln)
+            if len(segs) >= 2 and all(segs):
+                for idx_seg in range(len(segs) - 1):
+                    src_toks = _split_parallel_endpoints(segs[idx_seg])
+                    dst_toks = _split_parallel_endpoints(segs[idx_seg + 1])
+                    elbl = lbls[idx_seg]
+                    for st in src_toks:
+                        sid = _register_node(st)
+                        for dt in dst_toks:
+                            did = _register_node(dt)
+                            if sid and did:
+                                edges.append({"from": sid, "to": did, "label": elbl})
+            elif any(ch in ln for ch in "[{(") or re.match(r"^[A-Za-z0-9_-]+(?:::\S+)?$", ln):
+                _register_node(ln)
+
+    while group_stack:
+        finished = group_stack.pop()
+        if finished["node_ids"]:
+            groups.append(finished)
 
     if not nodes:
         return None
-    return {"direction": direction, "nodes": list(nodes.values()), "edges": edges}
+    out: dict[str, Any] = {"direction": direction, "nodes": list(nodes.values()), "edges": edges}
+    if groups:
+        out["groups"] = groups
+    return out
 
 
 def _validate_function_explorer_data(data: dict[str, Any], title: str) -> tuple[bool, dict[str, Any], str]:
@@ -1141,24 +1473,35 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
             kind = "process"
         raw_nodes = data.get("nodes") or []
         raw_edges = data.get("edges") or []
+        if isinstance(raw_nodes, list) and len(raw_nodes) > MAX_DIAGRAM_NODES:
+            return False, {}, (
+                f"Diagram has {len(raw_nodes)} nodes (max {MAX_DIAGRAM_NODES}). "
+                "Split into logically grouped sub-diagrams instead of dropping nodes."
+            )
+        if isinstance(raw_edges, list) and len(raw_edges) > MAX_DIAGRAM_EDGES:
+            return False, {}, (
+                f"Diagram has {len(raw_edges)} edges (max {MAX_DIAGRAM_EDGES}). "
+                "Split into logically grouped sub-diagrams instead of dropping edges."
+            )
         clean_nodes = []
         if isinstance(raw_nodes, list):
-            for idx, n in enumerate(raw_nodes[:MAX_DIAGRAM_NODES], 1):
+            for idx, n in enumerate(raw_nodes, 1):
                 if isinstance(n, str):
-                    clean_nodes.append({"id": f"n{idx}", "label": sanitize_plain_text(n, 48)})
+                    clean_nodes.append({"id": f"n{idx}", "label": sanitize_plain_text(n, 120)})
                 elif isinstance(n, dict):
                     clean_nodes.append({
-                        "id": sanitize_plain_text(n.get("id") or f"n{idx}", 28),
-                        "label": sanitize_plain_text(n.get("label") or n.get("id") or f"N{idx}", 48),
+                        "id": sanitize_plain_text(n.get("id") or f"n{idx}", 32),
+                        "label": sanitize_plain_text(n.get("label") or n.get("id") or f"N{idx}", 120),
+                        **({"detail": sanitize_plain_text(n.get("detail"), 240)} if n.get("detail") else {}),
                     })
         clean_edges = []
         if isinstance(raw_edges, list):
-            for e in raw_edges[:MAX_DIAGRAM_EDGES]:
+            for e in raw_edges:
                 if isinstance(e, dict) and e.get("from") and e.get("to"):
                     clean_edges.append({
-                        "from": sanitize_plain_text(e.get("from"), 28),
-                        "to": sanitize_plain_text(e.get("to"), 28),
-                        "label": sanitize_plain_text(e.get("label") or "", 24),
+                        "from": sanitize_plain_text(e.get("from"), 32),
+                        "to": sanitize_plain_text(e.get("to"), 32),
+                        "label": sanitize_plain_text(e.get("label") or "", 48),
                     })
         hl_indices = []
         for idx in (data.get("highlighted_indices") or [])[:24]:
@@ -1170,60 +1513,94 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
             "kind": kind,
             "title": title or kind.replace("_", " ").title(),
             "caption": sanitize_plain_text(data.get("caption") or "", 240),
-            "items": [sanitize_plain_text(i, 64) for i in (data.get("items") or [])[:24]],
-            "values": [float(v) if isinstance(v, (int, float)) else sanitize_plain_text(v, 24) for v in (data.get("values") or [])[:24]],
+            "items": [sanitize_plain_text(i, 100) for i in (data.get("items") or [])[:24]],
+            "values": [float(v) if isinstance(v, (int, float)) else sanitize_plain_text(v, 32) for v in (data.get("values") or [])[:24]],
             "highlighted_indices": hl_indices,
             "nodes": clean_nodes,
             "edges": clean_edges,
             "levels": [
-                {"label": sanitize_plain_text(lv.get("label"), 48), "detail": sanitize_plain_text(lv.get("detail"), 80)}
-                for lv in (data.get("levels") or [])[:10]
+                {"label": sanitize_plain_text(lv.get("label"), 64), "detail": sanitize_plain_text(lv.get("detail"), 120)}
+                for lv in (data.get("levels") or [])[:12]
                 if isinstance(lv, dict)
             ],
-            "highlight": sanitize_plain_text(data.get("highlight") or "", 48),
+            "highlight": sanitize_plain_text(data.get("highlight") or "", 64),
         }
         return True, {"version": COMPONENT_SCHEMA_VERSION, "type": ctype, "title": clean_data["title"], "data": clean_data}, ""
 
     if ctype == "flowchart":
         nodes_in = data.get("nodes") or []
         edges_in = data.get("edges") or []
+        groups_in = data.get("groups") or []
         if isinstance(data.get("mermaid"), str) and not nodes_in:
             parsed = parse_mermaid_to_flowchart_spec(data["mermaid"])
             if not parsed:
-                return False, {}, "Invalid or empty flowchart definition."
+                return False, {}, "Invalid, empty, or unsupported Mermaid flowchart definition."
             nodes_in = parsed["nodes"]
             edges_in = parsed["edges"]
+            groups_in = parsed.get("groups") or []
             data["direction"] = parsed["direction"]
         if not isinstance(nodes_in, list) or not nodes_in:
             return False, {}, "Flowchart requires non-empty nodes."
+        if len(nodes_in) > MAX_DIAGRAM_NODES:
+            return False, {}, (
+                f"Flowchart has {len(nodes_in)} nodes (safe rendering budget is {MAX_DIAGRAM_NODES}). "
+                "Create a high-level overview with logically grouped subflows instead of dropping steps."
+            )
+        if isinstance(edges_in, list) and len(edges_in) > MAX_DIAGRAM_EDGES:
+            return False, {}, (
+                f"Flowchart has {len(edges_in)} edges (safe rendering budget is {MAX_DIAGRAM_EDGES}). "
+                "Split into logically grouped sections instead of dropping edges."
+            )
         clean_nodes = []
         seen_ids: set[str] = set()
-        for idx, n in enumerate(nodes_in[:MAX_DIAGRAM_NODES], 1):
+        for idx, n in enumerate(nodes_in, 1):
             if not isinstance(n, dict):
                 continue
             nid = sanitize_plain_text(n.get("id") or f"n{idx}", 32)
+            if not nid or nid in seen_ids:
+                base_nid = nid or f"n{idx}"
+                suf = 2
+                while f"{base_nid}_{suf}" in seen_ids:
+                    suf += 1
+                nid = f"{base_nid}_{suf}"
             seen_ids.add(nid)
             shape = str(n.get("shape") or "rect").lower()
             if shape not in ("rect", "rounded", "diamond", "pill"):
                 shape = "rect"
-            clean_nodes.append({
+            node_obj: dict[str, Any] = {
                 "id": nid,
-                "label": sanitize_plain_text(n.get("label") or nid, 64),
+                "label": sanitize_plain_text(n.get("label") or nid, 160),
                 "shape": shape,
-            })
+            }
+            if n.get("detail"):
+                node_obj["detail"] = sanitize_plain_text(n.get("detail"), 240)
+            clean_nodes.append(node_obj)
         clean_edges = []
-        for e in (edges_in or [])[:MAX_DIAGRAM_EDGES]:
+        for e in (edges_in or []):
             if not isinstance(e, dict):
                 continue
             fr = sanitize_plain_text(e.get("from"), 32)
             to = sanitize_plain_text(e.get("to"), 32)
             if fr in seen_ids and to in seen_ids:
-                clean_edges.append({"from": fr, "to": to, "label": sanitize_plain_text(e.get("label") or "", 40)})
+                clean_edges.append({"from": fr, "to": to, "label": sanitize_plain_text(e.get("label") or "", 64)})
+        clean_groups = []
+        if isinstance(groups_in, list):
+            for idx_g, g in enumerate(groups_in[:12], 1):
+                if not isinstance(g, dict):
+                    continue
+                g_nodes = [sanitize_plain_text(nid, 32) for nid in (g.get("node_ids") or []) if sanitize_plain_text(nid, 32) in seen_ids]
+                if g_nodes:
+                    clean_groups.append({
+                        "id": sanitize_plain_text(g.get("id") or f"g{idx_g}", 32),
+                        "label": sanitize_plain_text(g.get("label") or f"Group {idx_g}", 80),
+                        "node_ids": g_nodes,
+                    })
         clean_data = {
             "title": title or "Workflow Flowchart",
             "direction": "LR" if str(data.get("direction") or "TD").upper() == "LR" else "TD",
             "nodes": clean_nodes,
             "edges": clean_edges,
+            **({"groups": clean_groups} if clean_groups else {}),
         }
         return True, {"version": COMPONENT_SCHEMA_VERSION, "type": "flowchart", "title": clean_data["title"], "data": clean_data}, ""
 

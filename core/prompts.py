@@ -7,7 +7,7 @@ retain full context headroom on local 4B inference.
 
 from __future__ import annotations
 
-from core.contracts import DeliverableType, ResponseMode, VISUAL_DELIVERABLE_TYPES
+from core.contracts import DeliverableType, IntentCategory, ResponseMode, VISUAL_DELIVERABLE_TYPES
 
 RESPONSE_SYSTEM_PROMPT = """You are ARIA (Autonomous Responsive Intelligent Agent), a sophisticated, efficient local-first personal AI assistant.
 
@@ -104,8 +104,17 @@ def build_chat_system_prompt(
         deliverables = getattr(contract, "deliverables", []) or []
         has_visual = any(getattr(d, "type", "") in VISUAL_DELIVERABLE_TYPES for d in deliverables) or needs_visual_note
         interactive_failed = bool(vstat.get("interactive_missing", False))
+        offline_data_missing = bool(vstat.get("offline_data_missing", False))
 
-        if interactive_failed:
+        if offline_data_missing:
+            parts.append(
+                "\nCRITICAL DATA PROVENANCE RULE: The user requested empirical/statistical chart data while offline, "
+                "without supplying numerical values or attaching a local dataset and without requesting an illustrative example. "
+                "Do NOT fabricate unverified economic/scientific statistics, do NOT output pseudo-chart Markdown syntax, and do NOT "
+                "substitute a mathematical curve. Clearly explain the offline data limitation and invite the user to provide the numbers, "
+                "attach a CSV/XLSX file, or request an illustrative sample chart."
+            )
+        elif interactive_failed:
             parts.append(
                 "\nCRITICAL HONESTY RULE: Interactive widget controls could NOT be generated cleanly "
                 f"({vstat.get('reason') or 'missing interactive_widget deliverable'}). "
@@ -115,6 +124,7 @@ def build_chat_system_prompt(
         elif has_visual and not code_req:
             has_study = any(getattr(d, "type", "") in (DeliverableType.QUIZ, DeliverableType.FLASHCARDS) for d in deliverables)
             has_interactive = bool(vstat.get("has_interactive", False))
+            rendered_types = ", ".join(vstat.get("rendered_types") or [])
             if has_study:
                 parts.append(
                     "\nCRITICAL STUDY MODULE RULE: An interactive quiz or flashcard deck renders directly above in ARIA Canvas. "
@@ -127,13 +137,27 @@ def build_chat_system_prompt(
                 )
             else:
                 parts.append(
-                    "\nCRITICAL VISUAL OUTPUT RULE: A rendered static visual graph/diagram accompanies this message directly in the chat. "
+                    f"\nCRITICAL VISUAL OUTPUT RULE: A rendered static visual component ({rendered_types or 'chart/diagram'}) accompanies this message directly in the chat. "
                     "Do NOT invent interactive sliders or claim adjustable handles exist unless interactive controls actually rendered; "
-                    "do NOT write Python/NumPy/Matplotlib plotting scripts — focus purely on intuition, rendered LaTeX equations, and interpreting the graph shown."
+                    "do NOT write Python/NumPy/Matplotlib plotting scripts or pseudo-chart Mermaid blocks — focus purely on intuition, rendered LaTeX equations, and interpreting the visual shown."
                 )
         elif has_visual and code_req:
             parts.append(
                 "\nDeliverable note: BOTH the inline visual component AND the user-requested clean code block are required."
+            )
+        elif (
+            getattr(contract, "intent", "") == IntentCategory.KNOWLEDGE_EXPLANATION
+            and response_mode != ResponseMode.SHORT_ANSWER
+            and not code_req
+        ):
+            parts.append(
+                "\nOptional visual composition (use ONLY when a visual genuinely improves understanding; skip for simple verbal/factual questions):\n"
+                "- You may include AT MOST ONE fenced ```aria-canvas block with single-line JSON matching ARIA's component schema:\n"
+                '  * Curves / probability distributions: {"type":"math_graph","title":"...","data":{"variable":"x","x_min":-4,"x_max":4,"x_label":"x","y_label":"f(x)","expressions":[{"expr":"normpdf(x,0,1)","label":"..."}]}}\n'
+                '  * Numerical charts (only with user-supplied or clearly "illustrative":true sample values): {"type":"bar_chart","title":"...","data":{"illustrative":true,"labels":[...],"series":[{"name":"...","values":[...]}]}}\n'
+                '  * Process/decision workflows ONLY (never for curves or distributions): {"type":"flowchart","title":"...","data":{"direction":"TD","nodes":[{"id":"n1","label":"...","shape":"pill|rect|diamond"}],"edges":[{"from":"n1","to":"n2","label":""}]}}\n'
+                '  * Data structures/architectures: {"type":"educational_diagram","title":"...","data":{"kind":"array|stack|queue|linked_list|bst|avl_tree|heap|graph|hash_table|pipeline|memory_hierarchy",...}}\n'
+                "- NEVER output mermaid xychart-beta, ASCII charts, or Python matplotlib plotting scripts."
             )
 
         if "fourier" in topic_low and (has_visual or any(getattr(d, "type", "") == DeliverableType.MATHEMATICS for d in deliverables)):

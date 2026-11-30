@@ -250,8 +250,8 @@
         : { min: -10, max: 10 };
       return {
         variable: varName || "x",
-        xLabel: String(st.x_label || varName || "x"),
-        yLabel: String(st.y_label || `f(${varName || "x"})`),
+        xLabel: String(st.x_label || varName || "x").replace(/\$([^$]{1,24})\$/g, "$1"),
+        yLabel: String(st.y_label || `f(${varName || "x"})`).replace(/\$([^$]{1,24})\$/g, "$1"),
         xUnit: String(st.x_unit || ""),
         yUnit: String(st.y_unit || ""),
         exprs,

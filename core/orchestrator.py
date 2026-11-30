@@ -20,8 +20,11 @@ from typing import Any, Callable, Optional
 
 from config import DOCUMENTS_DIR, REACT_MAX_CONSECUTIVE_ERRORS, REACT_MAX_ITERATIONS, SCREENSHOT_TEMP_DIR
 from core.canvas_schema import (
+    COMPONENT_REGISTRY,
     get_component_capabilities,
     normalize_component_type,
+    parse_mermaid_pie_spec,
+    parse_mermaid_to_flowchart_spec,
     validate_response_blocks,
     validate_visual_component,
 )
@@ -33,8 +36,13 @@ from core.contracts import (
     ResponseMode,
     TaskContract,
     VISUAL_DELIVERABLE_TYPES,
+    VisualizationFamily,
 )
-from core.verifier import VerificationEngine, _component_has_valid_payload
+from core.verifier import (
+    VerificationEngine,
+    _component_has_valid_payload,
+    verify_visual_contract_alignment,
+)
 from core.intent import (
     DocumentRequestSpec,
     IntentDecision,
@@ -92,6 +100,7 @@ class _ExecutionContext:
     max_wall_seconds: float = 240.0
     inference_calls: int = 0
     total_tokens: int = 0
+    visual_repairs_used: int = 0
     contract: TaskContract | None = None
     components: list[dict[str, Any]] = field(default_factory=list)
     activity: list[dict[str, Any]] = field(default_factory=list)
@@ -637,7 +646,7 @@ class Orchestrator:
 
     @staticmethod
     def _strip_unrequested_plotting_code(text: str) -> str:
-        """Remove unsolicited Python/Matplotlib plotting scripts, pseudo-chart Mermaid xychart blocks, and raw fake HTML widget blocks when visual rendering was requested."""
+        """Remove unsolicited plotting scripts, pseudo-chart fences (xychart-beta/vega/chartjs), aria-canvas fences, and fake HTML widgets while preserving ordinary code blocks."""
         cleaned = re.sub(
             r"(?:^|\n)(?:#{1,4}\s*Python[^\n]*\n+|(?:Here(?:'s| is)\s+(?:a\s+)?Python[^\n]*:\s*\n+))?"
             r"```(?:python|py)?[\t ]*\n?[\s\S]*?(?:import\s+matplotlib|from\s+matplotlib|plt\.plot|plt\.show|plt\.figure)[\s\S]*?(?:```(?:\s*\n+)?|\Z)",
@@ -645,9 +654,22 @@ class Orchestrator:
             text or "",
             flags=re.IGNORECASE,
         )
-        # Strip unrequested fake chart pseudo-code fences (mermaid xychart-beta, vega-lite/chart snippets)
+        # Strip pseudo-chart source fences (mermaid xychart-beta, vega-lite, chartjs, echarts, plotly)
         cleaned = re.sub(
-            r"(?:^|\n)```(?:mermaid|gnuplot|ascii)?[\t ]*\n[\s\S]*?\bxychart-beta\b[\s\S]*?(?:```(?:\s*\n+)?|\Z)",
+            r"(?:^|\n)```(?:mermaid|gnuplot|ascii|vega|vega-lite|chartjs|echarts|plotly)?[\t ]*\n"
+            r"[\s\S]*?\bxychart(?:-beta)?\b[\s\S]*?(?:```(?:\s*\n+)?|\Z)",
+            "\n",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(
+            r"(?:^|\n)```(?:vega|vega-lite|chartjs|echarts|plotly|ascii-chart)[\t ]*\n[\s\S]*?(?:```(?:\s*\n+)?|\Z)",
+            "\n",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(
+            r"(?:^|\n)```aria-canvas[\t ]*\n[\s\S]*?(?:```(?:\s*\n+)?|\Z)",
             "\n",
             cleaned,
             flags=re.IGNORECASE,
@@ -661,6 +683,120 @@ class Orchestrator:
         )
         return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
+    @staticmethod
+    def _schema_snippets_for_contract(contract: TaskContract) -> list[str]:
+        """Return ONLY the JSON component schema snippets authorized by the task contract."""
+        primary_dv = contract.primary_visual_deliverable() if hasattr(contract, "primary_visual_deliverable") else None
+        vis_meta = getattr(contract, "visualization", {}) or {}
+        deliv_types = [d.type for d in (contract.deliverables or []) if d.required]
+        exact_req = normalize_component_type(
+            (primary_dv.exact_component_type if primary_dv else "") or vis_meta.get("exact_component_type") or ""
+        ) if ((primary_dv and primary_dv.exact_component_type) or vis_meta.get("exact_component_type")) else ""
+        family_req = (primary_dv.visualization_family if primary_dv else "") or str(vis_meta.get("family") or "")
+        wants_interactive = (
+            DeliverableType.INTERACTIVE_WIDGET in deliv_types
+            or contract.intent == IntentCategory.INTERACTIVE_EXPLANATION
+            or bool(primary_dv and primary_dv.interactivity_required)
+            or exact_req in ("interactive_widget", "interactive_demo", "interactive_calculator", "function_explorer")
+        )
+
+        SCHEMA_BANK = {
+            "function_explorer": (
+                'Schema (interactive function explorer): {"type":"interactive_widget","title":"...","data":{"widget_type":"function_explorer","variable":"<X_AXIS_SYM>","x_label":"<X name>","y_label":"<Y name>","expression":"<RHS_formula_of_variable>","domain":{"min":<num>,"max":<num>},"parameters":[{"id":"<sym>","label":"<name>","default":<num>,"min":<num>,"max":<num>,"step":<num>}]}}\n'
+                'Optional fields ONLY for domain laws (omit for abstract math): "x_unit","y_unit","constants":{"<sym>":{"value":<num>,"unit":"..."}},"derived_values":[{"label":"...","expr":"<RHS_formula>","unit":"..."}],"selected_points":[{"label":"...","x":<num>}],"assumptions":["..."]\n'
+                "Rules: RHS formula only (no '='). For 'Y vs X' plots, y_label is Y, x_label is X, `variable` MUST be X's symbol INSIDE `expression`, and `expression` computes Y from `variable` + parameters/constants (NEVER use dependent y-axis symbol Y inside `expression` or `derived_values`!). Include 1-3 slider entries in `parameters` whenever adjustable scale/physical parameters exist, and ensure EVERY declared `parameters[].id` appears inside `expression`. NEVER list `variable` in `parameters` or built-ins (e,pi) in `constants`. Omit `derived_values` unless every symbol is strictly in variable/parameters/constants/built-ins."
+            ),
+            "math_graph": (
+                'Schema (mathematical curve plot): {"type":"math_graph","title":"...","data":{"variable":"<sym>","x_label":"<name>","y_label":"<name>","x_min":<num>,"x_max":<num>,"constants":{"<sym>":<num>},"expressions":[{"expr":"<RHS_formula>","label":"<name>"}]}}\n'
+                'Rules for math_graph: `variable` MUST be ONE plain symbol (never "x(t)"). Plug numeric values OR declare every constant in "constants"; NEVER leave undeclared symbols (A,b,w) in expr, and NEVER emit a flowchart for a continuous curve or probability density.'
+            ),
+            "bar_chart": (
+                'Schema (bar chart): {"type":"bar_chart","title":"...","data":{"labels":["Cat A","Cat B"],"unit":"...","source_note":"...","illustrative":false,"series":[{"name":"Series 1","values":[10,20]}]}}'
+            ),
+            "line_chart": (
+                'Schema (time-series / data line chart): {"type":"line_chart","title":"...","data":{"labels":["2021","2022"],"unit":"...","source_note":"...","illustrative":false,"series":[{"name":"Series 1","values":[10,20]}]}}'
+            ),
+            "pie_chart": (
+                'Schema (proportional pie chart): {"type":"pie_chart","title":"...","data":{"labels":["Part A","Part B"],"unit":"%","illustrative":false,"series":[{"name":"Share","values":[60,40]}]}}'
+            ),
+            "donut_chart": (
+                'Schema (proportional donut chart): {"type":"donut_chart","title":"...","data":{"labels":["Part A","Part B"],"unit":"%","illustrative":false,"series":[{"name":"Share","values":[60,40]}]}}'
+            ),
+            "scatter_plot": (
+                'Schema (scatter correlation plot): {"type":"scatter_plot","title":"...","data":{"x_label":"...","y_label":"...","unit":"...","illustrative":false,"series":[{"name":"Observations","values":[{"x":1,"y":2},{"x":3,"y":5}]}]}}'
+            ),
+            "histogram": (
+                'Schema (frequency histogram): {"type":"histogram","title":"...","data":{"labels":["0-10","10-20"],"unit":"count","illustrative":false,"series":[{"name":"Frequency","values":[4,11]}]}}'
+            ),
+            "flowchart": (
+                'Schema (process flowchart): {"type":"flowchart","title":"...","data":{"direction":"TD","groups":[{"id":"g1","label":"Phase 1"}],"nodes":[{"id":"n1","label":"Clear concise step","shape":"pill|rect|diamond","group":"g1"}],"edges":[{"from":"n1","to":"n2","label":"condition"}]}}'
+            ),
+            "educational_diagram": (
+                'Schema (structural diagram): {"type":"educational_diagram","title":"...","data":{"kind":"array|bst|avl_tree|linked_list|stack|queue|graph|block_diagram|pipeline|hash_table|memory_hierarchy","values":[...],"items":[...],"nodes":[{"id":"n1","label":"..."}],"edges":[{"from":"n1","to":"n2","label":""}]}}'
+            ),
+            "comparison": (
+                'Schema (structured comparison): {"type":"comparison","title":"...","data":{"title":"...","summary":"...","items":[{"title":"Option A","badge":"...","attributes":{"Key":"Val"},"pros":["..."],"cons":["..."]}]}}'
+            ),
+            "quiz": (
+                'Schema (quiz): {"type":"quiz","title":"...","data":{"title":"...","questions":[{"question":"...","type":"mcq","options":["A","B","C"],"correct_index":0,"explanation":"..."}]}}'
+            ),
+            "flashcards": (
+                'Schema (flashcards): {"type":"flashcards","title":"...","data":{"title":"...","cards":[{"front":"...","back":"...","hint":"..."}]}}'
+            ),
+        }
+
+        specs: list[str] = []
+        if exact_req:
+            key = "function_explorer" if (exact_req in ("interactive_widget", "interactive_demo", "interactive_calculator", "function_explorer") or wants_interactive and exact_req == "math_graph") else exact_req
+            if key in SCHEMA_BANK:
+                specs.append(SCHEMA_BANK[key])
+        elif family_req:
+            if family_req in (VisualizationFamily.PROBABILITY_DISTRIBUTION, VisualizationFamily.CONTINUOUS_FUNCTION):
+                specs.append(SCHEMA_BANK["function_explorer" if wants_interactive else "math_graph"])
+            elif family_req == VisualizationFamily.CATEGORICAL_COMPARISON:
+                specs.append(SCHEMA_BANK["bar_chart"])
+            elif family_req == VisualizationFamily.TIME_SERIES:
+                specs.append(SCHEMA_BANK["line_chart"])
+            elif family_req == VisualizationFamily.PROPORTIONAL_BREAKDOWN:
+                specs.append(SCHEMA_BANK["pie_chart"])
+                specs.append(SCHEMA_BANK["donut_chart"])
+            elif family_req == VisualizationFamily.CORRELATION_SCATTER:
+                specs.append(SCHEMA_BANK["scatter_plot"])
+            elif family_req == VisualizationFamily.FREQUENCY_DISTRIBUTION:
+                specs.append(SCHEMA_BANK["histogram"])
+            elif family_req == VisualizationFamily.PROCESS_FLOWCHART:
+                specs.append(SCHEMA_BANK["flowchart"])
+            elif family_req in (VisualizationFamily.STRUCTURAL_DIAGRAM, VisualizationFamily.HIERARCHICAL_DIAGRAM):
+                specs.append(SCHEMA_BANK["educational_diagram"])
+                specs.append(SCHEMA_BANK["flowchart"])
+            elif family_req in (VisualizationFamily.INTERACTIVE_EXPLORER, VisualizationFamily.EDUCATIONAL_SIMULATION):
+                specs.append(SCHEMA_BANK["function_explorer"])
+
+        if not specs:
+            if wants_interactive:
+                specs.append(SCHEMA_BANK["function_explorer"])
+            if DeliverableType.MATHEMATICAL_GRAPH in deliv_types and not wants_interactive:
+                specs.append(SCHEMA_BANK["math_graph"])
+            if DeliverableType.DATA_CHART in deliv_types:
+                specs.extend([SCHEMA_BANK["bar_chart"], SCHEMA_BANK["line_chart"], SCHEMA_BANK["pie_chart"], SCHEMA_BANK["scatter_plot"], SCHEMA_BANK["histogram"]])
+            if DeliverableType.FLOWCHART in deliv_types:
+                specs.append(SCHEMA_BANK["flowchart"])
+            if DeliverableType.DIAGRAM in deliv_types:
+                # Open educational illustration: choose the representation best suited to the underlying relationship
+                specs.extend([SCHEMA_BANK["educational_diagram"], SCHEMA_BANK["math_graph"], SCHEMA_BANK["bar_chart"], SCHEMA_BANK["flowchart"]])
+            if DeliverableType.COMPARISON in deliv_types:
+                specs.append(SCHEMA_BANK["comparison"])
+            if DeliverableType.QUIZ in deliv_types:
+                specs.append(SCHEMA_BANK["quiz"])
+            if DeliverableType.FLASHCARDS in deliv_types:
+                specs.append(SCHEMA_BANK["flashcards"])
+
+        if not specs:
+            specs.append(
+                'Schema: single component dict matching the exact relationship (bar_chart, line_chart, pie_chart, scatter_plot, histogram, math_graph, interactive_widget function_explorer, flowchart, educational_diagram, or comparison).'
+            )
+        return specs
+
     def _build_visual_schema_prompt(
         self,
         command: str,
@@ -669,49 +805,35 @@ class Orchestrator:
         combined_context: str = "",
         history_messages: list[dict[str, str]] | None = None,
     ) -> str:
-        """Build a concise, non-topic-biased schema specification prompt for AI-directed Canvas synthesis."""
-        deliv_types = [d.type for d in (contract.deliverables or []) if d.required]
-        wants_interactive = DeliverableType.INTERACTIVE_WIDGET in deliv_types or contract.intent == IntentCategory.INTERACTIVE_EXPLANATION
-        specs: list[str] = []
-        if wants_interactive:
-            specs.append(
-                'Schema (interactive function explorer): {"type":"interactive_widget","title":"...","data":{"widget_type":"function_explorer","variable":"<X_AXIS_SYM>","x_label":"<X name>","y_label":"<Y name>","expression":"<RHS_formula_of_variable>","domain":{"min":<num>,"max":<num>},"parameters":[{"id":"<sym>","label":"<name>","default":<num>,"min":<num>,"max":<num>,"step":<num>}]}}\n'
-                'Optional fields ONLY for domain laws (omit for abstract math): "x_unit","y_unit","constants":{"<sym>":{"value":<num>,"unit":"..."}},"derived_values":[{"label":"...","expr":"<RHS_formula>","unit":"..."}],"selected_points":[{"label":"...","x":<num>}],"assumptions":["..."]\n'
-                "Rules: RHS formula only (no '='). For 'Y vs X' plots, y_label is Y, x_label is X, `variable` MUST be X's symbol INSIDE `expression`, and `expression` computes Y from `variable` + parameters/constants (NEVER use dependent y-axis symbol Y inside `expression` or `derived_values`!). Include 1-3 slider entries in `parameters` whenever adjustable scale/physical parameters exist, and ensure EVERY declared `parameters[].id` appears inside `expression`. NEVER list `variable` in `parameters` or built-ins (e,pi) in `constants`. Omit `derived_values` unless every symbol is strictly in variable/parameters/constants/built-ins."
-            )
-        if DeliverableType.MATHEMATICAL_GRAPH in deliv_types and not wants_interactive:
-            specs.append(
-                'Schema (static plot): {"type":"math_graph","title":"...","data":{"variable":"<sym>","x_label":"<name>","y_label":"<name>","x_min":<num>,"x_max":<num>,"constants":{"<sym>":<num>},"expressions":[{"expr":"<RHS_formula>","label":"<name>"}]}}\n'
-                'Rules for math_graph: `variable` MUST be ONE plain symbol (never "x(t)"). Plug numeric values OR declare every constant in "constants"; NEVER leave undeclared symbols (A,b,w) in expr, or emit interactive_widget function_explorer.'
-            )
-        if DeliverableType.DATA_CHART in deliv_types:
-            specs.append(
-                'Schema (chart, type in bar_chart|line_chart|pie_chart|donut_chart|scatter_plot|histogram): {"type":"bar_chart","title":"...","data":{"labels":["A","B"],"series":[{"name":"S1","values":[10,20]}]}}'
-            )
-        if DeliverableType.DIAGRAM in deliv_types:
-            specs.append(
-                'Schema (diagram): {"type":"educational_diagram","title":"...","data":{"kind":"array|bst|avl_tree|linked_list|stack|queue|graph|block_diagram|pipeline|hash_table|memory_hierarchy","values":[...],"items":[...],"nodes":[{"id":"n1","label":"..."}],"edges":[{"from":"n1","to":"n2","label":""}]}}'
-            )
-        if DeliverableType.FLOWCHART in deliv_types:
-            specs.append(
-                'Schema (flowchart): {"type":"flowchart","title":"...","data":{"direction":"TD","nodes":[{"id":"n1","label":"Step","shape":"pill|rect|diamond"}],"edges":[{"from":"n1","to":"n2","label":""}]}}'
-            )
-        if DeliverableType.COMPARISON in deliv_types:
-            specs.append(
-                'Schema (comparison): {"type":"comparison","title":"...","data":{"title":"...","summary":"...","items":[{"title":"A","badge":"...","attributes":{"Key":"Val"},"pros":["..."],"cons":["..."]}]}}'
-            )
-        if DeliverableType.QUIZ in deliv_types:
-            specs.append(
-                'Schema (quiz): {"type":"quiz","title":"...","data":{"title":"...","questions":[{"question":"...","type":"mcq","options":["A","B","C"],"correct_index":0,"explanation":"..."}]}}'
-            )
-        if DeliverableType.FLASHCARDS in deliv_types:
-            specs.append(
-                'Schema (flashcards): {"type":"flashcards","title":"...","data":{"title":"...","cards":[{"front":"...","back":"...","hint":"..."}]}}'
-            )
-        if not specs:
-            specs.append(
-                'Schema: single component dict using interactive_widget (function_explorer), math_graph, bar_chart, educational_diagram, flowchart, comparison, quiz, or flashcards.'
-            )
+        """Build a concise, non-topic-biased schema specification prompt constrained to contract requirements."""
+        specs = self._schema_snippets_for_contract(contract)
+        primary_dv = contract.primary_visual_deliverable() if hasattr(contract, "primary_visual_deliverable") else None
+        vis_meta = getattr(contract, "visualization", {}) or {}
+
+        ground_lines: list[str] = []
+        exact_req = (primary_dv.exact_component_type if primary_dv else "") or str(vis_meta.get("exact_component_type") or "")
+        family_req = (primary_dv.visualization_family if primary_dv else "") or str(vis_meta.get("family") or "")
+        provenance = (primary_dv.source_provenance if primary_dv else "") or str(vis_meta.get("source_provenance") or "")
+        eq_or_data = (primary_dv.equation_or_dataset if primary_dv and primary_dv.equation_or_dataset != "" else "") or vis_meta.get("equation_or_dataset")
+        labels_units = (primary_dv.required_labels_units if primary_dv else []) or list(vis_meta.get("required_labels_units") or [])
+
+        if exact_req:
+            ground_lines.append(f"REQUIRED COMPONENT TYPE: {exact_req} (do NOT substitute any other type).")
+        if family_req:
+            ground_lines.append(f"VISUALIZATION FAMILY: {family_req}.")
+        if eq_or_data:
+            eq_str = json.dumps(eq_or_data, ensure_ascii=False) if isinstance(eq_or_data, (dict, list)) else str(eq_or_data)
+            ground_lines.append(f"SUPPLIED EQUATION / DATA TO PRESERVE EXACTLY: {eq_str[:600]}")
+        if labels_units:
+            ground_lines.append(f"REQUIRED LABELS / UNITS: {', '.join(str(x) for x in labels_units[:10])}")
+        if provenance == "user_supplied":
+            ground_lines.append("PROVENANCE: Use ONLY the user-supplied categories, ordering, and numbers. Never invent extra series or replace missing values with demo waves.")
+        elif provenance == "attached_file":
+            ground_lines.append("PROVENANCE: Use ONLY verified figures from the attached context below.")
+        elif provenance == "illustrative_example":
+            ground_lines.append("PROVENANCE: Set \"illustrative\": true and clearly label the chart as illustrative.")
+        elif provenance == "unavailable_offline":
+            ground_lines.append("PROVENANCE: Never fabricate real-world historical statistics.")
 
         hist_tail = ""
         if history_messages and getattr(contract, "resolved_context_topic", ""):
@@ -729,9 +851,10 @@ class Orchestrator:
                 ]
                 if filtered_blocks:
                     ref_tail = "\n" + "\n\n".join(filtered_blocks)
+        ground_tail = ("\n" + "\n".join(ground_lines)) if ground_lines else ""
         return (
             f"PRIMARY REQUEST ({subj}): {command}\n"
-            f"Design ONLY the visualization matching the PRIMARY REQUEST above.\n"
+            f"Design ONLY the visualization matching the PRIMARY REQUEST above.{ground_tail}\n"
             "Output minified single-line JSON (NO extra whitespace or newlines) matching:\n"
             + "\n".join(specs)
             + ref_tail
@@ -746,9 +869,19 @@ class Orchestrator:
         raw_candidates: list[dict[str, Any]],
         msg_id: str,
         emit: Callable[[dict[str, Any]], None],
+        contract: TaskContract | None = None,
     ) -> list[str]:
-        """Validate candidate blocks through the real `visualizer` tool and emit valid components."""
+        """Validate candidate blocks structurally via `visualizer` AND semantically via contract alignment before emitting."""
         errs: list[str] = []
+        req_vis = (
+            [d for d in (contract.deliverables or []) if d.required and d.type in VISUAL_DELIVERABLE_TYPES]
+            if contract is not None else []
+        )
+        primary_dv = (
+            contract.primary_visual_deliverable()
+            if (contract is not None and hasattr(contract, "primary_visual_deliverable"))
+            else None
+        )
         for cand in blocks:
             if not isinstance(cand, dict):
                 continue
@@ -756,26 +889,55 @@ class Orchestrator:
             st = time.perf_counter()
             t_res = self.tools.execute("visualizer", {"action": "validate_component", "component": cand})
             dur_ms = int((time.perf_counter() - st) * 1000)
+            emitted_here = False
+            step_ok = t_res.success
+            step_err = t_res.error or ""
+            step_verified = t_res.verified
+            if t_res.success:
+                comps = (t_res.data or {}).get("components") or (
+                    [t_res.data["component"]] if (t_res.data or {}).get("component") else []
+                )
+                for comp in comps:
+                    align_ok = True
+                    align_reason = ""
+                    if contract is not None:
+                        if req_vis:
+                            align_ok = False
+                            reasons: list[str] = []
+                            for dv in req_vis:
+                                ok_a, r_a = verify_visual_contract_alignment(comp, dv, contract)
+                                if ok_a:
+                                    align_ok = True
+                                    break
+                                if r_a:
+                                    reasons.append(r_a)
+                            if not align_ok:
+                                align_reason = reasons[0] if reasons else "Component does not match requested visualization contract."
+                        else:
+                            align_ok, align_reason = verify_visual_contract_alignment(comp, primary_dv, contract)
+                    if not align_ok:
+                        step_ok = False
+                        step_verified = False
+                        step_err = align_reason
+                        errs.append(align_reason)
+                        continue
+                    if comp not in ctx.components:
+                        ctx.components.append(comp)
+                        emit({"type": "visual_component", "component": comp, "message_id": msg_id})
+                        emitted_here = True
+            elif t_res.error:
+                errs.append(str(t_res.error))
             step_records.append({
                 "step_number": len(step_records) + 1,
                 "tool_name": "visualizer",
                 "params": {"action": "validate_component", "type": cand.get("type"), "title": cand.get("title")},
-                "success": t_res.success,
-                "output": t_res.output or "",
-                "error": t_res.error or "",
+                "success": step_ok and (emitted_here or not t_res.success),
+                "output": (t_res.output or "") if step_ok else "",
+                "error": step_err,
                 "duration_ms": dur_ms,
                 "data": t_res.data or {},
-                "verified": t_res.verified,
+                "verified": bool(step_verified and step_ok),
             })
-            if t_res.success:
-                for comp in (t_res.data or {}).get("components") or (
-                    [t_res.data["component"]] if (t_res.data or {}).get("component") else []
-                ):
-                    if comp not in ctx.components:
-                        ctx.components.append(comp)
-                        emit({"type": "visual_component", "component": comp, "message_id": msg_id})
-            elif t_res.error:
-                errs.append(str(t_res.error))
         return errs
 
     def _synthesize_visual_via_ai(
@@ -793,46 +955,37 @@ class Orchestrator:
         emit: Callable[[dict[str, Any]], None],
     ) -> None:
         """
-        Genuine AI-directed runtime specification synthesis for conceptual/novel visualizations:
-        1. Compact schema-guided JSON generation
-        2. Real `visualizer` tool validation
-        3. At most 1 targeted schema-error repair pass if first attempt had invalid symbols/fields
-        4. Bounded tool-calling fallback only if direct JSON returned no candidate blocks
+        Primary AI-directed runtime specification synthesis (1 primary attempt;
+        shared single repair pass handled deterministically/via Pass B in `_recover_visual_deliverables`):
+        1. Contract-constrained JSON schema prompt
+        2. Real `visualizer` structural validation + `verify_visual_contract_alignment`
         """
         from models.base_client import parse_llm_json_response
+
+        if ctx.cancel_event.is_set() or ctx.components:
+            return
 
         base_prompt = self._build_visual_schema_prompt(command, contract, subj, combined_context, history_messages)
         sys_json = "Return ONLY a single-line minified valid JSON object matching the schema. Zero whitespace formatting, zero prose."
         errs: list[str] = []
         last_bad_json = ""
-        saw_candidates = False
 
-        for attempt in range(2):
-            if ctx.cancel_event.is_set() or ctx.components:
-                break
-            prompt_to_send = base_prompt if attempt == 0 else (
-                f"{base_prompt}\n\nPREVIOUS JSON FAILED VALIDATION:\nErrors: {'; '.join(errs) or 'Malformed JSON'}\n"
-                f"Previous draft: {last_bad_json[:1200]}\n"
-                "Fix the exact errors cleanly: (1) Express y_label strictly as a RHS formula of the x_label independent `variable` (e.g. if x_label is Volume and y_label is Pressure, write expression in terms of 'V' like 'n*R*T/V' or 'k/V' with `variable`: 'V', NEVER '1/P'); "
-                "(2) NEVER list `variable` inside `parameters` or built-ins ('e','pi') inside `constants`; "
-                "(3) Omit `derived_values` or ensure every symbol inside `derived_values` exists in `variable`, `parameters`, or `constants`. Return valid minified JSON only."
-            )
-            ctx.inference_calls += 1
-            jr_raw = self.inference.generate_json(
-                prompt=prompt_to_send,
-                system_prompt=sys_json,
-                max_tokens=850,
-                cancel_event=ctx.cancel_event,
-            )
-            jr = parse_llm_json_response(jr_raw)
-            ctx.total_tokens += jr.tokens_used
-            if jr.user_cancelled or ctx.cancel_event.is_set():
-                break
-            if not jr.success or jr.parsed is None:
-                errs = [jr.error or "Model returned invalid JSON."]
-                last_bad_json = str(getattr(jr_raw, "text", "") or "")
-                continue
+        ctx.inference_calls += 1
+        jr_raw = self.inference.generate_json(
+            prompt=base_prompt,
+            system_prompt=sys_json,
+            max_tokens=950,
+            cancel_event=ctx.cancel_event,
+        )
+        jr = parse_llm_json_response(jr_raw)
+        ctx.total_tokens += jr.tokens_used
+        if jr.user_cancelled or ctx.cancel_event.is_set():
+            return
 
+        if not jr.success or jr.parsed is None:
+            errs = [jr.error or "Model returned invalid JSON."]
+            last_bad_json = str(getattr(jr_raw, "text", "") or "")
+        else:
             parsed = jr.parsed
             if isinstance(parsed, dict) and isinstance(parsed.get("blocks"), list):
                 blocks = parsed["blocks"]
@@ -844,85 +997,29 @@ class Orchestrator:
                 blocks = []
 
             if blocks:
-                saw_candidates = True
                 last_bad_json = json.dumps(parsed, default=str)[:1200]
-                errs = self._validate_and_emit_visual_blocks(blocks, ctx, step_records, raw_candidates, msg_id, emit)
-                if ctx.components:
-                    break
+                errs = self._validate_and_emit_visual_blocks(
+                    blocks, ctx, step_records, raw_candidates, msg_id, emit, contract=contract,
+                )
             else:
                 errs = ["Model JSON contained no valid visual blocks."]
                 last_bad_json = json.dumps(parsed, default=str)[:800]
 
-        # Only if direct JSON yielded no usable blocks/tools at all, try 1 bounded visualizer tool call
-        if not ctx.components and not saw_candidates and not ctx.cancel_event.is_set():
-            tool_schemas = self.tools.get_ollama_tools(["visualizer"])
-            vis_sys = (
-                "Call the `visualizer` tool once with clean validated parameters matching the user request. "
-                "NEVER output Python matplotlib code."
-            )
-            use_prior_vis = bool(getattr(contract, "resolved_context_topic", ""))
-            vis_ctx = combined_context if use_prior_vis else ""
-            if vis_ctx:
-                vis_sys = f"{vis_sys}\n\n{vis_ctx}"
-            vis_hist = history_messages if use_prior_vis else []
-            vis_msgs: list[dict[str, Any]] = [
-                {"role": "system", "content": vis_sys},
-                *[
-                    {"role": m["role"], "content": m["content"]}
-                    for m in (vis_hist or [])
-                    if m.get("role") in ("user", "assistant") and m.get("content")
-                ],
-                {"role": "user", "content": f"USER VISUAL REQUEST ({subj}): {command}"},
-            ]
-            ctx.inference_calls += 1
-            t_resp = self.inference.chat_with_tools(
-                messages=vis_msgs,
-                tools=tool_schemas,
-                complex_reasoning=False,
-                cancel_event=ctx.cancel_event,
-            )
-            ctx.total_tokens += int(getattr(t_resp, "tokens_used", 0) or 0)
-            tcs = t_resp.tool_calls or []
-            if not tcs and (t_resp.text or "").strip().startswith("{"):
-                parsed_tc = self._try_parse_json_tool(t_resp.text)
-                if parsed_tc and parsed_tc.get("tool_name") == "visualizer":
-                    tcs = [{"function": {"name": "visualizer", "arguments": parsed_tc.get("tool_params") or {}}}]
-            for tc in tcs:
-                fn = tc.get("function") or {}
-                if str(fn.get("name") or "").strip() != "visualizer":
-                    continue
-                raw_args = fn.get("arguments") or {}
-                if isinstance(raw_args, str):
-                    try:
-                        raw_args = json.loads(raw_args)
-                    except Exception:
-                        raw_args = {}
-                if isinstance(raw_args.get("component"), dict):
-                    raw_candidates.append(raw_args["component"])
-                elif raw_args.get("expression") or raw_args.get("widget_template"):
-                    raw_candidates.append({"type": "interactive_widget", "title": raw_args.get("title") or subj, "data": raw_args})
-                s_ok, s_err, v_args = self.tools.validate_params("visualizer", raw_args)
-                if not s_ok:
-                    continue
-                st = time.perf_counter()
-                t_res = self.tools.execute("visualizer", v_args)
-                dur_ms = int((time.perf_counter() - st) * 1000)
+        if not ctx.components and errs:
+            # Ensure `_recover_visual_deliverables` has full diagnostic error context even if JSON parsing failed
+            has_err_rec = any(s.get("error") for s in step_records)
+            if not has_err_rec:
                 step_records.append({
                     "step_number": len(step_records) + 1,
-                    "tool_name": "visualizer",
-                    "params": v_args,
-                    "success": t_res.success,
-                    "output": t_res.output or "",
-                    "error": t_res.error or "",
-                    "duration_ms": dur_ms,
-                    "data": t_res.data or {},
-                    "verified": t_res.verified,
+                    "tool_name": "visualizer_synthesis",
+                    "params": {"action": "generate_json", "subject": subj},
+                    "success": False,
+                    "output": "",
+                    "error": "; ".join(errs),
+                    "duration_ms": 0,
+                    "data": {"raw_preview": last_bad_json[:500]},
+                    "verified": False,
                 })
-                if t_res.success:
-                    for comp in (t_res.data or {}).get("components") or []:
-                        if comp not in ctx.components:
-                            ctx.components.append(comp)
-                            emit({"type": "visual_component", "component": comp, "message_id": msg_id})
 
     @staticmethod
     def _inspect_visual_deliverables(
@@ -934,11 +1031,12 @@ class Orchestrator:
         missing: list[str] = []
         for dv in (contract.deliverables or []):
             if dv.required and dv.type in VISUAL_DELIVERABLE_TYPES:
-                if not any(dv.type in get_component_capabilities(c) for c in valid_comps):
+                if not any(verify_visual_contract_alignment(c, dv, contract)[0] for c in valid_comps):
                     missing.append(dv.type)
         has_interactive = any(
             DeliverableType.INTERACTIVE_WIDGET in get_component_capabilities(c)
             and normalize_component_type(c.get("type")) in ("interactive_widget", "interactive_demo", "interactive_calculator", "quiz", "flashcards")
+            and verify_visual_contract_alignment(c, None, contract)[0]
             for c in valid_comps
         )
         return missing, has_interactive
@@ -1047,8 +1145,51 @@ class Orchestrator:
                             for s in syms
                         ]
                         d["params"] = {p["id"]: p["default"] for p in d["parameters"]}
+        elif cand_type == "math_graph":
+            from core.canvas_schema import _SAFE_CONSTS
+
+            if not d.get("expressions") and d.get("expression"):
+                d["expressions"] = [{"expr": str(d["expression"]), "label": str(d.get("y_label") or cand.get("title") or "Curve")}]
+            if isinstance(d.get("domain"), dict):
+                dom = d["domain"]
+                if "min" in dom and "x_min" not in d:
+                    d["x_min"] = dom["min"]
+                if "max" in dom and "x_max" not in d:
+                    d["x_max"] = dom["max"]
+            if isinstance(d.get("constants"), dict):
+                cleaned_consts = {k: v for k, v in d["constants"].items() if str(k).strip().lower() not in _SAFE_CONSTS}
+                d["constants"] = cleaned_consts
+        elif cand_type in ("bar_chart", "line_chart", "pie_chart", "donut_chart", "histogram"):
+            if not d.get("labels") and isinstance(d.get("categories"), list):
+                d["labels"] = d["categories"]
+            if not d.get("series") and isinstance(d.get("values"), list):
+                d["series"] = [{"name": str(d.get("y_label") or d.get("unit") or cand.get("title") or "Values"), "values": d["values"]}]
+        elif cand_type == "scatter_plot":
+            if not d.get("series") and isinstance(d.get("points"), list):
+                d["series"] = [{"name": str(cand.get("title") or "Data"), "values": d["points"]}]
+        elif cand_type == "flowchart":
+            if (not d.get("nodes")) and isinstance(d.get("mermaid"), str):
+                parsed_fc = parse_mermaid_to_flowchart_spec(d["mermaid"])
+                if parsed_fc and isinstance(parsed_fc.get("data"), dict):
+                    d = parsed_fc["data"]
         cand["data"] = d
         return cand
+
+    @staticmethod
+    def _component_matches_contract(comp: dict[str, Any], contract: TaskContract) -> tuple[bool, str]:
+        """Check whether a structurally valid component matches at least one required visual deliverable or contract constraints."""
+        req_vis = [d for d in (contract.deliverables or []) if d.required and d.type in VISUAL_DELIVERABLE_TYPES]
+        if not req_vis:
+            primary_dv = contract.primary_visual_deliverable() if hasattr(contract, "primary_visual_deliverable") else None
+            return verify_visual_contract_alignment(comp, primary_dv, contract)
+        last_err = ""
+        for dv in req_vis:
+            ok, reason = verify_visual_contract_alignment(comp, dv, contract)
+            if ok:
+                return True, "OK"
+            if reason:
+                last_err = reason
+        return False, last_err or "Component does not satisfy requested visualization contract."
 
     def _recover_visual_deliverables(
         self,
@@ -1062,31 +1203,33 @@ class Orchestrator:
     ) -> None:
         """
         Bounded two-step component recovery:
-          1. Normalize incomplete fields / defaults deterministically and re-validate.
-          2. Run at most 1 structured JSON repair synthesis via local model if still missing
-             (applying the same deterministic normalization to repaired blocks before giving up).
-        Never fakes passing interactive components when validation fails.
+          1. Normalize incomplete fields / defaults deterministically and re-validate + verify alignment.
+          2. Run at most 1 shared structured JSON repair synthesis via local model (`ctx.visual_repairs_used < 1`)
+             strictly constrained to the requested visualization contract schema.
+        Never substitutes an unrelated chart family or fakes passing components.
         """
         missing, _ = self._inspect_visual_deliverables(contract, ctx.components)
         if ctx.components and not missing:
             return
 
-        # Pass A: Deterministic normalization of malformed raw candidates (e.g. missing domain/parameters/mismatched variable)
+        # Pass A: Deterministic normalization of malformed raw candidates (must satisfy contract alignment too!)
         for rc in raw_candidates[:6]:
             if not isinstance(rc, dict):
                 continue
             cand = self._normalize_visual_candidate(rc)
             ok_r, clean_r, _ = validate_visual_component(cand)
             if ok_r and clean_r not in ctx.components:
-                ctx.components.append(clean_r)
-                emit({"type": "visual_component", "component": clean_r, "message_id": msg_id})
+                ok_a, _ = self._component_matches_contract(clean_r, contract)
+                if ok_a:
+                    ctx.components.append(clean_r)
+                    emit({"type": "visual_component", "component": clean_r, "message_id": msg_id})
 
         missing, _ = self._inspect_visual_deliverables(contract, ctx.components)
         if ctx.components and not missing:
             self._push_activity(ctx, emit, "Recovered incomplete visual schema deterministically", "completed")
             return
 
-        # Pass A2: Fourier / safe inline interactive promotion if INTERACTIVE_WIDGET missing
+        # Pass A2: Fourier safe inline interactive promotion ONLY if explicitly requested
         if DeliverableType.INTERACTIVE_WIDGET in missing:
             subj_low = f"{command} {contract.resolved_context_topic or ''}".lower()
             if "fourier" in subj_low:
@@ -1098,14 +1241,17 @@ class Orchestrator:
                 })
                 if w_res.success and (w_res.data or {}).get("component"):
                     w_comp = w_res.data["component"]
-                    ctx.components.append(w_comp)
-                    emit({"type": "visual_component", "component": w_comp, "message_id": msg_id})
+                    ok_a, _ = self._component_matches_contract(w_comp, contract)
+                    if ok_a:
+                        ctx.components.append(w_comp)
+                        emit({"type": "visual_component", "component": w_comp, "message_id": msg_id})
 
         missing, _ = self._inspect_visual_deliverables(contract, ctx.components)
-        if (ctx.components and not missing) or ctx.cancel_event.is_set():
+        if (ctx.components and not missing) or ctx.cancel_event.is_set() or ctx.visual_repairs_used >= 1:
             return
 
-        # Pass B: Single bounded JSON schema repair attempt via local LLM
+        # Pass B: Shared single bounded JSON schema repair attempt via local LLM
+        ctx.visual_repairs_used += 1
         self._push_activity(ctx, emit, f"Repairing missing deliverable(s): {', '.join(missing or ['visual'])}...", "running")
         from models.base_client import parse_llm_json_response
 
@@ -1120,29 +1266,32 @@ class Orchestrator:
             "",
         )
         last_draft_str = json.dumps(raw_candidates[-1], default=str)[:900] if raw_candidates else ""
-        wants_int_rep = DeliverableType.INTERACTIVE_WIDGET in (missing or []) or contract.intent == IntentCategory.INTERACTIVE_EXPLANATION
-        rep_schema = (
-            '- Interactive explorer (REQUIRED): {"type":"interactive_widget","title":"...","data":{"widget_type":"function_explorer","variable":"<X_AXIS_SYM>","x_label":"<X name>","y_label":"<Y name>","expression":"<RHS_formula_of_variable>","domain":{"min":0.1,"max":10},"parameters":[{"id":"<sym>","label":"...","default":1,"min":0.1,"max":10,"step":0.1}],"constants":{"<c>":{"value":1,"unit":""}}}}\n'
-            if wants_int_rep
-            else (
-                '- Interactive explorer OR Static math plot: use "interactive_widget" (function_explorer with parameters) OR {"type":"math_graph","title":"...","data":{"variable":"<X_AXIS_SYM>","constants":{"<sym>":<num>},"expressions":[{"expr":"<RHS_formula>","label":"..."}],"x_min":0,"x_max":10,"x_label":"...","y_label":"..."}}\n'
-                '- Chart / diagram / flowchart / comparison: use "bar_chart", "line_chart", "pie_chart", "diagram", "flowchart", or "comparison".\n'
-            )
+        schema_lines = self._schema_snippets_for_contract(contract)
+        rep_schema = "\n".join(schema_lines)
+        primary_dv = contract.primary_visual_deliverable() if hasattr(contract, "primary_visual_deliverable") else None
+        vis_meta = getattr(contract, "visualization", {}) or {}
+        eq_or_data = (primary_dv.equation_or_dataset if primary_dv and primary_dv.equation_or_dataset != "" else "") or vis_meta.get("equation_or_dataset")
+        exact_req = (primary_dv.exact_component_type if primary_dv else "") or str(vis_meta.get("exact_component_type") or "")
+        family_req = (primary_dv.visualization_family if primary_dv else "") or str(vis_meta.get("family") or "")
+
+        is_math_schema = any(s for s in schema_lines if "function_explorer" in s or "math_graph" in s)
+        math_err_hint = (
+            "Fix cleanly: express y_label ONLY in terms of the horizontal x_label input symbol `variable` "
+            "(NEVER put the dependent y-axis symbol inside `expression` or `derived_values`, and NEVER list `variable` in `parameters`).\n"
+            if is_math_schema else
+            "Fix cleanly: strictly follow the exact requested component type, categories, values, labels, and structure above.\n"
         )
         repair_prompt = (
             f"USER REQUEST: {command}\n"
             f"RESOLVED SUBJECT: {resolved_subject}\n"
             f"MISSING DELIVERABLES: {missing or [d.type for d in contract.deliverables]}\n"
+            + (f"REQUIRED COMPONENT TYPE: {exact_req}\n" if exact_req else "")
+            + (f"VISUALIZATION FAMILY: {family_req}\n" if family_req else "")
+            + (f"SUPPLIED EQUATION / DATA TO PRESERVE: {json.dumps(eq_or_data, ensure_ascii=False)[:500]}\n" if eq_or_data else "")
             + (f"PREVIOUS DRAFT: {last_draft_str}\n" if last_draft_str else "")
-            + (
-                f"PREVIOUS VALIDATION ERROR: {last_vis_err}\n"
-                "Fix cleanly: express y_label ONLY in terms of the horizontal x_label input symbol `variable` "
-                "(e.g. when plotting Y vs X, write expression using X as `variable` and coefficients in `parameters`/`constants`; "
-                "NEVER put the dependent y-axis symbol inside `expression` or `derived_values`, and NEVER list `variable` in `parameters`).\n"
-                if last_vis_err else ""
-            )
-            + "Return ONLY a JSON object matching {\"version\": 1, \"blocks\": [ ... ]}.\n"
-            "Supported block types:\n"
+            + (f"PREVIOUS VALIDATION ERROR: {last_vis_err}\n{math_err_hint}" if last_vis_err else "")
+            + 'Return ONLY a JSON object matching {"version": 1, "blocks": [ ... ]}.\n'
+            "Allowed schema for this repair:\n"
             + rep_schema
         )
         rep = self.inference.generate_json(
@@ -1157,34 +1306,37 @@ class Orchestrator:
         errs_rep: list[str] = []
         valid_blk: list[dict[str, Any]] = []
         if parsed:
-            ok_blk, valid_blk, errs_rep = validate_response_blocks(parsed)
-            if ok_blk:
-                for comp in valid_blk:
-                    if comp not in ctx.components:
-                        ctx.components.append(comp)
-                        emit({"type": "visual_component", "component": comp, "message_id": msg_id})
-                        added_rep = True
-            else:
-                raw_rep_blocks = parsed.get("blocks") if isinstance(parsed.get("blocks"), list) else ([parsed] if parsed.get("type") else [])
-                for rb in raw_rep_blocks[:4]:
-                    if not isinstance(rb, dict):
-                        continue
+            raw_rep_blocks = (
+                parsed.get("blocks")
+                if isinstance(parsed.get("blocks"), list)
+                else ([parsed] if parsed.get("type") else [])
+            )
+            for rb in raw_rep_blocks[:4]:
+                if not isinstance(rb, dict):
+                    continue
+                ok_r, clean_r, err_r = validate_visual_component(rb)
+                if not ok_r:
                     norm_rb = self._normalize_visual_candidate(rb)
                     ok_r, clean_r, err_r = validate_visual_component(norm_rb)
-                    if ok_r and clean_r not in ctx.components:
-                        ctx.components.append(clean_r)
-                        emit({"type": "visual_component", "component": clean_r, "message_id": msg_id})
-                        added_rep = True
-                        valid_blk.append(clean_r)
-                    elif err_r:
-                        errs_rep.append(str(err_r))
+                if ok_r:
+                    ok_a, err_a = self._component_matches_contract(clean_r, contract)
+                    if ok_a:
+                        if clean_r not in ctx.components:
+                            ctx.components.append(clean_r)
+                            emit({"type": "visual_component", "component": clean_r, "message_id": msg_id})
+                            added_rep = True
+                            valid_blk.append(clean_r)
+                    elif err_a:
+                        errs_rep.append(err_a)
+                elif err_r:
+                    errs_rep.append(str(err_r))
         step_records.append({
             "step_number": len(step_records) + 1,
             "tool_name": "visualizer_recovery",
             "params": {"missing": missing},
             "success": added_rep,
             "output": f"Recovered {len(valid_blk) if added_rep else 0} valid component(s)" if added_rep else "",
-            "error": "" if added_rep else ("; ".join(errs_rep) or jr.error or "Recovery synthesis produced no valid component."),
+            "error": "" if added_rep else ("; ".join(errs_rep) or jr.error or "Recovery synthesis produced no valid aligned component."),
             "duration_ms": 0,
             "data": {},
             "verified": added_rep,
@@ -1205,57 +1357,91 @@ class Orchestrator:
         step_records: list[dict[str, Any]] = []
         raw_candidates: list[dict[str, Any]] = []
         subj = contract.topic or contract.resolved_context_topic or "visualization"
+        primary_dv = contract.primary_visual_deliverable() if hasattr(contract, "primary_visual_deliverable") else None
+        vis_meta = getattr(contract, "visualization", {}) or {}
+        provenance = (primary_dv.source_provenance if primary_dv else "") or str(vis_meta.get("source_provenance") or "")
+        has_context_numbers = bool(primary_dv and primary_dv.equation_or_dataset) or bool(
+            re.search(r"(?:^|\n)\[(?:ATTACHED\s+FILE|MEMORY)|[A-Za-z][^=\n:]{0,20}[=:]\s*-?\d", combined_context or "", re.I)
+        )
+        offline_data_missing = bool(
+            not contract.canvas_hint
+            and provenance == "unavailable_offline"
+            and not has_context_numbers
+        )
 
-        self._push_activity(ctx, emit, f"Preparing {subj} visualization...", "running")
-        emit({"type": "task_stage", "stage": "visualizing", "message": f"Synthesizing {subj} graph..."})
-
-        # Phase 1: Produce validated Canvas component(s) via VisualizationTool
-        if contract.canvas_hint:
-            hint_comps = [
-                dict(c) for c in (contract.canvas_hint.get("components") or []) if isinstance(c, dict)
-            ]
-            if not hint_comps and isinstance(contract.canvas_hint.get("component"), dict):
-                hint_comps = [dict(contract.canvas_hint["component"])]
-            for s_idx, raw_comp in enumerate(hint_comps, 1):
-                raw_candidates.append(raw_comp)
-                st = time.perf_counter()
-                t_res: ToolResult = self.tools.execute("visualizer", {"action": "validate_component", "component": raw_comp})
-                dur_ms = int((time.perf_counter() - st) * 1000)
-                step_records.append({
-                    "step_number": s_idx,
-                    "tool_name": "visualizer",
-                    "params": {"action": "validate_component", "type": raw_comp.get("type"), "title": raw_comp.get("title")},
-                    "success": t_res.success,
-                    "output": t_res.output or "",
-                    "error": t_res.error or "",
-                    "duration_ms": dur_ms,
-                    "data": t_res.data or {},
-                    "verified": t_res.verified,
-                })
-                if t_res.success:
-                    comps = (t_res.data or {}).get("components") or ([t_res.data["component"]] if (t_res.data or {}).get("component") else [])
-                    for comp in comps:
-                        ctx.components.append(comp)
-                        emit({"type": "visual_component", "component": comp, "message_id": msg_id})
+        if offline_data_missing:
+            self._push_activity(ctx, emit, f"Empirical data for {subj} unavailable offline", "completed")
+            step_records.append({
+                "step_number": 1,
+                "tool_name": "visualizer",
+                "params": {"action": "check_data_provenance", "subject": subj},
+                "success": False,
+                "output": "",
+                "error": "Empirical real-world statistics are unavailable offline and no supplied dataset was provided.",
+                "duration_ms": 0,
+                "data": {"provenance": provenance},
+                "verified": False,
+            })
         else:
-            # Genuine AI-directed runtime specification generation + validator-backed single repair loop
-            self._synthesize_visual_via_ai(
-                command=command,
-                contract=contract,
-                subj=subj,
-                combined_context=combined_context,
-                history_messages=history_messages,
-                ctx=ctx,
-                step_records=step_records,
-                raw_candidates=raw_candidates,
-                msg_id=msg_id,
-                emit=emit,
-            )
+            self._push_activity(ctx, emit, f"Preparing {subj} visualization...", "running")
+            emit({"type": "task_stage", "stage": "visualizing", "message": f"Synthesizing {subj} visual..."})
 
-        # Phase 1.5: Bounded validation & recovery before prose generation
-        self._recover_visual_deliverables(command, contract, ctx, step_records, raw_candidates, msg_id, emit)
+            # Phase 1: Produce validated Canvas component(s) via VisualizationTool
+            if contract.canvas_hint:
+                hint_comps = [
+                    dict(c) for c in (contract.canvas_hint.get("components") or []) if isinstance(c, dict)
+                ]
+                if not hint_comps and isinstance(contract.canvas_hint.get("component"), dict):
+                    hint_comps = [dict(contract.canvas_hint["component"])]
+                for s_idx, raw_comp in enumerate(hint_comps, 1):
+                    raw_candidates.append(raw_comp)
+                    st = time.perf_counter()
+                    t_res: ToolResult = self.tools.execute("visualizer", {"action": "validate_component", "component": raw_comp})
+                    dur_ms = int((time.perf_counter() - st) * 1000)
+                    emitted_hint = False
+                    step_err = t_res.error or ""
+                    step_ok = t_res.success
+                    if t_res.success:
+                        comps = (t_res.data or {}).get("components") or ([t_res.data["component"]] if (t_res.data or {}).get("component") else [])
+                        for comp in comps:
+                            ok_a, err_a = self._component_matches_contract(comp, contract)
+                            if not ok_a:
+                                step_ok = False
+                                step_err = err_a
+                                continue
+                            ctx.components.append(comp)
+                            emit({"type": "visual_component", "component": comp, "message_id": msg_id})
+                            emitted_hint = True
+                    step_records.append({
+                        "step_number": s_idx,
+                        "tool_name": "visualizer",
+                        "params": {"action": "validate_component", "type": raw_comp.get("type"), "title": raw_comp.get("title")},
+                        "success": bool(step_ok and emitted_hint),
+                        "output": (t_res.output or "") if step_ok else "",
+                        "error": step_err,
+                        "duration_ms": dur_ms,
+                        "data": t_res.data or {},
+                        "verified": bool(t_res.verified and step_ok and emitted_hint),
+                    })
+            else:
+                # Genuine AI-directed runtime specification generation + shared single-repair budget
+                self._synthesize_visual_via_ai(
+                    command=command,
+                    contract=contract,
+                    subj=subj,
+                    combined_context=combined_context,
+                    history_messages=history_messages,
+                    ctx=ctx,
+                    step_records=step_records,
+                    raw_candidates=raw_candidates,
+                    msg_id=msg_id,
+                    emit=emit,
+                )
 
-        if not ctx.components:
+            # Phase 1.5: Bounded validation & recovery before prose generation
+            self._recover_visual_deliverables(command, contract, ctx, step_records, raw_candidates, msg_id, emit)
+
+        if not ctx.components and not offline_data_missing:
             self._push_activity(ctx, emit, f"Could not generate {subj} visualization", "failed", "Visualizer produced no valid component")
             vrep = self.verifier.verify_task(
                 command, step_records, task_id=ctx.task_id, conversation_id=ctx.conversation_id,
@@ -1285,28 +1471,38 @@ class Orchestrator:
             )
 
         missing_vis, has_interactive = self._inspect_visual_deliverables(contract, ctx.components)
-        if missing_vis:
+        if offline_data_missing:
+            missing_vis = []
+        elif missing_vis:
             self._push_activity(
                 ctx, emit,
                 f"Partial visual output (missing: {', '.join(missing_vis)})",
                 "failed",
                 f"Missing required visual deliverable(s): {missing_vis}",
             )
-        else:
+        elif ctx.components:
             self._push_activity(ctx, emit, f"Rendered {ctx.components[0].get('title') or subj}", "completed")
 
         # Phase 2: Stream concise or educational explanation anchored to VERIFIED component capabilities
         comp_summary = "; ".join(f"{c.get('type')}: '{c.get('title')}'" for c in ctx.components)
         vis_status = {
+            "offline_data_missing": offline_data_missing,
             "interactive_missing": DeliverableType.INTERACTIVE_WIDGET in missing_vis,
             "has_interactive": has_interactive,
-            "reason": f"Missing {missing_vis}" if missing_vis else "",
+            "rendered_types": [normalize_component_type(c.get("type")) for c in ctx.components],
+            "reason": f"Missing {missing_vis}" if missing_vis else ("Empirical data unavailable offline" if offline_data_missing else ""),
         }
-        sys_prompt = build_chat_system_prompt(contract.response_mode, needs_visual_note=True, contract=contract, visual_status=vis_status)
+        sys_prompt = build_chat_system_prompt(contract.response_mode, needs_visual_note=bool(ctx.components or offline_data_missing), contract=contract, visual_status=vis_status)
         ctx_block = f"{combined_context}\n\n" if combined_context else ""
         if contract.resolved_context_topic:
             ctx_block += f"RESOLVED CONTEXT TOPIC: {contract.resolved_context_topic}\n"
-        ctx_block += f"ALREADY RENDERED VISUAL IN CHAT ABOVE YOUR ANSWER: {comp_summary}\n"
+        if ctx.components:
+            ctx_block += f"ALREADY RENDERED VISUAL IN CHAT ABOVE YOUR ANSWER: {comp_summary}\n"
+        elif offline_data_missing:
+            ctx_block += (
+                "VERIFICATION CONSTRAINT: NO VISUAL WAS RENDERED ABOVE because empirical statistics are unavailable offline "
+                "and no local dataset was supplied. Do NOT claim any graph or chart is displayed, and do NOT invent historical numbers.\n"
+            )
         if missing_vis:
             ctx_block += (
                 f"VERIFICATION CONSTRAINT: Deliverable(s) {missing_vis} FAILED to generate cleanly. "
@@ -1382,12 +1578,15 @@ class Orchestrator:
             )
 
         if not resp.success:
-            ans = f"Rendered **{ctx.components[0].get('title') or subj}** directly above. *(Note: summary text paused — {resp.error or 'model unavailable'}.)*"
+            if ctx.components:
+                ans = f"Rendered **{ctx.components[0].get('title') or subj}** directly above. *(Note: summary text paused — {resp.error or 'model unavailable'}.)*"
+            else:
+                ans = f"Could not generate explanation for **{subj}** — {resp.error or 'model unavailable'}."
         else:
             ans = sanitize_model_output(resp.text)
-            if not contract.code_requested and ctx.components:
+            if not contract.code_requested:
                 ans = self._strip_unrequested_plotting_code(ans)
-            if not ans or len(ans.strip()) < 25:
+            if (not ans or len(ans.strip()) < 25) and ctx.components:
                 ans = (
                     f"Displayed interactive **{ctx.components[0].get('title') or subj}** above. Use the parameter sliders or Reset control directly on the graph."
                     if has_interactive
@@ -1404,14 +1603,15 @@ class Orchestrator:
             final_output=ans,
         )
         if not vrep.verified:
-            # Never claim interactive sliders/controls succeeded if independent verification failed
+            # Never claim interactive sliders/controls or rendered visuals succeeded if verification failed or data was unavailable
             false_claim_re = re.compile(
                 r"[^.!?\n]*(?:\b(?:use|adjust|drag|move|try|manipulate)\s+(?:the\s+)?(?:interactive\s+)?(?:sliders?|controls?|handles?|knobs?)\b|"
-                r"\binteractive\s+(?:graph|chart|widget)\s+(?:above|has\s+been\s+rendered|is\s+shown)\b)[^.!?\n]*[.!?]?",
+                r"\b(?:interactive\s+(?:graph|chart|widget)|chart\s+above|graph\s+above|visual\s+above)\s+(?:above|has\s+been\s+rendered|is\s+shown|is\s+displayed)\b)[^.!?\n]*[.!?]?",
                 re.IGNORECASE,
             )
             cleaned_ans = false_claim_re.sub("", ans).strip()
-            fail_banner = f"> **Verification Incomplete ({vrep.overall_status}):** {'; '.join(vrep.failures) or vrep.summary}"
+            status_lbl = "Offline Data Unavailable" if offline_data_missing else f"Verification Incomplete ({vrep.overall_status})"
+            fail_banner = f"> **{status_lbl}:** {'; '.join(vrep.failures) or vrep.summary}"
             ans = f"{fail_banner}\n\n{cleaned_ans}".strip()
 
         emit({"type": "verification_result", "verified": vrep.verified, "summary": vrep.summary, "checks": vrep.checks, "outcomes": vrep.outcomes, "overall_status": vrep.overall_status, "delivery_stage": vrep.delivery_stage})
@@ -1439,6 +1639,257 @@ class Orchestrator:
             response_mode=contract.response_mode,
         )
 
+    _CHAT_FENCE_SCAN_RE = re.compile(
+        r"```(?P<lang>[a-zA-Z0-9_+#-]*)[ \t]*\n(?P<body>[\s\S]*?)```[ \t]*\n?",
+        re.IGNORECASE,
+    )
+    _UNCLOSED_ARIA_CANVAS_RE = re.compile(
+        r"(?:^|\n)```aria-canvas[ \t]*\n([\s\S]*)\Z",
+        re.IGNORECASE,
+    )
+
+    def _process_chat_embedded_visuals(
+        self,
+        *,
+        command: str,
+        ans: str,
+        contract: TaskContract,
+        ctx: _ExecutionContext,
+        step_records: list[dict[str, Any]],
+        msg_id: str,
+        emit: Callable[[dict[str, Any]], None],
+    ) -> str:
+        """
+        Parse, validate, semantically align, and (with at most 1 bounded repair) recover
+        visual components embedded inside ordinary explanations (`aria-canvas` or supported Mermaid),
+        while stripping pseudo-chart fences and preserving all legitimate code blocks.
+        """
+        from models.base_client import LLMResponse, parse_llm_json_response
+
+        if not ans:
+            return ans
+
+        def _parse_fenced_json(txt: str) -> Any:
+            res_j = parse_llm_json_response(LLMResponse(text=txt, model="embedded", provider="local", success=True))
+            return res_j.parsed if res_j.success else None
+
+        extracted_blocks: list[dict[str, Any]] = []
+        raw_candidates: list[dict[str, Any]] = []
+        visual_errs: list[str] = []
+        attempted_visual = False
+
+        parts: list[str] = []
+        last_idx = 0
+        for m in self._CHAT_FENCE_SCAN_RE.finditer(ans):
+            parts.append(ans[last_idx:m.start()])
+            last_idx = m.end()
+            full_fence = m.group(0)
+            lang = (m.group("lang") or "").strip().lower()
+            body = m.group("body") or ""
+
+            if lang == "aria-canvas":
+                attempted_visual = True
+                parsed_obj = _parse_fenced_json(body.strip())
+                if isinstance(parsed_obj, dict):
+                    if isinstance(parsed_obj.get("blocks"), list):
+                        extracted_blocks.extend(b for b in parsed_obj["blocks"] if isinstance(b, dict))
+                    elif parsed_obj.get("type"):
+                        extracted_blocks.append(parsed_obj)
+                    else:
+                        visual_errs.append("aria-canvas block lacked a visual 'type'.")
+                else:
+                    visual_errs.append("Malformed JSON inside aria-canvas fence.")
+                parts.append("\n")
+                continue
+
+            if not contract.code_requested and lang in ("json", ""):
+                parsed_obj = _parse_fenced_json(body.strip())
+                if isinstance(parsed_obj, dict):
+                    is_aria_blocks = isinstance(parsed_obj.get("blocks"), list) and any(
+                        isinstance(b, dict) and normalize_component_type(b.get("type")) in COMPONENT_REGISTRY
+                        for b in parsed_obj["blocks"]
+                    )
+                    is_single_aria = (
+                        bool(parsed_obj.get("type"))
+                        and normalize_component_type(parsed_obj.get("type")) in COMPONENT_REGISTRY
+                        and isinstance(parsed_obj.get("data"), dict)
+                    )
+                    if is_aria_blocks or is_single_aria:
+                        attempted_visual = True
+                        if is_aria_blocks:
+                            extracted_blocks.extend(b for b in parsed_obj["blocks"] if isinstance(b, dict))
+                        else:
+                            extracted_blocks.append(parsed_obj)
+                        parts.append("\n")
+                        continue
+
+            if not contract.code_requested:
+                is_pseudo_chart = lang in ("vega", "vega-lite", "chartjs", "echarts", "plotly", "ascii-chart") or bool(
+                    re.search(r"^\s*(?:%%[^\n]*\n\s*)*xychart(?:-beta)?\b", body, re.I)
+                )
+                if is_pseudo_chart:
+                    attempted_visual = True
+                    visual_errs.append("Pseudo-chart Markdown syntax is unsupported; generate a structured ARIA chart component.")
+                    parts.append("\n")
+                    continue
+
+                if lang in ("mermaid", "flowchart"):
+                    hdr = ""
+                    for ln in body.splitlines():
+                        st = ln.strip()
+                        if not st or st.startswith("%%") or st.startswith("---"):
+                            continue
+                        hdr = st
+                        break
+                    if re.match(r"^(?:flowchart|graph)\b", hdr, re.I):
+                        attempted_visual = True
+                        spec = parse_mermaid_to_flowchart_spec(body)
+                        if spec:
+                            extracted_blocks.append({
+                                "type": "flowchart",
+                                "title": spec.get("title") or contract.topic or "Flowchart",
+                                "data": spec,
+                            })
+                        else:
+                            visual_errs.append("Malformed Mermaid flowchart block.")
+                        parts.append("\n")
+                        continue
+                    if re.match(r"^pie\b", hdr, re.I):
+                        attempted_visual = True
+                        spec = parse_mermaid_pie_spec(body)
+                        if spec:
+                            extracted_blocks.append({
+                                "type": "pie_chart",
+                                "title": spec.get("title") or contract.topic or "Distribution",
+                                "data": spec,
+                            })
+                        else:
+                            visual_errs.append("Malformed Mermaid pie chart block.")
+                        parts.append("\n")
+                        continue
+                    if re.match(r"^(?:quadrantChart|sankey(?:-beta)?)\b", hdr, re.I):
+                        attempted_visual = True
+                        visual_errs.append(f"Unsupported Mermaid chart syntax '{hdr.split()[0]}' cannot be rendered as a flowchart.")
+                        parts.append("\n")
+                        continue
+                    # Other Mermaid diagram types (e.g. sequenceDiagram/erDiagram): preserve untouched cleanly
+
+                if lang in ("python", "py", "") and re.search(
+                    r"\b(?:import\s+matplotlib|from\s+matplotlib|plt\.(?:plot|show|figure))\b", body, re.I
+                ) and (attempted_visual or (contract.visualization or {}).get("necessity") != "none"):
+                    attempted_visual = True
+                    visual_errs.append("Unrequested Python plotting code stripped in favor of interactive visualization.")
+                    parts.append("\n")
+                    continue
+
+            parts.append(full_fence)
+
+        parts.append(ans[last_idx:])
+        cleaned = "".join(parts)
+
+        # Strip any incomplete trailing ```aria-canvas block cleanly and recover if JSON completed enough
+        m_unclosed = self._UNCLOSED_ARIA_CANVAS_RE.search(cleaned)
+        if m_unclosed:
+            attempted_visual = True
+            partial_json = _parse_fenced_json(m_unclosed.group(1).strip())
+            if isinstance(partial_json, dict) and partial_json.get("type"):
+                extracted_blocks.append(partial_json)
+            else:
+                visual_errs.append("Incomplete trailing aria-canvas visual block.")
+            cleaned = cleaned[:m_unclosed.start()].rstrip()
+
+        if not contract.code_requested:
+            cleaned = self._strip_unrequested_plotting_code(cleaned)
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+        if extracted_blocks:
+            errs = self._validate_and_emit_visual_blocks(
+                extracted_blocks, ctx, step_records, raw_candidates, msg_id, emit, contract=contract,
+            )
+            visual_errs.extend(errs)
+            if not ctx.components and raw_candidates:
+                for rc in raw_candidates[:4]:
+                    norm_rc = self._normalize_visual_candidate(rc)
+                    errs_norm = self._validate_and_emit_visual_blocks(
+                        [norm_rc], ctx, step_records, [], msg_id, emit, contract=contract,
+                    )
+                    if errs_norm:
+                        visual_errs.extend(errs_norm)
+
+        # Single bounded repair ONLY if an embedded visual was attempted/misaligned and failed (never regenerates prose!)
+        if (
+            not ctx.components
+            and not ctx.cancel_event.is_set()
+            and ctx.visual_repairs_used < 1
+            and not contract.code_requested
+            and (attempted_visual or visual_errs)
+        ):
+            ctx.visual_repairs_used += 1
+            subj = contract.topic or contract.resolved_context_topic or "concept"
+            self._push_activity(ctx, emit, f"Repairing embedded visual for {subj}...", "running")
+            ctx.inference_calls += 1
+            schema_lines = self._schema_snippets_for_contract(contract)
+            rep_prompt = (
+                f"USER QUESTION ({subj}): {command}\n"
+                f"REPAIR REASON: {'; '.join(dict.fromkeys(visual_errs)) or 'Embedded visual was invalid or mismatched the concept.'}\n"
+                "Rules: Generate ONE structured ARIA Canvas JSON block matching the exact underlying relationship.\n"
+                "- If explaining a probability distribution, bell curve, density, or mathematical curve: emit `math_graph` or `interactive_widget` (`function_explorer`), NEVER `flowchart`!\n"
+                "- If explaining empirical/illustrative categories: emit `bar_chart` / `line_chart` / `pie_chart` (with illustrative=true unless user provided data).\n"
+                "- If explaining sequential steps/algorithms/decision workflow: emit `flowchart` with concise node labels & edges.\n"
+                "Return ONLY minified valid JSON: {\"version\":1,\"blocks\":[{...}]}\n"
+                + "\n".join(schema_lines[:4])
+            )
+            rep = self.inference.generate_json(
+                prompt=rep_prompt,
+                system_prompt="Return ONLY strict valid ARIA Canvas JSON. Zero prose.",
+                max_tokens=850,
+                cancel_event=ctx.cancel_event,
+            )
+            jr = parse_llm_json_response(rep)
+            ctx.total_tokens += jr.tokens_used
+            parsed = jr.parsed if isinstance(jr.parsed, dict) else None
+            rep_blocks: list[dict[str, Any]] = []
+            if parsed:
+                if isinstance(parsed.get("blocks"), list):
+                    rep_blocks = [b for b in parsed["blocks"] if isinstance(b, dict)]
+                elif parsed.get("type"):
+                    rep_blocks = [parsed]
+            repaired_ok = False
+            for rb in rep_blocks[:2]:
+                ok_r, clean_r, _ = validate_visual_component(rb)
+                if not ok_r:
+                    ok_r, clean_r, _ = validate_visual_component(self._normalize_visual_candidate(rb))
+                if ok_r:
+                    ok_a, _ = self._component_matches_contract(clean_r, contract)
+                    if ok_a and clean_r not in ctx.components:
+                        ctx.components.append(clean_r)
+                        emit({"type": "visual_component", "component": clean_r, "message_id": msg_id})
+                        repaired_ok = True
+                        break
+            step_records.append({
+                "step_number": len(step_records) + 1,
+                "tool_name": "visualizer_recovery",
+                "params": {"action": "repair_chat_visual", "subject": subj},
+                "success": repaired_ok,
+                "output": "Repaired embedded visual component cleanly" if repaired_ok else "",
+                "error": "" if repaired_ok else ("; ".join(dict.fromkeys(visual_errs)) or "Embedded visual repair produced no valid aligned component."),
+                "duration_ms": 0,
+                "data": {},
+                "verified": repaired_ok,
+            })
+
+        if not ctx.components and attempted_visual:
+            false_claim_re = re.compile(
+                r"[^.!?\n]*(?:\b(?:interactive\s+(?:graph|chart|widget)|visual\s+(?:above|below)|flowchart\s+below|chart\s+below)\s+(?:shows|illustrates|is\s+shown|is\s+rendered)\b)[^.!?\n]*[.!?]?",
+                re.IGNORECASE,
+            )
+            cleaned = false_claim_re.sub("", cleaned).strip()
+            if not cleaned:
+                cleaned = "*(Note: the requested visual component could not be rendered cleanly.)*"
+            elif "visual" not in cleaned.lower():
+                cleaned = f"{cleaned}\n\n*(Note: an interactive visual block was omitted because it did not pass validation.)*"
+        return cleaned
+
     def _execute_streaming_chat_or_canvas(
         self,
         command: str,
@@ -1462,14 +1913,19 @@ class Orchestrator:
             {"role": "user", "content": command},
         ]
         msg_id = f"msg-{ctx.task_id}"
+        step_records: list[dict[str, Any]] = []
 
         # Validate/prepare visual Canvas component BEFORE or alongside text generation
         if has_canvas:
             raw_comp = dict(contract.canvas_hint.get("component") or {})
             ok_c, clean_comp, err_c = validate_visual_component(raw_comp)
             if ok_c:
-                ctx.components.append(clean_comp)
-                emit({"type": "visual_component", "component": clean_comp, "message_id": msg_id})
+                ok_a, err_a = self._component_matches_contract(clean_comp, contract)
+                if ok_a:
+                    ctx.components.append(clean_comp)
+                    emit({"type": "visual_component", "component": clean_comp, "message_id": msg_id})
+                else:
+                    logger.warning(f"Skipped misaligned visual component: {err_a}", "CANVAS")
             else:
                 logger.warning(f"Skipped invalid visual component: {err_c}", "CANVAS")
 
@@ -1537,9 +1993,18 @@ class Orchestrator:
             )
 
         ans = sanitize_model_output(resp.text)
+        ans = self._process_chat_embedded_visuals(
+            command=command,
+            ans=ans,
+            contract=contract,
+            ctx=ctx,
+            step_records=step_records,
+            msg_id=msg_id,
+            emit=emit,
+        )
         vrep = self.verifier.verify_task(
             command,
-            [],
+            step_records,
             task_id=ctx.task_id,
             conversation_id=ctx.conversation_id,
             contract=contract,
@@ -1553,6 +2018,7 @@ class Orchestrator:
         return ExecutionResult(
             command=command,
             success=ok_final,
+            steps=step_records,
             summary=vrep.summary if not ok_final else "Responded via local model.",
             final_output=ans,
             error="" if ok_final else ("; ".join(vrep.failures) or "Response contract verification incomplete"),

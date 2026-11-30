@@ -90,13 +90,18 @@
   }
 
   function renderXYPlot(container, type, data) {
+    const series = (data.series || []).slice(0, 8), labels = data.labels || [];
+    const maxCatLen = labels.length ? Math.max(...labels.map((l) => String(l).length)) : 0;
+    const isCatChart = (type === "bar_chart" || type === "histogram") && labels.length > 0;
+    const estSlot = isCatChart ? (562 / Math.max(1, labels.length)) : 999;
+    const tiltLabels = isCatChart && (maxCatLen * 6.5 > estSlot * 1.45 || (labels.length > 7 && maxCatLen > 9));
+    const wrapLabels = isCatChart && !tiltLabels && (maxCatLen * 6.5 > estSlot - 8);
+    const extraBot = tiltLabels ? Math.min(54, Math.max(24, Math.round(maxCatLen * 2.8))) : (wrapLabels ? 14 : 0);
     const W = 640;
-    const H = 310;
-    const M = { top: 22, right: 24, bottom: 44, left: 54 };
+    const H = 310 + extraBot;
+    const M = { top: 22, right: 24, bottom: 44 + extraBot, left: 56 };
     const pw = W - M.left - M.right;
     const ph = H - M.top - M.bottom;
-
-    const series = (data.series || []).slice(0, 8), labels = data.labels || [];
     const eachPt = (s, fn) => (s.points || s.values || []).forEach((p, idx) => {
       if (p === null || p === undefined) return;
       const x = typeof p === "object" ? Number(p.x) : idx, y = typeof p === "object" ? p.y : Number(p);
@@ -193,11 +198,32 @@
       }
       if (yMin < 0 && yMax > 0) g += sLn(M.left, sy(0).toFixed(1), W - M.right, sy(0).toFixed(1), "chart-zero-axis");
       if (xMin < 0 && xMax > 0 && type !== "bar_chart") g += sLn(sx(0).toFixed(1), M.top, sx(0).toFixed(1), H - M.bottom, "chart-zero-axis");
-      if (type === "bar_chart" && labels.length) {
-        const slotW = pw / labels.length, maxChars = Math.max(10, Math.min(24, Math.floor((slotW - 10) / 6.2)));
+      if ((type === "bar_chart" || type === "histogram") && labels.length) {
+        const slotW = pw / labels.length;
+        const maxPerLine = Math.max(10, Math.floor((slotW - 8) / 6.3));
         labels.forEach((lbl, idx) => {
-          const sLbl = String(lbl), shown = sLbl.length > maxChars ? sLbl.slice(0, maxChars - 1) + "…" : sLbl;
-          g += sTx((M.left + (idx + 0.5) * slotW).toFixed(1), H - M.bottom + 15, esc(shown));
+          const sLbl = String(lbl);
+          const cx = (M.left + (idx + 0.5) * slotW).toFixed(1);
+          const baseY = H - M.bottom + 15;
+          if (tiltLabels) {
+            const shown = sLbl.length > 26 ? sLbl.slice(0, 25) + "…" : sLbl;
+            g += `<text x="${cx}" y="${baseY}" text-anchor="end" transform="rotate(-32 ${cx} ${baseY})" class="chart-tick">${esc(shown)}</text>`;
+          } else if (sLbl.length > maxPerLine) {
+            const words = sLbl.split(/\s+/);
+            let l1 = "", l2 = "";
+            for (const w of words) {
+              if (!l1 || (l1 + " " + w).length <= maxPerLine) l1 = l1 ? `${l1} ${w}` : w;
+              else l2 = l2 ? `${l2} ${w}` : w;
+            }
+            if (!l2 && sLbl.length > maxPerLine) {
+              l1 = sLbl.slice(0, maxPerLine);
+              l2 = sLbl.slice(maxPerLine, maxPerLine * 2);
+            }
+            const l2Shown = l2.length > maxPerLine ? l2.slice(0, maxPerLine - 1) + "…" : l2;
+            g += `<text text-anchor="middle" class="chart-tick"><tspan x="${cx}" y="${baseY}">${esc(l1)}</tspan>${l2Shown ? `<tspan x="${cx}" y="${baseY + 12}">${esc(l2Shown)}</tspan>` : ""}</text>`;
+          } else {
+            g += sTx(cx, baseY, esc(sLbl));
+          }
         });
       } else {
         for (const xt of xTicks) {
@@ -206,8 +232,9 @@
         }
       }
       g += sLn(M.left, M.top, M.left, H - M.bottom, "chart-axis") + sLn(M.left, H - M.bottom, W - M.right, H - M.bottom, "chart-axis");
-      if (data.x_label) g += sTx(M.left + pw / 2, H - 6, `${esc(data.x_label)}${data.x_unit ? " (" + esc(data.x_unit) + ")" : ""}`, "chart-axis-lbl");
-      if (data.y_label) g += `<text x="14" y="${M.top + ph / 2}" text-anchor="middle" transform="rotate(-90 14 ${M.top + ph / 2})" class="chart-axis-lbl">${esc(data.y_label)}${data.y_unit || data.unit ? " (" + esc(data.y_unit || data.unit) + ")" : ""}</text>`;
+      const cleanAxisTxt = (v) => String(v || "").replace(/\$([^$]{1,24})\$/g, "$1");
+      if (data.x_label) g += sTx(M.left + pw / 2, H - 6, `${esc(cleanAxisTxt(data.x_label))}${data.x_unit ? " (" + esc(cleanAxisTxt(data.x_unit)) + ")" : ""}`, "chart-axis-lbl");
+      if (data.y_label) g += `<text x="14" y="${M.top + ph / 2}" text-anchor="middle" transform="rotate(-90 14 ${M.top + ph / 2})" class="chart-axis-lbl">${esc(cleanAxisTxt(data.y_label))}${data.y_unit || data.unit ? " (" + esc(cleanAxisTxt(data.y_unit || data.unit)) + ")" : ""}</text>`;
 
       if (type === "bar_chart" || type === "histogram") {
         const visibleIdx = series.map((_, i) => i).filter((i) => !hiddenSeries.has(i)), nCats = Math.max(labels.length, ...series.map((s) => (s.values || []).length)), slotW = pw / Math.max(1, nCats), barW = Math.max(8, (slotW * 0.72) / Math.max(1, visibleIdx.length));
@@ -311,16 +338,30 @@
 
   function renderPieChart(container, data, isDonut = false) {
     const s = (data.series || [])[0] || { values: [] }, labels = data.labels || [], vals = (s.values || []).map((v) => Math.max(0, Number(v) || 0)), total = vals.reduce((a, b) => a + b, 0) || 1;
+    const activeCount = vals.filter((v) => v > 0).length || vals.length;
+    const H = Math.max(240, 48 + activeCount * 24);
     let svgEl = null;
-    attachExportHeader(container, data.title, data.source_note || "", () => "label,value\n" + vals.map((v, i) => `"${labels[i] || i}",${v}`).join("\n"), () => svgEl);
+    const sub = data.illustrative ? "Illustrative example data" : (data.source_note || (data.unit ? `Unit: ${data.unit}` : ""));
+    attachExportHeader(
+      container,
+      data.title,
+      sub,
+      () => "label,value\n" + vals.map((v, i) => `"${labels[i] || i}",${v}`).join("\n"),
+      () => svgEl,
+      null,
+      () => openExpandModal(data.title, svgEl, "")
+    );
     svgEl = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    svgEl.setAttribute("viewBox", "0 0 420 230"); svgEl.setAttribute("class", "aria-svg-chart");
-    const cx = 120, cy = 115, r = 82; let ang = -Math.PI / 2, body = "";
+    svgEl.setAttribute("viewBox", `0 0 470 ${H}`); svgEl.setAttribute("class", "aria-svg-chart");
+    const cx = 115, cy = Math.round(H / 2), r = 82; let ang = -Math.PI / 2, body = "", rowIdx = 0;
     vals.forEach((v, i) => {
       if (v <= 0) return;
-      const frac = v / total, slice = frac * Math.PI * 2, x1 = cx + r * Math.cos(ang), y1 = cy + r * Math.sin(ang), x2 = cx + r * Math.cos(ang + slice), y2 = cy + r * Math.sin(ang + slice), col = PALETTE[i % PALETTE.length], ly = 28 + i * 22;
-      body += `<path d="M ${cx} ${cy} L ${x1.toFixed(1)} ${y1.toFixed(1)} A ${r} ${r} 0 ${slice > Math.PI ? 1 : 0} 1 ${x2.toFixed(1)} ${y2.toFixed(1)} Z" fill="${col}" stroke="var(--bg-surface)" stroke-width="1.5"/><rect x="236" y="${ly - 10}" width="11" height="11" rx="2" fill="${col}"/>` + sTx(254, ly, `${esc(String(labels[i] || `Item ${i + 1}`).slice(0, 18))} (${(frac * 100).toFixed(1)}%)`, "chart-tick", "start");
+      const frac = v / total, slice = frac * Math.PI * 2, x1 = cx + r * Math.cos(ang), y1 = cy + r * Math.sin(ang), x2 = cx + r * Math.cos(ang + slice), y2 = cy + r * Math.sin(ang + slice), col = PALETTE[i % PALETTE.length], ly = 30 + rowIdx * 24;
+      const lblRaw = String(labels[i] || `Item ${i + 1}`);
+      const lblShow = lblRaw.length > 26 ? lblRaw.slice(0, 25) + "…" : lblRaw;
+      body += `<path d="M ${cx} ${cy} L ${x1.toFixed(1)} ${y1.toFixed(1)} A ${r} ${r} 0 ${slice > Math.PI ? 1 : 0} 1 ${x2.toFixed(1)} ${y2.toFixed(1)} Z" fill="${col}" stroke="var(--bg-surface)" stroke-width="1.5" class="chart-hover-target" data-tip="${esc(lblRaw + ': ' + fmtNum(v) + ' (' + (frac * 100).toFixed(1) + '%)')}"/><rect x="226" y="${ly - 10}" width="11" height="11" rx="2" fill="${col}"/><title>${esc(lblRaw)}</title>` + sTx(244, ly, `${esc(lblShow)} (${(frac * 100).toFixed(1)}%)`, "chart-tick", "start");
       ang += slice;
+      rowIdx += 1;
     });
     if (isDonut) {
       const lblTot = Math.abs(total) >= 1000 ? total.toLocaleString(undefined, { maximumFractionDigits: 1 }) : fmtNum(total);

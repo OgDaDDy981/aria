@@ -14,27 +14,259 @@ from typing import Any
 from core.canvas_schema import (
     ALLOWED_WIDGET_TEMPLATES,
     get_component_capabilities,
+    get_component_visualization_families,
     normalize_component_type,
     validate_visual_component,
 )
 from core.content_validator import ContentValidator, sanitize_model_output
-from core.contracts import DeliverableType, OutcomeStatus, TaskContract
+from core.contracts import DeliverableSpec, DeliverableType, OutcomeStatus, TaskContract, VisualizationFamily
 from memory.database import db
 from tools.window_patterns import find_window_by_pattern
 
 
 _VISUAL_COMP_TYPE_MAP: dict[str, set[str]] = {
-    DeliverableType.MATHEMATICAL_GRAPH: {"math_graph", "line_chart"},
-    DeliverableType.DATA_CHART: {"bar_chart", "line_chart", "pie_chart", "donut_chart", "scatter_plot", "histogram", "math_graph"},
-    DeliverableType.DIAGRAM: {"educational_diagram", "flowchart", "comparison"},
-    DeliverableType.FLOWCHART: {"flowchart", "educational_diagram"},
+    DeliverableType.MATHEMATICAL_GRAPH: {"math_graph"},
+    DeliverableType.DATA_CHART: {"bar_chart", "line_chart", "pie_chart", "donut_chart", "scatter_plot", "histogram"},
+    DeliverableType.DIAGRAM: {"educational_diagram"},
+    DeliverableType.FLOWCHART: {"flowchart"},
     DeliverableType.INTERACTIVE_WIDGET: {"interactive_calculator", "interactive_demo", "interactive_widget", "quiz", "flashcards"},
-    DeliverableType.COMPARISON: {"comparison", "educational_diagram", "data_table"},
+    DeliverableType.COMPARISON: {"comparison", "data_table"},
     DeliverableType.METRIC_SUMMARY: {"metric_summary"},
     DeliverableType.QUIZ: {"quiz"},
     DeliverableType.FLASHCARDS: {"flashcards"},
     DeliverableType.IMAGE_GALLERY: {"image_gallery"},
 }
+
+_WIDGET_FAMILY_TYPES = {"interactive_widget", "interactive_demo", "interactive_calculator"}
+
+_SUBJECT_STOPWORDS = frozenset({
+    "a", "an", "the", "and", "or", "of", "in", "on", "at", "to", "for", "with", "by", "about", "as", "into",
+    "from", "over", "between", "under", "through", "using", "via", "this", "that", "it", "stuff", "thing",
+    "please", "can", "could", "would", "will", "you", "me", "my", "our", "show", "tell", "give", "make",
+    "create", "build", "generate", "draw", "plot", "graph", "chart", "diagram", "flowchart", "visual",
+    "visualize", "visualise", "visualization", "visualisation", "illustrate", "illustration", "relevant",
+    "explain", "explanation", "understand", "concept", "example", "sample", "interactive", "interactively",
+    "slider", "sliders", "explorer", "widget", "curve", "data", "dataset", "values", "bar", "line", "pie",
+    "donut", "scatter", "histogram", "comparing", "compare", "comparison", "showing", "representing", "how",
+    "what", "why", "does", "work", "works", "simple", "easy", "concise", "brief", "briefly", "chat",
+})
+
+_NOTATION_EQUIVS: dict[str, tuple[str, ...]] = {
+    "normal": ("normpdf", "gaussian", "bell", "sigma", "mu", "density"),
+    "gaussian": ("normpdf", "normal", "bell", "sigma", "mu"),
+    "bell": ("normpdf", "normal", "gaussian"),
+    "parabola": ("x^2", "x**2", "quadratic", "vertex"),
+    "quadratic": ("x^2", "x**2", "parabola"),
+    "exponential": ("exp(", "e^", "growth", "decay"),
+    "logarithm": ("log(", "ln("),
+    "logarithmic": ("log(", "ln("),
+    "boyle": ("pressure", "volume", "k/v", "n*r*t/v"),
+    "ideal": ("gas", "n*r*t", "p*v", "pressure", "volume", "temperature"),
+    "cooling": ("exp(", "temp", "ambient", "newton"),
+    "entropy": ("log(", "prob", "shannon", "p*log"),
+    "logistic": ("exp(", "1+exp", "carrying", "sigmoid"),
+    "sigmoid": ("1/(1+exp", "logistic"),
+    "harmonic": ("sin(", "cos(", "exp(", "oscill", "damped", "frequency"),
+    "oscillation": ("sin(", "cos(", "wave", "harmonic", "period"),
+    "fourier": ("fourier", "harmonic", "sin(", "cos("),
+}
+
+
+def _collect_component_corpus(comp: dict[str, Any]) -> str:
+    data = comp.get("data") if isinstance(comp.get("data"), dict) else {}
+    parts: list[str] = [str(comp.get("title") or ""), str(data.get("title") or "")]
+    for key in ("x_label", "y_label", "x_unit", "y_unit", "unit", "caption", "source_note", "expression", "subtitle", "topic", "kind", "widget_type", "template"):
+        if data.get(key):
+            parts.append(str(data[key]))
+    for lbl in (data.get("labels") or []):
+        parts.append(str(lbl))
+    for item in (data.get("items") or []):
+        if isinstance(item, dict):
+            parts.append(str(item.get("title") or ""))
+            parts.append(str(item.get("summary") or ""))
+        else:
+            parts.append(str(item))
+    for s in (data.get("series") or []):
+        if isinstance(s, dict):
+            parts.append(str(s.get("label") or s.get("name") or ""))
+            parts.append(str(s.get("expr") or ""))
+    for ex in (data.get("expressions") or []):
+        if isinstance(ex, dict):
+            parts.append(str(ex.get("expr") or ""))
+            parts.append(str(ex.get("label") or ""))
+        else:
+            parts.append(str(ex))
+    for n in (data.get("nodes") or []):
+        if isinstance(n, dict):
+            parts.append(str(n.get("label") or ""))
+            parts.append(str(n.get("detail") or ""))
+    for a in (data.get("assumptions") or []):
+        parts.append(str(a))
+    for m in (data.get("metrics") or []):
+        if isinstance(m, dict):
+            parts.append(str(m.get("label") or ""))
+    for st in (data.get("steps") or []):
+        if isinstance(st, dict):
+            parts.append(str(st.get("title") or ""))
+    return " ".join(parts).lower()
+
+
+def _extract_numeric_series_values(comp: dict[str, Any]) -> list[float]:
+    data = comp.get("data") if isinstance(comp.get("data"), dict) else {}
+    vals: list[float] = []
+    for s in (data.get("series") or []):
+        if not isinstance(s, dict):
+            continue
+        for v in (s.get("values") or []):
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                vals.append(float(v))
+    return vals
+
+
+def _extract_scatter_points(comp: dict[str, Any]) -> list[tuple[float, float]]:
+    data = comp.get("data") if isinstance(comp.get("data"), dict) else {}
+    pts: list[tuple[float, float]] = []
+    for s in (data.get("series") or []):
+        if not isinstance(s, dict):
+            continue
+        for v in (s.get("values") or s.get("points") or []):
+            if isinstance(v, dict) and "x" in v and v.get("y") is not None:
+                try:
+                    pts.append((float(v["x"]), float(v["y"])))
+                except Exception:
+                    pass
+    return pts
+
+
+def verify_visual_contract_alignment(
+    comp: dict[str, Any],
+    dv: DeliverableSpec | None = None,
+    contract: TaskContract | None = None,
+) -> tuple[bool, str]:
+    """
+    Deterministic semantic alignment & data fidelity check binding a validated Canvas component
+    to the active TaskContract / DeliverableSpec without calling an LLM.
+    """
+    if not _component_has_valid_payload(comp):
+        return False, "Component failed structural schema/payload validation."
+
+    ctype = normalize_component_type(comp.get("type"))
+    data = comp.get("data") if isinstance(comp.get("data"), dict) else {}
+    caps = get_component_capabilities(comp)
+    families = get_component_visualization_families(comp)
+
+    exact_req = (dv.exact_component_type if dv else "") or ((contract.visualization or {}).get("exact_component_type") if contract else "")
+    family_req = (dv.visualization_family if dv else "") or ((contract.visualization or {}).get("family") if contract else "")
+    subj_req = (dv.subject if dv and dv.subject else "") or ((contract.visualization or {}).get("subject") if contract else "") or (contract.topic if contract else "")
+    provenance = (dv.source_provenance if dv else "") or ((contract.visualization or {}).get("source_provenance") if contract else "")
+    eq_or_data = (dv.equation_or_dataset if dv and dv.equation_or_dataset != "" else "") or ((contract.visualization or {}).get("equation_or_dataset") if contract else "")
+
+    # 1. Exact requested component type enforcement
+    if exact_req:
+        norm_exact = normalize_component_type(exact_req)
+        if norm_exact in _WIDGET_FAMILY_TYPES:
+            if ctype not in _WIDGET_FAMILY_TYPES:
+                return False, f"Requested interactive widget, got '{ctype}'."
+        elif ctype != norm_exact:
+            return False, f"Requested exact component '{norm_exact}', got '{ctype}'."
+
+    # 2. Deliverable type capability enforcement
+    if dv is not None:
+        is_open_illustration = (dv.type == DeliverableType.DIAGRAM and not exact_req and not family_req)
+        if not is_open_illustration:
+            allowed_types = _VISUAL_COMP_TYPE_MAP.get(dv.type, set())
+            if (dv.type not in caps) and (ctype not in allowed_types):
+                return False, f"Component '{ctype}' does not satisfy required deliverable '{dv.type}'."
+
+    # 3. Visualization family enforcement
+    if family_req:
+        if family_req not in families:
+            return False, f"Component '{ctype}' (families={sorted(families)}) does not match visualization family '{family_req}'."
+
+    # Guard against flowcharts masquerading as probability distributions or continuous curves
+    cmd_low = f"{(contract.raw_command if contract else '')} {subj_req}".lower()
+    if ctype == "flowchart" and re.search(
+        r"\b(?:probability\s+distribution|probability\s+density|bell\s+curve|normal\s+distribution|gaussian|\bpdf\b|\bcdf\b)\b",
+        cmd_low,
+    ):
+        return False, "A flowchart cannot satisfy a probability distribution / density curve explanation."
+
+    # 4. Data fidelity for user-supplied or attached datasets
+    if provenance in ("user_supplied", "attached_file") and isinstance(eq_or_data, dict):
+        exp_labels = [str(x).strip() for x in (eq_or_data.get("labels") or []) if str(x).strip()]
+        exp_vals = [float(v) for v in (eq_or_data.get("values") or []) if isinstance(v, (int, float))]
+        exp_pts = eq_or_data.get("points") or []
+        if exp_labels:
+            got_labels_low = [str(l).strip().lower() for l in (data.get("labels") or [])]
+            for el in exp_labels:
+                el_low = el.lower()
+                if not any(el_low == gl or el_low in gl or gl in el_low for gl in got_labels_low):
+                    return False, f"Supplied category label '{el}' missing from {ctype}."
+        if exp_vals:
+            got_vals = _extract_numeric_series_values(comp)
+            for ev in exp_vals:
+                tol = max(1e-3, abs(ev) * 1e-3)
+                if not any(abs(gv - ev) <= tol for gv in got_vals):
+                    return False, f"Supplied numerical value {ev} missing from {ctype}."
+        if exp_pts:
+            got_pts = _extract_scatter_points(comp)
+            for pt in exp_pts:
+                px, py = float(pt["x"]), float(pt["y"])
+                if not any(abs(gx - px) <= 1e-3 and abs(gy - py) <= 1e-3 for gx, gy in got_pts):
+                    return False, f"Supplied scatter point ({px}, {py}) missing from {ctype}."
+
+    # 5. Equation fidelity for user-supplied formulas
+    if provenance == "user_supplied" and isinstance(eq_or_data, str) and eq_or_data.strip():
+        if ctype in ("math_graph", "interactive_widget", "interactive_demo"):
+            expr_corpus = " ".join(
+                [str(data.get("expression") or "")]
+                + [str(e.get("expr") if isinstance(e, dict) else e) for e in (data.get("expressions") or [])]
+            ).lower().replace("**", "^")
+            req_expr_l = eq_or_data.lower().replace("**", "^")
+            for fn_tok in ("sin", "cos", "tan", "exp", "log", "sqrt", "normpdf"):
+                if re.search(rf"\b{fn_tok}\b", req_expr_l) and fn_tok not in expr_corpus:
+                    if not (fn_tok == "log" and "ln" in expr_corpus):
+                        return False, f"Requested function '{fn_tok}' missing from plotted expression."
+
+    # 6. Offline ungrounded empirical chart guard
+    if provenance == "unavailable_offline" and ctype in ("bar_chart", "line_chart", "pie_chart", "donut_chart", "scatter_plot", "histogram"):
+        if not bool(data.get("illustrative", False)):
+            return False, "Unverified empirical statistics cannot be charted offline without supplied data or explicit illustrative framing."
+
+    # 7. Subject relevance & anti-placeholder-sine guard
+    corpus = _collect_component_corpus(comp)
+    for bad_ph in ("lorem ipsum", "placeholder", "todo", "tbd"):
+        if bad_ph in str(comp.get("title") or "").lower():
+            return False, f"Component title contains placeholder text ('{bad_ph}')."
+
+    subj_tokens = [
+        t for t in re.findall(r"[a-zA-Z0-9]{3,}", (subj_req or "").lower())
+        if t not in _SUBJECT_STOPWORDS
+    ]
+    # Anti-sine fallback guard when user did NOT ask for trig/waves/harmonics
+    if ctype == "math_graph" and not re.search(r"\b(?:sin|cos|trig|wave|oscill|harmonic|fourier|periodic|pendulum|ac|signal|frequency|phase|circle)\b", cmd_low):
+        exprs_text = " ".join(
+            str(e.get("expr") if isinstance(e, dict) else e) for e in (data.get("expressions") or [])
+        ).lower()
+        if re.fullmatch(r"[\s\d.*+\-/()]*\b(?:sin|cos)\s*\([^()]+\)[\s\d.*+\-/()]*", exprs_text.strip() or ""):
+            return False, "Unrelated trigonometric sine/cosine function substituted for non-periodic subject."
+
+    if subj_tokens and len(corpus) > 0:
+        matched = False
+        for tok in subj_tokens:
+            if tok in corpus or (len(tok) >= 5 and tok[:4] in corpus):
+                matched = True
+                break
+            for eq in _NOTATION_EQUIVS.get(tok, ()):
+                if eq in corpus:
+                    matched = True
+                    break
+            if matched:
+                break
+        if not matched and not (provenance == "user_supplied" and isinstance(eq_or_data, dict)):
+            return False, f"Component '{ctype}' ('{comp.get('title', '')}') does not appear semantically aligned with subject '{subj_req}'."
+
+    return True, "OK"
 
 _PLOTTING_CODE_SUBSTITUTION_RE = re.compile(
     r"```(?:python|py)?[\s\S]*?(?:import\s+matplotlib|from\s+matplotlib|plt\.plot|plt\.show|plt\.figure)",
@@ -330,15 +562,21 @@ class VerificationEngine:
             elif key == "visual_rendered":
                 valid_comps = [c for c in comps if _component_has_valid_payload(c)]
                 missing_types: list[str] = []
+                alignment_reasons: list[str] = []
                 for dv in req_visuals:
-                    allowed_types = _VISUAL_COMP_TYPE_MAP.get(dv.type, set())
-                    satisfied = any(
-                        (dv.type in get_component_capabilities(c))
-                        or (normalize_component_type(c.get("type")) in allowed_types)
-                        for c in valid_comps
-                    )
-                    if not satisfied:
-                        missing_types.append(dv.type)
+                    matched = False
+                    last_reason = ""
+                    for c in valid_comps:
+                        ok_align, reason_align = verify_visual_contract_alignment(c, dv, contract)
+                        if ok_align:
+                            matched = True
+                            break
+                        if reason_align:
+                            last_reason = reason_align
+                    if not matched:
+                        missing_types.append(dv.exact_component_type or dv.type)
+                        if last_reason:
+                            alignment_reasons.append(last_reason)
                 has_unrequested_plot_code = (
                     (not getattr(contract, "code_requested", False))
                     and bool(_PLOTTING_CODE_SUBSTITUTION_RE.search(final_output or ""))
@@ -350,6 +588,8 @@ class VerificationEngine:
                     status = OutcomeStatus.FAILED
                     if has_unrequested_plot_code:
                         detail = "Required visual graph/diagram was omitted and substituted with unrequested Python plotting code."
+                    elif alignment_reasons:
+                        detail = "; ".join(dict.fromkeys(alignment_reasons))
                     else:
                         detail = f"Expected visual deliverable(s) {missing_types or ['component']} were not produced with valid renderable data."
                 else:

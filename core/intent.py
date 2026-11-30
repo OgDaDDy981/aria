@@ -26,6 +26,7 @@ from core.contracts import (
     ResponseMode,
     TaskContract,
     VISUAL_DELIVERABLE_TYPES,
+    VisualizationFamily,
 )
 
 # Safe AST math operators (no eval)
@@ -347,7 +348,8 @@ def classify_intent(command: str, has_attachments: bool = False) -> IntentDecisi
         and not has_exec
         and not _EXPLICIT_WEB_MEDIA_RE.search(cmd)
         and not _CONSEQUENTIAL_FILE_OR_SYSTEM_RE.search(cmd)
-        and not any(w in low for w in ("word", "excel", "powerpoint", ".docx", ".xlsx", ".pptx", ".pdf"))
+        and not any(w in low for w in ("excel", "powerpoint", ".docx", ".xlsx", ".pptx", ".pdf"))
+        and not re.search(r"\bword\b", low)
     ):
         return IntentDecision(kind="chat", payload={})
 
@@ -897,13 +899,243 @@ def resolve_contextual_topic(command: str, context_text: str = "") -> str:
     return ""
 
 
+_EXPLICIT_FLOWCHART_RE = re.compile(
+    r"\b(?:flow\s*charts?|flow\s+diagrams?|process\s+flows?|workflow\s+diagrams?|decision\s+trees?|decision\s+flowcharts?|control\s+flow\s+diagrams?)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_DONUT_RE = re.compile(r"\b(?:donut\s+(?:charts?|graphs?|diagrams?)|doughnut\s+(?:charts?|graphs?|diagrams?)|ring\s+charts?)\b", re.IGNORECASE)
+_EXPLICIT_PIE_RE = re.compile(r"\b(?:pie\s+(?:charts?|graphs?|diagrams?)|circle\s+(?:charts?|graphs?))\b", re.IGNORECASE)
+_EXPLICIT_HISTOGRAM_RE = re.compile(
+    r"\b(?:histograms?|frequency\s+(?:distributions?|histograms?|charts?|graphs?)|bin(?:ned)?\s+(?:charts?|distributions?))\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_SCATTER_RE = re.compile(
+    r"\b(?:scatter\s+(?:plots?|graphs?|charts?|diagrams?)|correlation\s+(?:plots?|graphs?|charts?)|x-?y\s+(?:scatter|plots?))\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_BAR_RE = re.compile(
+    r"\b(?:bar\s+(?:charts?|graphs?|plots?|diagrams?)|barcharts?|column\s+(?:charts?|graphs?)|(?:grouped|stacked|horizontal|vertical)\s+bars?)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_LINE_CHART_RE = re.compile(
+    r"\b(?:line\s+charts?|time[\s\-]?series\s+(?:charts?|graphs?|plots?)|trend\s+(?:charts?|graphs?))\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_LINE_GRAPH_RE = re.compile(r"\bline\s+graphs?\b", re.IGNORECASE)
+_PROBABILITY_DIST_RE = re.compile(
+    r"\b(?:probability\s+(?:distributions?|density(?:\s+function)?)|bell\s+curves?|normal\s+distribution|"
+    r"gaussian\s+(?:distribution|curve)|standard\s+normal|z[\s\-]?distribution|student'?s?\s+t[\s\-]?distribution|"
+    r"chi[\s\-]?square\s+distribution|poisson\s+distribution|binomial\s+distribution|exponential\s+distribution|"
+    r"probability\s+mass\s+function|\bpdf\b|\bcdf\b)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_STRUCT_DIAGRAM_RE = re.compile(
+    r"\b(?:architecture\s+diagrams?|block\s+diagrams?|system\s+diagrams?|pipeline\s+diagrams?|datapath|"
+    r"memory\s+hierarchy|cache\s+mapping|network\s+(?:topology|diagram)|er\s+diagram|entity[\s\-]?relationship|"
+    r"state\s+diagram|sequence\s+diagram|hierarchy\s+diagram|org(?:anization(?:al)?)?\s+chart|"
+    r"tree\s+(?:diagram|structure)|binary\s+search\s+tree|\bbst\b|avl\s+tree|linked\s+list|hash\s+table)\b",
+    re.IGNORECASE,
+)
+_EMPIRICAL_DATA_CUE_RE = re.compile(
+    r"\b(?:gdp|economic\s+growth|inflation|unemployment|population|revenue|sales|profits?|income|expenses?|"
+    r"market\s+share|budget|spending|exports?|imports?|trade\s+balance|growth\s+rates?|statistics|dataset|"
+    r"survey|census|quarterly|annual\s+rates?|by\s+(?:country|year|region|quarter|month|category|sector|department))\b",
+    re.IGNORECASE,
+)
+_ILLUSTRATIVE_EXAMPLE_RE = re.compile(
+    r"\b(?:illustrative|hypothetical|sample\s+data|example\s+data|for\s+example|mock\s+data|dummy\s+data|"
+    r"with\s+(?:an?\s+)?example|demonstration\s+data)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_explicit_math_formula(cmd: str) -> bool:
+    """True when the prompt supplies a concrete algebraic formula, function call, or equation."""
+    s = (cmd or "").strip()
+    if re.search(
+        r"\b(?:sin|cos|tan|asin|acos|atan|sinh|cosh|tanh|exp|log|ln|sqrt|abs|sinc|normpdf)\s*\([^()]+\)",
+        s,
+        re.IGNORECASE,
+    ):
+        return True
+    if re.search(r"[A-Za-z_]\w*\s*\(\s*[A-Za-z_]\w*\s*\)\s*=", s):
+        return True
+    if re.search(r"\b[yYfFgGhHpPvVsS]\s*=\s*[-+A-Za-z0-9_.\s\+\-\*/\^\(\)]{2,}", s):
+        # Exclude plain category assignments like "Q1 = 120" when no variable/operator exists
+        rhs = s.split("=", 1)[1]
+        if re.search(r"[a-zA-Z]|\^|[\+\-\*/]", rhs):
+            return True
+    if re.search(r"[a-zA-Z]\s*\^\s*[-+]?\d|\d+\s*\*?\s*[a-zA-Z]\s*[\+\-\^]", s):
+        return True
+    return False
+
+
+def _detect_explicit_chart_type(cmd: str) -> tuple[str, str]:
+    """Return (exact_component_type, visualization_family) when user explicitly requests a chart/flowchart subtype."""
+    low = (cmd or "").lower()
+    if _EXPLICIT_FLOWCHART_RE.search(low):
+        return "flowchart", VisualizationFamily.PROCESS_FLOWCHART
+    if _EXPLICIT_DONUT_RE.search(low):
+        return "donut_chart", VisualizationFamily.PROPORTIONAL_BREAKDOWN
+    if _EXPLICIT_PIE_RE.search(low):
+        return "pie_chart", VisualizationFamily.PROPORTIONAL_BREAKDOWN
+    if _EXPLICIT_HISTOGRAM_RE.search(low):
+        return "histogram", VisualizationFamily.FREQUENCY_DISTRIBUTION
+    if _EXPLICIT_SCATTER_RE.search(low):
+        return "scatter_plot", VisualizationFamily.CORRELATION_SCATTER
+    if _EXPLICIT_BAR_RE.search(low):
+        return "bar_chart", VisualizationFamily.CATEGORICAL_COMPARISON
+    if _EXPLICIT_LINE_CHART_RE.search(low):
+        return "line_chart", VisualizationFamily.TIME_SERIES
+    if _EXPLICIT_LINE_GRAPH_RE.search(low) and not _has_explicit_math_formula(cmd):
+        return "line_chart", VisualizationFamily.TIME_SERIES
+    return "", ""
+
+
+def _extract_inline_dataset(cmd: str) -> dict[str, Any] | None:
+    """
+    Deterministically extract user-supplied tabular/categorical/scatter pairs from prompt text
+    without misinterpreting prose numbers or algebraic equations.
+    Returns {"labels": [...], "values": [...], "points": [...], "unit": str} or None.
+    """
+    text = (cmd or "").strip()
+    if not text or _has_explicit_math_formula(text):
+        return None
+
+    # 1. Explicit scatter coordinate tuples: (x1, y1), (x2, y2), ...
+    tuples = re.findall(r"\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)", text)
+    if len(tuples) >= 2:
+        pts = [{"x": float(a), "y": float(b)} for a, b in tuples[:60]]
+        return {"labels": [], "values": [], "points": pts, "unit": ""}
+
+    # Focus on data segment after leading request intro colon if that intro isn't itself a Label: Number pair
+    data_text = text
+    first_colon = text.find(":")
+    if first_colon > 0:
+        after_first = text[first_colon + 1 :].strip()
+        if after_first and not re.match(r"^[\$₹€£+-]?\s*\d", after_first):
+            data_text = after_first
+
+    # 2. Label: Value or Label = Value pairs (supports years like 2021: 3.4%, currency $1,200, negative values)
+    pair_re = re.compile(
+        r"""(?:^|[,;\n•\-]\s*|\band\s+)["']?([A-Za-z0-9][A-Za-z0-9 _\-&./()]{0,90}?)["']?\s*(?::|=|\bis\b)\s*([\$₹€£])?\s*(-?\d+(?:,\d{3})*(?:\.\d+)?)\s*(%|GW|MW|kW|kg|g|m|km|USD|EUR|INR|M|B|K)?(?=$|\s*[,;\n.]|\s+and\b)""",
+        re.IGNORECASE,
+    )
+    matches = list(pair_re.finditer(data_text))
+    if len(matches) >= 2:
+        raw_pairs: list[tuple[str, float, str]] = []
+        for idx_m, m in enumerate(matches[:60]):
+            lbl = m.group(1).strip(" .\"'")
+            if idx_m == 0:
+                lbl = re.sub(
+                    r"^(?:draw|create|make|plot|show|give|generate|build|visualize)\s+(?:me\s+)?(?:a|an|the)?\s*(?:bar|line|pie|donut|scatter|histogram|data)?\s*(?:chart|graph|plot)?\s*",
+                    "",
+                    lbl,
+                    flags=re.IGNORECASE,
+                ).strip()
+            lbl = re.sub(
+                r"^(?:.*?\b(?:for|of|with|from|using|data|values|categories|showing|comparing|across)\s+)" if idx_m == 0 else r"^(?:for|of|with|from|using|data|values|categories|showing|comparing)\s+",
+                "",
+                lbl,
+                flags=re.IGNORECASE,
+            ).strip()
+            if not lbl or lbl.lower() in ("example", "sample", "chart", "graph", "data"):
+                continue
+            num_s = m.group(3).replace(",", "")
+            try:
+                val = float(num_s)
+            except ValueError:
+                continue
+            u = (m.group(2) or m.group(4) or "").strip()
+            raw_pairs.append((lbl, val, u))
+        if len(raw_pairs) >= 2:
+            # If pair 0 had extra narrative preamble (e.g. 'monthly coffee sales Q1'), trim to trailing label width matching peer labels
+            peer_words = [len(p[0].split()) for p in raw_pairs[1:] if p[0].split()]
+            max_peer_w = max(peer_words) if peer_words else 1
+            first_words = raw_pairs[0][0].split()
+            if len(first_words) > max(max_peer_w + 1, 3):
+                raw_pairs[0] = (" ".join(first_words[-max_peer_w:]), raw_pairs[0][1], raw_pairs[0][2])
+            labels = [p[0][:60] for p in raw_pairs]
+            values = [p[1] for p in raw_pairs]
+            units = [p[2] for p in raw_pairs if p[2]]
+            unit = units[0] if units and len(set(units)) == 1 else ""
+            return {"labels": labels, "values": values, "points": [], "unit": unit}
+
+    # 3. Delimited "Label Value" items (e.g. "Solar 42, Wind 35, Hydro 28, Nuclear 19")
+    # Only run when prompt explicitly has a list separator (comma/semicolon/newline)
+    if any(sep in data_text for sep in (",", ";", "\n")):
+        # Strip leading natural-language wrapper up to 'of/for/with/comparing/data/values' if no colon was used
+        seg_src = data_text
+        if first_colon <= 0:
+            m_lead = re.search(
+                r"\b(?:with|from|using|data|values|comparing|of|for)\s+([A-Za-z0-9].+)$",
+                data_text,
+                re.IGNORECASE,
+            )
+            if m_lead and ("," in m_lead.group(1) or ";" in m_lead.group(1)):
+                seg_src = m_lead.group(1)
+        chunks = [c.strip() for c in re.split(r"\s*[,;\n]+\s*|\s+\band\b\s+", seg_src) if c.strip()]
+        item_re = re.compile(
+            r"""^["']?([A-Za-z0-9][A-Za-z0-9 _\-&./()]{0,36}?)["']?\s+([\$₹€£])?\s*(-?\d+(?:,\d{3})*(?:\.\d+)?)\s*(%|GW|MW|kW|kg|g|m|km|USD|EUR|INR|M|B|K)?$""",
+            re.IGNORECASE,
+        )
+        labels = []
+        values = []
+        units = []
+        for ch in chunks[:60]:
+            ch_clean = re.sub(r"^(?:[-*•]\s*)", "", ch).strip()
+            im = item_re.match(ch_clean)
+            if not im:
+                continue
+            lbl = im.group(1).strip(" .\"'")
+            if not lbl or re.match(r"^(?:bar|line|pie|donut|chart|graph|data|values|plot|create|make|show)$", lbl, re.I):
+                continue
+            try:
+                val = float(im.group(3).replace(",", ""))
+            except ValueError:
+                continue
+            u = (im.group(2) or im.group(4) or "").strip()
+            labels.append(lbl[:60])
+            values.append(val)
+            if u:
+                units.append(u)
+        if len(labels) >= 2:
+            unit = units[0] if units and len(set(units)) == 1 else ""
+            return {"labels": labels, "values": values, "points": [], "unit": unit}
+
+    return None
+
+
+def _extract_required_labels_and_units(cmd: str, dataset: dict[str, Any] | None) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if dataset:
+        if dataset.get("labels"):
+            out["labels"] = list(dataset["labels"])
+        if dataset.get("unit"):
+            out["unit"] = dataset["unit"]
+    # Extract "Y vs X" / "Y against X" axis expectations
+    m_vs = re.search(
+        r"\b([A-Za-z][A-Za-z0-9 _\-]{1,28}?)\s+(?:vs\.?|versus|against)\s+([A-Za-z][A-Za-z0-9 _\-]{1,28}?)(?=\s+(?:for|of|with|in|from|on|interactively)\b|[.,?!]|$)",
+        cmd or "",
+        re.IGNORECASE,
+    )
+    if m_vs:
+        out["y_label"] = m_vs.group(1).strip()
+        out["x_label"] = m_vs.group(2).strip()
+    m_unit = re.search(r"\((%|GW|MW|kW|kPa|atm|bar|K|°C|°F|m/s|m|s|kg|mol|USD|EUR|INR|\$)\)", cmd or "")
+    if m_unit and "unit" not in out:
+        out["unit"] = m_unit.group(1)
+    return out
+
+
 def classify_deliverables(
     command: str,
     resolved_topic: str = "",
     attachments: list[dict[str, Any]] | None = None,
 ) -> tuple[list[DeliverableSpec], bool, str, bool]:
     """
-    Classify exact user-expected deliverables rather than relying on subject keywords alone.
+    Classify exact user-expected deliverables using a unified visualization taxonomy
+    rather than generic keyword collisions or fixed academic topic lists.
     Returns (deliverables, code_requested, clean_topic, code_only_visual).
     """
     cmd = normalize_informal_command((command or "").strip())
@@ -939,21 +1171,30 @@ def classify_deliverables(
         and not wants_inline_too
     )
 
+    explicit_chart_type, explicit_chart_family = _detect_explicit_chart_type(cmd)
+    # Only inherit resolved_topic flowchart/chart cues when current command doesn't already lock an explicit chart type
+    if not explicit_chart_type and not _has_explicit_new_subject(cmd) and resolved_topic:
+        explicit_chart_type, explicit_chart_family = _detect_explicit_chart_type(resolved_topic)
+
+    inline_dataset = None if code_only_visual else _extract_inline_dataset(cmd)
+    inline_formula = _extract_inline_math_expr(cmd) if _has_explicit_math_formula(cmd) else ""
+    req_labels_units = _extract_required_labels_and_units(cmd, inline_dataset)
+
     explicit_widget_cues = bool(
         re.search(
             r"\b(?:interactive(?:ly)?|sliders?|adjust\w*|explorer|simulator|stepper|live\s+demo|manipulate|dynamic\s+(?:plot|graph|chart|widget|explorer|visuali[sz]ation))\b",
+            low,
+        )
+    ) or (not _has_explicit_new_subject(cmd) and bool(
+        re.search(
+            r"\b(?:interactive(?:ly)?|sliders?|explorer|simulator|stepper|live\s+demo|manipulate)\b",
             eff_low,
         )
-    )
+    ))
     is_interactive = bool(
         (
             explicit_widget_cues
-            or (re.search(r"\bcalculator\b", eff_low) and not code_requested)
-        )
-        and (
-            re.search(r"\b(?:interactive(?:ly)?|sliders?|adjust\w*|explorer|simulator|stepper|live\s+demo|manipulate)\b", low)
             or (re.search(r"\bcalculator\b", low) and not code_requested)
-            or bool(resolved_topic)
         )
         and not (code_requested and not re.search(r"\b(?:interactive(?:ly)?|sliders?|widget|explorer)\b", low))
     )
@@ -972,6 +1213,8 @@ def classify_deliverables(
     )
     is_comparison = (
         (not code_only_visual)
+        and (not explicit_chart_type)
+        and (inline_dataset is None)
         and (has_explicit_compare or (bool(re.search(r"\b(?:versus|vs\.?)\b", low)) and not has_plot_or_func_cue))
         and not any(w in low for w in ("word", ".docx", ".pptx", ".pdf"))
         and not re.search(r"\b(?:plot|graph|sine|cosine|fourier|waveform|curve|x\^|sin\(|cos\()\b", low)
@@ -982,48 +1225,69 @@ def classify_deliverables(
     is_flashcards = (not code_only_visual) and bool(
         re.search(r"\b(?:flash\s*cards?|study\s+cards?|revision\s+cards?|revise\s+with\s+cards)\b", low)
     )
-    is_flowchart = (not code_only_visual) and bool(
-        re.search(r"\b(?:flowchart|flow\s+chart|decision\s+tree|process\s+flow|workflow\s+diagram)\b", eff_low)
-    )
-    # Require explicit visual/structural diagram phrasing rather than firing on plain DSA topic names in coding Q&A
-    has_diagram_cue = bool(
-        re.search(
-            r"\b(?:diagrams?|illustrate|visuali[sz]e|draw|sketch|schematic|architecture\s+diagram|"
-            r"show\s+(?:me\s+)?(?:the\s+|a\s+)?(?:structure|diagram|layout|hierarchy))\b",
-            eff_low,
-        )
-    )
-    is_diagram = (not is_flowchart) and (not code_only_visual) and bool(
-        re.search(r"\b(?:architecture\s+diagram|\b\w+\s+diagram|diagrams?)\b", eff_low)
-        or (
-            has_diagram_cue
-            and bool(
-                re.search(
-                    r"\b(?:tree\s+structure|binary\s+search\s+tree|\bbst\b|avl\s+tree|"
-                    r"linked\s+list|hash\s+table|memory\s+hierarchy|cache\s+mapping|cpu\s+pipeline|datapath|"
-                    r"stack|queue|heap|tree|list|pipeline|cache|memory|network)\b",
-                    eff_low,
-                )
-            )
-        )
-    )
+
+    is_flowchart = (not code_only_visual) and (explicit_chart_type == "flowchart")
     has_spreadsheet_att = bool(att_exts & {".xlsx", ".csv"})
     has_image_att = bool(att_exts & {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
-    is_data_chart = bool(
-        re.search(r"\b(?:bar\s+chart|pie\s+chart|donut\s+chart|line\s+chart|scatter\s+plot|histogram|data\s+chart)\b", low)
-        or (re.search(r"\bchart\b", low) and not re.search(r"\b(?:flow\s*chart|fourier|sine|cosine|waveform)\b", eff_low))
-        or (has_spreadsheet_att and re.search(r"\b(?:plot|chart|graph|visuali[sz]e|trend|breakdown|spend|sales|metrics?)\b", low))
+
+    is_prob_dist = bool(_PROBABILITY_DIST_RE.search(low)) or (
+        not _has_explicit_new_subject(cmd) and bool(_PROBABILITY_DIST_RE.search(eff_low))
     )
+    has_struct_diagram_cue = bool(_EXPLICIT_STRUCT_DIAGRAM_RE.search(low)) or (
+        not _has_explicit_new_subject(cmd) and bool(_EXPLICIT_STRUCT_DIAGRAM_RE.search(eff_low))
+    )
+    has_generic_diagram_word = bool(re.search(r"\b(?:diagrams?|schematic)\b", low))
+    has_illustration_word = bool(
+        re.search(r"\b(?:illustrate|illustrations?|relevant\s+(?:visual|illustration|figure)|visual\s+(?:explanation|aid|representation)|visuali[sz](?:e|ation))\b", low)
+    )
+
+    is_empirical_data_graph = bool(
+        re.search(r"\b(?:plots?|graphs?|charts?|visuali[sz]e|show|draw|create|make|generate)\b", low)
+        and (_EMPIRICAL_DATA_CUE_RE.search(low) or inline_dataset is not None)
+        and not inline_formula
+        and not is_prob_dist
+        and not re.search(r"\b(?:fourier|sine|cosine|waveform|harmonic|equation|formula)\b", low)
+    )
+
+    is_data_chart = (not code_only_visual) and (not is_flowchart) and bool(
+        (explicit_chart_type in ("bar_chart", "line_chart", "pie_chart", "donut_chart", "scatter_plot", "histogram"))
+        or (re.search(r"\bdata\s+charts?\b|\bcharts?\b", low) and not re.search(r"\b(?:flow\s*chart|fourier|sine|cosine|waveform)\b", low))
+        or (has_spreadsheet_att and re.search(r"\b(?:plot|chart|graph|visuali[sz]e|trend|breakdown|spend|sales|metrics?)\b", low))
+        or is_empirical_data_graph
+    )
+
     is_image_gallery = bool(
         has_image_att
         and not any(w in low for w in ("word", ".docx", ".pptx", ".pdf"))
         and re.search(r"\b(?:show|display|preview|view|open|inspect|gallery|zoom|image|photo|picture|diagram|screenshot)\b", low)
     )
-    is_math_graph = (not code_only_visual) and (not is_flowchart) and (not is_data_chart) and (not is_comparison) and bool(
-        re.search(r"\b(?:plots?|plotting|graphs?|curves?|waveforms?|harmonics|spectrum)\b", low)
-        or (re.search(r"\bvisuali[sz](?:e|ation)\b", low) and not is_diagram)
-        or re.search(r"\b(?:draw|render)\s+(?:a\s+|an\s+|the\s+)?(?:example\s+)?(?:graph|plot|curve|wave|function|distribution|signal)\b", low)
-        or (is_interactive and bool(re.search(r"\b(?:fourier|sine|cosine|wave|parabola|quadratic|cubic|polynomial|exponential|gaussian|normal|function|curve|equation|law|cooling|decay|oscillation|entropy)\b", eff_low)))
+
+    is_diagram = (
+        (not is_flowchart)
+        and (not is_data_chart)
+        and (not code_only_visual)
+        and (not is_prob_dist)
+        and (not inline_formula)
+        and bool(
+            (has_struct_diagram_cue and re.search(r"\b(?:diagrams?|illustrate|visuali[sz]e|draw|sketch|schematic|show)\b", eff_low))
+            or has_generic_diagram_word
+            or (has_illustration_word and not re.search(r"\b(?:plots?|graphs?|curves?|waveforms?|harmonics|spectrum|equations?|formulas?)\b", low))
+        )
+    )
+
+    is_math_graph = (
+        (not code_only_visual)
+        and (not is_flowchart)
+        and (not is_data_chart)
+        and (not is_comparison)
+        and bool(
+            inline_formula
+            or (is_prob_dist and re.search(r"\b(?:plots?|graphs?|curves?|visuali[sz]e|draw|render|illustrate|illustrations?|diagrams?|show|with\s+a)\b", low))
+            or re.search(r"\b(?:plots?|plotting|graphs?|curves?|waveforms?|harmonics|spectrum)\b", low)
+            or (re.search(r"\bvisuali[sz](?:e|ation)\b", low) and not is_diagram)
+            or re.search(r"\b(?:draw|render)\s+(?:a\s+|an\s+|the\s+)?(?:example\s+)?(?:graph|plot|curve|wave|function|distribution|signal)\b", low)
+            or (is_interactive and not is_diagram and not re.search(r"\b(?:calculator|binary\s+search|sorting|stack|queue|tree\s+traversal|quiz|flashcards)\b", eff_low))
+        )
     )
 
     has_math = bool(re.search(r"\b(?:equations?|formulas?|fourier|integrals?|derivatives?|theorems?|proof|series|solve\s+for)\b", eff_low))
@@ -1031,32 +1295,162 @@ def classify_deliverables(
         re.search(r"\b(?:explain|understand|why\s+(?:do|to)\s+we\s+use|what\s+is|what\s+are|concept|teach|compare|tutorial|simple\s+way|easy\s+way|\bez\b|logic|summary|how\s+does|how\s+is)\b", low)
     )
 
+    clean_topic = resolved_topic or _extract_subject_from_turn(cmd) or cmd[:80]
+
+    # Source provenance determination
+    if has_spreadsheet_att or has_image_att:
+        provenance = "attached_file"
+    elif inline_dataset is not None or inline_formula:
+        provenance = "user_supplied"
+    elif _ILLUSTRATIVE_EXAMPLE_RE.search(low):
+        provenance = "illustrative_example"
+    elif is_data_chart and not inline_dataset:
+        provenance = "unavailable_offline"
+    elif is_math_graph or is_prob_dist or is_interactive:
+        provenance = "mathematical_definition"
+    else:
+        provenance = "local_knowledge"
+
     deliverables: list[DeliverableSpec] = []
     seen_types: set[str] = set()
 
-    def _add(dtype: str, required: bool = True, detail: str = "") -> None:
+    def _add(
+        dtype: str,
+        required: bool = True,
+        detail: str = "",
+        *,
+        vis_family: str = "",
+        exact_type: str = "",
+        eq_or_data: Any = "",
+        labels_units: dict[str, Any] | None = None,
+        inter_req: bool = False,
+        prov: str = "",
+        necessity: str = "explicit",
+    ) -> None:
         if dtype not in seen_types:
             seen_types.add(dtype)
-            deliverables.append(DeliverableSpec(type=dtype, required=required, detail=detail))
+            deliverables.append(
+                DeliverableSpec(
+                    type=dtype,
+                    required=required,
+                    detail=detail,
+                    visualization_family=vis_family,
+                    exact_component_type=exact_type,
+                    subject=clean_topic,
+                    equation_or_dataset=eq_or_data,
+                    required_labels_units=dict(labels_units or {}),
+                    interactivity_required=inter_req,
+                    source_provenance=prov,
+                    necessity=necessity,
+                )
+            )
 
     if is_interactive:
-        _add(DeliverableType.INTERACTIVE_WIDGET, True, "Interactive browser widget")
+        i_family = (
+            VisualizationFamily.EDUCATIONAL_SIMULATION
+            if re.search(r"\b(?:calculator|binary\s+search|sorting|stack|queue|tree\s+traversal)\b", eff_low)
+            else (VisualizationFamily.PROBABILITY_DISTRIBUTION if is_prob_dist else VisualizationFamily.INTERACTIVE_EXPLORER)
+        )
+        _add(
+            DeliverableType.INTERACTIVE_WIDGET,
+            True,
+            "Interactive browser widget",
+            vis_family=i_family,
+            exact_type="interactive_widget" if i_family != VisualizationFamily.EDUCATIONAL_SIMULATION else "",
+            eq_or_data=inline_formula or inline_dataset or "",
+            labels_units=req_labels_units,
+            inter_req=True,
+            prov=provenance,
+        )
     if is_image_gallery:
-        _add(DeliverableType.IMAGE_GALLERY, True, "Offline local image gallery")
+        _add(DeliverableType.IMAGE_GALLERY, True, "Offline local image gallery", exact_type="image_gallery", prov="attached_file")
     if is_comparison:
-        _add(DeliverableType.COMPARISON, True, "Side-by-side adaptive comparison")
+        _add(
+            DeliverableType.COMPARISON,
+            True,
+            "Side-by-side adaptive comparison",
+            vis_family=VisualizationFamily.CATEGORICAL_COMPARISON,
+            exact_type="comparison",
+            prov="local_knowledge",
+        )
     if is_quiz:
-        _add(DeliverableType.QUIZ, True, "Interactive quiz with deterministic grading")
+        _add(
+            DeliverableType.QUIZ,
+            True,
+            "Interactive quiz with deterministic grading",
+            vis_family=VisualizationFamily.EDUCATIONAL_SIMULATION,
+            exact_type="quiz",
+            inter_req=True,
+            prov="local_knowledge",
+        )
     if is_flashcards:
-        _add(DeliverableType.FLASHCARDS, True, "Interactive study flashcards")
+        _add(
+            DeliverableType.FLASHCARDS,
+            True,
+            "Interactive study flashcards",
+            vis_family=VisualizationFamily.EDUCATIONAL_SIMULATION,
+            exact_type="flashcards",
+            inter_req=True,
+            prov="local_knowledge",
+        )
     if is_math_graph:
-        _add(DeliverableType.MATHEMATICAL_GRAPH, True, "Rendered mathematical / signal plot")
+        m_family = VisualizationFamily.PROBABILITY_DISTRIBUTION if is_prob_dist else VisualizationFamily.CONTINUOUS_FUNCTION
+        _add(
+            DeliverableType.MATHEMATICAL_GRAPH,
+            True,
+            "Rendered mathematical / signal plot",
+            vis_family=m_family,
+            exact_type="" if is_interactive else "math_graph",
+            eq_or_data=inline_formula,
+            labels_units=req_labels_units,
+            inter_req=is_interactive,
+            prov=provenance,
+        )
     if is_data_chart:
-        _add(DeliverableType.DATA_CHART, True, "Rendered data chart")
+        d_family = explicit_chart_family or (
+            VisualizationFamily.TIME_SERIES
+            if re.search(r"\b(?:over\s+time|years?|months?|quarters?|quarterly|annual|trend)\b", low)
+            else VisualizationFamily.CATEGORICAL_COMPARISON
+        )
+        _add(
+            DeliverableType.DATA_CHART,
+            True,
+            "Rendered data chart",
+            vis_family=d_family,
+            exact_type=explicit_chart_type,
+            eq_or_data=inline_dataset or "",
+            labels_units=req_labels_units,
+            inter_req=is_interactive,
+            prov=provenance,
+        )
     if is_flowchart:
-        _add(DeliverableType.FLOWCHART, True, "Rendered SVG flowchart")
+        _add(
+            DeliverableType.FLOWCHART,
+            True,
+            "Rendered SVG flowchart",
+            vis_family=VisualizationFamily.PROCESS_FLOWCHART,
+            exact_type="flowchart",
+            labels_units=req_labels_units,
+            prov="local_knowledge",
+        )
     if is_diagram:
-        _add(DeliverableType.DIAGRAM, True, "Rendered educational diagram")
+        # Only lock exact_component_type='educational_diagram' when explicit structural/CS diagram requested;
+        # generic "relevant illustration" allows AI semantic selection across math_graph / diagram / flowchart!
+        is_explicit_struct = has_struct_diagram_cue or has_generic_diagram_word
+        d_fam = (
+            VisualizationFamily.HIERARCHICAL_DIAGRAM
+            if re.search(r"\b(?:tree|bst|avl|heap|hierarchy|layers|org)\b", eff_low)
+            else (VisualizationFamily.STRUCTURAL_DIAGRAM if has_struct_diagram_cue else "")
+        )
+        _add(
+            DeliverableType.DIAGRAM,
+            True,
+            "Rendered educational visual/diagram",
+            vis_family=d_fam,
+            exact_type="educational_diagram" if (has_struct_diagram_cue or (has_generic_diagram_word and not has_illustration_word)) else "",
+            labels_units=req_labels_units,
+            prov=provenance,
+        )
     if has_math and not code_only_visual:
         _add(DeliverableType.MATHEMATICS, True, "Formatted LaTeX equations")
     if code_requested:
@@ -1067,7 +1461,6 @@ def classify_deliverables(
         # Provide brief contextual explanation alongside requested visuals
         _add(DeliverableType.MARKDOWN, required=False, detail="Supporting explanation of the visualization")
 
-    clean_topic = resolved_topic or _extract_subject_from_turn(cmd) or cmd[:80]
     return deliverables, code_requested, clean_topic, code_only_visual
 
 
@@ -1454,7 +1847,102 @@ def detect_canvas_request(
     if re.search(r"\b(?:quiz|mcq|test\s+me|practice\s+questions?|multiple\s+choice|flash\s*cards?|study\s+cards?|revision\s+cards?)\b", low):
         return None
 
-    # 1. Explicit Interactive Inline Formula OR Explicit Fourier Harmonic Utility
+    # 1. Explicit Data Charts & Flowcharts MUST take precedence over mathematical expression plotting
+    explicit_chart_type, explicit_chart_family = _detect_explicit_chart_type(cmd)
+    if explicit_chart_type == "flowchart":
+        return None
+    inline_dataset = _extract_inline_dataset(cmd)
+    def _clean_chart_title(raw_cmd: str) -> str:
+        t = re.sub(r"\s*:\s*.*$", "", (raw_cmd or "").strip())
+        t = re.sub(
+            r"^(?:create|make|draw|plot|show|generate|build|visualize)\s+(?:me\s+)?(?:a|an|the)?\s*(?:bar|line|pie|donut|scatter|histogram|data)?\s*(?:chart|graph|plot)?\s*(?:of|for|comparing|showing|with)?\s*",
+            "",
+            t,
+            flags=re.IGNORECASE,
+        ).strip()
+        t = re.sub(r"\s+[A-Za-z0-9_]+\s*=.*$", "", t).strip(" ,.;:")
+        return (t[:1].upper() + t[1:])[:84] if t else (_extract_subject_from_turn(raw_cmd) or "Data Visualization")[:84]
+
+    if explicit_chart_type in ("bar_chart", "line_chart", "pie_chart", "donut_chart", "scatter_plot", "histogram"):
+        if inline_dataset:
+            req_lu = _extract_required_labels_and_units(cmd, inline_dataset)
+            subj = _clean_chart_title(cmd)
+            if explicit_chart_type == "scatter_plot" and inline_dataset.get("points"):
+                series_payload = [{"name": subj[:48], "values": inline_dataset["points"]}]
+                labels_payload = []
+            elif inline_dataset.get("labels") and inline_dataset.get("values"):
+                labels_payload = inline_dataset["labels"]
+                series_payload = [{"name": req_lu.get("y_label") or "Values", "values": inline_dataset["values"]}]
+            else:
+                return None
+            return {
+                "component": {
+                    "version": 1,
+                    "type": explicit_chart_type,
+                    "title": subj[:100],
+                    "data": {
+                        "title": subj[:100],
+                        "labels": labels_payload,
+                        "series": series_payload,
+                        "x_label": req_lu.get("x_label") or "",
+                        "y_label": req_lu.get("y_label") or "",
+                        "unit": req_lu.get("unit") or inline_dataset.get("unit") or "",
+                        "illustrative": False,
+                        "source_note": "Exact values supplied by user",
+                    },
+                },
+                "response_mode": ResponseMode.MIXED_RICH if re.search(r"\b(?:explain|understand|analyze|compare|summary)\b", low) else ResponseMode.CHART_EXPLANATION,
+            }
+        # Explicit data chart without inline numbers goes to AI synthesis / offline limitation handling (never math_graph)
+        return None
+
+    # Generic graph/chart with user-supplied categorical or scatter dataset (never route into math_graph)
+    if inline_dataset and re.search(r"\b(?:plots?|graphs?|charts?|visuali[sz]e|draw|show)\b", low) and not _has_explicit_math_formula(cmd):
+        req_lu = _extract_required_labels_and_units(cmd, inline_dataset)
+        subj = _clean_chart_title(cmd)
+        if inline_dataset.get("points"):
+            return {
+                "component": {
+                    "version": 1,
+                    "type": "scatter_plot",
+                    "title": subj[:100],
+                    "data": {
+                        "title": subj[:100],
+                        "labels": [],
+                        "series": [{"name": subj[:48], "values": inline_dataset["points"]}],
+                        "x_label": req_lu.get("x_label") or "x",
+                        "y_label": req_lu.get("y_label") or "y",
+                        "unit": req_lu.get("unit") or "",
+                        "source_note": "Exact values supplied by user",
+                    },
+                },
+                "response_mode": ResponseMode.CHART_EXPLANATION,
+            }
+        if inline_dataset.get("labels") and inline_dataset.get("values"):
+            inferred_type = (
+                "line_chart"
+                if re.search(r"\b(?:over\s+time|years?|months?|quarters?|quarterly|annual|trend)\b", low)
+                else "bar_chart"
+            )
+            return {
+                "component": {
+                    "version": 1,
+                    "type": inferred_type,
+                    "title": subj[:100],
+                    "data": {
+                        "title": subj[:100],
+                        "labels": inline_dataset["labels"],
+                        "series": [{"name": req_lu.get("y_label") or "Values", "values": inline_dataset["values"]}],
+                        "x_label": req_lu.get("x_label") or "",
+                        "y_label": req_lu.get("y_label") or "",
+                        "unit": req_lu.get("unit") or inline_dataset.get("unit") or "",
+                        "source_note": "Exact values supplied by user",
+                    },
+                },
+                "response_mode": ResponseMode.CHART_EXPLANATION,
+            }
+
+    # 1b. Explicit Interactive Inline Formula OR Explicit Fourier Harmonic Utility
     is_interactive_req = any(
         w in low for w in ("interactive", "slider", "sliders", "adjust", "explorer", "live", "tune", "widget", "manipulate")
     )
@@ -1477,7 +1965,7 @@ def detect_canvas_request(
         if math_widget is not None:
             return math_widget
 
-    # 1b. Reusable Mathematical Fourier Series Convergence Utility
+    # 1c. Reusable Mathematical Fourier Series Convergence Utility
     has_visual_cue = bool(
         re.search(r"\b(?:plots?|plotting|graphs?|curves?|waveforms?|harmonics|visuali[sz]e|draw|render|show\s+it|example\s+graph)\b", low)
     )
@@ -1505,8 +1993,10 @@ def detect_canvas_request(
     # 2. Explicit Mathematical Expression Plotting Utility (ONLY when verbatim formula(s) are supplied)
     is_plot_req = bool(
         re.search(r"\b(?:plots?|plotting|graphs?|curves?|visuali[sz]e|draw)\b", low)
+        and not _EMPIRICAL_DATA_CUE_RE.search(low)
+        and not re.search(r"\b(?:charts?|diagrams?|flowcharts?)\b", low)
     )
-    if is_plot_req and not is_interactive_req:
+    if is_plot_req and not is_interactive_req and _has_explicit_math_formula(cmd):
         m_lhs = re.search(
             r"([A-Za-z_][A-Za-z0-9_]{0,15})\s*\(\s*([A-Za-z_][A-Za-z0-9_]{0,15})\s*\)\s*=",
             cmd,
@@ -1518,6 +2008,8 @@ def detect_canvas_request(
         exprs: list[dict[str, str]] = []
         for raw_e in expr_candidates[:4]:
             norm_e = raw_e.replace("ln(", "log(").replace("e^x", "exp(x)")
+            if not re.search(rf"\b{re.escape(indep_var)}\b", norm_e) and not re.search(r"[a-zA-Z]", norm_e):
+                continue
             try:
                 SafeMathExpression(norm_e, variable=indep_var)
                 exprs.append({"expr": norm_e, "label": raw_e})
@@ -1549,36 +2041,6 @@ def detect_canvas_request(
                         "x_label": indep_var,
                         "y_label": dep_lbl,
                         "source_mode": "deterministic_expression",
-                    },
-                },
-                "response_mode": ResponseMode.CHART_EXPLANATION,
-            }
-
-    # 3. Explicit Numeric Data Charts (only when exact label:value pairs appear verbatim)
-    if any(k in low for k in ("bar chart", "pie chart", "donut chart", "line chart", "scatter plot", "histogram")) and re.search(r"\d", cmd):
-        ctype = "bar_chart"
-        if "donut" in low:
-            ctype = "donut_chart"
-        elif "pie" in low:
-            ctype = "pie_chart"
-        elif "line" in low:
-            ctype = "line_chart"
-        elif "scatter" in low:
-            ctype = "scatter_plot"
-        elif "histogram" in low:
-            ctype = "histogram"
-        pairs = re.findall(r"([A-Za-z][A-Za-z0-9 _\-]{0,22}?)\s*[:=]\s*(-?\d+(?:\.\d+)?)", cmd)
-        if pairs:
-            return {
-                "component": {
-                    "version": 1,
-                    "type": ctype,
-                    "title": "Data Visualization",
-                    "data": {
-                        "title": "Prompt Data Chart",
-                        "labels": [p[0].strip() for p in pairs],
-                        "series": [{"name": "Values", "values": [float(p[1]) for p in pairs]}],
-                        "source_note": "Exact values extracted from user prompt",
                     },
                 },
                 "response_mode": ResponseMode.CHART_EXPLANATION,
@@ -1748,7 +2210,7 @@ def build_task_contract(
     has_visual_deliverable = any(d.required and d.type in VISUAL_DELIVERABLE_TYPES for d in deliverables)
     canvas_req = None if code_only_visual else detect_canvas_request(raw, resolved_topic, attachments=attachments)
     is_desktop_doc_or_file = (
-        any(w in cmd_l for w in ("word", ".docx", ".pptx", ".pdf", "save file", "organize"))
+        bool(re.search(r"\b(?:word\s+(?:blank\s+)?doc(?:ument)?|microsoft\s+word|ms\s+word|\.docx|\.pptx|\.pdf|save\s+file|organize)\b", cmd_l))
         or any(w in cmd_l for w in ("create excel", "create spreadsheet", "new spreadsheet", "write to excel"))
         or (".xlsx" in cmd_l and not canvas_req)
     )
@@ -1780,6 +2242,17 @@ def build_task_contract(
         allowed = ["visualizer"] + (["code_runner"] if code_requested else [])
         forbidden = ["office_suite", "desktop_automation", "content_generator"] + ([] if code_requested else ["code_runner"])
         subj = comp.get("title") or clean_topic or raw[:90]
+        primary_dv = next((d for d in deliverables if d.required and d.type in VISUAL_DELIVERABLE_TYPES), None)
+        vis_contract = {
+            "family": primary_dv.visualization_family if primary_dv else "",
+            "exact_component_type": (comp_type or (primary_dv.exact_component_type if primary_dv else "")),
+            "subject": (primary_dv.subject if primary_dv and primary_dv.subject else subj),
+            "equation_or_dataset": primary_dv.equation_or_dataset if primary_dv else "",
+            "required_labels_units": dict(primary_dv.required_labels_units or {}) if primary_dv else {},
+            "interactivity_required": bool(primary_dv.interactivity_required) if primary_dv else is_interactive,
+            "source_provenance": primary_dv.source_provenance if primary_dv else "local_knowledge",
+            "necessity": primary_dv.necessity if primary_dv else "explicit",
+        }
         return TaskContract(
             raw_command=raw,
             normalized_command=cmd,
@@ -1800,6 +2273,7 @@ def build_task_contract(
             forbidden_tools=forbidden,
             required_outcomes=req_outcomes,
             canvas_hint=canvas_req or {},
+            visualization=vis_contract,
         )
 
     # 5. Pure Knowledge Explanation / Comparison / Tutorial / Educational Coding (Direct Streaming Chat, 0 external tools)
@@ -1819,6 +2293,21 @@ def build_task_contract(
         elif len(cmd.split()) <= 5 and any(g in cmd_l for g in ("hi", "hello", "hey", "thanks", "who are you")):
             rmode = ResponseMode.SHORT_ANSWER
             intent_cat = IntentCategory.GENERAL_CONVERSATION
+
+        vis_meta = (
+            {
+                "family": "",
+                "exact_component_type": "",
+                "subject": clean_topic,
+                "equation_or_dataset": "",
+                "required_labels_units": {},
+                "interactivity_required": False,
+                "source_provenance": "local_knowledge",
+                "necessity": "educational",
+            }
+            if (intent_cat == IntentCategory.KNOWLEDGE_EXPLANATION and not code_requested and rmode != ResponseMode.SHORT_ANSWER)
+            else {}
+        )
 
         return TaskContract(
             raw_command=raw,
@@ -1849,6 +2338,7 @@ def build_task_contract(
                     else []
                 ),
             ],
+            visualization=vis_meta,
         )
 
     # 6. Code Execution & Compilation Tasks

@@ -92,6 +92,37 @@ VISUAL_DELIVERABLE_TYPES = {
 }
 
 
+class VisualizationFamily:
+    CATEGORICAL_COMPARISON = "categorical_comparison"
+    TIME_SERIES = "time_series"
+    CONTINUOUS_FUNCTION = "continuous_function"
+    PROBABILITY_DISTRIBUTION = "probability_distribution"
+    FREQUENCY_DISTRIBUTION = "frequency_distribution"
+    PROPORTIONAL_BREAKDOWN = "proportional_breakdown"
+    CORRELATION_SCATTER = "correlation_scatter"
+    PROCESS_FLOWCHART = "process_flowchart"
+    STRUCTURAL_DIAGRAM = "structural_diagram"
+    HIERARCHICAL_DIAGRAM = "hierarchical_diagram"
+    INTERACTIVE_EXPLORER = "interactive_explorer"
+    EDUCATIONAL_SIMULATION = "educational_simulation"
+
+
+VISUALIZATION_FAMILY_DELIVERABLE_MAP: dict[str, str] = {
+    VisualizationFamily.CATEGORICAL_COMPARISON: DeliverableType.DATA_CHART,
+    VisualizationFamily.TIME_SERIES: DeliverableType.DATA_CHART,
+    VisualizationFamily.CONTINUOUS_FUNCTION: DeliverableType.MATHEMATICAL_GRAPH,
+    VisualizationFamily.PROBABILITY_DISTRIBUTION: DeliverableType.MATHEMATICAL_GRAPH,
+    VisualizationFamily.FREQUENCY_DISTRIBUTION: DeliverableType.DATA_CHART,
+    VisualizationFamily.PROPORTIONAL_BREAKDOWN: DeliverableType.DATA_CHART,
+    VisualizationFamily.CORRELATION_SCATTER: DeliverableType.DATA_CHART,
+    VisualizationFamily.PROCESS_FLOWCHART: DeliverableType.FLOWCHART,
+    VisualizationFamily.STRUCTURAL_DIAGRAM: DeliverableType.DIAGRAM,
+    VisualizationFamily.HIERARCHICAL_DIAGRAM: DeliverableType.DIAGRAM,
+    VisualizationFamily.INTERACTIVE_EXPLORER: DeliverableType.INTERACTIVE_WIDGET,
+    VisualizationFamily.EDUCATIONAL_SIMULATION: DeliverableType.INTERACTIVE_WIDGET,
+}
+
+
 @dataclass
 class DeliverableSpec:
     """Explicit expected output artifact or modality required to satisfy the request."""
@@ -100,14 +131,34 @@ class DeliverableSpec:
     required: bool = True
     fulfilled: bool = False
     detail: str = ""
+    visualization_family: str = ""
+    exact_component_type: str = ""
+    subject: str = ""
+    equation_or_dataset: Any = ""
+    required_labels_units: dict[str, Any] = field(default_factory=dict)
+    interactivity_required: bool = False
+    source_provenance: str = ""
+    necessity: str = "explicit"
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "type": self.type,
             "required": self.required,
             "fulfilled": self.fulfilled,
             "detail": self.detail,
         }
+        if self.type in VISUAL_DELIVERABLE_TYPES or self.visualization_family or self.exact_component_type:
+            out.update({
+                "visualization_family": self.visualization_family,
+                "exact_component_type": self.exact_component_type,
+                "subject": self.subject,
+                "equation_or_dataset": self.equation_or_dataset,
+                "required_labels_units": dict(self.required_labels_units or {}),
+                "interactivity_required": self.interactivity_required,
+                "source_provenance": self.source_provenance,
+                "necessity": self.necessity,
+            })
+        return out
 
 
 @dataclass
@@ -199,11 +250,18 @@ class TaskContract:
     required_outcomes: list[OutcomeRequirement] = field(default_factory=list)
     plan_steps: list[PlanStepContract] = field(default_factory=list)
     canvas_hint: dict[str, Any] = field(default_factory=dict)
+    visualization: dict[str, Any] = field(default_factory=dict)
     fast_path: dict[str, Any] = field(default_factory=dict)
     contract_id: str = field(default_factory=lambda: f"ctr-{uuid.uuid4().hex[:8]}")
 
     def required_visual_deliverables(self) -> list[DeliverableSpec]:
         return [d for d in self.deliverables if d.required and d.type in VISUAL_DELIVERABLE_TYPES]
+
+    def primary_visual_deliverable(self) -> DeliverableSpec | None:
+        vis = self.required_visual_deliverables()
+        if vis:
+            return vis[0]
+        return next((d for d in self.deliverables if d.type in VISUAL_DELIVERABLE_TYPES), None)
 
     def entity_texts(self, entity_type: str | None = None) -> list[str]:
         return [
@@ -273,4 +331,5 @@ class TaskContract:
             "required_outcomes": [o.to_dict() for o in self.required_outcomes],
             "plan_steps": [p.to_dict() for p in self.plan_steps],
             "canvas_hint": dict(self.canvas_hint or {}),
+            "visualization": dict(self.visualization or {}),
         }

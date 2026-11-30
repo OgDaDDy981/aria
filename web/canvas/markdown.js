@@ -139,6 +139,9 @@
     let src = String(rawSrc || "").replace(/\r\n?/g, "\n");
     if (src.length > 60000) src = src.slice(0, 60000) + "\n\n[Truncated for display]";
 
+    // Mask streaming/unclosed aria-canvas specification fences so raw JSON never flickers in prose
+    src = src.replace(/```aria-canvas[ \t]*\n[\s\S]*?(?:```|$)/gi, isStreaming ? "\n\n*Composing visual component…*\n\n" : "\n");
+
     // If streaming paused inside an open code fence, close it temporarily so layout never flickers
     const fenceMatches = src.match(/```/g);
     const hasOpenFence = Boolean(fenceMatches && fenceMatches.length % 2 === 1);
@@ -245,9 +248,32 @@
       const codeText = String(tok.text || "");
       const low = lang.toLowerCase();
 
+      if (low === "aria-canvas") {
+        return `<div class="canvas-notice-card" style="font-size:12px;opacity:.78"><em>ARIA Canvas visual block</em></div>`;
+      }
+
       if (low === "mermaid" || low === "flowchart") {
-        const b64 = btoa(unescape(encodeURIComponent(codeText)));
-        return `<div class="aria-flowchart-embed" data-mermaid-b64="${b64}"></div>`;
+        const lines = codeText.replace(/\r\n?/g, "\n").split("\n");
+        let hdr = "";
+        let inFm = false;
+        for (let i = 0; i < lines.length; i++) {
+          const st = lines[i].trim();
+          if (!st) continue;
+          if (i === 0 && st === "---") { inFm = true; continue; }
+          if (inFm) { if (st === "---") inFm = false; continue; }
+          if (st.startsWith("%%")) continue;
+          hdr = st;
+          break;
+        }
+        if (/^(?:flowchart|graph|pie)\b/i.test(hdr) && !/\bxychart(?:-beta)?\b/i.test(codeText)) {
+          const b64 = btoa(unescape(encodeURIComponent(codeText)));
+          return `<div class="aria-flowchart-embed" data-mermaid-b64="${b64}"></div>`;
+        }
+        if (/^(?:xychart(?:-beta)?|quadrantChart|sankey(?:-beta)?)\b/i.test(hdr) || /\bxychart(?:-beta)?\b/i.test(codeText)) {
+          const tokHdr = escapeHtml((hdr.split(/\s+/)[0] || "xychart").slice(0, 28));
+          return `<div class="canvas-error" style="margin:8px 0">Unsupported Mermaid chart format (<code>${tokHdr}</code>) was not converted into a flowchart.</div>`;
+        }
+        // Unsupported non-flowchart Mermaid formats (sequenceDiagram, erDiagram, gantt, etc.): keep safely as code block instead of parsing as flowchart nodes
       }
 
       const canRun = ["python", "py", "c", "cpp", "c++"].includes(low);
@@ -325,17 +351,20 @@
 
     container.innerHTML = html || "<p></p>";
 
-    // Hydrate Mermaid / Flowchart fenced blocks via trusted SVG renderer
+    // Hydrate supported Mermaid flowchart / pie fenced blocks via trusted SVG renderer
     container.querySelectorAll(".aria-flowchart-embed").forEach((slot) => {
       try {
         const src = decodeURIComponent(escape(atob(slot.dataset.mermaidB64 || "")));
         if (window.AriaCanvas?.renderMermaidFlowchart) {
-          window.AriaCanvas.renderMermaidFlowchart(slot, src);
+          const ok = window.AriaCanvas.renderMermaidFlowchart(slot, src);
+          if (ok === false || (!slot.children.length && !slot.textContent.trim())) {
+            slot.innerHTML = `<div class="canvas-error">Mermaid diagram could not be rendered cleanly.</div>`;
+          }
         } else {
           slot.innerHTML = `<pre><code>${escapeHtml(src)}</code></pre>`;
         }
       } catch (_) {
-        slot.textContent = "Flowchart could not be rendered.";
+        slot.innerHTML = `<div class="canvas-error">Diagram could not be rendered cleanly.</div>`;
       }
     });
 

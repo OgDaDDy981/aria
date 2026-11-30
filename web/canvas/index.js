@@ -173,10 +173,10 @@
       }
       if (!card.dataset.renderOk) {
         const hasBody = card.querySelector("svg, .widget-body, .msg-table, .math-block, .task-outcomes-list, .cmp-grid, .metric-grid, .tl-list, .quiz-card, .flashcard-stage, .img-gallery-grid, pre");
-        const hasErrFallback = Boolean(card.querySelector(".widget-body .canvas-fallback, .canvas-fallback"));
+        const hasErrFallback = Boolean(card.querySelector(".widget-body .canvas-fallback, .canvas-fallback, .canvas-error"));
         card.dataset.renderOk = hasBody && !hasErrFallback ? "true" : "false";
         if (hasErrFallback && !card.dataset.renderError) {
-          card.dataset.renderError = card.querySelector(".canvas-fallback")?.textContent || "Canvas fallback rendered";
+          card.dataset.renderError = (card.querySelector(".canvas-fallback, .canvas-error")?.textContent) || "Canvas fallback rendered";
         }
       }
     } catch (err) {
@@ -209,16 +209,18 @@
   }
 
   function renderMermaidFlowchart(slotEl, mermaidSrc) {
-    if (!slotEl) return;
+    if (!slotEl) return false;
     slotEl.className = "canvas-card canvas-type-flowchart";
     try {
       if (window.AriaCanvasDiagrams?.renderMermaid) {
-        window.AriaCanvasDiagrams.renderMermaid(slotEl, mermaidSrc);
-      } else {
-        slotEl.innerHTML = `<pre class="canvas-fallback"><code>${esc(mermaidSrc)}</code></pre>`;
+        const ok = window.AriaCanvasDiagrams.renderMermaid(slotEl, mermaidSrc);
+        return ok !== false;
       }
+      slotEl.innerHTML = `<div class="canvas-error">Diagram renderer not loaded.</div>`;
+      return false;
     } catch (_) {
-      slotEl.innerHTML = `<pre class="canvas-fallback"><code>${esc(mermaidSrc)}</code></pre>`;
+      slotEl.innerHTML = `<div class="canvas-error">Diagram could not be rendered cleanly.</div>`;
+      return false;
     }
   }
 

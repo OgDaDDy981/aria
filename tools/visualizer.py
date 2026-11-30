@@ -223,6 +223,7 @@ class VisualizationTool:
                         "y_label": str(params.get("y_label") or ("x[n]" if discrete else "y")),
                         "x_unit": str(params.get("x_unit") or ""),
                         "y_unit": str(params.get("y_unit") or ""),
+                        "source_note": str(params.get("source_note") or ""),
                     },
                 })
 
@@ -239,6 +240,8 @@ class VisualizationTool:
                         "series": params.get("series") or [],
                         "x_label": str(params.get("x_label") or ""),
                         "y_label": str(params.get("y_label") or ""),
+                        "unit": str(params.get("unit") or ""),
+                        "illustrative": bool(params.get("illustrative", False)),
                         "center_label": str(params.get("center_label") or ""),
                         "source_note": str(params.get("source_note") or ""),
                     },
@@ -275,6 +278,7 @@ class VisualizationTool:
                         "direction": str(params.get("direction") or "TD"),
                         "nodes": params.get("nodes") or [],
                         "edges": params.get("edges") or [],
+                        "groups": params.get("groups") or [],
                         "mermaid": params.get("mermaid") or "",
                     },
                 })
