@@ -67,6 +67,11 @@ class DeliverableType:
     DIAGRAM = "diagram"
     FLOWCHART = "flowchart"
     INTERACTIVE_WIDGET = "interactive_widget"
+    COMPARISON = "comparison"
+    METRIC_SUMMARY = "metric_summary"
+    QUIZ = "quiz"
+    FLASHCARDS = "flashcards"
+    IMAGE_GALLERY = "image_gallery"
     SOURCE_CODE = "source_code"
     DOCUMENT = "document"
     MEDIA_PLAYBACK = "media_playback"
@@ -79,6 +84,11 @@ VISUAL_DELIVERABLE_TYPES = {
     DeliverableType.DIAGRAM,
     DeliverableType.FLOWCHART,
     DeliverableType.INTERACTIVE_WIDGET,
+    DeliverableType.COMPARISON,
+    DeliverableType.METRIC_SUMMARY,
+    DeliverableType.QUIZ,
+    DeliverableType.FLASHCARDS,
+    DeliverableType.IMAGE_GALLERY,
 }
 
 
@@ -259,5 +269,5 @@ class TaskContract:
             "forbidden_tools": list(self.forbidden_tools),
             "required_outcomes": [o.to_dict() for o in self.required_outcomes],
             "plan_steps": [p.to_dict() for p in self.plan_steps],
-            "canvas_hint": dict(self.canvas_hint),
+            "canvas_hint": dict(self.canvas_hint or {}),
         }

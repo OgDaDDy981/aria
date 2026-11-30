@@ -579,7 +579,7 @@
     }
   }
 
-  function sendRenderAck(taskId, messageId, rendered, count, errors = []) {
+  function sendRenderAck(taskId, messageId, rendered, count, errors = [], msgCard = null) {
     if (!taskId && typeof messageId !== "number") return;
     fetch("/api/messages/render_ack", {
       method: "POST",
@@ -591,7 +591,29 @@
         component_count: Number(count || 0),
         error: Array.isArray(errors) ? errors.join("; ") : String(errors || ""),
       }),
-    }).catch(() => {});
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((res) => {
+        if (!rendered && res && msgCard) {
+          const bodyEl = msgCard.querySelector(".msg-body");
+          if (bodyEl && !msgCard.querySelector(".render-fail-banner")) {
+            const cleaned = bodyEl.innerHTML.replace(
+              /[^.!?<>]*(?:use|adjust|drag|move)\s+(?:the\s+)?(?:interactive\s+)?(?:sliders?|controls?)[^.!?<]*[.!?]?/gi,
+              ""
+            );
+            bodyEl.innerHTML =
+              `<div class="render-fail-banner"><strong>Canvas Render Failed:</strong> ${esc(
+                (Array.isArray(errors) && errors.length ? errors.join("; ") : res.verification?.summary) ||
+                  "Interactive component could not render in the viewport."
+              )}</div>` + cleaned;
+          }
+          if (taskId && taskId === state.activeStreamTaskId || (res.verification && state.selectedTaskId === taskId)) {
+            setExecutionUI(false, "FAILED", "failed");
+            syncInspectorVisibility("open_action");
+          }
+        }
+      })
+      .catch(() => {});
   }
 
   function populateCanvasComponents(card, components, messageId = null, savedWidgetState = null, taskId = "") {
@@ -604,31 +626,35 @@
     slot.innerHTML = "";
     if (!Array.isArray(components) || !components.length || !window.AriaCanvas) return;
     let saveTimer = null;
+    const wByKey = { ...(savedWidgetState?.by_key || {}) };
+    if (savedWidgetState?.template && !wByKey[savedWidgetState.template]) {
+      wByKey[savedWidgetState.template] = savedWidgetState;
+    }
     const renderCtx = {
       widgetState: savedWidgetState || null,
       onSaveWidgetState: (nextState, compTemplate) => {
         if (!messageId || typeof messageId !== "number") return;
+        const k = compTemplate || "default";
+        wByKey[k] = nextState;
         clearTimeout(saveTimer);
-        saveTimer = setTimeout(() => persistMessageWidgetState(messageId, compTemplate || "", nextState), 450);
+        saveTimer = setTimeout(() => persistMessageWidgetState(messageId, k, { ...nextState, by_key: wByKey }), 80);
       },
     };
     let okCount = 0;
     const errs = [];
     components.forEach((comp) => {
-      const wState =
-        savedWidgetState && (!savedWidgetState.template || savedWidgetState.template === comp?.data?.template)
-          ? savedWidgetState
-          : null;
+      const wKey = comp?.data?.widget_type || comp?.data?.template || comp?.type || "";
+      const wState = wByKey[wKey] || (savedWidgetState && !savedWidgetState.template ? savedWidgetState : null);
       const renderedCard = window.AriaCanvas.renderComponent(slot, comp, {
         widgetState: wState,
-        onSaveWidgetState: (nextState) => renderCtx.onSaveWidgetState(nextState, comp?.data?.template || ""),
+        onSaveWidgetState: (nextState) => renderCtx.onSaveWidgetState(nextState, wKey),
       });
       if (renderedCard && renderedCard.dataset.renderOk === "true") okCount += 1;
       else errs.push(renderedCard?.dataset?.renderError || `Failed to render ${comp?.type || "component"}`);
     });
     if (components.length > 0 && !card.dataset.renderAckSent) {
       card.dataset.renderAckSent = "1";
-      sendRenderAck(taskId, messageId, okCount > 0 && errs.length === 0, okCount, errs);
+      sendRenderAck(taskId, messageId, okCount > 0 && errs.length === 0, okCount, errs, card);
     }
   }
 
@@ -1681,11 +1707,11 @@
       const b = st.breakdown || {};
       const cards = [
         ["Python Environment (.venv)", `${b.venv_mb ?? 0} MB`, "Core runtime & packages"],
-        ["Ollama AI Models", `${b.ollama_models_gb ?? 0} GB`, `${(st.models || []).length} installed model(s)`],
-        ["ARIA App Code", `${b.app_code_mb ?? 0} MB`, "Local Python + UI assets"],
-        ["Application Logs", `${b.logs_mb ?? 0} MB`, "Capped rotating audit/runtime logs"],
-        ["Temp & Screenshots", `${((b.temp_mb || 0) + (b.screenshots_mb || 0)).toFixed(2)} MB`, "Auto-cleaned reclaimable files"],
-        ["Cache", `${b.cache_mb ?? 0} MB`, "Search & path lookup cache"],
+        ["Ollama AI Models", `${b.ollama_models_gb ?? 0} GB`, `${(st.models || []).length} installed local model(s)`],
+        ["ARIA App Code", `${b.app_code_mb ?? 0} MB`, "Source Python + offline UI assets"],
+        ["Packaged Build (dist)", `${b.dist_build_mb ?? 0} MB`, b.dist_build_mb > 0 ? "Compiled local bundle" : "Not currently built"],
+        ["Browser Profile & Cache", `${b.browser_cache_mb ?? 0} MB`, `Persistent profile total: ${b.browser_profile_mb ?? 0} MB`],
+        ["Reclaimable Caches & Temp", `${b.reclaimable_mb ?? 0} MB`, `Temp/shots ${((b.temp_mb || 0) + (b.screenshots_mb || 0)).toFixed(2)} MB • pycache ${b.pycache_mb ?? 0} MB`],
       ];
       $("#storage-breakdown-grid").innerHTML = cards
         .map(([lbl, val, sub]) => `<div class="metric-box"><span>${lbl}</span><strong>${val}</strong><small>${sub}</small></div>`)
@@ -2163,16 +2189,16 @@
       try {
         const r = await api("/api/storage/cleanup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ dry_run: true }) });
         const bn = $("#storage-cleanup-result");
-        bn.textContent = `Preview: ${r.files_affected} reclaimable temporary file(s) (${r.reclaimed_mb} MB).`;
+        bn.textContent = `Preview: ${r.files_affected} safe reclaimable cache/temp file(s) (${r.reclaimed_mb} MB). Active uploads & databases untouched.`;
         bn.classList.remove("hidden");
       } catch (e) { toast(e.message, "err"); }
     };
     $("#btn-storage-clean").onclick = async () => {
-      if (!(await confirmDialog("Clean Temporary Files", "Delete cached temporary files and screenshots? Active task uploads are preserved."))) return;
+      if (!(await confirmDialog("Clean Safe Caches & Temporary Files", "Delete safe temporary files, expired screenshots, browser HTTP caches, and __pycache__? Saved documents, memory, and conversations are preserved."))) return;
       try {
         const r = await api("/api/storage/cleanup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ dry_run: false }) });
         const bn = $("#storage-cleanup-result");
-        bn.textContent = `Cleaned ${r.files_affected} temporary file(s), freed ${r.reclaimed_mb} MB.`;
+        bn.textContent = `Cleaned ${r.files_affected} safe file(s), freed ${r.reclaimed_mb} MB.`;
         bn.classList.remove("hidden");
         loadStorage();
       } catch (e) { toast(e.message, "err"); }

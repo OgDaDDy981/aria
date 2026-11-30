@@ -15,6 +15,7 @@ from core.canvas_schema import (
     COMPONENT_SCHEMA_VERSION,
     compute_fourier_series,
     sample_math_graph,
+    validate_response_blocks,
     validate_visual_component,
 )
 from tools.registry import ToolResult
@@ -23,8 +24,8 @@ from tools.registry import ToolResult
 class VisualizationTool:
     DESCRIPTION = (
         "Generate and render verified interactive graphs, Fourier approximations, data charts, "
-        "educational diagrams, flowcharts, and interactive widgets inline in the conversation. "
-        "Always use this instead of writing Python plotting scripts when the user asks to plot, chart, graph, or illustrate visually."
+        "educational diagrams, flowcharts, comparisons, metric summaries, timelines, interactive widgets, "
+        "quizzes, and flashcards inline in the conversation. Always use this instead of writing Python plotting scripts."
     )
     CAPABILITIES = [
         "plot_function",
@@ -34,6 +35,14 @@ class VisualizationTool:
         "create_educational_diagram",
         "create_flowchart",
         "create_interactive_widget",
+        "create_comparison",
+        "create_metrics",
+        "create_quiz",
+        "create_flashcards",
+        "create_timeline",
+        "create_image_gallery",
+        "render_blocks",
+        "validate_component",
     ]
     SIDE_EFFECTS = "ui_canvas_component_only"
     VERIFICATION_CAPABILITIES = ["canvas_schema_validation", "deterministic_data_computation"]
@@ -53,11 +62,18 @@ class VisualizationTool:
                     "create_educational_diagram",
                     "create_flowchart",
                     "create_interactive_widget",
+                    "create_comparison",
+                    "create_metrics",
+                    "create_quiz",
+                    "create_flashcards",
+                    "create_timeline",
+                    "create_image_gallery",
+                    "render_blocks",
                     "validate_component",
                 ],
-                "description": "Type of visual component to synthesize.",
+                "description": "Type of visual or adaptive UI component to synthesize.",
             },
-            "title": {"type": "string", "description": "Descriptive visualization title."},
+            "title": {"type": "string", "description": "Descriptive component title."},
             "expressions": {
                 "type": "array",
                 "description": "Mathematical formulas in variable x, e.g. [{'expr':'sin(x)','label':'sin(x)'}].",
@@ -77,20 +93,34 @@ class VisualizationTool:
             "y_label": {"type": "string"},
             "chart_type": {
                 "type": "string",
-                "enum": ["bar_chart", "line_chart", "pie_chart", "scatter_plot", "histogram"],
+                "enum": ["bar_chart", "line_chart", "pie_chart", "donut_chart", "scatter_plot", "histogram"],
             },
             "labels": {"type": "array", "items": {"type": "string"}},
             "values": {"type": "array"},
             "series": {"type": "array", "items": {"type": "object"}},
-            "diagram_kind": {"type": "string", "description": "Diagram type: bst, avl_tree, linked_list, stack, queue, hash_table, memory_hierarchy, pipeline, cpu_datapath, convolution, etc."},
+            "diagram_kind": {"type": "string", "description": "Diagram type: array, bst, avl_tree, linked_list, stack, queue, graph, block_diagram, hash_table, memory_hierarchy, pipeline, cpu_datapath, convolution, etc."},
+            "highlighted_indices": {"type": "array", "items": {"type": "integer"}},
             "items": {"type": "array"},
             "levels": {"type": "array"},
             "nodes": {"type": "array"},
             "edges": {"type": "array"},
             "direction": {"type": "string", "enum": ["TD", "LR"]},
             "mermaid": {"type": "string"},
-            "widget_template": {"type": "string", "description": "Trusted widget template: fourier_explorer, wave_explorer, normal_explorer, exponential_explorer, compound_interest, binary_search_demo, sorting_demo, etc."},
+            "widget_template": {"type": "string", "description": "Trusted widget template: function_explorer (generalized interactive parameterized math graph!), fourier_explorer, wave_explorer, exponential_explorer, normal_explorer, compound_interest, unit_converter, percentage_calculator, statistics_calculator, probability_calculator, binary_search_demo, sorting_demo, stack_queue_demo, tree_traversal_demo."},
+            "widget_type": {"type": "string", "description": "Alias for widget_template (e.g. function_explorer)."},
+            "expression": {"type": "string", "description": "Parameterized mathematical expression for function_explorer, e.g. 'a * x^2 + b * x + c'."},
+            "variable": {"type": "string", "description": "Independent variable for function_explorer (default 'x')."},
+            "domain": {"type": "object", "description": "Domain bounds {'min': -10, 'max': 10} for function_explorer."},
+            "parameters": {"type": "array", "description": "Interactive slider parameters [{id, label, default, min, max, step}] for function_explorer.", "items": {"type": "object"}},
+            "sample_count": {"type": "integer", "description": "Sample count (10..1000) for function_explorer."},
+            "analysis": {"type": "string", "description": "Optional analytical summary mode ('quadratic' or 'general')."},
             "params": {"type": "object"},
+            "metrics": {"type": "array", "description": "List of metric objects: [{label, value, unit, delta, percent, basis, note}]."},
+            "questions": {"type": "array", "description": "List of quiz questions: [{question, type:'mcq|tf|short', options, correct_index, explanation}]."},
+            "cards": {"type": "array", "description": "List of flashcards: [{front, back, hint, tag}]."},
+            "steps": {"type": "array", "description": "List of timeline steps: [{title, detail, meta}]."},
+            "images": {"type": "array", "description": "Local image references: [{path, caption}]."},
+            "blocks": {"type": "array", "description": "Declarative block array combining charts, diagrams, comparisons, quizzes, etc."},
             "component": {"type": "object", "description": "Pre-built Canvas component payload for schema validation."},
             "include_interactive": {"type": "boolean", "description": "Also attach an interactive harmonic/wave explorer when appropriate."},
         },
@@ -197,6 +227,7 @@ class VisualizationTool:
                         "series": params.get("series") or [],
                         "x_label": str(params.get("x_label") or ""),
                         "y_label": str(params.get("y_label") or ""),
+                        "center_label": str(params.get("center_label") or ""),
                         "source_note": str(params.get("source_note") or ""),
                     },
                 })
@@ -216,6 +247,9 @@ class VisualizationTool:
                         "items": params.get("items") or [],
                         "values": params.get("values") or [],
                         "levels": params.get("levels") or [],
+                        "highlighted_indices": params.get("highlighted_indices") or [],
+                        "nodes": params.get("nodes") or [],
+                        "edges": params.get("edges") or [],
                     },
                 })
 
@@ -234,18 +268,123 @@ class VisualizationTool:
                 })
 
             elif action == "create_interactive_widget":
-                tpl = str(params.get("widget_template") or params.get("template") or "").strip().lower()
+                tpl = str(params.get("widget_template") or params.get("widget_type") or params.get("template") or "").strip().lower()
+                if not tpl and (params.get("expression") or params.get("expressions") or params.get("parameters")):
+                    tpl = "function_explorer"
+                if tpl in ("graph_explorer", "interactive_math", "parabola_explorer", "math_explorer"):
+                    tpl = "function_explorer"
                 if tpl not in ALLOWED_WIDGET_TEMPLATES:
                     return ToolResult(success=False, error=f"Unsupported interactive widget template '{tpl}'.")
+                if tpl == "function_explorer":
+                    dom = params.get("domain") if isinstance(params.get("domain"), dict) else {}
+                    if not dom and (params.get("x_min") is not None or params.get("x_max") is not None):
+                        dom = {
+                            "min": float(params.get("x_min") if params.get("x_min") is not None else -10.0),
+                            "max": float(params.get("x_max") if params.get("x_max") is not None else 10.0),
+                        }
+                    raw_components.append({
+                        "version": COMPONENT_SCHEMA_VERSION,
+                        "type": "interactive_widget",
+                        "title": title or "Interactive Mathematical Function Explorer",
+                        "data": {
+                            "widget_type": "function_explorer",
+                            "template": "function_explorer",
+                            "title": title or "Interactive Mathematical Function Explorer",
+                            "variable": str(params.get("variable") or "x"),
+                            "expression": str(params.get("expression") or params.get("expr") or ""),
+                            "expressions": params.get("expressions") or [],
+                            "domain": dom or {"min": -10.0, "max": 10.0},
+                            "x_label": str(params.get("x_label") or "x"),
+                            "y_label": str(params.get("y_label") or "y"),
+                            "sample_count": int(params.get("sample_count") or params.get("samples") or 240),
+                            "analysis": str(params.get("analysis") or ""),
+                            "parameters": params.get("parameters") or [],
+                            "params": params.get("params") or {},
+                        },
+                    })
+                else:
+                    comp_type = "interactive_demo" if ("demo" in tpl or "explorer" in tpl) else "interactive_calculator"
+                    raw_components.append({
+                        "version": COMPONENT_SCHEMA_VERSION,
+                        "type": comp_type,
+                        "title": title or tpl.replace("_", " ").title(),
+                        "data": {
+                            "widget_type": tpl,
+                            "template": tpl,
+                            "params": params.get("params") or {},
+                        },
+                    })
+            elif action == "create_comparison":
                 raw_components.append({
                     "version": COMPONENT_SCHEMA_VERSION,
-                    "type": "interactive_demo" if ("demo" in tpl or "explorer" in tpl) else "interactive_calculator",
-                    "title": title or tpl.replace("_", " ").title(),
+                    "type": "comparison",
+                    "title": title or "Side-by-Side Comparison",
                     "data": {
-                        "template": tpl,
-                        "params": params.get("params") or {},
+                        "title": title or "Side-by-Side Comparison",
+                        "summary": str(params.get("summary") or params.get("caption") or ""),
+                        "items": params.get("items") or [],
+                        "rows": params.get("rows") or [],
                     },
                 })
+            elif action == "create_metrics":
+                raw_components.append({
+                    "version": COMPONENT_SCHEMA_VERSION,
+                    "type": "metric_summary",
+                    "title": title or "Key Metrics",
+                    "data": {
+                        "title": title or "Key Metrics",
+                        "metrics": params.get("metrics") or params.get("items") or [],
+                    },
+                })
+            elif action == "create_quiz":
+                raw_components.append({
+                    "version": COMPONENT_SCHEMA_VERSION,
+                    "type": "quiz",
+                    "title": title or "Interactive Knowledge Quiz",
+                    "data": {
+                        "title": title or "Interactive Knowledge Quiz",
+                        "topic": str(params.get("topic") or title or ""),
+                        "questions": params.get("questions") or [],
+                    },
+                })
+            elif action == "create_flashcards":
+                raw_components.append({
+                    "version": COMPONENT_SCHEMA_VERSION,
+                    "type": "flashcards",
+                    "title": title or "Study Flashcards",
+                    "data": {
+                        "title": title or "Study Flashcards",
+                        "cards": params.get("cards") or [],
+                    },
+                })
+            elif action == "create_timeline":
+                raw_components.append({
+                    "version": COMPONENT_SCHEMA_VERSION,
+                    "type": "timeline",
+                    "title": title or "Step-by-Step Timeline",
+                    "data": {
+                        "title": title or "Step-by-Step Timeline",
+                        "steps": params.get("steps") or params.get("items") or [],
+                    },
+                })
+            elif action == "create_image_gallery":
+                raw_components.append({
+                    "version": COMPONENT_SCHEMA_VERSION,
+                    "type": "image_gallery",
+                    "title": title or "Local Visual Reference",
+                    "data": {
+                        "title": title or "Local Visual Reference",
+                        "images": params.get("images") or [],
+                    },
+                })
+            elif action == "render_blocks":
+                ok_blk, valid_blk, errs_blk = validate_response_blocks({
+                    "version": COMPONENT_SCHEMA_VERSION,
+                    "blocks": params.get("blocks") or [],
+                })
+                if not ok_blk:
+                    return ToolResult(success=False, error="; ".join(errs_blk) or "No valid blocks provided.")
+                raw_components.extend(valid_blk)
             else:
                 return ToolResult(success=False, error=f"Unsupported visualizer action '{action}'.")
 

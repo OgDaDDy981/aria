@@ -20,6 +20,7 @@ import psutil
 from config import (
     APP_DATA_DIR,
     ARTIFACTS_DIR,
+    BROWSER_PROFILE_DIR,
     CACHE_DIR,
     LOGS_DIR,
     PROJECT_DIR,
@@ -33,15 +34,21 @@ def _dir_size_bytes(path: Path) -> int:
     if not path.exists():
         return 0
     total = 0
-    try:
-        for root, _, files in os.walk(path):
-            for name in files:
-                try:
-                    total += (Path(root) / name).stat().st_size
-                except OSError:
-                    pass
-    except OSError:
-        pass
+    stack = [str(path)]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        else:
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
     return total
 
 
@@ -235,8 +242,33 @@ class HardwareMonitor:
                 return dict(self._last_storage_snapshot)
 
         venv_bytes = _dir_size_bytes(PROJECT_DIR / ".venv")
-        repo_total_bytes = _dir_size_bytes(PROJECT_DIR)
-        app_code_bytes = max(0, repo_total_bytes - venv_bytes - _dir_size_bytes(PROJECT_DIR / ".git"))
+        dist_build_bytes = _dir_size_bytes(PROJECT_DIR / "dist") + _dir_size_bytes(PROJECT_DIR / "build")
+        # Single clean scan of repo source excluding .venv, dist, build, and .git
+        app_code_bytes = 0
+        pycache_bytes = 0
+        _skip_roots = {".venv", "dist", "build", ".git"}
+        _stack = [str(PROJECT_DIR)]
+        while _stack:
+            _cur = _stack.pop()
+            try:
+                with os.scandir(_cur) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                if entry.name in _skip_roots:
+                                    continue
+                                if entry.name == "__pycache__":
+                                    sz = _dir_size_bytes(Path(entry.path))
+                                    pycache_bytes += sz
+                                    app_code_bytes += sz
+                                else:
+                                    _stack.append(entry.path)
+                            else:
+                                app_code_bytes += entry.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            pass
+            except OSError:
+                pass
         logs_bytes = _dir_size_bytes(LOGS_DIR) + _dir_size_bytes(PROJECT_DIR / "memory" / "logs")
         cache_bytes = _dir_size_bytes(CACHE_DIR)
         temp_bytes = _dir_size_bytes(TEMP_DIR)
@@ -245,23 +277,38 @@ class HardwareMonitor:
         workspace_bytes = _dir_size_bytes(WORKSPACE_DIR)
         ollama_bytes = _dir_size_bytes(Path.home() / ".ollama")
 
-        reclaimable_bytes = cache_bytes + temp_bytes + _dir_size_bytes(PROJECT_DIR / "__pycache__")
+        browser_cache_dirs = (
+            BROWSER_PROFILE_DIR / "Default" / "Cache",
+            BROWSER_PROFILE_DIR / "Default" / "Code Cache",
+            BROWSER_PROFILE_DIR / "Default" / "GPUCache",
+            BROWSER_PROFILE_DIR / "GraphiteDawnCache",
+            BROWSER_PROFILE_DIR / "GrShaderCache",
+            BROWSER_PROFILE_DIR / "ShaderCache",
+        )
+        browser_cache_bytes = sum(_dir_size_bytes(d) for d in browser_cache_dirs)
+        browser_profile_bytes = _dir_size_bytes(BROWSER_PROFILE_DIR)
+
+        reclaimable_bytes = cache_bytes + temp_bytes + browser_cache_bytes + pycache_bytes
 
         def _mb(b: int) -> float:
             return round(b / (1024 * 1024), 2)
 
         snapshot = {
             "app_code_mb": _mb(app_code_bytes),
+            "dist_build_mb": _mb(dist_build_bytes),
             "venv_mb": _mb(venv_bytes),
             "logs_mb": _mb(logs_bytes),
             "cache_mb": _mb(cache_bytes),
+            "browser_cache_mb": _mb(browser_cache_bytes),
+            "browser_profile_mb": _mb(browser_profile_bytes),
+            "pycache_mb": _mb(pycache_bytes),
             "temp_mb": _mb(temp_bytes),
             "screenshots_mb": _mb(screenshots_bytes),
             "artifacts_mb": _mb(artifacts_bytes),
             "workspace_mb": _mb(workspace_bytes),
             "ollama_models_gb": round(ollama_bytes / (1024**3), 3),
             "reclaimable_mb": _mb(reclaimable_bytes),
-            "total_app_mb": _mb(app_code_bytes + venv_bytes + _dir_size_bytes(APP_DATA_DIR)),
+            "total_app_mb": _mb(app_code_bytes + dist_build_bytes + venv_bytes + _dir_size_bytes(APP_DATA_DIR)),
         }
 
         with self._lock:

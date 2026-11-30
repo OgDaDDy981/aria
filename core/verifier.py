@@ -11,6 +11,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from core.canvas_schema import (
+    ALLOWED_WIDGET_TEMPLATES,
+    SafeMathExpression,
+    get_component_capabilities,
+    normalize_component_type,
+)
 from core.content_validator import ContentValidator, sanitize_model_output
 from core.contracts import DeliverableType, IntentCategory, OutcomeStatus, TaskContract, VISUAL_DELIVERABLE_TYPES
 from memory.database import db
@@ -19,10 +25,15 @@ from tools.window_patterns import find_window_by_pattern
 
 _VISUAL_COMP_TYPE_MAP: dict[str, set[str]] = {
     DeliverableType.MATHEMATICAL_GRAPH: {"math_graph", "line_chart"},
-    DeliverableType.DATA_CHART: {"bar_chart", "line_chart", "pie_chart", "scatter_plot", "histogram", "math_graph"},
-    DeliverableType.DIAGRAM: {"educational_diagram", "flowchart"},
+    DeliverableType.DATA_CHART: {"bar_chart", "line_chart", "pie_chart", "donut_chart", "scatter_plot", "histogram", "math_graph"},
+    DeliverableType.DIAGRAM: {"educational_diagram", "flowchart", "comparison"},
     DeliverableType.FLOWCHART: {"flowchart", "educational_diagram"},
-    DeliverableType.INTERACTIVE_WIDGET: {"interactive_calculator", "interactive_demo"},
+    DeliverableType.INTERACTIVE_WIDGET: {"interactive_calculator", "interactive_demo", "interactive_widget", "quiz", "flashcards"},
+    DeliverableType.COMPARISON: {"comparison", "educational_diagram", "data_table"},
+    DeliverableType.METRIC_SUMMARY: {"metric_summary"},
+    DeliverableType.QUIZ: {"quiz"},
+    DeliverableType.FLASHCARDS: {"flashcards"},
+    DeliverableType.IMAGE_GALLERY: {"image_gallery"},
 }
 
 _PLOTTING_CODE_SUBSTITUTION_RE = re.compile(
@@ -32,25 +43,62 @@ _PLOTTING_CODE_SUBSTITUTION_RE = re.compile(
 
 
 def _component_has_valid_payload(comp: dict[str, Any]) -> bool:
-    """Confirm a Canvas visual component actually holds plottable/renderable data."""
+    """Confirm a Canvas visual component actually holds valid, safe, renderable data."""
     if not isinstance(comp, dict):
         return False
-    ctype = str(comp.get("type") or "").lower()
+    ctype = normalize_component_type(comp.get("type"))
     data = comp.get("data") or {}
     if not isinstance(data, dict):
         return False
     if ctype == "math_graph":
         series = data.get("series") or []
         return any(isinstance(s, dict) and len(s.get("points") or []) >= 2 for s in series)
-    if ctype in ("line_chart", "bar_chart", "pie_chart", "scatter_plot", "histogram"):
+    if ctype in ("line_chart", "bar_chart", "pie_chart", "donut_chart", "scatter_plot", "histogram"):
         series = data.get("series") or []
         return any(isinstance(s, dict) and len(s.get("values") or []) >= 1 for s in series)
     if ctype == "flowchart":
         return len(data.get("nodes") or []) >= 1
     if ctype == "educational_diagram":
         return bool(data.get("kind"))
-    if ctype in ("interactive_calculator", "interactive_demo"):
-        return bool(data.get("template"))
+    if ctype in ("interactive_calculator", "interactive_demo", "interactive_widget"):
+        tpl = str(data.get("widget_type") or data.get("template") or "").strip().lower()
+        if tpl not in ALLOWED_WIDGET_TEMPLATES:
+            return False
+        if tpl == "function_explorer":
+            expr_str = str(data.get("expression") or "").strip()
+            exprs = data.get("expressions")
+            if not expr_str and isinstance(exprs, list) and exprs:
+                first = exprs[0]
+                expr_str = str(first.get("expr") if isinstance(first, dict) else first or "").strip()
+            if not expr_str:
+                return False
+            dom = data.get("domain") if isinstance(data.get("domain"), dict) else {}
+            try:
+                dmin = float(dom.get("min", -10.0))
+                dmax = float(dom.get("max", 10.0))
+                if dmax <= dmin:
+                    return False
+                param_ids = {
+                    str(p.get("id") or "")
+                    for p in (data.get("parameters") or [])
+                    if isinstance(p, dict) and p.get("id")
+                }
+                SafeMathExpression(expr_str, extra_vars=param_ids)
+            except Exception:
+                return False
+        return True
+    if ctype == "comparison":
+        return len(data.get("items") or []) >= 2
+    if ctype == "metric_summary":
+        return len(data.get("metrics") or []) >= 1
+    if ctype == "timeline":
+        return len(data.get("steps") or []) >= 1
+    if ctype == "quiz":
+        return len(data.get("questions") or []) >= 1
+    if ctype == "flashcards":
+        return len(data.get("cards") or []) >= 1
+    if ctype == "image_gallery":
+        return len(data.get("images") or []) >= 1
     return True
 
 
@@ -297,7 +345,12 @@ class VerificationEngine:
                 missing_types: list[str] = []
                 for dv in req_visuals:
                     allowed_types = _VISUAL_COMP_TYPE_MAP.get(dv.type, set())
-                    if allowed_types and not any(str(c.get("type") or "").lower() in allowed_types for c in valid_comps):
+                    satisfied = any(
+                        (dv.type in get_component_capabilities(c))
+                        or (normalize_component_type(c.get("type")) in allowed_types)
+                        for c in valid_comps
+                    )
+                    if not satisfied:
                         missing_types.append(dv.type)
                 has_unrequested_plot_code = (
                     (not getattr(contract, "code_requested", False))
@@ -314,7 +367,12 @@ class VerificationEngine:
                         detail = f"Expected visual deliverable(s) {missing_types or ['component']} were not produced with valid renderable data."
                 else:
                     status = OutcomeStatus.VERIFIED
-                    detail = f"Validated {len(valid_comps)} visual component(s) ({', '.join(str(c.get('type')) for c in valid_comps)})"
+                    caps_summary = sorted({cap for c in valid_comps for cap in get_component_capabilities(c)})
+                    detail = (
+                        f"Validated {len(valid_comps)} visual component(s) "
+                        f"({', '.join(normalize_component_type(c.get('type')) for c in valid_comps)}; "
+                        f"capabilities={caps_summary})"
+                    )
 
             elif key == "source_code_included":
                 has_fence = bool(re.search(r"```[a-zA-Z0-9+#\-]*\n[\s\S]{10,}?```", final_output or ""))

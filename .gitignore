@@ -9,4 +9,7 @@ scratch/
 dist/
 build/
 *.egg-info/
+*.exe
 .env
+workspace/
+memory/history.json

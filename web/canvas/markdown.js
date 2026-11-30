@@ -72,6 +72,8 @@
   }
 
   // Protect code spans & math delimiters before marked parses Markdown
+  const streamBlockCache = new WeakMap();
+
   function deferIncompleteStreamingMath(src) {
     let out = src;
     const ddMatches = [...out.matchAll(/(?<!\\)\$\$/g)];
@@ -89,7 +91,34 @@
     if (openP > closeP) {
       out = out.slice(0, openP);
     }
+    // Defer unclosed trailing markdown link [label](url... cleanly while streaming
+    out = out.replace(/\[([^\]]{1,80})\]\([^)\n]*$/, "$1");
     return out;
+  }
+
+  function findSafeBlockSplitIndex(raw) {
+    const minFrozen = 600;
+    const keepTail = 360;
+    if (!raw || raw.length < minFrozen + keepTail) return 0;
+    const limit = raw.length - keepTail;
+    let fenceCount = 0;
+    let ddCount = 0;
+    let lastSafe = 0;
+    const lines = raw.split("\n");
+    let offset = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      offset += line.length + 1;
+      if (offset >= limit) break;
+      const fences = line.match(/```/g);
+      if (fences) fenceCount += fences.length;
+      const dds = line.match(/(?<!\\)\$\$/g);
+      if (dds) ddCount += dds.length;
+      if (line.trim() === "" && fenceCount % 2 === 0 && ddCount % 2 === 0 && offset >= minFrozen) {
+        lastSafe = offset;
+      }
+    }
+    return lastSafe;
   }
 
   function looksLikeInlineMath(rawInner) {
@@ -248,11 +277,8 @@
     markedConfigured = true;
   }
 
-  function renderRichMarkdownInto(container, rawText, options = {}) {
-    if (!container) return;
-    const isStreaming = Boolean(options.streaming);
+  function compileMarkdownToHtml(rawText, isStreaming) {
     const { text, mathItems } = preprocessContent(rawText, isStreaming);
-
     let html = "";
     if (window.marked) {
       ensureMarkedConfigured();
@@ -264,12 +290,38 @@
     } else {
       html = `<pre style="white-space:pre-wrap">${escapeHtml(rawText)}</pre>`;
     }
-
-    // Inject safe KaTeX math after Markdown layout
-    html = html.replace(/@@ARIAMATH(\d+)@@/g, (_, idx) => {
+    return html.replace(/@@ARIAMATH(\d+)@@/g, (_, idx) => {
       const item = mathItems[Number(idx)];
       return item ? renderMathToken(item) : "";
     });
+  }
+
+  function renderRichMarkdownInto(container, rawText, options = {}) {
+    if (!container) return;
+    const isStreaming = Boolean(options.streaming);
+    const src = String(rawText || "").replace(/\r\n?/g, "\n");
+    let html = "";
+
+    if (isStreaming && src.length > 960) {
+      const cached = streamBlockCache.get(container) || { frozenSrc: "", frozenHtml: "" };
+      if (cached.frozenSrc && src.startsWith(cached.frozenSrc)) {
+        const tail = src.slice(cached.frozenSrc.length);
+        html = cached.frozenHtml + compileMarkdownToHtml(tail, true);
+      } else {
+        const splitIdx = findSafeBlockSplitIndex(src);
+        if (splitIdx > 0) {
+          const head = src.slice(0, splitIdx);
+          const frozenHtml = compileMarkdownToHtml(head, false);
+          streamBlockCache.set(container, { frozenSrc: head, frozenHtml });
+          html = frozenHtml + compileMarkdownToHtml(src.slice(splitIdx), true);
+        } else {
+          html = compileMarkdownToHtml(src, true);
+        }
+      }
+    } else {
+      if (!isStreaming) streamBlockCache.delete(container);
+      html = compileMarkdownToHtml(src, isStreaming);
+    }
 
     container.innerHTML = html || "<p></p>";
 

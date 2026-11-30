@@ -459,7 +459,9 @@ class TestComprehensiveAudit18(unittest.TestCase):
         srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
         srv_thread.start()
 
-        screenshots_dir = Path(r"C:\Users\SHASHANK\.gemini\antigravity\brain\c28a6ed5-029c-421a-b811-8cffd16285aa\scratch")
+        screenshots_dir = Path(
+            os.environ.get("ARIA_TEST_SCREENSHOT_DIR") or (TEMP_DIR / "test_screenshots")
+        )
         screenshots_dir.mkdir(parents=True, exist_ok=True)
         base_url = f"http://127.0.0.1:{port}"
         console_errors: list[str] = []
@@ -637,7 +639,7 @@ class TestComprehensiveAudit18(unittest.TestCase):
                 msg_alpha = page.inner_text("#messages-list")
                 self.assertIn("155", msg_alpha)
                 self.assertNotIn("ui_wave_notes.docx", msg_alpha)
-                page.locator("#tasks-history-list .open-conv", has_text="ui_wave_notes").first.click()
+                page.locator("#tasks-history-list .open-conv", has_text="Wave Superposition Notes").first.click()
                 page.wait_for_timeout(200)
                 self.assertIn("ui_wave_notes.docx", page.inner_text("#messages-list"))
 
@@ -696,10 +698,19 @@ class TestComprehensiveAudit18(unittest.TestCase):
             self.be.orchestrator.inference = orig_infer
             self.be.tools.get_tool("content_generator").inference = orig_cg_infer
             db.set_pref("onboarding_completed", prev_onboard)
-            # Clean up conversations created during Playwright test
-            for c in db.list_conversations(limit=30):
-                t_up = c["title"]
-                if t_up == "New Chat" or "15 * 10 + 5" in t_up or "ui_wave_notes" in t_up or "ui_stopped_doc" in t_up or "quantum tunneling" in t_up:
+            # Clean up synthetic conversations created during Playwright test (case-insensitive)
+            for c in db.list_conversations(limit=50):
+                t_low = (c.get("title") or "").lower()
+                msgs_txt = " ".join(m.get("content") or "" for m in db.get_conversation_messages(c["id"], limit=6)).lower()
+                if (
+                    t_low == "new chat"
+                    or "15 * 10 + 5" in t_low
+                    or "ui_wave_notes" in t_low
+                    or "ui_stopped_doc" in t_low
+                    or "quantum tunneling" in t_low
+                    or "ui_wave_notes" in msgs_txt
+                    or "ui_stopped_doc" in msgs_txt
+                ):
                     db.delete_conversation(c["id"])
             srv.shutdown()
 

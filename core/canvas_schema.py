@@ -21,23 +21,18 @@ from typing import Any
 
 COMPONENT_SCHEMA_VERSION = 1
 
-ALLOWED_COMPONENT_TYPES = {
-    "markdown",
-    "math_formula",
-    "code_block",
-    "data_table",
-    "task_result",
-    "artifact_card",
-    "line_chart",
-    "bar_chart",
-    "pie_chart",
-    "scatter_plot",
-    "histogram",
-    "math_graph",
-    "educational_diagram",
-    "flowchart",
-    "interactive_calculator",
-    "interactive_demo",
+_RESERVED_MATH_IDENTIFIERS = {
+    "eval", "exec", "window", "document", "globalthis", "function",
+    "constructor", "__proto__", "prototype", "__import__", "__builtins__",
+    "open", "getattr", "setattr", "globals", "locals", "compile",
+}
+
+INTERACTIVE_MATH_WIDGET_TEMPLATES = {
+    "function_explorer",
+    "fourier_explorer",
+    "wave_explorer",
+    "exponential_explorer",
+    "normal_explorer",
 }
 
 ALLOWED_DIAGRAM_KINDS = {
@@ -49,6 +44,7 @@ ALLOWED_DIAGRAM_KINDS = {
 }
 
 ALLOWED_WIDGET_TEMPLATES = {
+    "function_explorer",
     "compound_interest",
     "percentage_calculator",
     "unit_converter",
@@ -65,11 +61,270 @@ ALLOWED_WIDGET_TEMPLATES = {
     "tree_traversal_demo",
 }
 
+MAX_RESPONSE_BLOCKS = 8
+MAX_QUIZ_QUESTIONS = 12
+MAX_FLASHCARDS = 24
+MAX_METRICS = 12
+MAX_COMPARISON_ITEMS = 6
 MAX_CHART_POINTS = 1000
 MAX_CHART_SERIES = 8
 MAX_DIAGRAM_NODES = 40
 MAX_DIAGRAM_EDGES = 80
 MAX_TEXT_LEN = 12000
+
+COMPONENT_REGISTRY: dict[str, dict[str, Any]] = {
+    "markdown": {
+        "type": "markdown",
+        "capabilities": ["markdown"],
+        "required_fields": ["content"],
+        "limits": {"max_text_len": MAX_TEXT_LEN},
+        "persistence": "static",
+        "renderer": "AriaMarkdown",
+    },
+    "math_formula": {
+        "type": "math_formula",
+        "capabilities": ["mathematics"],
+        "required_fields": ["latex|formula"],
+        "limits": {"max_text_len": 2000},
+        "persistence": "static",
+        "renderer": "katex",
+    },
+    "code_block": {
+        "type": "code_block",
+        "capabilities": ["code"],
+        "required_fields": ["code"],
+        "limits": {"max_text_len": MAX_TEXT_LEN},
+        "persistence": "static",
+        "renderer": "AriaMarkdown",
+    },
+    "data_table": {
+        "type": "data_table",
+        "capabilities": ["data_table"],
+        "required_fields": ["columns", "rows"],
+        "limits": {},
+        "persistence": "static",
+        "renderer": "AriaCanvas.table",
+    },
+    "task_result": {
+        "type": "task_result",
+        "capabilities": ["task_result"],
+        "required_fields": ["overall_status"],
+        "limits": {},
+        "persistence": "static",
+        "renderer": "AriaCanvas.task_result",
+    },
+    "artifact_card": {
+        "type": "artifact_card",
+        "capabilities": ["artifact"],
+        "required_fields": ["file_path|filename"],
+        "limits": {},
+        "persistence": "static",
+        "renderer": "AriaCanvas.artifact",
+    },
+    "line_chart": {
+        "type": "line_chart",
+        "capabilities": ["data_chart", "mathematical_graph"],
+        "required_fields": ["series|values"],
+        "limits": {"max_points": MAX_CHART_POINTS, "max_series": MAX_CHART_SERIES},
+        "persistence": "static",
+        "renderer": "AriaCanvasCharts",
+    },
+    "bar_chart": {
+        "type": "bar_chart",
+        "capabilities": ["data_chart"],
+        "required_fields": ["series|values"],
+        "limits": {"max_points": MAX_CHART_POINTS, "max_series": MAX_CHART_SERIES},
+        "persistence": "static",
+        "renderer": "AriaCanvasCharts",
+    },
+    "pie_chart": {
+        "type": "pie_chart",
+        "capabilities": ["data_chart"],
+        "required_fields": ["series|values"],
+        "limits": {"max_points": MAX_CHART_POINTS, "max_series": 1},
+        "persistence": "static",
+        "renderer": "AriaCanvasCharts",
+    },
+    "donut_chart": {
+        "type": "donut_chart",
+        "capabilities": ["data_chart"],
+        "required_fields": ["series|values"],
+        "limits": {"max_points": MAX_CHART_POINTS, "max_series": 1},
+        "persistence": "static",
+        "renderer": "AriaCanvasCharts",
+    },
+    "scatter_plot": {
+        "type": "scatter_plot",
+        "capabilities": ["data_chart"],
+        "required_fields": ["series|values"],
+        "limits": {"max_points": MAX_CHART_POINTS, "max_series": MAX_CHART_SERIES},
+        "persistence": "static",
+        "renderer": "AriaCanvasCharts",
+    },
+    "histogram": {
+        "type": "histogram",
+        "capabilities": ["data_chart"],
+        "required_fields": ["series|values"],
+        "limits": {"max_points": MAX_CHART_POINTS, "max_series": MAX_CHART_SERIES},
+        "persistence": "static",
+        "renderer": "AriaCanvasCharts",
+    },
+    "math_graph": {
+        "type": "math_graph",
+        "capabilities": ["mathematical_graph", "data_chart"],
+        "required_fields": ["series|expressions"],
+        "limits": {"max_points": MAX_CHART_POINTS, "max_series": MAX_CHART_SERIES},
+        "persistence": "static",
+        "renderer": "AriaCanvasCharts",
+    },
+    "educational_diagram": {
+        "type": "educational_diagram",
+        "aliases": ["diagram"],
+        "capabilities": ["diagram", "flowchart"],
+        "required_fields": ["kind"],
+        "limits": {"max_nodes": MAX_DIAGRAM_NODES, "max_edges": MAX_DIAGRAM_EDGES},
+        "persistence": "static",
+        "renderer": "AriaCanvasDiagrams",
+    },
+    "flowchart": {
+        "type": "flowchart",
+        "capabilities": ["flowchart", "diagram"],
+        "required_fields": ["nodes"],
+        "limits": {"max_nodes": MAX_DIAGRAM_NODES, "max_edges": MAX_DIAGRAM_EDGES},
+        "persistence": "static",
+        "renderer": "AriaCanvasDiagrams",
+    },
+    "interactive_calculator": {
+        "type": "interactive_calculator",
+        "capabilities": ["interactive_widget"],
+        "required_fields": ["template"],
+        "limits": {},
+        "persistence": "interactive_state",
+        "renderer": "AriaCanvasWidgets",
+    },
+    "interactive_demo": {
+        "type": "interactive_demo",
+        "capabilities": ["interactive_widget"],
+        "conditional_capabilities": {"mathematical_graph": sorted(INTERACTIVE_MATH_WIDGET_TEMPLATES)},
+        "required_fields": ["template"],
+        "limits": {},
+        "persistence": "interactive_state",
+        "renderer": "AriaCanvasWidgets",
+    },
+    "interactive_widget": {
+        "type": "interactive_widget",
+        "aliases": ["widget"],
+        "capabilities": ["interactive_widget"],
+        "conditional_capabilities": {"mathematical_graph": sorted(INTERACTIVE_MATH_WIDGET_TEMPLATES)},
+        "required_fields": ["widget_type|template"],
+        "limits": {"max_points": MAX_CHART_POINTS, "max_parameters": 8},
+        "persistence": "interactive_state",
+        "renderer": "AriaCanvasWidgets",
+    },
+    "comparison": {
+        "type": "comparison",
+        "capabilities": ["comparison", "diagram"],
+        "required_fields": ["items(>=2)"],
+        "limits": {"max_items": MAX_COMPARISON_ITEMS},
+        "persistence": "static",
+        "renderer": "AriaCanvas.comparison",
+    },
+    "metric_summary": {
+        "type": "metric_summary",
+        "capabilities": ["metric_summary"],
+        "required_fields": ["metrics"],
+        "limits": {"max_metrics": MAX_METRICS},
+        "persistence": "static",
+        "renderer": "AriaCanvas.metrics",
+    },
+    "timeline": {
+        "type": "timeline",
+        "capabilities": ["timeline"],
+        "required_fields": ["steps"],
+        "limits": {"max_steps": 16},
+        "persistence": "static",
+        "renderer": "AriaCanvas.timeline",
+    },
+    "quiz": {
+        "type": "quiz",
+        "capabilities": ["quiz", "interactive_widget"],
+        "required_fields": ["questions"],
+        "limits": {"max_questions": MAX_QUIZ_QUESTIONS},
+        "persistence": "interactive_state",
+        "renderer": "AriaCanvas.quiz",
+    },
+    "flashcards": {
+        "type": "flashcards",
+        "capabilities": ["flashcards", "interactive_widget"],
+        "required_fields": ["cards"],
+        "limits": {"max_cards": MAX_FLASHCARDS},
+        "persistence": "interactive_state",
+        "renderer": "AriaCanvas.flashcards",
+    },
+    "image_gallery": {
+        "type": "image_gallery",
+        "capabilities": ["image_gallery"],
+        "required_fields": ["images"],
+        "limits": {"max_images": 12},
+        "persistence": "static",
+        "renderer": "AriaCanvas.gallery",
+    },
+}
+
+ALLOWED_COMPONENT_TYPES = set(COMPONENT_REGISTRY.keys())
+
+_TYPE_ALIASES: dict[str, str] = {}
+for _canon_type, _spec in COMPONENT_REGISTRY.items():
+    _TYPE_ALIASES[_canon_type] = _canon_type
+    for _alias in _spec.get("aliases", []):
+        _TYPE_ALIASES[str(_alias).lower()] = _canon_type
+
+
+def normalize_component_type(raw_type: Any) -> str:
+    """Resolve legacy/shorthand aliases onto a canonical ARIA Canvas component type."""
+    key = str(raw_type or "").strip().lower()
+    return _TYPE_ALIASES.get(key, key)
+
+
+def get_component_capabilities(comp: dict[str, Any]) -> set[str]:
+    """Return declared semantic deliverable capabilities satisfied by a validated Canvas component."""
+    if not isinstance(comp, dict):
+        return set()
+    ctype = normalize_component_type(comp.get("type"))
+    spec = COMPONENT_REGISTRY.get(ctype)
+    if not spec:
+        return set()
+    caps = set(spec.get("capabilities") or [])
+    cond = spec.get("conditional_capabilities") or {}
+    if cond:
+        data = comp.get("data") if isinstance(comp.get("data"), dict) else {}
+        tpl = str(data.get("widget_type") or data.get("template") or "").strip().lower()
+        for cap_name, templates in cond.items():
+            if tpl in templates:
+                caps.add(cap_name)
+    return caps
+
+
+def get_public_component_registry() -> dict[str, Any]:
+    """Authoritative versioned registry snapshot shared with frontend renderer & verification."""
+    return {
+        "version": COMPONENT_SCHEMA_VERSION,
+        "components": {k: dict(v) for k, v in COMPONENT_REGISTRY.items()},
+        "aliases": dict(_TYPE_ALIASES),
+        "widget_templates": sorted(ALLOWED_WIDGET_TEMPLATES),
+        "interactive_math_templates": sorted(INTERACTIVE_MATH_WIDGET_TEMPLATES),
+        "diagram_kinds": sorted(ALLOWED_DIAGRAM_KINDS),
+        "safe_math_functions": sorted(_SAFE_FUNCS.keys()),
+        "safe_math_constants": sorted(_SAFE_CONSTS.keys()),
+        "limits": {
+            "max_response_blocks": MAX_RESPONSE_BLOCKS,
+            "max_chart_points": MAX_CHART_POINTS,
+            "max_chart_series": MAX_CHART_SERIES,
+            "max_diagram_nodes": MAX_DIAGRAM_NODES,
+            "max_diagram_edges": MAX_DIAGRAM_EDGES,
+            "max_text_len": MAX_TEXT_LEN,
+        },
+    }
 
 _UNSAFE_HTML_RE = re.compile(
     r"<\s*(?:script|iframe|object|embed|svg|style|link|meta|form)\b|on[a-z]+\s*=|javascript:|vbscript:",
@@ -144,23 +399,45 @@ _BIN_OPS = {
 _UNARY_OPS = {ast.UAdd: operator.pos, ast.USub: operator.neg}
 
 
-def _preprocess_math_expr(expr: str) -> str:
+def _preprocess_math_expr(expr: str, extra_vars: set[str] | None = None) -> str:
     s = (expr or "").strip()
+    s = re.sub(r"^\s*(?:y|f\s*\(\s*[xtn]\s*\)|g\s*\(\s*[xtn]\s*\))\s*=\s*", "", s, flags=re.IGNORECASE)
     s = s.replace("^", "**").replace("×", "*").replace("÷", "/").replace("−", "-")
     # Handle implicit multiplication conservatively: "2x" -> "2*x", "2pi" -> "2*pi", ")(" -> ")*("
     s = re.sub(r"(\d)\s*(?=[a-zA-Z\(])", r"\1*", s)
     s = re.sub(r"\)\s*(?=[0-9a-zA-Z\(])", r")*", s)
+    if extra_vars:
+        known = _SAFE_FUNCS.keys() | _SAFE_CONSTS.keys() | extra_vars | {"x", "t", "n"}
+
+        def _split_coeff(m: re.Match[str]) -> str:
+            tok = m.group(0)
+            c, v = m.group(1), m.group(2)
+            if tok not in known and c in extra_vars:
+                return f"{c}*{v}"
+            return tok
+
+        s = re.sub(r"\b([a-zA-Z])([xtn])\b", _split_coeff, s)
     return s
 
 
-class SafeMathExpression:
-    """Compiled AST math expression safe for repeated deterministic sampling."""
+def _validate_param_name(name: str) -> str:
+    pid = str(name or "").strip()
+    if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]{0,15}$", pid):
+        raise ValueError(f"Invalid parameter identifier '{pid}'")
+    if pid.lower() in _RESERVED_MATH_IDENTIFIERS or pid in _SAFE_FUNCS or pid in _SAFE_CONSTS:
+        raise ValueError(f"Reserved symbol cannot be used as parameter: '{pid}'")
+    return pid
 
-    def __init__(self, expr: str) -> None:
+
+class SafeMathExpression:
+    """Compiled AST math expression safe for repeated deterministic & parameterized sampling."""
+
+    def __init__(self, expr: str, extra_vars: set[str] | list[str] | tuple[str, ...] | None = None) -> None:
         raw = (expr or "").strip()
-        if not raw or len(raw) > 160:
-            raise ValueError("Expression must be 1..160 characters")
-        cleaned = _preprocess_math_expr(raw)
+        if not raw or len(raw) > 200:
+            raise ValueError("Expression must be 1..200 characters")
+        self.extra_vars: set[str] = {_validate_param_name(v) for v in (extra_vars or [])}
+        cleaned = _preprocess_math_expr(raw, extra_vars=self.extra_vars)
         self.expr = raw
         self._tree = ast.parse(cleaned, mode="eval")
         self._validate_node(self._tree, depth=0)
@@ -174,7 +451,7 @@ class SafeMathExpression:
             if not isinstance(node.value, (int, float)) or isinstance(node.value, bool):
                 raise ValueError("Only numeric constants allowed")
         elif isinstance(node, ast.Name):
-            if node.id not in ("x", "t", "n", *_SAFE_FUNCS.keys(), *_SAFE_CONSTS.keys()):
+            if node.id not in ("x", "t", "n", *self.extra_vars, *_SAFE_FUNCS.keys(), *_SAFE_CONSTS.keys()):
                 raise ValueError(f"Unknown symbol '{node.id}'")
         elif isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
             self._validate_node(node.operand, depth + 1)
@@ -191,7 +468,9 @@ class SafeMathExpression:
         else:
             raise ValueError(f"Disallowed AST construct: {type(node).__name__}")
 
-    def eval_at(self, var_val: float) -> float | None:
+    def eval_at(self, var_val: float, params: dict[str, float] | None = None) -> float | None:
+        p_map = params or {}
+
         def _run(node: ast.AST) -> float:
             if isinstance(node, ast.Expression):
                 return _run(node.body)
@@ -200,6 +479,8 @@ class SafeMathExpression:
             if isinstance(node, ast.Name):
                 if node.id in ("x", "t", "n"):
                     return float(var_val)
+                if node.id in self.extra_vars:
+                    return float(p_map.get(node.id, 0.0))
                 if node.id in _SAFE_CONSTS:
                     return _SAFE_CONSTS[node.id]
                 raise ValueError(node.id)
@@ -426,6 +707,148 @@ def parse_mermaid_to_flowchart_spec(src: str) -> dict[str, Any] | None:
     return {"direction": direction, "nodes": list(nodes.values()), "edges": edges}
 
 
+def _validate_function_explorer_data(data: dict[str, Any], title: str) -> tuple[bool, dict[str, Any], str]:
+    """Validate and normalize a parameterized interactive mathematical function explorer payload."""
+    variable = str(data.get("variable") or "x").strip()
+    if variable not in ("x", "t", "n"):
+        variable = "x"
+
+    dom_in = data.get("domain") if isinstance(data.get("domain"), dict) else {}
+    try:
+        dmin = float(dom_in.get("min") if dom_in.get("min") is not None else data.get("x_min", -10.0))
+        dmax = float(dom_in.get("max") if dom_in.get("max") is not None else data.get("x_max", 10.0))
+    except Exception:
+        return False, {}, "function_explorer domain bounds must be numeric."
+    if not (math.isfinite(dmin) and math.isfinite(dmax)) or dmax <= dmin or dmin < -100_000 or dmax > 100_000:
+        return False, {}, "function_explorer domain must satisfy -100000 <= min < max <= 100000."
+
+    raw_sc = data.get("sample_count") if data.get("sample_count") is not None else data.get("samples", 240)
+    try:
+        sc = int(raw_sc)
+    except Exception:
+        return False, {}, "function_explorer sample_count must be an integer."
+    if sc < 10 or sc > MAX_CHART_POINTS:
+        return False, {}, f"function_explorer sample_count must be between 10 and {MAX_CHART_POINTS}."
+
+    raw_p = data.get("params") if isinstance(data.get("params"), dict) else {}
+    raw_params_list = data.get("parameters") if isinstance(data.get("parameters"), list) else []
+    clean_params_list: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for p in raw_params_list[:8]:
+        if not isinstance(p, dict):
+            continue
+        try:
+            pid = _validate_param_name(str(p.get("id") or p.get("name") or ""))
+        except ValueError as e:
+            return False, {}, str(e)
+        if pid in seen_ids or pid == variable:
+            continue
+        seen_ids.add(pid)
+        try:
+            pmin = float(p.get("min", -10.0))
+            pmax = float(p.get("max", 10.0))
+            if not (math.isfinite(pmin) and math.isfinite(pmax)) or pmax <= pmin:
+                pmin, pmax = -10.0, 10.0
+            pdef = float(raw_p.get(pid) if isinstance(raw_p.get(pid), (int, float)) else p.get("default", 1.0))
+            if not math.isfinite(pdef):
+                pdef = (pmin + pmax) / 2.0
+            pdef = max(pmin, min(pmax, pdef))
+            step = float(p.get("step") if p.get("step") is not None else round((pmax - pmin) / 40.0, 4) or 0.1)
+            if not math.isfinite(step) or step <= 0:
+                step = 0.1
+        except Exception:
+            return False, {}, f"Invalid numeric parameter bounds for '{pid}'."
+        clean_params_list.append({
+            "id": pid,
+            "label": sanitize_plain_text(p.get("label") or pid, 48),
+            "default": round(pdef, 6),
+            "min": round(pmin, 6),
+            "max": round(pmax, 6),
+            "step": round(step, 6),
+        })
+
+    if not clean_params_list and raw_p:
+        for k, v in list(raw_p.items())[:8]:
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                continue
+            try:
+                pid = _validate_param_name(k)
+            except ValueError:
+                continue
+            if pid == variable or pid in seen_ids:
+                continue
+            seen_ids.add(pid)
+            fv = float(v)
+            pmin = round(min(-5.0, fv - 5.0), 4)
+            pmax = round(max(5.0, fv + 5.0), 4)
+            clean_params_list.append({
+                "id": pid,
+                "label": sanitize_plain_text(pid, 48),
+                "default": round(fv, 6),
+                "min": pmin,
+                "max": pmax,
+                "step": 0.1 if abs(fv) <= 3.0 else 0.5,
+            })
+
+    param_defaults = {p["id"]: float(p["default"]) for p in clean_params_list}
+    expr_list_in = data.get("expressions")
+    clean_exprs: list[dict[str, str]] = []
+    if isinstance(expr_list_in, list) and expr_list_in:
+        for item in expr_list_in[:MAX_CHART_SERIES]:
+            if isinstance(item, str) and item.strip():
+                clean_exprs.append({"expr": item.strip(), "label": sanitize_plain_text(item.strip(), 80)})
+            elif isinstance(item, dict) and str(item.get("expr") or "").strip():
+                e_str = str(item["expr"]).strip()
+                clean_exprs.append({"expr": e_str, "label": sanitize_plain_text(item.get("label") or e_str, 80)})
+    primary_expr = str(data.get("expression") or raw_p.get("expression") or "").strip()
+    if not clean_exprs and primary_expr:
+        clean_exprs = [{"expr": primary_expr, "label": sanitize_plain_text(data.get("equation_label") or primary_expr, 80)}]
+    if not clean_exprs:
+        return False, {}, "function_explorer requires a valid mathematical expression."
+    if not primary_expr:
+        primary_expr = clean_exprs[0]["expr"]
+
+    extra_vars = set(param_defaults.keys())
+    try:
+        compiled = [SafeMathExpression(it["expr"], extra_vars=extra_vars) for it in clean_exprs]
+    except Exception as e:
+        return False, {}, f"Unsafe or invalid function expression: {e}"
+
+    probe_n = 25
+    step_x = (dmax - dmin) / (probe_n - 1)
+    valid_pts = 0
+    for i in range(probe_n):
+        yv = compiled[0].eval_at(dmin + i * step_x, param_defaults)
+        if yv is not None:
+            valid_pts += 1
+    if valid_pts < 2:
+        return False, {}, "function_explorer expression produced fewer than 2 finite coordinates in domain."
+
+    analysis = str(data.get("analysis") or "").strip().lower()
+    if analysis not in ("quadratic", "general"):
+        expr_low = primary_expr.lower().replace(" ", "")
+        is_quad = {"a", "b", "c"}.issubset(extra_vars) and ("x^2" in expr_low or "x**2" in expr_low)
+        analysis = "quadratic" if is_quad else "general"
+
+    clean_data = {
+        "widget_type": "function_explorer",
+        "template": "function_explorer",
+        "title": title or "Interactive Mathematical Function Explorer",
+        "variable": variable,
+        "expression": sanitize_plain_text(primary_expr, 200),
+        "expressions": clean_exprs,
+        "domain": {"min": round(dmin, 6), "max": round(dmax, 6)},
+        "x_label": sanitize_plain_text(data.get("x_label") or variable, 40),
+        "y_label": sanitize_plain_text(data.get("y_label") or f"f({variable})", 40),
+        "sample_count": sc,
+        "analysis": analysis,
+        "parameters": clean_params_list,
+        "params": param_defaults,
+    }
+    return True, clean_data, ""
+
+
 def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
     """
     Validate and sanitize a single ARIA Canvas component dict (version=1).
@@ -434,7 +857,7 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
     if not isinstance(raw, dict):
         return False, {}, "Component must be a JSON object."
 
-    ctype = str(raw.get("type") or "").strip().lower()
+    ctype = normalize_component_type(raw.get("type"))
     if ctype not in ALLOWED_COMPONENT_TYPES:
         return False, {}, f"Unsupported component type: '{ctype}'"
 
@@ -490,7 +913,7 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
         }
         return True, {"version": COMPONENT_SCHEMA_VERSION, "type": "math_graph", "title": clean_data["title"], "data": clean_data}, ""
 
-    if ctype in ("line_chart", "bar_chart", "pie_chart", "scatter_plot", "histogram"):
+    if ctype in ("line_chart", "bar_chart", "pie_chart", "donut_chart", "scatter_plot", "histogram"):
         labels = [sanitize_plain_text(x, 60) for x in (data.get("labels") or [])[:MAX_CHART_POINTS]]
         series_in = data.get("series") or []
         if not isinstance(series_in, list) or not series_in:
@@ -520,6 +943,7 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
             "x_label": sanitize_plain_text(data.get("x_label") or "", 40),
             "y_label": sanitize_plain_text(data.get("y_label") or "", 40),
             "unit": sanitize_plain_text(data.get("unit") or "", 24),
+            "center_label": sanitize_plain_text(data.get("center_label") or "", 24),
             "illustrative": bool(data.get("illustrative", False)),
             "source_note": sanitize_plain_text(data.get("source_note") or "", 120),
             "labels": labels,
@@ -528,15 +952,45 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
         return True, {"version": COMPONENT_SCHEMA_VERSION, "type": ctype, "title": clean_data["title"], "data": clean_data}, ""
 
     if ctype == "educational_diagram":
-        kind = str(data.get("kind") or "process").strip().lower()
+        kind = str(data.get("kind") or data.get("diagram_type") or "process").strip().lower()
         if kind not in ALLOWED_DIAGRAM_KINDS:
             kind = "process"
+        raw_nodes = data.get("nodes") or []
+        raw_edges = data.get("edges") or []
+        clean_nodes = []
+        if isinstance(raw_nodes, list):
+            for idx, n in enumerate(raw_nodes[:MAX_DIAGRAM_NODES], 1):
+                if isinstance(n, str):
+                    clean_nodes.append({"id": f"n{idx}", "label": sanitize_plain_text(n, 48)})
+                elif isinstance(n, dict):
+                    clean_nodes.append({
+                        "id": sanitize_plain_text(n.get("id") or f"n{idx}", 28),
+                        "label": sanitize_plain_text(n.get("label") or n.get("id") or f"N{idx}", 48),
+                    })
+        clean_edges = []
+        if isinstance(raw_edges, list):
+            for e in raw_edges[:MAX_DIAGRAM_EDGES]:
+                if isinstance(e, dict) and e.get("from") and e.get("to"):
+                    clean_edges.append({
+                        "from": sanitize_plain_text(e.get("from"), 28),
+                        "to": sanitize_plain_text(e.get("to"), 28),
+                        "label": sanitize_plain_text(e.get("label") or "", 24),
+                    })
+        hl_indices = []
+        for idx in (data.get("highlighted_indices") or [])[:24]:
+            try:
+                hl_indices.append(int(idx))
+            except Exception:
+                pass
         clean_data = {
             "kind": kind,
             "title": title or kind.replace("_", " ").title(),
             "caption": sanitize_plain_text(data.get("caption") or "", 240),
             "items": [sanitize_plain_text(i, 64) for i in (data.get("items") or [])[:24]],
             "values": [float(v) if isinstance(v, (int, float)) else sanitize_plain_text(v, 24) for v in (data.get("values") or [])[:24]],
+            "highlighted_indices": hl_indices,
+            "nodes": clean_nodes,
+            "edges": clean_edges,
             "levels": [
                 {"label": sanitize_plain_text(lv.get("label"), 48), "detail": sanitize_plain_text(lv.get("detail"), 80)}
                 for lv in (data.get("levels") or [])[:10]
@@ -589,10 +1043,20 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
         }
         return True, {"version": COMPONENT_SCHEMA_VERSION, "type": "flowchart", "title": clean_data["title"], "data": clean_data}, ""
 
-    if ctype in ("interactive_calculator", "interactive_demo"):
-        tpl = str(data.get("template") or "").strip().lower()
+    if ctype in ("interactive_calculator", "interactive_demo", "interactive_widget"):
+        tpl = str(data.get("widget_type") or data.get("template") or "").strip().lower()
         if tpl not in ALLOWED_WIDGET_TEMPLATES:
             return False, {}, f"Interactive widget template '{tpl}' is not in the trusted ARIA widget registry."
+        if tpl == "function_explorer":
+            ok_fe, clean_fe, err_fe = _validate_function_explorer_data(data, title)
+            if not ok_fe:
+                return False, {}, err_fe
+            return True, {
+                "version": COMPONENT_SCHEMA_VERSION,
+                "type": ctype,
+                "title": clean_fe["title"],
+                "data": clean_fe,
+            }, ""
         clean_params = {}
         raw_p = data.get("params") or {}
         if isinstance(raw_p, dict):
@@ -605,11 +1069,212 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
                 else:
                     clean_params[sk] = sanitize_plain_text(v, 80)
         clean_data = {
+            "widget_type": tpl,
             "template": tpl,
             "title": title or tpl.replace("_", " ").title(),
             "params": clean_params,
         }
         return True, {"version": COMPONENT_SCHEMA_VERSION, "type": ctype, "title": clean_data["title"], "data": clean_data}, ""
+
+    if ctype == "comparison":
+        items_in = data.get("items") or []
+        if not isinstance(items_in, list) or len(items_in) < 2:
+            return False, {}, "comparison requires at least 2 items."
+        clean_items: list[dict[str, Any]] = []
+        for it in items_in[:MAX_COMPARISON_ITEMS]:
+            if not isinstance(it, dict):
+                continue
+            attrs_raw = it.get("attributes") if isinstance(it.get("attributes"), dict) else {}
+            clean_attrs = {
+                sanitize_plain_text(k, 48): sanitize_plain_text(v, 180)
+                for k, v in list(attrs_raw.items())[:12]
+            }
+            diag_opt = None
+            if isinstance(it.get("diagram"), dict):
+                ok_d, clean_d, _ = validate_visual_component({
+                    "version": COMPONENT_SCHEMA_VERSION,
+                    "type": "educational_diagram",
+                    "title": it["diagram"].get("title") or it.get("title") or "",
+                    "data": it["diagram"],
+                })
+                if ok_d:
+                    diag_opt = clean_d.get("data")
+            clean_items.append({
+                "title": sanitize_plain_text(it.get("title") or "Option", 80),
+                "badge": sanitize_plain_text(it.get("badge") or "", 40),
+                "summary": sanitize_plain_text(it.get("summary") or it.get("description") or "", 300),
+                "pros": [sanitize_plain_text(p, 160) for p in (it.get("pros") or [])[:8]],
+                "cons": [sanitize_plain_text(c, 160) for c in (it.get("cons") or [])[:8]],
+                "attributes": clean_attrs,
+                "diagram": diag_opt,
+            })
+        if len(clean_items) < 2:
+            return False, {}, "comparison requires at least 2 valid item objects."
+        clean_data = {
+            "title": title or "Side-by-Side Comparison",
+            "subtitle": sanitize_plain_text(data.get("subtitle") or "", 180),
+            "criteria": [sanitize_plain_text(c, 48) for c in (data.get("criteria") or [])[:12]],
+            "items": clean_items,
+        }
+        return True, {"version": COMPONENT_SCHEMA_VERSION, "type": "comparison", "title": clean_data["title"], "data": clean_data}, ""
+
+    if ctype == "metric_summary":
+        metrics_in = data.get("metrics") or []
+        if not isinstance(metrics_in, list) or not metrics_in:
+            return False, {}, "metric_summary requires a non-empty 'metrics' list."
+        clean_metrics: list[dict[str, Any]] = []
+        for m in metrics_in[:MAX_METRICS]:
+            if not isinstance(m, dict):
+                continue
+            basis = str(m.get("basis") or data.get("basis") or "calculated").strip().lower()
+            if basis not in ("measured", "calculated", "illustrative"):
+                basis = "calculated"
+            pct_val = None
+            if m.get("percent") is not None:
+                try:
+                    pct_val = max(0.0, min(100.0, float(m["percent"])))
+                except Exception:
+                    pct_val = None
+            clean_metrics.append({
+                "label": sanitize_plain_text(m.get("label") or "Metric", 64),
+                "value": sanitize_plain_text(m.get("value") if m.get("value") is not None else "", 40),
+                "unit": sanitize_plain_text(m.get("unit") or "", 24),
+                "delta": sanitize_plain_text(m.get("delta") or "", 32),
+                "percent": pct_val,
+                "basis": basis,
+                "note": sanitize_plain_text(m.get("note") or "", 140),
+            })
+        if not clean_metrics:
+            return False, {}, "metric_summary had no valid metric entries."
+        clean_data = {
+            "title": title or "Key Metrics & Analytical Summary",
+            "subtitle": sanitize_plain_text(data.get("subtitle") or data.get("summary") or "", 240),
+            "metrics": clean_metrics,
+        }
+        return True, {"version": COMPONENT_SCHEMA_VERSION, "type": "metric_summary", "title": clean_data["title"], "data": clean_data}, ""
+
+    if ctype == "timeline":
+        steps_in = data.get("steps") or data.get("items") or []
+        if not isinstance(steps_in, list) or not steps_in:
+            return False, {}, "timeline requires non-empty 'steps' or 'items'."
+        clean_steps = []
+        for idx, st in enumerate(steps_in[:16], 1):
+            if isinstance(st, str):
+                clean_steps.append({"step": idx, "title": sanitize_plain_text(st, 80), "detail": "", "meta": ""})
+            elif isinstance(st, dict):
+                clean_steps.append({
+                    "step": idx,
+                    "title": sanitize_plain_text(st.get("title") or st.get("label") or f"Step {idx}", 80),
+                    "detail": sanitize_plain_text(st.get("detail") or st.get("description") or "", 280),
+                    "meta": sanitize_plain_text(st.get("meta") or st.get("time") or "", 40),
+                })
+        clean_data = {"title": title or "Timeline", "steps": clean_steps}
+        return True, {"version": COMPONENT_SCHEMA_VERSION, "type": "timeline", "title": clean_data["title"], "data": clean_data}, ""
+
+    if ctype == "quiz":
+        qs_in = data.get("questions") or []
+        if not isinstance(qs_in, list) or not qs_in:
+            return False, {}, "quiz requires non-empty 'questions' array."
+        clean_qs: list[dict[str, Any]] = []
+        for idx, q in enumerate(qs_in[:MAX_QUIZ_QUESTIONS], 1):
+            if not isinstance(q, dict):
+                continue
+            qtype = str(q.get("type") or "mcq").strip().lower()
+            if qtype not in ("mcq", "tf", "short"):
+                qtype = "mcq"
+            opts = [sanitize_plain_text(o, 180) for o in (q.get("options") or [])[:6]]
+            if qtype == "tf" and not opts:
+                opts = ["True", "False"]
+            c_idx = q.get("correct_index")
+            c_ans = sanitize_plain_text(q.get("correct_answer") or q.get("answer") or "", 180)
+            if qtype in ("mcq", "tf") and opts:
+                if c_idx is None and c_ans:
+                    low_opts = [o.lower() for o in opts]
+                    if c_ans.lower() in low_opts:
+                        c_idx = low_opts.index(c_ans.lower())
+                try:
+                    c_idx_i = int(c_idx) if c_idx is not None else 0
+                except Exception:
+                    c_idx_i = 0
+                c_idx_i = max(0, min(len(opts) - 1, c_idx_i))
+                c_ans = opts[c_idx_i]
+            else:
+                c_idx_i = None
+                if not c_ans:
+                    continue
+            qtxt = sanitize_plain_text(q.get("question") or q.get("prompt") or "", 360)
+            if not qtxt:
+                continue
+            clean_qs.append({
+                "id": sanitize_plain_text(q.get("id") or f"q{idx}", 24),
+                "type": qtype,
+                "question": qtxt,
+                "options": opts,
+                "correct_index": c_idx_i,
+                "correct_answer": c_ans,
+                "explanation": sanitize_plain_text(q.get("explanation") or "", 360),
+            })
+        if not clean_qs:
+            return False, {}, "quiz contained no valid questions."
+        clean_data = {
+            "title": title or "Interactive Knowledge Check",
+            "topic": sanitize_plain_text(data.get("topic") or "", 80),
+            "questions": clean_qs,
+        }
+        return True, {"version": COMPONENT_SCHEMA_VERSION, "type": "quiz", "title": clean_data["title"], "data": clean_data}, ""
+
+    if ctype == "flashcards":
+        cards_in = data.get("cards") or []
+        if not isinstance(cards_in, list) or not cards_in:
+            return False, {}, "flashcards requires non-empty 'cards' array."
+        clean_cards: list[dict[str, Any]] = []
+        for idx, c in enumerate(cards_in[:MAX_FLASHCARDS], 1):
+            if not isinstance(c, dict):
+                continue
+            front = sanitize_plain_text(c.get("front") or c.get("question") or c.get("term") or "", 280)
+            back = sanitize_plain_text(c.get("back") or c.get("answer") or c.get("definition") or "", 450)
+            if not front or not back:
+                continue
+            clean_cards.append({
+                "id": sanitize_plain_text(c.get("id") or f"fc{idx}", 24),
+                "front": front,
+                "back": back,
+                "hint": sanitize_plain_text(c.get("hint") or "", 140),
+                "tag": sanitize_plain_text(c.get("tag") or "", 40),
+            })
+        if not clean_cards:
+            return False, {}, "flashcards contained no valid front/back cards."
+        clean_data = {
+            "title": title or "Revision Flashcards",
+            "topic": sanitize_plain_text(data.get("topic") or "", 80),
+            "cards": clean_cards,
+        }
+        return True, {"version": COMPONENT_SCHEMA_VERSION, "type": "flashcards", "title": clean_data["title"], "data": clean_data}, ""
+
+    if ctype == "image_gallery":
+        imgs_in = data.get("images") or []
+        if not isinstance(imgs_in, list) or not imgs_in:
+            return False, {}, "image_gallery requires non-empty 'images' list."
+        clean_imgs: list[dict[str, str]] = []
+        for im in imgs_in[:12]:
+            if not isinstance(im, dict):
+                continue
+            p = sanitize_plain_text(im.get("path") or im.get("local_path") or "", 400).strip()
+            # Offline strict policy: reject remote HTTP/HTTPS URLs; allow local filesystem paths only
+            if not p or re.match(r"^(?:https?:|data:|javascript:)", p, re.IGNORECASE):
+                continue
+            clean_imgs.append({
+                "path": p,
+                "name": sanitize_plain_text(im.get("name") or p.rsplit("\\", 1)[-1].rsplit("/", 1)[-1], 100),
+                "caption": sanitize_plain_text(im.get("caption") or "", 200),
+            })
+        if not clean_imgs:
+            return False, {}, "image_gallery requires valid local image paths (external URLs are blocked offline)."
+        clean_data = {
+            "title": title or "Local Images",
+            "images": clean_imgs,
+        }
+        return True, {"version": COMPONENT_SCHEMA_VERSION, "type": "image_gallery", "title": clean_data["title"], "data": clean_data}, ""
 
     # Fallback sanitized passthrough for text/table/task_result/artifact_card/markdown/code_block/math_formula
     return True, {
@@ -618,3 +1283,40 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
         "title": title,
         "data": {k: (sanitize_plain_text(v, MAX_TEXT_LEN) if isinstance(v, str) else v) for k, v in data.items()},
     }, ""
+
+
+def validate_response_blocks(raw_payload: Any) -> tuple[bool, list[dict[str, Any]], list[str]]:
+    """
+    Validate a declarative adaptive response batch (`{"version": 1, "blocks": [...]}`) or list of components.
+    Maps shorthand `diagram_type` / `diagram` fields cleanly onto version=1 schemas.
+    """
+    blocks: list[Any]
+    if isinstance(raw_payload, dict) and isinstance(raw_payload.get("blocks"), list):
+        blocks = raw_payload["blocks"]
+    elif isinstance(raw_payload, list):
+        blocks = raw_payload
+    elif isinstance(raw_payload, dict):
+        blocks = [raw_payload]
+    else:
+        return False, [], ["Declarative block payload must be an object or array."]
+
+    validated: list[dict[str, Any]] = []
+    errors: list[str] = []
+    for raw_b in blocks[:MAX_RESPONSE_BLOCKS]:
+        if not isinstance(raw_b, dict):
+            errors.append("Skipped non-object block.")
+            continue
+        norm = dict(raw_b)
+        btype = str(norm.get("type") or "").strip().lower()
+        # Support illustrative declarative block shorthands (Section 8)
+        if btype == "diagram":
+            norm["type"] = "educational_diagram"
+        if "data" not in norm:
+            data_fields = {k: v for k, v in norm.items() if k not in ("version", "type", "title")}
+            norm = {"version": COMPONENT_SCHEMA_VERSION, "type": norm.get("type"), "title": norm.get("title", ""), "data": data_fields}
+        ok, clean_c, err = validate_visual_component(norm)
+        if ok:
+            validated.append(clean_c)
+        else:
+            errors.append(err)
+    return bool(validated), validated, errors

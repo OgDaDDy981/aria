@@ -31,10 +31,12 @@ from config import (
     APP_NAME,
     APP_VERSION,
     ARTIFACTS_DIR,
+    BROWSER_PROFILE_DIR,
     CACHE_DIR,
     DEFAULT_MODEL,
     LOGS_DIR,
     PERFORMANCE_PROFILES,
+    PROJECT_DIR,
     SCREENSHOT_TEMP_DIR,
     SERVER_HOST,
     SERVER_PORT,
@@ -43,6 +45,7 @@ from config import (
     VOICE_MODELS_DIR,
     WEB_DIR,
 )
+from core.canvas_schema import get_public_component_registry
 from core.hardware import hardware_monitor
 from core.orchestrator import Orchestrator
 from core.task_manager import ACTIVE_TASK_STATES, TERMINAL_TASK_STATES, TaskState, task_manager
@@ -844,6 +847,21 @@ def _is_authorized_artifact_path(path: Path) -> bool:
         return False
 
 
+@app.route("/api/local_image", methods=["GET"])
+def api_local_image():
+    """Serve verified local images strictly inside sandboxed user roots (zero internet calls)."""
+    raw_path = str(request.args.get("path") or "").strip()
+    if not raw_path:
+        return jsonify({"error": "Image path required"}), 400
+    p = Path(raw_path)
+    if p.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico"):
+        return jsonify({"error": "Unsupported image file extension"}), 400
+    if not _is_authorized_artifact_path(p) or not p.exists() or not p.is_file():
+        return jsonify({"error": "Image not found or blocked by security sandbox"}), 403
+    from flask import send_file
+    return send_file(str(p.resolve()))
+
+
 @app.route("/api/attachments", methods=["POST"])
 def api_upload_attachment():
     upload_dir = TEMP_DIR / "uploads"
@@ -907,6 +925,12 @@ def api_message_widget_state(message_id: int):
     return jsonify({"success": ok}), (200 if ok else 404)
 
 
+@app.route("/api/canvas/registry", methods=["GET"])
+def api_canvas_registry():
+    """Return ARIA's single authoritative component registry & schema capabilities."""
+    return jsonify({"success": True, **get_public_component_registry()})
+
+
 @app.route("/api/messages/render_ack", methods=["POST"])
 def api_message_render_ack():
     """Confirm independent frontend DOM visual rendering status back to task/message."""
@@ -917,6 +941,7 @@ def api_message_render_ack():
     msg_id = data.get("message_id")
     task_id = str(data.get("task_id") or "").strip()
 
+    updated_ver: dict[str, Any] | None = None
     if task_id:
         t = task_manager.get_task(task_id)
         if t:
@@ -925,10 +950,39 @@ def api_message_render_ack():
                 t.verification["frontend_component_count"] = component_count
                 if err:
                     t.verification["frontend_render_error"] = err
+                if not rendered:
+                    t.verification["verified"] = False
+                    t.verification["overall_status"] = "failed"
+                    t.verification["summary"] = f"Frontend rendering failed: {err or 'visual component failed to mount in ARIA Canvas.'}"
+                    for o in t.verification.get("outcomes") or []:
+                        if str(o.get("key") or "") == "visual_rendered":
+                            o["status"] = "failed"
+                            o["detail"] = err or "Frontend failed to render the visual component cleanly in ARIA Canvas."
+                    t.state = TaskState.FAILED
+                    t.current_operation = "Failed"
+                    t.error = err or "Frontend visual rendering failed"
+                updated_ver = dict(t.verification)
+                db.save_task_record(
+                    task_id=t.task_id,
+                    conversation_id=t.conversation_id,
+                    command=t.command,
+                    status=t.state,
+                    current_operation=t.current_operation,
+                    profile=t.profile,
+                    model=t.model_used,
+                    plan=list(t.plan),
+                    summary=str(updated_ver.get("summary") or ""),
+                    final_output=t.final_output,
+                    error=t.error or "",
+                    verification=updated_ver,
+                    timings=dict(t.timings),
+                    duration_ms=int(t.timings.get("total_ms", 0) or 0),
+                    completed_at=t.completed_at,
+                )
     ok_db = True
     if msg_id is not None and str(msg_id).isdigit():
         ok_db = db.record_render_ack(int(msg_id), rendered=rendered, component_count=component_count, error=err)
-    return jsonify({"success": ok_db, "rendered": rendered, "component_count": component_count})
+    return jsonify({"success": ok_db, "rendered": rendered, "component_count": component_count, "verification": updated_ver})
 
 
 @app.route("/api/code/save", methods=["POST"])
@@ -1149,34 +1203,46 @@ def api_storage():
 def api_storage_cleanup():
     data = request.json or {}
     dry_run = bool(data.get("dry_run", True))
-    targets = data.get("targets") or ["temp", "cache", "screenshots"]
+    targets = data.get("targets") or ["temp", "cache", "screenshots", "browser_cache", "pycache"]
 
     candidates: list[dict[str, Any]] = []
-    target_dirs = {
-        "temp": TEMP_DIR,
-        "screenshots": SCREENSHOT_TEMP_DIR,
-        "cache": CACHE_DIR,
+    target_dirs: dict[str, list[tuple[Path, str]]] = {
+        "temp": [(TEMP_DIR, "Temporary scratch files")],
+        "screenshots": [(SCREENSHOT_TEMP_DIR, "Temporary screenshots")],
+        "cache": [(CACHE_DIR, "Application cache")],
+        "browser_cache": [
+            (BROWSER_PROFILE_DIR / "Default" / "Cache", "Chromium HTTP cache"),
+            (BROWSER_PROFILE_DIR / "Default" / "Code Cache", "Chromium JS bytecode cache"),
+            (BROWSER_PROFILE_DIR / "Default" / "GPUCache", "Chromium GPU shader cache"),
+            (BROWSER_PROFILE_DIR / "GrShaderCache", "Chromium shader cache"),
+            (BROWSER_PROFILE_DIR / "ShaderCache", "Chromium shader cache"),
+        ],
+        "pycache": [
+            (pc, "Python compiled bytecode cache")
+            for pc in PROJECT_DIR.rglob("__pycache__")
+            if ".venv" not in pc.parts and "dist" not in pc.parts
+        ],
+        "stale_builds": [(PROJECT_DIR / "build", "Intermediate PyInstaller build cache")],
     }
     now = time.time()
     for t in targets:
-        d = target_dirs.get(t)
-        if not d or not d.exists():
-            continue
-        for p in list(d.rglob("*")):
-            if p.is_file():
-                # Protect active uploads from last 30 min while executing
-                if backend.is_executing and "uploads" in p.parts and (now - p.stat().st_mtime) < 1800:
-                    continue
-                sz = p.stat().st_size
-                candidates.append({"path": str(p), "size_bytes": sz, "category": t})
-                if not dry_run:
-                    p.unlink(missing_ok=True)
-        if not dry_run:
-            for sub in sorted((x for x in d.rglob("*") if x.is_dir()), reverse=True):
-                try:
-                    sub.rmdir()
-                except OSError:
-                    pass
+        for d, reason in target_dirs.get(t, []):
+            if not d or not d.exists():
+                continue
+            for p in list(d.rglob("*")):
+                if p.is_file():
+                    if backend.is_executing and "uploads" in p.parts and (now - p.stat().st_mtime) < 1800:
+                        continue
+                    sz = p.stat().st_size
+                    candidates.append({"path": str(p), "size_bytes": sz, "category": t, "reason": reason})
+                    if not dry_run:
+                        p.unlink(missing_ok=True)
+            if not dry_run:
+                for sub in sorted((x for x in d.rglob("*") if x.is_dir()), reverse=True):
+                    try:
+                        sub.rmdir()
+                    except OSError:
+                        pass
 
     total_bytes = sum(c["size_bytes"] for c in candidates)
     return jsonify({

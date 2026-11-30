@@ -1,921 +1,448 @@
-/* ARIA Canvas — Trusted Deterministic Interactive Calculators & Algorithm Demonstrations (v6.0) */
+/* ARIA Canvas — Trusted Deterministic Interactive Calculators, Function Explorer & Algo Demos (v7.1) */
 "use strict";
 
 (() => {
   const esc = (s) =>
     window.AriaMarkdown?.escapeHtml
       ? window.AriaMarkdown.escapeHtml(s)
-      : String(s ?? "")
-          .replace(/&/g, "&amp;")
-          .replace(/</g, "&lt;")
-          .replace(/>/g, "&gt;")
-          .replace(/"/g, "&quot;")
-          .replace(/'/g, "&#39;");
+      : String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
-  const fmtMoney = (n) =>
-    Number(n || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const fmtM = (n) => Number(n || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const fmtN = (n) => {
+    const v = Math.abs(n) < 1e-9 ? 0 : n;
+    return Math.abs(v) >= 100 || (v !== 0 && Math.abs(v) < 0.01) ? v.toFixed(2) : String(Number(v.toFixed(2)));
+  };
+  const mBox = (l, c, v = "—", ex = "") => `<div class="w-metric"><small>${l}</small><strong class="${c}"${ex}>${v}</strong></div>`;
+  const qEl = (r, s) => r.querySelector(s);
+  const fld = (l, c) => `<label class="widget-field"><span>${l}</span>${c}</label>`;
+  const numIn = (c, v, mn = "", mx = "", st = "", ex = "") => `<input type="number" class="${c}" value="${v}"${mn !== "" ? ` min="${mn}"` : ""}${mx !== "" ? ` max="${mx}"` : ""}${st !== "" ? ` step="${st}"` : ""}${ex ? " " + ex : ""}/>`;
+  const rngIn = (c, v, mn, mx, st, ex = "") => `<input type="range" class="${c}" value="${v}" min="${mn}" max="${mx}" step="${st}"${ex ? " " + ex : ""}/>`;
+  const selOpts = (arr, cur) => arr.map((it) => { const [v, l] = Array.isArray(it) ? it : [it, it]; return `<option value="${esc(v)}"${v === cur ? " selected" : ""}>${esc(l)}</option>`; }).join("");
+  const stepBtns = (p) =>
+    `<div class="widget-btns">${["Prev", "Step", "Auto", "Reset"]
+      .map((t, i) => `<button type="button" class="tiny-btn${i === 1 ? " primary" : ""} ${p}-${["prev", "step", "play", "reset"][i]}">${t}</button>`)
+      .join("")}</div>`;
 
-  // Safe shunting-yard arithmetic evaluator (never eval(), never new Function())
-  function safeEvalArithmetic(expr) {
-    const tokens = String(expr || "").replace(/\s+/g, "").match(/\d+(?:\.\d+)?|[+\-*/^()%]/g);
-    if (!tokens) return NaN;
-    const prec = { "+": 1, "-": 1, "*": 2, "/": 2, "%": 2, "^": 3 };
-    const out = [];
-    const ops = [];
-    tokens.forEach((tok, i) => {
-      if (/^\d/.test(tok)) {
-        out.push(Number(tok));
-      } else if (tok === "-" && (i === 0 || "+-*/^(".includes(tokens[i - 1]))) {
-        out.push(0);
-        ops.push("-");
-      } else if (tok in prec) {
-        while (
-          ops.length &&
-          ops[ops.length - 1] !== "(" &&
-          (prec[ops[ops.length - 1]] > prec[tok] || (prec[ops[ops.length - 1]] === prec[tok] && tok !== "^"))
-        ) {
-          out.push(ops.pop());
-        }
-        ops.push(tok);
-      } else if (tok === "(") {
-        ops.push(tok);
-      } else if (tok === ")") {
-        while (ops.length && ops[ops.length - 1] !== "(") out.push(ops.pop());
-        ops.pop();
-      }
+  function bindNums(root, spec, state, draw, save) {
+    spec.forEach(([sel, key, min, max, sync, evt = "input"]) => {
+      const el = root.querySelector(sel);
+      if (!el) return;
+      el[`on${evt}`] = (e) => {
+        let v = Number(e.target.value) || 0;
+        if (min != null) v = Math.max(min, v);
+        if (max != null) v = Math.min(max, v);
+        state[key] = v;
+        if (sync) root.querySelector(sync).value = v;
+        draw();
+        save(state);
+      };
     });
-    while (ops.length) out.push(ops.pop());
-    const st = [];
-    for (const item of out) {
-      if (typeof item === "number") st.push(item);
-      else {
-        const b = st.pop();
-        const a = st.pop();
-        if (a === undefined || b === undefined) return NaN;
-        if (item === "+") st.push(a + b);
-        else if (item === "-") st.push(a - b);
-        else if (item === "*") st.push(a * b);
-        else if (item === "/") st.push(b === 0 ? NaN : a / b);
-        else if (item === "%") st.push(a % b);
-        else if (item === "^") st.push(Math.pow(a, b));
-      }
-    }
-    return st.length === 1 ? st[0] : NaN;
   }
 
-  // ── 1. Compound Interest Calculator ───────────────────────────────────────
+  function bindStepper(root, pfx, lenFn, getIdx, setIdx, draw, ms = 750) {
+    let tmr = null;
+    const stop = () => { if (tmr) { clearInterval(tmr); tmr = null; } };
+    root.querySelector(`.${pfx}-prev`).onclick = () => { if (getIdx() > 0) { setIdx(getIdx() - 1); draw(); } };
+    root.querySelector(`.${pfx}-step`).onclick = () => { if (getIdx() < lenFn() - 1) { setIdx(getIdx() + 1); draw(); } };
+    root.querySelector(`.${pfx}-reset`).onclick = () => { stop(); setIdx(0); draw(); };
+    root.querySelector(`.${pfx}-play`).onclick = () => {
+      if (tmr) return stop();
+      tmr = setInterval(() => { if (getIdx() < lenFn() - 1) { setIdx(getIdx() + 1); draw(); } else stop(); }, ms);
+    };
+  }
+
+  // Safe recursive-descent AST evaluator (zero eval(), zero new Function())
+  const CONSTS = { pi: Math.PI, e: Math.E, tau: Math.PI * 2 };
+  const BAD_SYMS = new Set(["eval", "function", "window", "document", "globalthis", "constructor", "__proto__", "prototype"]);
+  const FNS = {
+    sin: Math.sin, cos: Math.cos, tan: Math.tan, asin: Math.asin, acos: Math.acos, atan: Math.atan,
+    sinh: Math.sinh, cosh: Math.cosh, tanh: Math.tanh, exp: Math.exp, log: Math.log, ln: Math.log,
+    log10: Math.log10, log2: Math.log2, sqrt: Math.sqrt, abs: Math.abs, floor: Math.floor, ceil: Math.ceil,
+    max: Math.max, min: Math.min, pow: Math.pow, sinc: (x) => Math.abs(x) < 1e-12 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x),
+    normpdf: (x, m = 0, s = 1) => s > 0 ? Math.exp(-0.5 * ((x - m) / s) ** 2) / (s * Math.sqrt(2 * Math.PI)) : NaN,
+    step: (x) => x >= 0 ? 1 : 0, rect: (x) => Math.abs(x) <= 0.5 ? 1 : 0, sign: (x) => x > 0 ? 1 : x < 0 ? -1 : 0,
+    square: (x) => Math.sin(x) >= 0 ? 1 : -1, sawtooth: (x) => ((((x / Math.PI) + 1) % 2 + 2) % 2) - 1,
+    triangle: (x) => (2 / Math.PI) * Math.asin(Math.sin(x)),
+  };
+  const BOPS = { "+": (a, b) => a + b, "-": (a, b) => a - b, "*": (a, b) => a * b, "/": (a, b) => b === 0 ? NaN : a / b, "%": (a, b) => b === 0 ? NaN : a % b, "^": Math.pow };
+
+  function compileSafeExpr(expr, pKeys = []) {
+    let s = String(expr || "").trim().replace(/^\s*(?:y|f\s*\(\s*[xtn]\s*\))\s*=\s*/i, "")
+      .replace(/\*\*/g, "^").replace(/×/g, "*").replace(/÷/g, "/").replace(/−/g, "-")
+      .replace(/(\d)\s*(?=[a-zA-Z(])/g, "$1*").replace(/\)\s*(?=[0-9a-zA-Z(])/g, ")*");
+    const pSet = new Set(pKeys);
+    if (pSet.size) s = s.replace(/\b([a-zA-Z])([xtn])\b/g, (m, c, v) => (!FNS[m] && !CONSTS[m] && !pSet.has(m) && pSet.has(c) ? `${c}*${v}` : m));
+    const toks = [], re = /\s*([A-Za-z_][A-Za-z0-9_]*|\d*\.?\d+(?:[eE][+-]?\d+)?|[+\-*/%^(),])\s*/g;
+    let last = 0, mt;
+    while ((mt = re.exec(s)) !== null) { if (mt.index !== last) throw new Error("Invalid token"); toks.push(mt[1]); last = re.lastIndex; }
+    if (last !== s.length || !toks.length) throw new Error("Invalid expression");
+    let pos = 0;
+    const pk = () => toks[pos], tk = () => toks[pos++];
+    const pE = (d) => { if (d > 28) throw new Error("Depth"); let n = pT(d + 1); while (pk() === "+" || pk() === "-") n = { k: "b", o: tk(), l: n, r: pT(d + 1) }; return n; };
+    const pT = (d) => { let n = pP(d + 1); while (pk() === "*" || pk() === "/" || pk() === "%") n = { k: "b", o: tk(), l: n, r: pP(d + 1) }; return n; };
+    const pP = (d) => { const n = pU(d + 1); return pk() === "^" ? { k: "b", o: tk(), l: n, r: pP(d + 1) } : n; };
+    const pU = (d) => (pk() === "-" || pk() === "+") ? { k: "u", o: tk(), a: pU(d + 1) } : pA(d + 1);
+    const pA = (d) => {
+      const t = tk();
+      if (t === undefined) throw new Error("EOF");
+      if (t === "(") { const n = pE(d + 1); if (tk() !== ")") throw new Error(")"); return n; }
+      if (/^(?:\d|\.)/.test(t)) return { k: "n", v: Number(t) };
+      if (!/^[A-Za-z_]/.test(t) || BAD_SYMS.has(t.toLowerCase())) throw new Error(t);
+      if (pk() === "(") {
+        if (!Object.prototype.hasOwnProperty.call(FNS, t)) throw new Error(t);
+        tk(); const args = [];
+        if (pk() !== ")") do { args.push(pE(d + 1)); } while (pk() === "," && tk() && args.length < 5);
+        if (tk() !== ")") throw new Error(")");
+        return { k: "fn", fn: t, args };
+      }
+      if (Object.prototype.hasOwnProperty.call(CONSTS, t)) return { k: "n", v: CONSTS[t] };
+      if (t === "x" || t === "t" || t === "n" || pSet.has(t)) return { k: "v", id: t };
+      throw new Error(t);
+    };
+    const ast = pE(0);
+    if (pos !== toks.length) throw new Error("Trailing");
+    const run = (n, sc) => n.k === "n" ? n.v : n.k === "v" ? (Object.prototype.hasOwnProperty.call(sc, n.id) ? Number(sc[n.id]) : NaN) : n.k === "u" ? (n.o === "-" ? -run(n.a, sc) : run(n.a, sc)) : n.k === "fn" ? FNS[n.fn](...n.args.map((a) => run(a, sc))) : BOPS[n.o](run(n.l, sc), run(n.r, sc));
+    return (xv, ps = {}) => { try { const y = run(ast, { ...ps, x: xv, t: xv, n: xv }); return Number.isFinite(y) && Math.abs(y) <= 1e6 ? y : NaN; } catch (_) { return NaN; } };
+  }
+
+  const safeEvalArithmetic = (expr) => { try { return compileSafeExpr(expr)(0); } catch (_) { return NaN; } };
+
+  // ── 1. Calculators ────────────────────────────────────────────────────────
 
   function renderCompoundInterest(root, state, saveState) {
-    const s = {
-      principal: Number(state.principal ?? 10000),
-      rate: Number(state.rate ?? 7.5),
-      years: Number(state.years ?? 10),
-      compounds_per_year: Number(state.compounds_per_year ?? 12),
-    };
-
-    root.innerHTML = `
-      <div class="widget-grid">
-        <div class="widget-controls">
-          <label class="widget-field">
-            <span>Principal: <strong class="val-p">$${fmtMoney(s.principal)}</strong></span>
-            <input type="range" class="inp-p" min="500" max="200000" step="500" value="${s.principal}" />
-            <input type="number" class="num-p" min="0" step="100" value="${s.principal}" />
-          </label>
-          <label class="widget-field">
-            <span>Annual Rate (%): <strong class="val-r">${s.rate}%</strong></span>
-            <input type="range" class="inp-r" min="0.5" max="30" step="0.25" value="${s.rate}" />
-            <input type="number" class="num-r" min="0" max="100" step="0.1" value="${s.rate}" />
-          </label>
-          <label class="widget-field">
-            <span>Duration (Years): <strong class="val-t">${s.years} yr</strong></span>
-            <input type="range" class="inp-t" min="1" max="40" step="1" value="${s.years}" />
-          </label>
-          <label class="widget-field">
-            <span>Compounding Frequency</span>
-            <select class="inp-n">
-              <option value="1" ${s.compounds_per_year === 1 ? "selected" : ""}>Annually (1x)</option>
-              <option value="4" ${s.compounds_per_year === 4 ? "selected" : ""}>Quarterly (4x)</option>
-              <option value="12" ${s.compounds_per_year === 12 ? "selected" : ""}>Monthly (12x)</option>
-              <option value="365" ${s.compounds_per_year === 365 ? "selected" : ""}>Daily (365x)</option>
-            </select>
-          </label>
-        </div>
-        <div class="widget-output">
-          <div class="widget-metrics">
-            <div class="w-metric"><small>Final Balance</small><strong class="out-final" data-testid="ci-final-balance">—</strong></div>
-            <div class="w-metric"><small>Total Interest</small><strong class="out-interest">—</strong></div>
-            <div class="w-metric"><small>Effective APY</small><strong class="out-apy">—</strong></div>
-          </div>
-          <svg class="widget-mini-svg" viewBox="0 0 360 120"></svg>
-          <div class="widget-formula">A = P(1 + r/n)<sup>nt</sup></div>
-        </div>
-      </div>`;
-
+    const s = { principal: Number(state.principal ?? 10000), rate: Number(state.rate ?? 7.5), years: Number(state.years ?? 10), compounds_per_year: Number(state.compounds_per_year ?? 12) };
+    root.innerHTML = `<div class="widget-grid"><div class="widget-controls">` +
+      fld(`Principal: <strong class="val-p">$${fmtM(s.principal)}</strong>`, rngIn("inp-p", s.principal, 500, 200000, 500) + numIn("num-p", s.principal, 0, "", 100)) +
+      fld(`Annual Rate (%): <strong class="val-r">${s.rate}%</strong>`, rngIn("inp-r", s.rate, 0.5, 30, 0.25) + numIn("num-r", s.rate, 0, 100, 0.1)) +
+      fld(`Duration (Years): <strong class="val-t">${s.years} yr</strong>`, rngIn("inp-t", s.years, 1, 40, 1)) +
+      fld("Compounding", `<select class="inp-n">${selOpts([[1, "Annually (1x)"], [4, "Quarterly (4x)"], [12, "Monthly (12x)"], [365, "Daily (365x)"]], s.compounds_per_year)}</select>`) +
+      `</div><div class="widget-output"><div class="widget-metrics">${mBox("Final Balance", "out-final", "—", ' data-testid="ci-final-balance"')}${mBox("Total Interest", "out-interest")}${mBox("Effective APY", "out-apy")}</div><svg class="widget-mini-svg" viewBox="0 0 360 120"></svg><div class="widget-formula">A = P(1 + r/n)<sup>nt</sup></div></div></div>`;
     const calc = () => {
-      const r = s.rate / 100;
-      const n = Math.max(1, s.compounds_per_year);
-      const amount = s.principal * Math.pow(1 + r / n, n * s.years);
-      const interest = amount - s.principal;
-      const apy = (Math.pow(1 + r / n, n) - 1) * 100;
-      root.querySelector(".val-p").textContent = `$${fmtMoney(s.principal)}`;
-      root.querySelector(".val-r").textContent = `${s.rate.toFixed(2)}%`;
-      root.querySelector(".val-t").textContent = `${s.years} yr`;
-      root.querySelector(".out-final").textContent = `$${fmtMoney(amount)}`;
-      root.querySelector(".out-interest").textContent = `$${fmtMoney(interest)}`;
-      root.querySelector(".out-apy").textContent = `${apy.toFixed(2)}%`;
-
-      // Year-by-year stacked bar preview
-      const svg = root.querySelector(".widget-mini-svg");
-      const bars = Math.min(20, Math.max(2, s.years));
-      const maxVal = Math.max(1, amount);
-      const bw = 320 / bars;
+      const r = s.rate / 100, n = Math.max(1, s.compounds_per_year), amt = s.principal * Math.pow(1 + r / n, n * s.years), apy = (Math.pow(1 + r / n, n) - 1) * 100;
+      qEl(root, ".val-p").textContent = `$${fmtM(s.principal)}`; qEl(root, ".val-r").textContent = `${s.rate.toFixed(2)}%`; qEl(root, ".val-t").textContent = `${s.years} yr`;
+      qEl(root, ".out-final").textContent = `$${fmtM(amt)}`; qEl(root, ".out-interest").textContent = `$${fmtM(amt - s.principal)}`; qEl(root, ".out-apy").textContent = `${apy.toFixed(2)}%`;
+      const bars = Math.min(20, Math.max(2, s.years)), mx = Math.max(1, amt), bw = 320 / bars;
       let g = "";
       for (let y = 1; y <= bars; y++) {
-        const yr = Math.round((y / bars) * s.years) || 1;
-        const tot = s.principal * Math.pow(1 + r / n, n * yr);
-        const hTot = (tot / maxVal) * 94;
-        const hPrin = (s.principal / maxVal) * 94;
-        const x = 20 + (y - 1) * bw;
-        g += `<rect x="${x + 2}" y="${108 - hTot}" width="${Math.max(4, bw - 4)}" height="${hTot}" rx="2" fill="var(--accent)" opacity="0.88"/>`;
-        g += `<rect x="${x + 2}" y="${108 - hPrin}" width="${Math.max(4, bw - 4)}" height="${hPrin}" rx="2" fill="var(--sage)" opacity="0.9"/>`;
+        const yr = Math.round((y / bars) * s.years) || 1, hT = ((s.principal * Math.pow(1 + r / n, n * yr)) / mx) * 94, hP = (s.principal / mx) * 94, x = 20 + (y - 1) * bw;
+        g += `<rect x="${x + 2}" y="${108 - hT}" width="${Math.max(4, bw - 4)}" height="${hT}" rx="2" fill="var(--accent)" opacity=".88"/><rect x="${x + 2}" y="${108 - hP}" width="${Math.max(4, bw - 4)}" height="${hP}" rx="2" fill="var(--sage)" opacity=".9"/>`;
       }
-      g += `<text x="20" y="118" class="chart-tick">Yr 1</text><text x="340" y="118" text-anchor="end" class="chart-tick">Yr ${s.years} (Sage = Principal, Gold = Interest)</text>`;
-      svg.innerHTML = g;
+      qEl(root, ".widget-mini-svg").innerHTML = g + `<text x="20" y="118" class="chart-tick">Yr 1</text><text x="340" y="118" text-anchor="end" class="chart-tick">Yr ${s.years}</text>`;
     };
-
-    const bind = (sel, key, syncSel) => {
-      root.querySelector(sel).addEventListener("input", (e) => {
-        s[key] = Math.max(0, Number(e.target.value) || 0);
-        if (syncSel) root.querySelector(syncSel).value = s[key];
-        calc();
-        saveState(s);
-      });
-    };
-    bind(".inp-p", "principal", ".num-p");
-    bind(".num-p", "principal", ".inp-p");
-    bind(".inp-r", "rate", ".num-r");
-    bind(".num-r", "rate", ".inp-r");
-    bind(".inp-t", "years");
-    root.querySelector(".inp-n").addEventListener("change", (e) => {
-      s.compounds_per_year = Number(e.target.value) || 12;
-      calc();
-      saveState(s);
-    });
+    bindNums(root, [[".inp-p", "principal", 0, null, ".num-p"], [".num-p", "principal", 0, null, ".inp-p"], [".inp-r", "rate", 0, null, ".num-r"], [".num-r", "rate", 0, null, ".inp-r"], [".inp-t", "years", 1, 40, null], [".inp-n", "compounds_per_year", 1, 365, null, "change"]], s, calc, saveState);
     calc();
   }
-
-  // ── 2. Percentage Calculator ──────────────────────────────────────────────
 
   function renderPercentageCalculator(root, state, saveState) {
     const s = { value: Number(state.value ?? 250), percent: Number(state.percent ?? 15) };
-    root.innerHTML = `
-      <div class="widget-controls inline-row">
-        <label class="widget-field"><span>Percent (%)</span><input type="number" class="inp-pct" value="${s.percent}" step="0.5"/></label>
-        <label class="widget-field"><span>Base Value</span><input type="number" class="inp-val" value="${s.value}" step="1"/></label>
-      </div>
-      <div class="widget-metrics" style="margin-top:10px">
-        <div class="w-metric"><small>${s.percent}% of Value</small><strong class="out-part">—</strong></div>
-        <div class="w-metric"><small>Value + ${s.percent}%</small><strong class="out-inc">—</strong></div>
-        <div class="w-metric"><small>Value - ${s.percent}%</small><strong class="out-dec">—</strong></div>
-      </div>`;
-    const calc = () => {
-      const part = (s.percent / 100) * s.value;
-      root.querySelector(".out-part").textContent = part.toFixed(2);
-      root.querySelector(".out-inc").textContent = (s.value + part).toFixed(2);
-      root.querySelector(".out-dec").textContent = (s.value - part).toFixed(2);
-    };
-    root.querySelector(".inp-pct").oninput = (e) => {
-      s.percent = Number(e.target.value) || 0;
-      calc();
-      saveState(s);
-    };
-    root.querySelector(".inp-val").oninput = (e) => {
-      s.value = Number(e.target.value) || 0;
-      calc();
-      saveState(s);
-    };
+    root.innerHTML = `<div class="widget-controls inline-row">${fld("Percent (%)", numIn("inp-pct", s.percent, "", "", 0.5))}${fld("Base Value", numIn("inp-val", s.value, "", "", 1))}</div><div class="widget-metrics" style="margin-top:10px">${mBox(`${s.percent}% of Value`, "out-part")}${mBox(`Value + ${s.percent}%`, "out-inc")}${mBox(`Value - ${s.percent}%`, "out-dec")}</div>`;
+    const calc = () => { const pt = (s.percent / 100) * s.value; qEl(root, ".out-part").textContent = pt.toFixed(2); qEl(root, ".out-inc").textContent = (s.value + pt).toFixed(2); qEl(root, ".out-dec").textContent = (s.value - pt).toFixed(2); };
+    bindNums(root, [[".inp-pct", "percent", null, null, null], [".inp-val", "value", null, null, null]], s, calc, saveState);
     calc();
   }
 
-  // ── 3. Unit Converter & Arithmetic & Stats & Probability ──────────────────
-
   function renderUnitConverter(root, state, saveState) {
-    const units = {
-      length: { m: 1, km: 1000, cm: 0.01, mm: 0.001, mi: 1609.344, ft: 0.3048, in: 0.0254 },
-      mass: { kg: 1, g: 0.001, mg: 1e-6, lb: 0.453592, oz: 0.0283495 },
-      data: { B: 1, KB: 1024, MB: 1048576, GB: 1073741824, TB: 1099511627776 },
-      time: { s: 1, ms: 0.001, min: 60, hr: 3600, day: 86400 },
-    };
+    const u = { length: { m: 1, km: 1000, cm: 0.01, mm: 0.001, mi: 1609.344, ft: 0.3048, in: 0.0254 }, mass: { kg: 1, g: 0.001, mg: 1e-6, lb: 0.453592, oz: 0.0283495 }, data: { B: 1, KB: 1024, MB: 1048576, GB: 1073741824, TB: 1099511627776 }, time: { s: 1, ms: 0.001, min: 60, hr: 3600, day: 86400 } };
     const s = { category: state.category || "length", value: Number(state.value ?? 10), from: state.from || "km", to: state.to || "mi" };
-    const keys = Object.keys(units[s.category] || units.length);
-    if (!keys.includes(s.from)) s.from = keys[0];
-    if (!keys.includes(s.to)) s.to = keys[Math.min(1, keys.length - 1)];
-
-    root.innerHTML = `
-      <div class="widget-controls inline-row">
-        <label class="widget-field"><span>Category</span><select class="u-cat">${Object.keys(units).map((c) => `<option value="${c}" ${c === s.category ? "selected" : ""}>${c}</option>`).join("")}</select></label>
-        <label class="widget-field"><span>Value</span><input type="number" class="u-val" value="${s.value}" step="any"/></label>
-        <label class="widget-field"><span>From</span><select class="u-from"></select></label>
-        <label class="widget-field"><span>To</span><select class="u-to"></select></label>
-      </div>
-      <div class="widget-metrics" style="margin-top:10px"><div class="w-metric"><small>Converted Result</small><strong class="u-out">—</strong></div></div>`;
-
-    const fillUnits = () => {
-      const ks = Object.keys(units[s.category]);
-      if (!ks.includes(s.from)) s.from = ks[0];
-      if (!ks.includes(s.to)) s.to = ks[Math.min(1, ks.length - 1)];
-      root.querySelector(".u-from").innerHTML = ks.map((k) => `<option value="${k}" ${k === s.from ? "selected" : ""}>${k}</option>`).join("");
-      root.querySelector(".u-to").innerHTML = ks.map((k) => `<option value="${k}" ${k === s.to ? "selected" : ""}>${k}</option>`).join("");
+    root.innerHTML = `<div class="widget-controls inline-row">${fld("Category", `<select class="u-cat">${selOpts(Object.keys(u), s.category)}</select>`)}${fld("Value", numIn("u-val", s.value, "", "", "any"))}${fld("From", '<select class="u-from"></select>')}${fld("To", '<select class="u-to"></select>')}</div><div class="widget-metrics" style="margin-top:10px">${mBox("Converted", "u-out")}</div>`;
+    const fill = () => {
+      const ks = Object.keys(u[s.category] || u.length);
+      if (!ks.includes(s.from)) s.from = ks[0]; if (!ks.includes(s.to)) s.to = ks[Math.min(1, ks.length - 1)];
+      qEl(root, ".u-from").innerHTML = selOpts(ks, s.from);
+      qEl(root, ".u-to").innerHTML = selOpts(ks, s.to);
     };
-    const calc = () => {
-      const m = units[s.category];
-      const res = (s.value * m[s.from]) / m[s.to];
-      root.querySelector(".u-out").textContent = `${Number(res.toPrecision(6))} ${s.to}`;
-    };
-    fillUnits();
-    calc();
-    root.querySelector(".u-cat").onchange = (e) => {
-      s.category = e.target.value;
-      fillUnits();
-      calc();
-      saveState(s);
-    };
-    root.querySelector(".u-val").oninput = (e) => {
-      s.value = Number(e.target.value) || 0;
-      calc();
-      saveState(s);
-    };
-    root.querySelector(".u-from").onchange = (e) => {
-      s.from = e.target.value;
-      calc();
-      saveState(s);
-    };
-    root.querySelector(".u-to").onchange = (e) => {
-      s.to = e.target.value;
-      calc();
-      saveState(s);
-    };
+    const calc = () => { const m = u[s.category]; qEl(root, ".u-out").textContent = `${Number(((s.value * m[s.from]) / m[s.to]).toPrecision(6))} ${s.to}`; };
+    fill(); calc();
+    qEl(root, ".u-cat").onchange = (e) => { s.category = e.target.value; fill(); calc(); saveState(s); };
+    bindNums(root, [[".u-val", "value", null, null, null]], s, calc, saveState);
+    [".u-from", ".u-to"].forEach((sel, i) => { qEl(root, sel).onchange = (e) => { s[i ? "to" : "from"] = e.target.value; calc(); saveState(s); }; });
   }
 
   function renderArithmeticCalc(root, state, saveState) {
     const s = { expr: String(state.expr || "25 * (4 + 8) / 2") };
-    root.innerHTML = `
-      <div class="widget-controls inline-row">
-        <input type="text" class="arith-inp" value="${esc(s.expr)}" placeholder="Enter math expression e.g. 2^10 - 24" style="flex:1"/>
-        <div class="w-metric"><small>Result</small><strong class="arith-out">—</strong></div>
-      </div>`;
-    const run = () => {
-      const v = safeEvalArithmetic(s.expr);
-      root.querySelector(".arith-out").textContent = Number.isFinite(v) ? String(Number(v.toFixed(6))) : "Invalid";
-    };
-    root.querySelector(".arith-inp").oninput = (e) => {
-      s.expr = e.target.value;
-      run();
-      saveState(s);
-    };
+    root.innerHTML = `<div class="widget-controls inline-row"><input type="text" class="arith-inp" value="${esc(s.expr)}" placeholder="e.g. 2^10 - 24" style="flex:1"/>${mBox("Result", "arith-out")}</div>`;
+    const run = () => { const v = safeEvalArithmetic(s.expr); root.querySelector(".arith-out").textContent = Number.isFinite(v) ? String(Number(v.toFixed(6))) : "Invalid"; };
+    root.querySelector(".arith-inp").oninput = (e) => { s.expr = e.target.value; run(); saveState(s); };
     run();
   }
 
   function renderStatsCalculator(root, state, saveState) {
     const s = { text: String(state.text || "12, 18, 22, 25, 29, 34, 41") };
-    root.innerHTML = `
-      <label class="widget-field"><span>Dataset (comma-separated numbers)</span><input type="text" class="st-inp" value="${esc(s.text)}"/></label>
-      <div class="widget-metrics" style="margin-top:10px">
-        <div class="w-metric"><small>Mean</small><strong class="st-mean">—</strong></div>
-        <div class="w-metric"><small>Median</small><strong class="st-med">—</strong></div>
-        <div class="w-metric"><small>Std Dev (σ)</small><strong class="st-std">—</strong></div>
-        <div class="w-metric"><small>Min / Max</small><strong class="st-mm">—</strong></div>
-      </div>`;
+    root.innerHTML = fld("Dataset (comma-separated)", `<input type="text" class="st-inp" value="${esc(s.text)}"/>`) + `<div class="widget-metrics" style="margin-top:10px">${mBox("Mean", "st-mean")}${mBox("Median", "st-med")}${mBox("Std Dev (σ)", "st-std")}${mBox("Min / Max", "st-mm")}</div>`;
     const run = () => {
-      const nums = s.text
-        .split(/[\s,;]+/)
-        .map(Number)
-        .filter((n) => Number.isFinite(n))
-        .sort((a, b) => a - b);
+      const nums = s.text.split(/[\s,;]+/).map(Number).filter(Number.isFinite).sort((a, b) => a - b);
       if (!nums.length) return;
-      const mean = nums.reduce((a, b) => a + b, 0) / nums.length;
-      const mid = Math.floor(nums.length / 2);
-      const med = nums.length % 2 ? nums[mid] : (nums[mid - 1] + nums[mid]) / 2;
-      const variance = nums.reduce((a, b) => a + (b - mean) ** 2, 0) / nums.length;
-      root.querySelector(".st-mean").textContent = mean.toFixed(3);
-      root.querySelector(".st-med").textContent = med.toFixed(3);
-      root.querySelector(".st-std").textContent = Math.sqrt(variance).toFixed(3);
+      const mn = nums.reduce((a, b) => a + b, 0) / nums.length, mid = Math.floor(nums.length / 2);
+      root.querySelector(".st-mean").textContent = mn.toFixed(3);
+      root.querySelector(".st-med").textContent = (nums.length % 2 ? nums[mid] : (nums[mid - 1] + nums[mid]) / 2).toFixed(3);
+      root.querySelector(".st-std").textContent = Math.sqrt(nums.reduce((a, b) => a + (b - mn) ** 2, 0) / nums.length).toFixed(3);
       root.querySelector(".st-mm").textContent = `${nums[0]} / ${nums[nums.length - 1]}`;
     };
-    root.querySelector(".st-inp").oninput = (e) => {
-      s.text = e.target.value;
-      run();
-      saveState(s);
-    };
+    root.querySelector(".st-inp").oninput = (e) => { s.text = e.target.value; run(); saveState(s); };
     run();
   }
 
   function renderProbabilityCalc(root, state, saveState) {
     const s = { n: Number(state.n ?? 10), k: Number(state.k ?? 3), p: Number(state.p ?? 0.5) };
-    const comb = (n, k) => {
-      if (k < 0 || k > n) return 0;
-      let res = 1;
-      for (let i = 1; i <= Math.min(k, n - k); i++) res = (res * (n - i + 1)) / i;
-      return Math.round(res);
-    };
-    root.innerHTML = `
-      <div class="widget-controls inline-row">
-        <label class="widget-field"><span>n (Trials)</span><input type="number" class="pr-n" min="1" max="60" value="${s.n}"/></label>
-        <label class="widget-field"><span>k (Successes)</span><input type="number" class="pr-k" min="0" max="60" value="${s.k}"/></label>
-        <label class="widget-field"><span>p (Prob)</span><input type="number" class="pr-p" min="0" max="1" step="0.05" value="${s.p}"/></label>
-      </div>
-      <div class="widget-metrics" style="margin-top:10px">
-        <div class="w-metric"><small>C(n, k)</small><strong class="pr-c">—</strong></div>
-        <div class="w-metric"><small>Binomial P(X = k)</small><strong class="pr-b">—</strong></div>
-      </div>`;
-    const run = () => {
-      const c = comb(s.n, s.k);
-      const b = c * Math.pow(s.p, s.k) * Math.pow(1 - s.p, Math.max(0, s.n - s.k));
-      root.querySelector(".pr-c").textContent = c.toLocaleString();
-      root.querySelector(".pr-b").textContent = (b * 100).toFixed(3) + "%";
-    };
-    root.querySelector(".pr-n").oninput = (e) => {
-      s.n = Math.max(1, Math.min(60, Number(e.target.value) || 1));
-      run();
-      saveState(s);
-    };
-    root.querySelector(".pr-k").oninput = (e) => {
-      s.k = Math.max(0, Math.min(60, Number(e.target.value) || 0));
-      run();
-      saveState(s);
-    };
-    root.querySelector(".pr-p").oninput = (e) => {
-      s.p = Math.max(0, Math.min(1, Number(e.target.value) || 0));
-      run();
-      saveState(s);
-    };
+    const comb = (n, k) => { if (k < 0 || k > n) return 0; let r = 1; for (let i = 1; i <= Math.min(k, n - k); i++) r = (r * (n - i + 1)) / i; return Math.round(r); };
+    root.innerHTML = `<div class="widget-controls inline-row">${fld("n (Trials)", `<input type="number" class="pr-n" min="1" max="60" value="${s.n}"/>`)}${fld("k (Success)", `<input type="number" class="pr-k" min="0" max="60" value="${s.k}"/>`)}${fld("p (Prob)", `<input type="number" class="pr-p" min="0" max="1" step="0.05" value="${s.p}"/>`)}</div><div class="widget-metrics" style="margin-top:10px">${mBox("C(n, k)", "pr-c")}${mBox("Binomial P(X=k)", "pr-b")}</div>`;
+    const run = () => { const c = comb(s.n, s.k), b = c * Math.pow(s.p, s.k) * Math.pow(1 - s.p, Math.max(0, s.n - s.k)); root.querySelector(".pr-c").textContent = c.toLocaleString(); root.querySelector(".pr-b").textContent = `${(b * 100).toFixed(3)}%`; };
+    bindNums(root, [[".pr-n", "n", 1, 60, null], [".pr-k", "k", 0, 60, null], [".pr-p", "p", 0, 1, null]], s, run, saveState);
     run();
   }
 
-  // ── 4. Mathematical Curve Explorers (Wave / Exponential / Normal) ─────────
+  // Shared coordinate grid + axes SVG builder used by both Function Explorer and Fourier Explorer
+  function svgAxesGrid(ox, oyT, gw, gh, xMin, xMax, yLo, yHi, toX, toY, ticksFn) {
+    let s = "";
+    for (let i = 0; i <= 4; i++) {
+      const gx = xMin + (i / 4) * (xMax - xMin), gy = yLo + (i / 4) * (yHi - yLo), px = toX(gx).toFixed(1), py = toY(gy).toFixed(1);
+      s += `<line x1="${px}" y1="${oyT}" x2="${px}" y2="${oyT + gh}" class="diag-grid"/><line x1="${ox}" y1="${py}" x2="${ox + gw}" y2="${py}" class="diag-grid"/><text x="${ox - 6}" y="${Number(py) + 3}" text-anchor="end" class="chart-tick">${fmtN(gy)}</text>` +
+        (ticksFn ? "" : `<text x="${px}" y="232" text-anchor="middle" class="chart-tick">${fmtN(gx)}</text>`);
+    }
+    if (xMin <= 0 && xMax >= 0) s += `<line x1="${toX(0).toFixed(1)}" y1="${oyT}" x2="${toX(0).toFixed(1)}" y2="${oyT + gh}" class="diag-axis"/>`;
+    if (yLo <= 0 && yHi >= 0) s += `<line x1="${ox}" y1="${toY(0).toFixed(1)}" x2="${ox + gw}" y2="${toY(0).toFixed(1)}" class="diag-axis"/>`;
+    return s + (ticksFn ? ticksFn() : "");
+  }
 
-  function renderWaveExplorer(root, state, saveState, mode = "wave") {
-    const s =
-      mode === "normal"
-        ? { p1: Number(state.mu ?? 0), p2: Number(state.sigma ?? 1), p3: Number(state.x ?? 1.2) }
-        : mode === "exp"
-          ? { p1: Number(state.a ?? 1), p2: Number(state.k ?? 0.6), p3: Number(state.shift ?? 0) }
-          : { p1: Number(state.amplitude ?? 1), p2: Number(state.frequency ?? 1), p3: Number(state.phase ?? 0) };
+  // ── 2. Generalized Interactive Mathematical Function Explorer ─────────────
 
-    const labels =
-      mode === "normal"
-        ? ["Mean (μ)", "Std Dev (σ)", "Marker x"]
-        : mode === "exp"
-          ? ["Scale (a)", "Growth Rate (k)", "Vertical Shift"]
-          : ["Amplitude (A)", "Frequency (f)", "Phase φ (rad)"];
+  function normExplorer(st, mode) {
+    if (st.expression || (Array.isArray(st.expressions) && st.expressions.length)) {
+      const exprs = Array.isArray(st.expressions) && st.expressions.length ? st.expressions : [{ expr: st.expression, label: st.expression }];
+      const d = st.domain && Number.isFinite(Number(st.domain.min)) && Number.isFinite(Number(st.domain.max)) ? { min: Number(st.domain.min), max: Number(st.domain.max) } : { min: -10, max: 10 };
+      return { exprs, params: Array.isArray(st.parameters) ? st.parameters : [], dom: d, analysis: st.analysis || "general", sc: Math.max(40, Math.min(400, Number(st.sample_count || 200))) };
+    }
+    const p = (id, label, def, mn, mx, step = 0.1) => ({ id, label, default: Number(def), min: mn, max: mx, step });
+    return mode === "normal" ? { exprs: [{ expr: "normpdf(x, mu, sigma)", label: "PDF" }], dom: { min: -4.5, max: 4.5 }, analysis: "general", sc: 180, params: [p("mu", "Mean (μ)", st.mean ?? st.mu ?? 0, -3, 3), p("sigma", "Std Dev (σ)", st.sigma ?? 1, 0.3, 2.5)] }
+      : mode === "exp" ? { exprs: [{ expr: "a * exp(k * x) + shift", label: "Exp" }], dom: { min: -4, max: 4 }, analysis: "general", sc: 180, params: [p("a", "Scale (a)", st.a ?? 1, -3, 3), p("k", "Rate (k)", st.k ?? 0.6, -1.5, 2.5), p("shift", "Shift (c)", st.shift ?? 0, -3, 3, 0.2)] }
+      : { exprs: [{ expr: "amplitude * sin(frequency * x + phase)", label: "Wave" }], dom: { min: -6.283, max: 6.283 }, analysis: "wave", sc: 200, params: [p("amplitude", "Amplitude (A)", st.amplitude ?? 1, 0.2, 3), p("frequency", "Frequency (f)", st.frequency ?? 1, 0.2, 4), p("phase", "Phase (φ)", st.phase ?? 0, -3.14, 3.14)] };
+  }
 
-    root.innerHTML = `
-      <div class="widget-controls inline-row">
-        <label class="widget-field"><span>${labels[0]}: <strong class="w-l1"></strong></span><input type="range" class="w-s1" min="${mode === "normal" ? -3 : 0.2}" max="${mode === "normal" ? 3 : 3}" step="0.1" value="${s.p1}"/></label>
-        <label class="widget-field"><span>${labels[1]}: <strong class="w-l2"></strong></span><input type="range" class="w-s2" min="${mode === "normal" ? 0.3 : -1.5}" max="${mode === "normal" ? 2.5 : 3}" step="0.1" value="${s.p2}"/></label>
-        <label class="widget-field"><span>${labels[2]}: <strong class="w-l3"></strong></span><input type="range" class="w-s3" min="${mode === "exp" ? -2 : -3.14}" max="${mode === "exp" ? 2 : 3.14}" step="0.1" value="${s.p3}"/></label>
-      </div>
-      <svg class="aria-svg-chart wave-svg" viewBox="0 0 600 200"></svg>
-      <div class="widget-formula w-eq"></div>`;
+  function quadTelemetry(vals, xMin, xMax, toX, toY, oyT, gh) {
+    const { a, b, c } = vals, zA = Math.abs(a) < 1e-9, zB = Math.abs(b) < 1e-9;
+    const fS = (v, u, fst) => Math.abs(v) < 1e-9 ? "" : `${fst ? (v < 0 ? "-" : "") : (v < 0 ? " - " : " + ")}${fmtN(Math.abs(v))}${u}`;
+    const eq = [fS(a, "x²", true), fS(b, "x", zA), !zA || !zB ? (Math.abs(c) >= 1e-9 ? `${c < 0 ? " - " : " + "}${fmtN(Math.abs(c))}` : "") : fmtN(c)].join("").trim();
+    const dot = (cx, cy, cls, col, r = 4) => `<circle class="${cls}" cx="${cx}" cy="${cy}" r="${r}" fill="${col}"/>`;
+    if (zA) {
+      const r = zB ? (Math.abs(c) < 1e-9 ? "All real x" : "None") : `x = ${fmtN(-c / b)}`;
+      return {
+        eq: `y = ${eq || "0"}`,
+        html: mBox("Mode", "fe-t-mode", zB ? "Constant (a=0,b=0)" : "Linear (a = 0)") + mBox("Vertex / Axis", "fe-t-vertex", "N/A (linear)") + mBox("Slope", "fe-t-open", fmtN(b)) + mBox("Root", "fe-t-roots", r) + mBox("Y-Intercept", "fe-t-yint", `(0, ${fmtN(c)})`),
+        markers: !zB && -c / b >= xMin && -c / b <= xMax ? dot(toX(-c / b).toFixed(1), toY(0).toFixed(1), "fe-root-dot", "var(--sage)") : "",
+      };
+    }
+    const xv = -b / (2 * a), yv = a * xv * xv + b * xv + c, D = b * b - 4 * a * c, roots = [];
+    let rS = "No real roots (D < 0)";
+    if (Math.abs(D) <= 1e-9) { rS = `x = ${fmtN(xv)} (double)`; roots.push(xv); }
+    else if (D > 0) { const sD = Math.sqrt(D), r1 = (-b - sD) / (2 * a), r2 = (-b + sD) / (2 * a); roots.push(Math.min(r1, r2), Math.max(r1, r2)); rS = `x = ${fmtN(roots[0])}, ${fmtN(roots[1])}`; }
+    let markers = xv >= xMin && xv <= xMax ? `<line x1="${toX(xv).toFixed(1)}" y1="${oyT}" x2="${toX(xv).toFixed(1)}" y2="${oyT + gh}" stroke="var(--sage)" stroke-dasharray="4 3"/>` + dot(toX(xv).toFixed(1), toY(yv).toFixed(1), "fe-vertex-dot", "var(--sage)", 4.5) : "";
+    roots.forEach((r) => { if (r >= xMin && r <= xMax) markers += dot(toX(r).toFixed(1), toY(0).toFixed(1), "fe-root-dot", "#6DA6B8", 3.8); });
+    return {
+      eq: `y = ${eq || "0"}`,
+      html: mBox("Vertex", "fe-t-vertex", `(${fmtN(xv)}, ${fmtN(yv)})`) + mBox("Axis of Symmetry", "fe-t-axis", `x = ${fmtN(xv)}`) + mBox("Opening", "fe-t-open", a > 0 ? "Upwards (a > 0)" : "Downwards (a < 0)") + mBox("Discriminant", "fe-t-disc", fmtN(D)) + mBox("Real Roots", "fe-t-roots", rS) + mBox("Y-Intercept", "fe-t-yint", `(0, ${fmtN(c)})`),
+      markers,
+    };
+  }
 
+  function renderFunctionExplorer(root, state, saveState, legacyMode = "") {
+    const cfg = normExplorer(state, legacyMode), pIds = cfg.params.map((p) => p.id), vals = {};
+    cfg.params.forEach((p) => { const sv = state.values?.[p.id] ?? state[p.id] ?? p.default; vals[p.id] = Number.isFinite(Number(sv)) ? Number(sv) : Number(p.default); });
+    const fns = cfg.exprs.map((it) => ({ raw: it.expr || it, fn: compileSafeExpr(it.expr || it, pIds) }));
+    const ctrls = cfg.params.map((p, i) => fld(`${esc(p.label)}: <strong class="fe-pval" data-p="${esc(p.id)}">${fmtN(vals[p.id])}</strong>`, `<div class="fe-param-inputs">${rngIn(`fe-rng${legacyMode ? " w-s" + (i + 1) : ""}`, vals[p.id], p.min, p.max, p.step, `data-param="${esc(p.id)}"`)}${numIn("fe-num", vals[p.id], p.min, p.max, p.step, `data-param="${esc(p.id)}"`)}</div>`)).join("");
+    root.innerHTML = `<div class="widget-controls fe-controls">${ctrls}</div><div class="fe-svg-wrap"><svg class="aria-svg-chart fe-svg${legacyMode ? " wave-svg" : ""}" viewBox="0 0 640 240"></svg><div class="fe-hover-readout"></div></div><div class="fe-foot"><div class="widget-formula fe-eq"></div><button type="button" class="tiny-btn fe-reset-btn">Reset</button></div><div class="fe-telemetry"></div>`;
+
+    const ox = 48, oyT = 16, gw = 572, gh = 194, [xMin, xMax] = [cfg.dom.min, cfg.dom.max];
+    const defVals = {}; cfg.params.forEach((p) => { defVals[p.id] = Number(p.default); });
+    const defY = fns.flatMap((s) => Array.from({ length: 49 }, (_, i) => s.fn(xMin + (i / 48) * (xMax - xMin), defVals))).filter(Number.isFinite);
+    const dLo = defY.length ? Math.min(...defY) : -5, dHi = defY.length ? Math.max(...defY) : 5, hasNeg = cfg.params.some((p) => p.min < 0);
+    const baseSpan = Math.max(4, dHi - dLo), refLo = hasNeg ? Math.min(dLo - baseSpan * 0.2, -Math.abs(dHi) * 1.15, -4) : Math.min(dLo - baseSpan * 0.15, 0);
+    const refHi = Math.max(dHi * 2.2, dHi + baseSpan * 0.4, 6);
     const draw = () => {
-      root.querySelector(".w-l1").textContent = s.p1.toFixed(1);
-      root.querySelector(".w-l2").textContent = s.p2.toFixed(1);
-      root.querySelector(".w-l3").textContent = s.p3.toFixed(2);
-      const svg = root.querySelector(".wave-svg");
-      const ox = 36;
-      const oy = mode === "normal" || mode === "exp" ? 168 : 100;
-      const gw = 540;
-      let path = [];
-      for (let i = 0; i <= 180; i++) {
-        const t = i / 180;
-        const xVal = mode === "wave" ? -Math.PI * 2 + t * Math.PI * 4 : -4 + t * 8;
-        let yVal = 0;
-        if (mode === "normal") {
-          const z = (xVal - s.p1) / Math.max(0.2, s.p2);
-          yVal = (Math.exp(-0.5 * z * z) / (s.p2 * Math.sqrt(2 * Math.PI))) * 110;
-        } else if (mode === "exp") {
-          yVal = Math.min(145, Math.max(-20, (s.p1 * Math.exp(s.p2 * (xVal / 2)) + s.p3) * 14));
-        } else {
-          yVal = s.p1 * Math.sin(s.p2 * xVal + s.p3) * 24;
-        }
-        const px = ox + t * gw;
-        const py = Math.max(10, Math.min(188, oy - yVal));
-        path.push(`${i === 0 ? "M" : "L"}${px.toFixed(1)},${py.toFixed(1)}`);
-      }
-      let extra = `<line x1="${ox}" y1="${oy}" x2="${ox + gw}" y2="${oy}" class="diag-divider"/>`;
-      extra += `<line x1="${ox + gw / 2}" y1="14" x2="${ox + gw / 2}" y2="186" class="diag-divider"/>`;
-      if (mode === "normal") {
-        const mx = ox + ((s.p3 + 4) / 8) * gw;
-        extra += `<line x1="${mx}" y1="18" x2="${mx}" y2="176" stroke="var(--sage)" stroke-dasharray="4 3"/>`;
-        root.querySelector(".w-eq").textContent = `z = ((${s.p3.toFixed(1)} - ${s.p1.toFixed(1)}) / ${s.p2.toFixed(1)}) = ${((s.p3 - s.p1) / s.p2).toFixed(2)}`;
-      } else if (mode === "exp") {
-        root.querySelector(".w-eq").textContent = `y = ${s.p1.toFixed(1)}·exp(${s.p2.toFixed(1)}x) + (${s.p3.toFixed(1)})`;
-      } else {
-        root.querySelector(".w-eq").textContent = `y(x) = ${s.p1.toFixed(1)} · sin(${s.p2.toFixed(1)}x + ${s.p3.toFixed(2)})`;
-      }
-      svg.innerHTML = `${extra}<path d="${path.join(" ")}" fill="none" stroke="var(--accent)" stroke-width="2.5"/>`;
+      cfg.params.forEach((p) => { const el = qEl(root, `.fe-pval[data-p="${CSS.escape(p.id)}"]`); if (el) el.textContent = fmtN(vals[p.id]); });
+      const sPts = fns.map((s) => Array.from({ length: cfg.sc + 1 }, (_, i) => { const x = xMin + (i / cfg.sc) * (xMax - xMin); return { x, y: s.fn(x, vals) }; }));
+      const fin = sPts.flat().map((p) => p.y).filter(Number.isFinite);
+      let yLo = fin.length && Math.min(...fin) < refLo * 1.15 ? Math.min(...fin) * 1.1 : refLo;
+      let yHi = fin.length && Math.max(...fin) > refHi * 1.15 ? Math.max(...fin) * 1.15 : refHi;
+      if (yHi - yLo < 1e-4) { yLo -= 2; yHi += 2; }
+      const toX = (x) => ox + ((x - xMin) / (xMax - xMin)) * gw, toY = (y) => oyT + ((yHi - y) / (yHi - yLo)) * gh;
+      const bg = svgAxesGrid(ox, oyT, gw, gh, xMin, xMax, yLo, yHi, toX, toY), cols = ["var(--accent)", "var(--sage)", "#6DA6B8", "#D98A6C"];
+      const paths = sPts.map((pts, si) => {
+        const d = []; let pY = NaN;
+        pts.forEach((pt) => { if (!Number.isFinite(pt.y)) { pY = NaN; return; } d.push(`${!Number.isFinite(pY) || Math.abs(pt.y - pY) > (yHi - yLo) * 0.85 ? "M" : "L"}${toX(pt.x).toFixed(1)},${toY(pt.y).toFixed(1)}`); pY = pt.y; });
+        return d.length ? `<path class="fe-curve" data-series="${si}" d="${d.join(" ")}" fill="none" stroke="${cols[si % cols.length]}" stroke-width="2.5"/>` : "";
+      }).join("");
+      const isQ = cfg.analysis === "quadratic" && ["a", "b", "c"].every((k) => k in vals), qt = isQ ? quadTelemetry(vals, xMin, xMax, toX, toY, oyT, gh) : null, y0 = fns[0].fn(0, vals);
+      qEl(root, ".fe-eq").textContent = qt ? qt.eq : `y = ${fns[0].raw}`;
+      qEl(root, ".fe-svg").innerHTML = bg + (qt ? qt.markers : "") + paths + `<circle class="fe-hover-dot" cx="-10" cy="-10" r="3.5" fill="var(--accent)" style="display:none"/>`;
+      qEl(root, ".fe-telemetry").innerHTML = qt ? qt.html : mBox("Y-Intercept f(0)", "fe-t-yint", Number.isFinite(y0) ? `(0, ${fmtN(y0)})` : "Undef") + mBox("Range", "fe-t-range", fin.length ? `${fmtN(Math.min(...fin))} .. ${fmtN(Math.max(...fin))}` : "N/A") + mBox("Domain", "fe-t-dom", `[${fmtN(xMin)}, ${fmtN(xMax)}]`);
+      root._toY = toY; saveState({ values: { ...vals }, ...vals });
     };
 
-    root.querySelector(".w-s1").oninput = (e) => {
-      s.p1 = Number(e.target.value);
-      draw();
-      saveState(s);
+    root.querySelectorAll(".fe-rng, .fe-num").forEach((el) => {
+      el.oninput = (e) => {
+        const pid = e.target.dataset.param, ps = cfg.params.find((p) => p.id === pid);
+        let v = Number(e.target.value); if (!Number.isFinite(v)) return;
+        if (ps) v = Math.max(ps.min, Math.min(ps.max, v));
+        vals[pid] = v; root.querySelectorAll(`[data-param="${CSS.escape(pid)}"]`).forEach((pr) => { if (pr !== e.target) pr.value = v; }); draw();
+      };
+    });
+    qEl(root, ".fe-reset-btn").onclick = () => { cfg.params.forEach((p) => { vals[p.id] = p.default; root.querySelectorAll(`[data-param="${CSS.escape(p.id)}"]`).forEach((pr) => { pr.value = p.default; }); }); draw(); };
+    const svg = qEl(root, ".fe-svg"), tip = qEl(root, ".fe-hover-readout");
+    svg.onmousemove = (e) => {
+      const r = svg.getBoundingClientRect(), sx = Math.max(ox, Math.min(ox + gw, ((e.clientX - r.left) / r.width) * 640)), xv = xMin + ((sx - ox) / gw) * (xMax - xMin), yv = fns[0].fn(xv, vals);
+      tip.textContent = Number.isFinite(yv) ? `x=${fmtN(xv)}, y=${fmtN(yv)}` : `x=${fmtN(xv)}, undef`; tip.classList.add("active");
+      const dot = svg.querySelector(".fe-hover-dot"); if (dot && Number.isFinite(yv) && root._toY) { dot.setAttribute("cx", sx.toFixed(1)); dot.setAttribute("cy", root._toY(yv).toFixed(1)); dot.style.display = "block"; }
     };
-    root.querySelector(".w-s2").oninput = (e) => {
-      s.p2 = Number(e.target.value);
-      draw();
-      saveState(s);
-    };
-    root.querySelector(".w-s3").oninput = (e) => {
-      s.p3 = Number(e.target.value);
-      draw();
-      saveState(s);
-    };
+    svg.onmouseleave = () => { tip.classList.remove("active"); const d = svg.querySelector(".fe-hover-dot"); if (d) d.style.display = "none"; };
     draw();
   }
 
-  // ── 4b. Interactive Fourier Series Explorer (Zero-LLM Client Synthesis) ───
+  // ── 3. Interactive Fourier Series Explorer ────────────────────────────────
 
   function renderFourierExplorer(root, state, saveState) {
     const s = {
-      waveform: ["square", "sawtooth", "triangle", "pulse"].includes(String(state.waveform || "").toLowerCase())
-        ? String(state.waveform).toLowerCase()
-        : "square",
+      waveform: ["square", "sawtooth", "triangle", "pulse"].includes(String(state.waveform || "").toLowerCase()) ? String(state.waveform).toLowerCase() : "square",
       harmonics: Math.max(1, Math.min(15, Number(state.harmonics ?? 5))),
       frequency: Math.max(0.5, Math.min(3.0, Number(state.frequency ?? 1.0))),
       amplitude: Math.max(0.4, Math.min(2.5, Number(state.amplitude ?? 1.0))),
-      showTarget: state.showTarget !== false,
-      showFundamental: state.showFundamental !== false,
+      showTarget: state.showTarget !== false, showFundamental: state.showFundamental !== false,
     };
+    const wfs = [["square", "Square Wave"], ["sawtooth", "Sawtooth Wave"], ["triangle", "Triangle Wave"], ["pulse", "Pulse Train"]];
+    const togPill = (c, on, txt) => `<label class="chart-toggle-pill ${on ? "active" : ""}"><input type="checkbox" class="${c}" ${on ? "checked" : ""}/> ${txt}</label>`;
+    root.innerHTML = `<div class="widget-controls fourier-controls">` +
+      fld("Waveform", `<select class="fe-wf">${selOpts(wfs, s.waveform)}</select>`) +
+      fld(`Harmonics (N): <strong class="fe-n-lbl">${s.harmonics}</strong>`, rngIn("fe-n", s.harmonics, 1, 15, 1)) +
+      fld(`Frequency (f): <strong class="fe-f-lbl">${s.frequency.toFixed(1)}</strong>`, rngIn("fe-f", s.frequency, 0.5, 3, 0.1)) +
+      fld(`Amplitude (A): <strong class="fe-a-lbl">${s.amplitude.toFixed(1)}</strong>`, rngIn("fe-a", s.amplitude, 0.4, 2.5, 0.1)) +
+      `</div><div class="fourier-toggles">${togPill("fe-tog-target", s.showTarget, "Target Wave")}${togPill("fe-tog-fund", s.showFundamental, "Fundamental (k=1)")}` +
+      `<span class="chart-toggle-pill active legend-static"><i class="leg-dot" style="background:var(--accent)"></i> S<sub>N</sub>(x)</span></div><svg class="aria-svg-chart fourier-svg" viewBox="0 0 640 240"></svg><div class="widget-formula fe-eq"></div>`;
 
-    root.innerHTML = `
-      <div class="widget-controls fourier-controls">
-        <label class="widget-field">
-          <span>Waveform</span>
-          <select class="fe-wf">
-            <option value="square" ${s.waveform === "square" ? "selected" : ""}>Square Wave</option>
-            <option value="sawtooth" ${s.waveform === "sawtooth" ? "selected" : ""}>Sawtooth Wave</option>
-            <option value="triangle" ${s.waveform === "triangle" ? "selected" : ""}>Triangle Wave</option>
-            <option value="pulse" ${s.waveform === "pulse" ? "selected" : ""}>Pulse Train</option>
-          </select>
-        </label>
-        <label class="widget-field">
-          <span>Harmonics (N): <strong class="fe-n-lbl">${s.harmonics}</strong></span>
-          <input type="range" class="fe-n" min="1" max="15" step="1" value="${s.harmonics}" />
-        </label>
-        <label class="widget-field">
-          <span>Frequency (f): <strong class="fe-f-lbl">${s.frequency.toFixed(1)}</strong></span>
-          <input type="range" class="fe-f" min="0.5" max="3.0" step="0.1" value="${s.frequency}" />
-        </label>
-        <label class="widget-field">
-          <span>Amplitude (A): <strong class="fe-a-lbl">${s.amplitude.toFixed(1)}</strong></span>
-          <input type="range" class="fe-a" min="0.4" max="2.5" step="0.1" value="${s.amplitude}" />
-        </label>
-      </div>
-      <div class="fourier-toggles">
-        <label class="chart-toggle-pill ${s.showTarget ? "active" : ""}">
-          <input type="checkbox" class="fe-tog-target" ${s.showTarget ? "checked" : ""} /> Target Wave
-        </label>
-        <label class="chart-toggle-pill ${s.showFundamental ? "active" : ""}">
-          <input type="checkbox" class="fe-tog-fund" ${s.showFundamental ? "checked" : ""} /> Fundamental (k = 1)
-        </label>
-        <span class="chart-toggle-pill active legend-static"><i class="leg-dot" style="background:var(--accent)"></i> Partial Sum S<sub>N</sub>(x)</span>
-      </div>
-      <svg class="aria-svg-chart fourier-svg" viewBox="0 0 640 240"></svg>
-      <div class="widget-formula fe-eq"></div>`;
-
-    const evalTarget = (wf, u, amp) => {
-      if (wf === "sawtooth") return amp * ((((u / Math.PI) % 2 + 2) % 2) - 1);
-      if (wf === "triangle") return amp * (2 / Math.PI) * Math.asin(Math.sin(u));
-      if (wf === "pulse") return Math.sin(u) >= 0.4 ? amp : 0;
-      return Math.sin(u) >= 0 ? amp : -amp;
-    };
-
-    const evalPartial = (wf, u, nMax, amp) => {
+    const evalT = (w, u, a) => w === "sawtooth" ? a * ((((u / Math.PI) % 2 + 2) % 2) - 1) : w === "triangle" ? a * (2 / Math.PI) * Math.asin(Math.sin(u)) : w === "pulse" ? (Math.sin(u) >= 0.4 ? a : 0) : (Math.sin(u) >= 0 ? a : -a);
+    const evalP = (w, u, n, a) => {
       let sum = 0;
-      if (wf === "sawtooth") {
-        for (let k = 1; k <= nMax; k++) {
-          sum += (2 * amp / Math.PI) * ((k % 2 === 1 ? 1 : -1) * Math.sin(k * u) / k);
-        }
-        return -sum;
-      }
-      if (wf === "triangle") {
-        for (let idx = 0; idx < nMax; idx++) {
-          const k = 2 * idx + 1;
-          const sign = idx % 2 === 0 ? 1 : -1;
-          sum += (8 * amp / (Math.PI * Math.PI)) * sign * Math.sin(k * u) / (k * k);
-        }
-        return sum;
-      }
-      if (wf === "pulse") {
-        const d = 0.35;
-        sum = d * amp;
-        for (let k = 1; k <= nMax; k++) {
-          sum += (2 * amp / (k * Math.PI)) * Math.sin(k * Math.PI * d) * Math.cos(k * u - k * Math.PI * 0.5);
-        }
-        return sum;
-      }
-      // square (odd harmonics k = 1, 3, 5, ...)
-      for (let idx = 0; idx < nMax; idx++) {
-        const k = 2 * idx + 1;
-        sum += (4 * amp / Math.PI) * (Math.sin(k * u) / k);
-      }
+      if (w === "sawtooth") { for (let k = 1; k <= n; k++) sum += (2 * a / Math.PI) * ((k % 2 ? 1 : -1) * Math.sin(k * u) / k); return -sum; }
+      if (w === "triangle") { for (let i = 0; i < n; i++) { const k = 2 * i + 1; sum += (8 * a / (Math.PI * Math.PI)) * (i % 2 ? -1 : 1) * Math.sin(k * u) / (k * k); } return sum; }
+      if (w === "pulse") { sum = 0.35 * a; for (let k = 1; k <= n; k++) sum += (2 * a / (k * Math.PI)) * Math.sin(k * Math.PI * 0.35) * Math.cos(k * u - k * Math.PI * 0.5); return sum; }
+      for (let i = 0; i < n; i++) { const k = 2 * i + 1; sum += (4 * a / Math.PI) * (Math.sin(k * u) / k); }
       return sum;
     };
-
+    const pth = (arr, col, sw, ex = "") => `<path d="${arr.join(" ")}" fill="none" stroke="${col}" stroke-width="${sw}"${ex}/>`;
     const draw = () => {
-      root.querySelector(".fe-n-lbl").textContent = String(s.harmonics);
-      root.querySelector(".fe-f-lbl").textContent = s.frequency.toFixed(1);
-      root.querySelector(".fe-a-lbl").textContent = s.amplitude.toFixed(1);
-      root.querySelector(".fe-tog-target").closest("label").classList.toggle("active", s.showTarget);
-      root.querySelector(".fe-tog-fund").closest("label").classList.toggle("active", s.showFundamental);
-
-      const svg = root.querySelector(".fourier-svg");
-      const ox = 40;
-      const oy = 120;
-      const gw = 576;
-      const gh = 190;
-      const scaleY = gh / 6.0; // headroom for Gibbs overshoot
-      const xMin = -Math.PI;
-      const xMax = Math.PI;
-      const N = 320;
-
-      const toX = (x) => ox + ((x - xMin) / (xMax - xMin)) * gw;
-      const toY = (y) => Math.max(12, Math.min(228, oy - y * scaleY));
-
-      let targetPath = [];
-      let prevT = null;
-      let fundPath = [];
-      let sumPath = [];
+      qEl(root, ".fe-n-lbl").textContent = String(s.harmonics); qEl(root, ".fe-f-lbl").textContent = s.frequency.toFixed(1); qEl(root, ".fe-a-lbl").textContent = s.amplitude.toFixed(1);
+      qEl(root, ".fe-tog-target").closest("label").classList.toggle("active", s.showTarget); qEl(root, ".fe-tog-fund").closest("label").classList.toggle("active", s.showFundamental);
+      const ox = 40, oyT = 16, gw = 576, gh = 208, xMin = -Math.PI, xMax = Math.PI, N = 320;
+      const toX = (x) => ox + ((x - xMin) / (xMax - xMin)) * gw, toY = (y) => Math.max(12, Math.min(228, 120 - y * (190 / 6)));
+      const tP = [], fP = [], sP = []; let prevT = null;
       for (let i = 0; i <= N; i++) {
-        const x = xMin + (i / N) * (xMax - xMin);
-        const u = s.frequency * x;
-        const px = toX(x);
-
-        if (s.showTarget) {
-          const yt = evalTarget(s.waveform, u, s.amplitude);
-          const breakJump = prevT !== null && Math.abs(yt - prevT) > s.amplitude * 0.9;
-          targetPath.push(`${i === 0 || breakJump ? "M" : "L"}${px.toFixed(1)},${toY(yt).toFixed(1)}`);
-          prevT = yt;
-        }
-        if (s.showFundamental) {
-          const yf = evalPartial(s.waveform, u, 1, s.amplitude);
-          fundPath.push(`${i === 0 ? "M" : "L"}${px.toFixed(1)},${toY(yf).toFixed(1)}`);
-        }
-        const ys = evalPartial(s.waveform, u, s.harmonics, s.amplitude);
-        sumPath.push(`${i === 0 ? "M" : "L"}${px.toFixed(1)},${toY(ys).toFixed(1)}`);
+        const x = xMin + (i / N) * (xMax - xMin), u = s.frequency * x, px = toX(x).toFixed(1);
+        if (s.showTarget) { const yt = evalT(s.waveform, u, s.amplitude); tP.push(`${i === 0 || (prevT !== null && Math.abs(yt - prevT) > s.amplitude * 0.9) ? "M" : "L"}${px},${toY(yt).toFixed(1)}`); prevT = yt; }
+        if (s.showFundamental) fP.push(`${i === 0 ? "M" : "L"}${px},${toY(evalP(s.waveform, u, 1, s.amplitude)).toFixed(1)}`);
+        sP.push(`${i === 0 ? "M" : "L"}${px},${toY(evalP(s.waveform, u, s.harmonics, s.amplitude)).toFixed(1)}`);
       }
-
-      const gridLines = [-2, -1, 0, 1, 2]
-        .map((gv) => `<line x1="${ox}" y1="${toY(gv).toFixed(1)}" x2="${ox + gw}" y2="${toY(gv).toFixed(1)}" class="${gv === 0 ? "diag-axis" : "diag-grid"}"/>`)
-        .join("");
-      const xAxisZero = `<line x1="${toX(0).toFixed(1)}" y1="16" x2="${toX(0).toFixed(1)}" y2="224" class="diag-axis"/>`;
-      const ticks = `
-        <text x="${ox + 2}" y="236" class="chart-tick">-π</text>
-        <text x="${toX(0) - 4}" y="236" class="chart-tick">0</text>
-        <text x="${ox + gw - 14}" y="236" class="chart-tick">+π</text>
-      `;
-
-      svg.innerHTML =
-        gridLines +
-        xAxisZero +
-        ticks +
-        (s.showTarget ? `<path d="${targetPath.join(" ")}" fill="none" stroke="var(--sage)" stroke-width="1.8" stroke-dasharray="5 3" opacity="0.9"/>` : "") +
-        (s.showFundamental ? `<path d="${fundPath.join(" ")}" fill="none" stroke="#6DA6B8" stroke-width="1.6" opacity="0.8"/>` : "") +
-        `<path d="${sumPath.join(" ")}" fill="none" stroke="var(--accent)" stroke-width="2.5"/>`;
-
-      const termsText = s.waveform === "sawtooth"
-        ? `S_${s.harmonics}(x) = -(2A/π) ∑_{k=1..${s.harmonics}} ((-1)^k / k) sin(k·${s.frequency.toFixed(1)}x)`
-        : s.waveform === "triangle"
-          ? `S_${s.harmonics}(x) = (8A/π²) ∑_{m=0..${s.harmonics - 1}} ((-1)^m / (2m+1)²) sin((2m+1)·${s.frequency.toFixed(1)}x)`
-          : `S_${s.harmonics}(x) = (4A/π) ∑_{m=0..${s.harmonics - 1}} sin((2m+1)·${s.frequency.toFixed(1)}x) / (2m+1)  [Gibbs overshoot at jumps]`;
-      root.querySelector(".fe-eq").textContent = termsText;
+      const piT = () => `<text x="${ox + 2}" y="236" class="chart-tick">-π</text><text x="${toX(0) - 4}" y="236" class="chart-tick">0</text><text x="${ox + gw - 14}" y="236" class="chart-tick">+π</text>`;
+      qEl(root, ".fourier-svg").innerHTML = svgAxesGrid(ox, oyT, gw, gh, xMin, xMax, -3, 3, toX, toY, piT) + (s.showTarget ? pth(tP, "var(--sage)", 1.8, ' stroke-dasharray="5 3" opacity=".9"') : "") + (s.showFundamental ? pth(fP, "#6DA6B8", 1.6, ' opacity=".8"') : "") + pth(sP, "var(--accent)", 2.5);
+      qEl(root, ".fe-eq").textContent = s.waveform === "sawtooth" ? `S_${s.harmonics}(x) = -(2A/π) ∑ (-1)^k sin(k·${s.frequency.toFixed(1)}x)/k` : s.waveform === "triangle" ? `S_${s.harmonics}(x) = (8A/π²) ∑ (-1)^m sin((2m+1)·${s.frequency.toFixed(1)}x)/(2m+1)²` : `S_${s.harmonics}(x) = (4A/π) ∑ sin((2m+1)·${s.frequency.toFixed(1)}x)/(2m+1)`;
       saveState(s);
     };
-
-    root.querySelector(".fe-wf").onchange = (e) => { s.waveform = e.target.value; draw(); };
-    root.querySelector(".fe-n").oninput = (e) => { s.harmonics = Number(e.target.value); draw(); };
-    root.querySelector(".fe-f").oninput = (e) => { s.frequency = Number(e.target.value); draw(); };
-    root.querySelector(".fe-a").oninput = (e) => { s.amplitude = Number(e.target.value); draw(); };
-    root.querySelector(".fe-tog-target").onchange = (e) => { s.showTarget = e.target.checked; draw(); };
-    root.querySelector(".fe-tog-fund").onchange = (e) => { s.showFundamental = e.target.checked; draw(); };
+    qEl(root, ".fe-wf").onchange = (e) => { s.waveform = e.target.value; draw(); };
+    bindNums(root, [[".fe-n", "harmonics", 1, 15, null], [".fe-f", "frequency", 0.5, 3, null], [".fe-a", "amplitude", 0.4, 2.5, null]], s, draw, saveState);
+    qEl(root, ".fe-tog-target").onchange = (e) => { s.showTarget = e.target.checked; draw(); };
+    qEl(root, ".fe-tog-fund").onchange = (e) => { s.showFundamental = e.target.checked; draw(); };
     draw();
   }
 
-  // ── 5. Interactive Binary Search Stepper ──────────────────────────────────
+  // ── 4. Algorithm & Data Structure Simulators ──────────────────────────────
 
   function renderBinarySearchDemo(root, state, saveState) {
     const arr = Array.isArray(state.array) && state.array.length ? [...state.array].sort((a, b) => a - b) : [10, 20, 30, 40, 50, 60, 70, 80, 90];
     let target = Number(state.target ?? 40);
-
-    function computeSteps() {
-      const steps = [];
-      let lo = 0;
-      let hi = arr.length - 1;
+    const compute = () => {
+      const steps = []; let lo = 0, hi = arr.length - 1;
       while (lo <= hi) {
-        const mid = Math.floor((lo + hi) / 2);
-        const found = arr[mid] === target;
-        steps.push({
-          lo,
-          mid,
-          hi,
-          found,
-          note: found
-            ? `Found target ${target} at index ${mid}!`
-            : arr[mid] < target
-              ? `arr[${mid}] = ${arr[mid]} < ${target} → move low = ${mid + 1}`
-              : `arr[${mid}] = ${arr[mid]} > ${target} → move high = ${mid - 1}`,
-        });
-        if (found) break;
-        if (arr[mid] < target) lo = mid + 1;
-        else hi = mid - 1;
+        const mid = Math.floor((lo + hi) / 2), ok = arr[mid] === target;
+        steps.push({ lo, mid, hi, found: ok, note: ok ? `Found ${target} at index ${mid}` : arr[mid] < target ? `arr[${mid}]=${arr[mid]} < ${target} → lo=${mid + 1}` : `arr[${mid}]=${arr[mid]} > ${target} → hi=${mid - 1}` });
+        if (ok) break; if (arr[mid] < target) lo = mid + 1; else hi = mid - 1;
       }
-      if (!steps.length || !steps[steps.length - 1].found) {
-        steps.push({ lo, mid: -1, hi, found: false, note: `Target ${target} not in array.` });
-      }
+      if (!steps.length || !steps[steps.length - 1].found) steps.push({ lo, mid: -1, hi, found: false, note: `${target} not found.` });
       return steps;
-    }
-
-    let steps = computeSteps();
-    let idx = Math.min(Number(state.stepIdx ?? 0), steps.length - 1);
-    let timer = null;
-
-    root.innerHTML = `
-      <div class="widget-controls inline-row">
-        <label class="widget-field"><span>Target Value</span><input type="number" class="bs-target" value="${target}"/></label>
-        <div class="widget-btns">
-          <button type="button" class="tiny-btn bs-prev">Prev</button>
-          <button type="button" class="tiny-btn primary bs-step">Step</button>
-          <button type="button" class="tiny-btn bs-play">Auto</button>
-          <button type="button" class="tiny-btn bs-reset">Reset</button>
-        </div>
-      </div>
-      <div class="algo-cells bs-cells"></div>
-      <div class="algo-trace bs-trace"></div>`;
-
+    };
+    const cell = (v, sub, cls = "") => `<div class="algo-cell${cls ? " " + cls : ""}"><div class="algo-val">${v}</div><div class="algo-idx">${sub}</div></div>`;
+    let steps = compute(), idx = Math.min(Number(state.stepIdx ?? 0), steps.length - 1);
+    root.innerHTML = `<div class="widget-controls inline-row">${fld("Target", numIn("bs-target", target))}${stepBtns("bs")}</div><div class="algo-cells bs-cells"></div><div class="algo-trace bs-trace"></div>`;
     const draw = () => {
       const st = steps[Math.max(0, Math.min(idx, steps.length - 1))];
-      root.querySelector(".bs-cells").innerHTML = arr
-        .map((v, i) => {
-          const outRange = i < st.lo || i > st.hi;
-          const isMid = i === st.mid;
-          const tags = [i === st.lo ? "L" : "", i === st.mid ? "M" : "", i === st.hi ? "H" : ""].filter(Boolean).join(",");
-          const cls = st.found && isMid ? "algo-cell found" : isMid ? "algo-cell mid" : outRange ? "algo-cell dim" : "algo-cell";
-          return `<div class="${cls}"><div class="algo-val">${v}</div><div class="algo-idx">[${i}] ${tags ? `<b>${tags}</b>` : ""}</div></div>`;
-        })
-        .join("");
-      root.querySelector(".bs-trace").textContent = `Step ${idx + 1}/${steps.length}: ${st.note}`;
+      qEl(root, ".bs-cells").innerHTML = arr.map((v, i) => {
+        const tags = [i === st.lo ? "L" : "", i === st.mid ? "M" : "", i === st.hi ? "H" : ""].filter(Boolean).join(",");
+        return cell(v, `[${i}] ${tags ? `<b>${tags}</b>` : ""}`, st.found && i === st.mid ? "found" : i === st.mid ? "mid" : (i < st.lo || i > st.hi) ? "dim" : "");
+      }).join("");
+      qEl(root, ".bs-trace").textContent = `Step ${idx + 1}/${steps.length}: ${st.note}`;
       saveState({ array: arr, target, stepIdx: idx });
     };
-
-    root.querySelector(".bs-target").onchange = (e) => {
-      target = Number(e.target.value);
-      steps = computeSteps();
-      idx = 0;
-      draw();
-    };
-    root.querySelector(".bs-step").onclick = () => {
-      if (idx < steps.length - 1) idx++;
-      draw();
-    };
-    root.querySelector(".bs-prev").onclick = () => {
-      if (idx > 0) idx--;
-      draw();
-    };
-    root.querySelector(".bs-reset").onclick = () => {
-      if (timer) clearInterval(timer);
-      idx = 0;
-      draw();
-    };
-    root.querySelector(".bs-play").onclick = () => {
-      if (timer) {
-        clearInterval(timer);
-        timer = null;
-        return;
-      }
-      timer = setInterval(() => {
-        if (idx < steps.length - 1) {
-          idx++;
-          draw();
-        } else {
-          clearInterval(timer);
-          timer = null;
-        }
-      }, 900);
-    };
+    qEl(root, ".bs-target").onchange = (e) => { target = Number(e.target.value); steps = compute(); idx = 0; draw(); };
+    bindStepper(root, "bs", () => steps.length, () => idx, (v) => { idx = v; }, draw, 900);
     draw();
   }
 
-  // ── 6. Interactive Sorting Demo (Insertion & Bubble Sort) ─────────────────
-
   function renderSortingDemo(root, state, saveState) {
-    const baseArr = Array.isArray(state.array) && state.array.length ? state.array.map(Number) : [42, 17, 65, 23, 8, 51, 30];
+    const base = Array.isArray(state.array) && state.array.length ? state.array.map(Number) : [42, 17, 65, 23, 8, 51, 30];
     let algo = state.algorithm === "bubble" ? "bubble" : "insertion";
-
-    function buildFrames(algorithm) {
-      const a = [...baseArr];
-      const frames = [{ arr: [...a], hi: -1, cmp: -1, sorted: [], note: `Initial array: [${a.join(", ")}]` }];
-      if (algorithm === "bubble") {
-        for (let i = 0; i < a.length; i++) {
-          for (let j = 0; j < a.length - i - 1; j++) {
-            frames.push({ arr: [...a], hi: j, cmp: j + 1, sorted: [], note: `Compare ${a[j]} and ${a[j + 1]}` });
-            if (a[j] > a[j + 1]) {
-              [a[j], a[j + 1]] = [a[j + 1], a[j]];
-              frames.push({ arr: [...a], hi: j + 1, cmp: j, sorted: [], note: `Swapped → [${a.join(", ")}]` });
-            }
-          }
+    const build = (ag) => {
+      const a = [...base], fr = [{ arr: [...a], hi: -1, cmp: -1, sorted: [], note: `Initial: [${a.join(", ")}]` }];
+      if (ag === "bubble") {
+        for (let i = 0; i < a.length; i++) for (let j = 0; j < a.length - i - 1; j++) {
+          fr.push({ arr: [...a], hi: j, cmp: j + 1, sorted: [], note: `Compare ${a[j]}, ${a[j + 1]}` });
+          if (a[j] > a[j + 1]) { [a[j], a[j + 1]] = [a[j + 1], a[j]]; fr.push({ arr: [...a], hi: j + 1, cmp: j, sorted: [], note: `Swapped → [${a.join(", ")}]` }); }
         }
       } else {
         for (let i = 1; i < a.length; i++) {
-          const key = a[i];
-          let j = i - 1;
-          frames.push({ arr: [...a], hi: i, cmp: j, sorted: Array.from({ length: i }, (_, k) => k), note: `Insert key = ${key}` });
-          while (j >= 0 && a[j] > key) {
-            a[j + 1] = a[j];
-            frames.push({ arr: [...a], hi: j, cmp: j + 1, sorted: [], note: `Shift ${a[j]} right` });
-            j--;
-          }
-          a[j + 1] = key;
-          frames.push({ arr: [...a], hi: j + 1, cmp: -1, sorted: Array.from({ length: i + 1 }, (_, k) => k), note: `Placed ${key} at index ${j + 1}` });
+          const k = a[i]; let j = i - 1;
+          fr.push({ arr: [...a], hi: i, cmp: j, sorted: Array.from({ length: i }, (_, t) => t), note: `Key = ${k}` });
+          while (j >= 0 && a[j] > k) { a[j + 1] = a[j]; fr.push({ arr: [...a], hi: j, cmp: j + 1, sorted: [], note: `Shift ${a[j]}` }); j--; }
+          a[j + 1] = k; fr.push({ arr: [...a], hi: j + 1, cmp: -1, sorted: Array.from({ length: i + 1 }, (_, t) => t), note: `Insert ${k} @ ${j + 1}` });
         }
       }
-      frames.push({ arr: [...a], hi: -1, cmp: -1, sorted: a.map((_, i) => i), note: `Sorted: [${a.join(", ")}]` });
-      return frames;
-    }
-
-    let frames = buildFrames(algo);
-    let idx = Math.min(Number(state.stepIdx ?? 0), frames.length - 1);
-    let timer = null;
-
-    root.innerHTML = `
-      <div class="widget-controls inline-row">
-        <select class="srt-algo">
-          <option value="insertion" ${algo === "insertion" ? "selected" : ""}>Insertion Sort</option>
-          <option value="bubble" ${algo === "bubble" ? "selected" : ""}>Bubble Sort</option>
-        </select>
-        <div class="widget-btns">
-          <button type="button" class="tiny-btn srt-prev">Prev</button>
-          <button type="button" class="tiny-btn primary srt-step">Step</button>
-          <button type="button" class="tiny-btn srt-play">Auto</button>
-          <button type="button" class="tiny-btn srt-reset">Reset</button>
-        </div>
-      </div>
-      <div class="sort-bars"></div>
-      <div class="algo-trace srt-trace"></div>`;
-
+      fr.push({ arr: [...a], hi: -1, cmp: -1, sorted: a.map((_, i) => i), note: `Sorted: [${a.join(", ")}]` });
+      return fr;
+    };
+    let frames = build(algo), idx = Math.min(Number(state.stepIdx ?? 0), frames.length - 1);
+    root.innerHTML = `<div class="widget-controls inline-row"><select class="srt-algo">${selOpts([["insertion", "Insertion Sort"], ["bubble", "Bubble Sort"]], algo)}</select>${stepBtns("srt")}</div><div class="sort-bars"></div><div class="algo-trace srt-trace"></div>`;
     const draw = () => {
-      const fr = frames[Math.max(0, Math.min(idx, frames.length - 1))];
-      const mx = Math.max(1, ...fr.arr);
-      root.querySelector(".sort-bars").innerHTML = fr.arr
-        .map((v, i) => {
-          const h = Math.round((v / mx) * 100);
-          const cls = i === fr.hi ? "sort-bar active" : i === fr.cmp ? "sort-bar cmp" : fr.sorted.includes(i) ? "sort-bar sorted" : "sort-bar";
-          return `<div class="sort-col"><div class="${cls}" style="height:${Math.max(18, h)}px"><span>${v}</span></div></div>`;
-        })
-        .join("");
-      root.querySelector(".srt-trace").textContent = `Step ${idx + 1}/${frames.length}: ${fr.note}`;
-      saveState({ algorithm: algo, array: baseArr, stepIdx: idx });
+      const f = frames[Math.max(0, Math.min(idx, frames.length - 1))], mx = Math.max(1, ...f.arr);
+      qEl(root, ".sort-bars").innerHTML = f.arr.map((v, i) => `<div class="sort-col"><div class="sort-bar${i === f.hi ? " active" : i === f.cmp ? " cmp" : f.sorted.includes(i) ? " sorted" : ""}" style="height:${Math.max(18, Math.round((v / mx) * 100))}px"><span>${v}</span></div></div>`).join("");
+      qEl(root, ".srt-trace").textContent = `Step ${idx + 1}/${frames.length}: ${f.note}`;
+      saveState({ algorithm: algo, array: base, stepIdx: idx });
     };
-
-    root.querySelector(".srt-algo").onchange = (e) => {
-      algo = e.target.value;
-      frames = buildFrames(algo);
-      idx = 0;
-      draw();
-    };
-    root.querySelector(".srt-step").onclick = () => {
-      if (idx < frames.length - 1) idx++;
-      draw();
-    };
-    root.querySelector(".srt-prev").onclick = () => {
-      if (idx > 0) idx--;
-      draw();
-    };
-    root.querySelector(".srt-reset").onclick = () => {
-      if (timer) clearInterval(timer);
-      idx = 0;
-      draw();
-    };
-    root.querySelector(".srt-play").onclick = () => {
-      if (timer) {
-        clearInterval(timer);
-        timer = null;
-        return;
-      }
-      timer = setInterval(() => {
-        if (idx < frames.length - 1) {
-          idx++;
-          draw();
-        } else {
-          clearInterval(timer);
-          timer = null;
-        }
-      }, 650);
-    };
+    qEl(root, ".srt-algo").onchange = (e) => { algo = e.target.value; frames = build(algo); idx = 0; draw(); };
+    bindStepper(root, "srt", () => frames.length, () => idx, (v) => { idx = v; }, draw, 650);
     draw();
   }
 
-  // ── 7. Interactive Stack / Queue Simulator ────────────────────────────────
-
+  const btn = (cls, txt) => `<button type="button" class="tiny-btn ${cls}">${txt}</button>`;
   function renderStackQueueDemo(root, state, saveState) {
-    const mode = state.mode === "queue" ? "queue" : "stack";
-    let items = Array.isArray(state.items) ? [...state.items] : [10, 25, 40];
-    root.innerHTML = `
-      <div class="widget-controls inline-row">
-        <input type="text" class="sq-inp" placeholder="Value" value="55" style="width:90px"/>
-        <button type="button" class="tiny-btn primary sq-push">${mode === "queue" ? "Enqueue" : "Push"}</button>
-        <button type="button" class="tiny-btn sq-pop">${mode === "queue" ? "Dequeue" : "Pop"}</button>
-      </div>
-      <div class="algo-cells sq-cells"></div>
-      <div class="algo-trace sq-trace"></div>`;
-    const draw = (msg = "") => {
-      root.querySelector(".sq-cells").innerHTML = items.length
-        ? items.map((v, i) => `<div class="algo-cell ${i === (mode === "queue" ? 0 : items.length - 1) ? "mid" : ""}"><div class="algo-val">${esc(v)}</div><div class="algo-idx">[${i}]</div></div>`).join("")
-        : `<span class="canvas-sub">Empty ${mode}</span>`;
-      root.querySelector(".sq-trace").textContent = msg || `${mode.toUpperCase()} size: ${items.length}`;
-      saveState({ mode, items });
-    };
-    root.querySelector(".sq-push").onclick = () => {
-      const v = root.querySelector(".sq-inp").value.trim() || String(Math.floor(Math.random() * 90) + 10);
-      if (items.length < 10) items.push(v);
-      draw(`Inserted '${v}'`);
-    };
-    root.querySelector(".sq-pop").onclick = () => {
-      if (!items.length) return draw("Underflow: structure is empty.");
-      const removed = mode === "queue" ? items.shift() : items.pop();
-      draw(`Removed '${removed}'`);
-    };
+    const mode = state.mode === "queue" ? "queue" : "stack", items = Array.isArray(state.items) ? [...state.items] : [10, 25, 40];
+    root.innerHTML = `<div class="widget-controls inline-row"><input type="text" class="sq-inp" placeholder="Value" value="55" style="width:90px"/>${btn("primary sq-push", mode === "queue" ? "Enqueue" : "Push")}${btn("sq-pop", mode === "queue" ? "Dequeue" : "Pop")}</div><div class="algo-cells sq-cells"></div><div class="algo-trace sq-trace"></div>`;
+    const draw = (msg = "") => { qEl(root, ".sq-cells").innerHTML = items.length ? items.map((v, i) => `<div class="algo-cell ${i === (mode === "queue" ? 0 : items.length - 1) ? "mid" : ""}"><div class="algo-val">${esc(v)}</div><div class="algo-idx">[${i}]</div></div>`).join("") : `<span class="canvas-sub">Empty ${mode}</span>`; qEl(root, ".sq-trace").textContent = msg || `${mode.toUpperCase()} size: ${items.length}`; saveState({ mode, items }); };
+    qEl(root, ".sq-push").onclick = () => { const v = qEl(root, ".sq-inp").value.trim() || String(Math.floor(Math.random() * 90) + 10); if (items.length < 10) items.push(v); draw(`Inserted '${v}'`); };
+    qEl(root, ".sq-pop").onclick = () => { if (!items.length) return draw("Underflow: structure empty."); draw(`Removed '${mode === "queue" ? items.shift() : items.pop()}'`); };
     draw();
   }
-
-  // ── 8. Interactive Tree Traversal Demo ────────────────────────────────────
-
   function renderTreeTraversalDemo(root, state, saveState) {
-    const order = ["50", "30", "20", "40", "70", "60", "80"];
-    let idx = Number(state.idx ?? 0);
-    root.innerHTML = `
-      <div class="widget-controls inline-row">
-        <span class="canvas-sub">Pre-Order BST Sequence</span>
-        <button type="button" class="tiny-btn primary tt-step">Next Visit</button>
-        <button type="button" class="tiny-btn tt-reset">Reset</button>
-      </div>
-      <div class="algo-cells tt-cells"></div>`;
-    const draw = () => {
-      root.querySelector(".tt-cells").innerHTML = order
-        .map((v, i) => `<div class="algo-cell ${i === idx ? "mid" : i < idx ? "found" : ""}"><div class="algo-val">${v}</div><div class="algo-idx">#${i + 1}</div></div>`)
-        .join("");
-      saveState({ idx });
-    };
-    root.querySelector(".tt-step").onclick = () => {
-      if (idx < order.length - 1) idx++;
-      draw();
-    };
-    root.querySelector(".tt-reset").onclick = () => {
-      idx = 0;
-      draw();
-    };
+    const order = ["50", "30", "20", "40", "70", "60", "80"]; let idx = Number(state.idx ?? 0);
+    root.innerHTML = `<div class="widget-controls inline-row"><span class="canvas-sub">Pre-Order BST</span>${btn("primary tt-step", "Next Visit")}${btn("tt-reset", "Reset")}</div><div class="algo-cells tt-cells"></div>`;
+    const draw = () => { qEl(root, ".tt-cells").innerHTML = order.map((v, i) => `<div class="algo-cell ${i === idx ? "mid" : i < idx ? "found" : ""}"><div class="algo-val">${v}</div><div class="algo-idx">#${i + 1}</div></div>`).join(""); saveState({ idx }); };
+    qEl(root, ".tt-step").onclick = () => { if (idx < order.length - 1) { idx++; draw(); } }; qEl(root, ".tt-reset").onclick = () => { idx = 0; draw(); };
     draw();
   }
-
-  const REGISTRY = {
-    compound_interest: renderCompoundInterest,
-    percentage_calculator: renderPercentageCalculator,
-    unit_converter: renderUnitConverter,
-    arithmetic_calculator: renderArithmeticCalc,
-    statistics_calculator: renderStatsCalculator,
-    probability_calculator: renderProbabilityCalc,
-    wave_explorer: (r, st, sv) => renderWaveExplorer(r, st, sv, "wave"),
-    fourier_explorer: renderFourierExplorer,
-    function_explorer: (r, st, sv) => renderWaveExplorer(r, st, sv, "wave"),
-    exponential_explorer: (r, st, sv) => renderWaveExplorer(r, st, sv, "exp"),
-    normal_explorer: (r, st, sv) => renderWaveExplorer(r, st, sv, "normal"),
-    binary_search_demo: renderBinarySearchDemo,
-    sorting_demo: renderSortingDemo,
-    stack_queue_demo: renderStackQueueDemo,
-    tree_traversal_demo: renderTreeTraversalDemo,
-  };
-
+  const fEx = (m) => (r, st, sv) => renderFunctionExplorer(r, st, sv, m);
+  const REGISTRY = { compound_interest: renderCompoundInterest, percentage_calculator: renderPercentageCalculator, unit_converter: renderUnitConverter, arithmetic_calculator: renderArithmeticCalc, statistics_calculator: renderStatsCalculator, probability_calculator: renderProbabilityCalc, wave_explorer: fEx("wave"), fourier_explorer: renderFourierExplorer, function_explorer: fEx(""), exponential_explorer: fEx("exp"), normal_explorer: fEx("normal"), binary_search_demo: renderBinarySearchDemo, sorting_demo: renderSortingDemo, stack_queue_demo: renderStackQueueDemo, tree_traversal_demo: renderTreeTraversalDemo };
   window.AriaCanvasWidgets = {
+    compileSafeExpr,
     renderWidget(container, template, params = {}, savedState = null, onSaveState = null) {
       if (!container) return;
-      const key = String(template || "").toLowerCase();
-      const fn = REGISTRY[key];
-      if (!fn) {
-        container.innerHTML = `<div class="canvas-fallback">Unsupported widget template: ${esc(template)}</div>`;
-        return;
-      }
-      container.innerHTML = "";
-      const head = document.createElement("div");
-      head.className = "canvas-card-head";
-      head.innerHTML = `<strong>${esc((params.title || key.replace(/_/g, " ")).toUpperCase())}</strong><span class="canvas-badge">Interactive • Local Zero-Latency</span>`;
-      const body = document.createElement("div");
-      body.className = "widget-body";
-      container.appendChild(head);
-      container.appendChild(body);
-      const merged = { ...(params || {}), ...(savedState && typeof savedState === "object" ? savedState : {}) };
-      const emitSave = typeof onSaveState === "function" ? onSaveState : () => {};
-      fn(body, merged, emitSave);
+      const key = String(template || "").toLowerCase(), fn = REGISTRY[key];
+      if (!fn) { container.innerHTML = `<div class="canvas-fallback">Unsupported widget template: ${esc(template)}</div>`; return; }
+      container.innerHTML = `<div class="canvas-card-head"><strong>${esc((params.title || key.replace(/_/g, " ")).toUpperCase())}</strong><span class="canvas-badge">Interactive • Local Zero-Latency</span></div><div class="widget-body"></div>`;
+      fn(container.lastChild, { ...(params || {}), ...(savedState && typeof savedState === "object" ? savedState : {}) }, typeof onSaveState === "function" ? onSaveState : () => {});
     },
   };
 })();

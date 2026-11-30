@@ -57,3 +57,20 @@
 3. **Zero-LLM Deterministic Fast-Paths:** Time/date, AST-verified arithmetic (`safe_eval_math`), system diagnostics, and known app launches bypass Ollama completely in `< 20 ms`.
 4. **Adaptive Multitasking Profiles:** `InferenceManager` monitors live free VRAM (`nvidia-smi` throttled every 5s–8s), free RAM (`psutil`), and AC/battery status, automatically stepping down to `Eco` (`qwen3.5:2b`, `num_ctx=3072`, 90s VRAM unload) under constrained load.
 5. **Removed Background Render & Polling Waste:** Eliminated the continuous `requestAnimationFrame` canvas aurora background loop and external Google Fonts/unpkg script loads from `web/`, plus paused JS diagnostics polling whenever `document.hidden` is true.
+
+---
+
+## 3. v7.0 Adaptive UI & Debloat Before/After Verification (2026-11-29)
+
+| Metric | Pre-v7.0 Baseline (Checked out `8b46950`) | Post-v7.0 Upgrade (`upgrade/aria-v7-adaptive-ui`) | Observed Delta |
+| :--- | :---: | :---: | :--- |
+| **Total Tracked Footprint (`total_app_mb`)** | `1,094.40 MB` | **`669.53 MB`** | **`-424.87 MB`** (`415.98 MB` safe cleanup + `-9.16 MB` `.venv`) |
+| **Application Folder (`app_code_mb` incl. stale `dist`)** | `419.02 MB` | **`3.22 MB`** | Stale pre-v7 `dist/`/`build/` (`414.74 MB`) removed; fresh packaging requires dev tools |
+| **Python `.venv` Footprint (`venv_mb`)** | `563.20 MB` | **`554.04 MB`** | `-9.16 MB` (`pydantic` family pruned, `pip check` 0 errors) |
+| **Storage Breakdown API (`get_storage_breakdown`)** | `2.098 s` (3× `os.walk`/`rglob`) | **`0.130 s`** (single-pass `os.scandir`) | **16.1× faster** Settings Storage scan |
+| **Headless Startup (`import server`)** | `1.045 s` | **`1.045 s`** | Zero startup regression despite v7 composition modules |
+| **Idle Backend RSS (`aria_rss_mb`)** | `45.16 MB` | **`46.95 MB`** | Within `+1.8 MB` for full v7 declarative schema & CSV/XLSX parser |
+| **Warm `qwen3.5:4b` Inference (`think=False`)** | `154 ms` TTFT, `37.72 tok/s` | **`148.1 ms` TTFT**, **`37.61 tok/s`** | Sub-150 ms warm first token maintained |
+| **RTX 3050 VRAM (`unload_idle_models()`)** | `3,737 MiB` active → `0 MiB` idle | `3,741 MiB` active → **`0 MiB` idle** (`6,002 MiB` free) | Full VRAM reclamation preserved |
+| **Frontend Static Assets (`web/`)** | `966.5 KB` total | **`955.77 KB`** (`978,708 B`), `web/canvas/*.js` **`119,911 B`** | 6 new adaptive UI modules added while reducing total `web/` weight |
+| **External Network Requests (`Playwright`)** | `0` external URLs | **`0` aborted remote requests** (`page.route` strict offline enforcement) | 100% self-contained localhost execution |

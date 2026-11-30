@@ -8,11 +8,13 @@ against conversation/attachment/memory context before generating off-target cont
 from __future__ import annotations
 
 import ast
+import csv
 import datetime
 import json
 import operator
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Optional
 
 from core.contracts import (
@@ -704,6 +706,7 @@ def resolve_contextual_topic(command: str, context_text: str = "") -> str:
 def classify_deliverables(
     command: str,
     resolved_topic: str = "",
+    attachments: list[dict[str, Any]] | None = None,
 ) -> tuple[list[DeliverableSpec], bool, str, bool]:
     """
     Classify exact user-expected deliverables rather than relying on subject keywords alone.
@@ -712,6 +715,10 @@ def classify_deliverables(
     cmd = (command or "").strip()
     low = cmd.lower()
     eff_low = f"{low} {(resolved_topic or '').lower()}".strip()
+    att_exts = {
+        Path(str(a.get("path") or a.get("name") or "")).suffix.lower()
+        for a in (attachments or [])
+    }
 
     explicit_no_code = bool(_NO_CODE_RE.search(low))
     code_requested = (not explicit_no_code) and bool(_CODE_REQ_RE.search(low))
@@ -722,11 +729,23 @@ def classify_deliverables(
     code_only_visual = bool(code_requested and _CODE_ONLY_LEAD_RE.search(low) and not wants_inline_too)
 
     is_interactive = bool(
-        re.search(r"\b(?:interactive|slider|sliders|adjust\w*|explorer|calculator|simulator|stepper|live\s+demo|tune)\b", eff_low)
+        re.search(r"\b(?:interactive|slider|sliders|adjust\w*|explorer|calculator|simulator|stepper|live\s+demo|tune|dynamic|manipulate)\b", eff_low)
         and (
-            re.search(r"\b(?:interactive|slider|sliders|adjust\w*|explorer|calculator|simulator|stepper|live\s+demo|tune)\b", low)
+            re.search(r"\b(?:interactive|slider|sliders|adjust\w*|explorer|calculator|simulator|stepper|live\s+demo|tune|dynamic|manipulate)\b", low)
             or bool(resolved_topic)
         )
+    )
+    is_comparison = (
+        (not code_only_visual)
+        and bool(re.search(r"\b(?:compare|versus|\bvs\.?\b|difference\s+between|comparison\s+of|trade[\s\-]?offs?\s+between)\b", low))
+        and not any(w in low for w in ("word", ".docx", ".pptx", ".pdf"))
+        and not re.search(r"\b(?:plot|graph|sine|cosine|fourier|waveform|curve|x\^|sin\(|cos\()\b", low)
+    )
+    is_quiz = (not code_only_visual) and bool(
+        re.search(r"\b(?:quiz|mcq|test\s+me|practice\s+questions?|multiple\s+choice|check\s+my\s+understanding)\b", low)
+    )
+    is_flashcards = (not code_only_visual) and bool(
+        re.search(r"\b(?:flash\s*cards?|study\s+cards?|revision\s+cards?|revise\s+with\s+cards)\b", low)
     )
     is_flowchart = bool(re.search(r"\b(?:flowchart|flow\s+chart|decision\s+tree|process\s+flow|workflow\s+diagram)\b", eff_low))
     is_diagram = (not is_flowchart) and bool(
@@ -740,14 +759,22 @@ def classify_deliverables(
             and bool(re.search(r"\b(?:stack|queue|heap|tree|list|pipeline|cache|memory|network)\b", eff_low))
         )
     )
+    has_spreadsheet_att = bool(att_exts & {".xlsx", ".csv"})
+    has_image_att = bool(att_exts & {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
     is_data_chart = bool(
-        re.search(r"\b(?:bar\s+chart|pie\s+chart|line\s+chart|scatter\s+plot|histogram|data\s+chart)\b", low)
+        re.search(r"\b(?:bar\s+chart|pie\s+chart|donut\s+chart|line\s+chart|scatter\s+plot|histogram|data\s+chart)\b", low)
         or (re.search(r"\bchart\b", low) and not re.search(r"\b(?:flow\s*chart|fourier|sine|cosine|waveform)\b", eff_low))
+        or (has_spreadsheet_att and re.search(r"\b(?:plot|chart|graph|visuali[sz]e|trend|breakdown|spend|sales|metrics?)\b", low))
+    )
+    is_image_gallery = bool(
+        has_image_att
+        and not any(w in low for w in ("word", ".docx", ".pptx", ".pdf"))
+        and re.search(r"\b(?:show|display|preview|view|open|inspect|gallery|zoom|image|photo|picture|diagram|screenshot)\b", low)
     )
     is_math_graph = (not code_only_visual) and (not is_flowchart) and (not is_data_chart) and bool(
         re.search(r"\b(?:plots?|plotting|graphs?|curves?|waveforms?|harmonics|spectrum|visuali[sz]e)\b", low)
         or re.search(r"\b(?:draw|render)\s+(?:a\s+|an\s+|the\s+)?(?:example\s+)?(?:graph|plot|curve|wave|function|distribution|signal)\b", low)
-        or (is_interactive and bool(re.search(r"\b(?:fourier|sine|wave|function)\b", eff_low)))
+        or (is_interactive and bool(re.search(r"\b(?:fourier|sine|cosine|wave|parabola|quadratic|cubic|polynomial|exponential|gaussian|normal|function|curve|equation)\b", eff_low)))
     )
 
     has_math = bool(re.search(r"\b(?:equations?|formulas?|fourier|integrals?|derivatives?|theorems?|proof|series|solve\s+for)\b", eff_low))
@@ -765,6 +792,14 @@ def classify_deliverables(
 
     if is_interactive:
         _add(DeliverableType.INTERACTIVE_WIDGET, True, "Interactive browser widget")
+    if is_image_gallery:
+        _add(DeliverableType.IMAGE_GALLERY, True, "Offline local image gallery")
+    if is_comparison:
+        _add(DeliverableType.COMPARISON, True, "Side-by-side adaptive comparison")
+    if is_quiz:
+        _add(DeliverableType.QUIZ, True, "Interactive quiz with deterministic grading")
+    if is_flashcards:
+        _add(DeliverableType.FLASHCARDS, True, "Interactive study flashcards")
     if is_math_graph:
         _add(DeliverableType.MATHEMATICAL_GRAPH, True, "Rendered mathematical / signal plot")
     if is_data_chart:
@@ -789,6 +824,256 @@ def classify_deliverables(
 
 # ── ARIA Canvas Deterministic Request Detection ───────────────────────────────
 
+
+def _parse_compound_interest_params(cmd: str) -> dict[str, float]:
+    """Extract numeric principal, annual rate %, and years when explicitly provided in prompt."""
+    low = (cmd or "").lower()
+    params: dict[str, float] = {"principal": 10000.0, "rate": 7.5, "years": 10.0, "compounds_per_year": 12.0}
+    m_rate = re.search(r"(\d+(?:\.\d+)?)\s*(?:%|percent\b)", low)
+    if m_rate:
+        params["rate"] = max(0.01, min(100.0, float(m_rate.group(1))))
+    m_yr = re.search(r"(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b", low)
+    if m_yr:
+        params["years"] = max(1.0, min(100.0, float(m_yr.group(1))))
+    m_prin = re.search(r"(?:on|of|principal\s*(?:of|=)?|\$|₹|inr|usd)\s*(\d[\d,]*(?:\.\d+)?)\b", low)
+    if m_prin:
+        val = float(m_prin.group(1).replace(",", ""))
+        if val > 0:
+            params["principal"] = val
+    return params
+
+
+def _extract_local_image_gallery(attachments: list[dict[str, Any]] | None, low: str) -> dict[str, Any] | None:
+    """Build an offline image_gallery payload pointing strictly to local attached images."""
+    if not attachments or any(w in low for w in ("word", ".docx", ".pptx", ".pdf")):
+        return None
+    img_exts = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+    imgs: list[dict[str, str]] = []
+    for att in attachments[:12]:
+        raw_p = str(att.get("path") or "").strip()
+        name = str(att.get("name") or (Path(raw_p).name if raw_p else "")).strip()
+        if not raw_p:
+            continue
+        p = Path(raw_p)
+        if p.suffix.lower() in img_exts and p.exists() and p.is_file():
+            imgs.append({"path": str(p.resolve()), "name": name or p.name, "caption": f"Local file: {name or p.name}"})
+    if not imgs:
+        return None
+    if not re.search(r"\b(?:show|display|preview|view|open|inspect|gallery|zoom|image|photo|picture|diagram|screenshot)\b", low):
+        return None
+    return {
+        "component": {
+            "version": 1,
+            "type": "image_gallery",
+            "title": imgs[0]["name"] if len(imgs) == 1 else f"Attached Images ({len(imgs)})",
+            "data": {"title": imgs[0]["name"] if len(imgs) == 1 else "Attached Local Images", "images": imgs},
+        },
+        "response_mode": ResponseMode.MIXED_RICH,
+    }
+
+
+def _to_clean_float(val: Any) -> float | None:
+    """Parse spreadsheet numeric cells including currency/comma formatting."""
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    txt = str(val).strip()
+    if not txt:
+        return None
+    cleaned = re.sub(r"[$₹€£,\s%]", "", txt)
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def _read_tabular_rows(path: Path) -> list[list[Any]]:
+    """Read bounded rows from local .csv or .xlsx spreadsheet."""
+    ext = path.suffix.lower()
+    if ext == ".csv":
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
+            return [r for idx, r in enumerate(csv.reader(fh)) if idx < 50 and any(str(c).strip() for c in r)]
+    if ext == ".xlsx":
+        import openpyxl
+        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+        try:
+            ws = wb.active
+            return [list(r) for idx, r in enumerate(ws.iter_rows(values_only=True)) if idx < 50 and any(c is not None and str(c).strip() for c in r)]
+        finally:
+            wb.close()
+    return []
+
+
+def _build_chart_from_spreadsheet_attachment(attachments: list[dict[str, Any]] | None, low: str) -> dict[str, Any] | None:
+    """Build exact data_chart + measured metric_summary components from an attached .xlsx or .csv file."""
+    if not attachments or not re.search(r"\b(?:plot|chart|bar|line|pie|donut|scatter|graph|visuali[sz]e|trend|breakdown|metrics?|summary)\b", low):
+        return None
+    target_path: Path | None = None
+    for att in attachments[:4]:
+        p = Path(str(att.get("path") or ""))
+        if p.suffix.lower() in (".xlsx", ".csv") and p.exists() and p.is_file():
+            target_path = p
+            break
+    if target_path is None:
+        return None
+
+    rows = _read_tabular_rows(target_path)
+    if len(rows) < 2:
+        return None
+
+    headers = [str(h if h is not None else f"Col {i+1}").strip() for i, h in enumerate(rows[0])]
+    data_rows = rows[1:41]
+    label_col = 0
+    for ci in range(len(headers)):
+        nums = sum(1 for r in data_rows if ci < len(r) and _to_clean_float(r[ci]) is not None)
+        if nums == 0:
+            label_col = ci
+            break
+
+    labels = [str(r[label_col] if label_col < len(r) and r[label_col] is not None else f"Row {idx+1}").strip()[:40] for idx, r in enumerate(data_rows)]
+    series: list[dict[str, Any]] = []
+    for ci, h in enumerate(headers):
+        if ci == label_col:
+            continue
+        vals: list[float] = []
+        valid_cnt = 0
+        for r in data_rows:
+            nv = _to_clean_float(r[ci] if ci < len(r) else None)
+            if nv is not None:
+                valid_cnt += 1
+            vals.append(round(nv, 4) if nv is not None else 0.0)
+        if valid_cnt >= max(1, len(data_rows) // 2):
+            series.append({"name": h or f"Series {len(series)+1}", "values": vals})
+            if len(series) >= 4:
+                break
+    if not series:
+        return None
+
+    ctype = "bar_chart"
+    if "donut" in low:
+        ctype = "donut_chart"
+    elif "pie" in low:
+        ctype = "pie_chart"
+    elif "line" in low or "trend" in low:
+        ctype = "line_chart"
+    elif "scatter" in low:
+        ctype = "scatter_plot"
+
+    chart_comp = {
+        "version": 1,
+        "type": ctype,
+        "title": f"{target_path.stem.replace('_', ' ').title()} ({ctype.replace('_', ' ').title()})",
+        "data": {
+            "title": f"Chart from {target_path.name}",
+            "labels": labels,
+            "series": series,
+            "x_label": headers[label_col] if label_col < len(headers) else "Category",
+            "y_label": series[0]["name"],
+            "source_note": f"Exact values parsed from {target_path.name} ({len(labels)} rows)",
+        },
+    }
+    components: list[dict[str, Any]] = [chart_comp]
+    primary_vals = series[0]["values"]
+    if primary_vals:
+        tot = sum(primary_vals)
+        peak_idx = max(range(len(primary_vals)), key=lambda i: primary_vals[i])
+        components.append({
+            "version": 1,
+            "type": "metric_summary",
+            "title": f"Measured Summary — {series[0]['name']}",
+            "data": {
+                "title": f"Measured Summary — {target_path.name}",
+                "metrics": [
+                    {"label": f"Total {series[0]['name']}", "value": round(tot, 2), "basis": "measured", "note": f"Across {len(primary_vals)} rows"},
+                    {"label": "Average", "value": round(tot / len(primary_vals), 2), "basis": "measured"},
+                    {"label": "Peak Item", "value": labels[peak_idx], "unit": str(round(primary_vals[peak_idx], 2)), "percent": 100.0 if tot > 0 else 0.0, "basis": "measured"},
+                ],
+            },
+        })
+    return {"component": chart_comp, "components": components, "response_mode": ResponseMode.MIXED_RICH}
+
+
+def _detect_structured_comparison(low: str) -> dict[str, Any] | None:
+    """Build deterministic visual side-by-side comparison + diagrams for canonical technical comparisons."""
+    if not re.search(r"\b(?:compare|versus|\bvs\.?\b|difference\s+between|comparison\s+of|trade[\s\-]?offs?\s+between)\b", low):
+        return None
+    if re.search(r"\b(?:plot|graph|sine|cosine|fourier|waveform|curve)\b", low):
+        return None
+
+    if "stack" in low and "queue" in low:
+        return {
+            "component": {
+                "version": 1,
+                "type": "comparison",
+                "title": "Stack vs Queue Comparison",
+                "data": {
+                    "title": "Stack (LIFO) vs Queue (FIFO)",
+                    "summary": "Core linear abstract data types differing strictly by insertion/removal order and pointer geometry.",
+                    "items": [
+                        {
+                            "title": "Stack (LIFO)",
+                            "badge": "Last-In, First-Out",
+                            "summary": "Elements enter and exit from a single Top end.",
+                            "attributes": {
+                                "Ordering": "LIFO (Last-In, First-Out)",
+                                "Insert / Remove": "push(x) O(1) / pop() O(1)",
+                                "Access Point": "Single pointer (Top)",
+                                "Primary Uses": "Call stack, undo/redo, DFS traversal",
+                            },
+                            "pros": ["Cache-friendly contiguous push/pop", "Minimal 1-pointer bookkeeping"],
+                            "cons": ["No random middle access without popping"],
+                            "diagram": {"kind": "stack", "title": "Stack (LIFO)", "items": ["10", "20", "30 (Top)"]},
+                        },
+                        {
+                            "title": "Queue (FIFO)",
+                            "badge": "First-In, First-Out",
+                            "summary": "Elements enter at Rear and leave strictly from Front.",
+                            "attributes": {
+                                "Ordering": "FIFO (First-In, First-Out)",
+                                "Insert / Remove": "enqueue(x) O(1) / dequeue() O(1)",
+                                "Access Point": "Two pointers (Front & Rear)",
+                                "Primary Uses": "CPU scheduling, BFS, I/O buffers",
+                            },
+                            "pros": ["Preserves fair arrival order", "Lock-free single-producer/consumer queues"],
+                            "cons": ["Array-backed FIFO requires ring-buffer wrap-around"],
+                            "diagram": {"kind": "queue", "title": "Queue (FIFO)", "items": ["Front: A", "B", "C", "Rear: D"]},
+                        },
+                    ],
+                },
+            },
+            "response_mode": ResponseMode.COMPARISON,
+        }
+
+    if "array" in low and "linked list" in low:
+        return {
+            "component": {
+                "version": 1,
+                "type": "comparison",
+                "title": "Array vs Linked List Comparison",
+                "data": {
+                    "title": "Contiguous Array vs Linked List",
+                    "summary": "Trade-off between O(1) indexed cache-local lookups and O(1) node insertion without reallocation.",
+                    "items": [
+                        {
+                            "title": "Contiguous Array",
+                            "badge": "Fixed / Contiguous Memory",
+                            "attributes": {"Indexing": "O(1) random access", "Middle Insert": "O(n) shift", "Cache Locality": "High (spatial locality)"},
+                            "diagram": {"kind": "array", "title": "Contiguous Array Memory", "values": [12, 24, 38, 51, 64]},
+                        },
+                        {
+                            "title": "Linked List",
+                            "badge": "Pointer-Linked Nodes",
+                            "attributes": {"Indexing": "O(n) sequential traversal", "Known-Node Insert": "O(1) pointer update", "Cache Locality": "Low (heap pointers)"},
+                            "diagram": {"kind": "linked_list", "title": "Singly Linked List", "items": ["Head: 12", "24", "38", "NULL"]},
+                        },
+                    ],
+                },
+            },
+            "response_mode": ResponseMode.COMPARISON,
+        }
+    return None
+
 def _extract_inline_math_expr(cmd: str) -> str:
     """Extract an explicit algebraic expression like 'y = x^3 - 2*x' or 'f(x) = exp(-x)*sin(5*x)'."""
     m = re.search(r"(?:y|f\s*\(\s*[xt]\s*\)|g\s*\(\s*[xt]\s*\))\s*=\s*([A-Za-z0-9_.\s\+\-\*/\^\(\),]{2,90})", cmd, re.IGNORECASE)
@@ -802,11 +1087,181 @@ def _extract_inline_math_expr(cmd: str) -> str:
     return ""
 
 
-def detect_canvas_request(command: str, resolved_topic: str = "") -> dict[str, Any] | None:
+def _build_interactive_math_widget(cmd: str, low: str, eff_low: str) -> dict[str, Any] | None:
+    """Build deterministic generalized `function_explorer` interactive_widget specs for math prompts."""
+    from core.canvas_schema import _SAFE_CONSTS, _SAFE_FUNCS, SafeMathExpression
+
+    def _make_explorer(
+        title: str,
+        expr: str,
+        label: str,
+        params_spec: list[dict[str, Any]],
+        domain: tuple[float, float] = (-10.0, 10.0),
+        analysis: str = "general",
+        x_label: str = "x",
+        y_label: str = "y",
+    ) -> dict[str, Any]:
+        return {
+            "component": {
+                "version": 1,
+                "type": "interactive_widget",
+                "title": title,
+                "data": {
+                    "widget_type": "function_explorer",
+                    "template": "function_explorer",
+                    "title": title,
+                    "variable": "x",
+                    "expression": expr,
+                    "expressions": [{"expr": expr, "label": label}],
+                    "domain": {"min": domain[0], "max": domain[1]},
+                    "x_label": x_label,
+                    "y_label": y_label,
+                    "sample_count": 240,
+                    "analysis": analysis,
+                    "parameters": params_spec,
+                    "params": {p["id"]: p["default"] for p in params_spec},
+                },
+            },
+            "response_mode": ResponseMode.INTERACTIVE_EXPLANATION,
+        }
+
+    # Explicit parabola / quadratic explorer (y = ax^2 + bx + c)
+    if (
+        "parabola" in eff_low
+        or "quadratic" in eff_low
+        or re.search(r"\ba\s*\*?\s*x\s*(?:\^|\*\*)\s*2", low)
+    ):
+        return _make_explorer(
+            title="Interactive Parabola Explorer",
+            expr="a * x^2 + b * x + c",
+            label="y = ax² + bx + c",
+            params_spec=[
+                {"id": "a", "label": "Quadratic Coefficient (a)", "default": 1.0, "min": -5.0, "max": 5.0, "step": 0.1},
+                {"id": "b", "label": "Linear Coefficient (b)", "default": 0.0, "min": -10.0, "max": 10.0, "step": 0.5},
+                {"id": "c", "label": "Constant / Y-Intercept (c)", "default": 0.0, "min": -10.0, "max": 10.0, "step": 0.5},
+            ],
+            domain=(-10.0, 10.0),
+            analysis="quadratic",
+        )
+
+    # Inline explicit equation / formula (supports free parameters e.g. y = a*cos(b*x) + c)
+    inline_expr = _extract_inline_math_expr(cmd)
+    if inline_expr:
+        norm_expr = inline_expr.replace("ln(", "log(").replace("e^x", "exp(x)")
+        tokens = re.findall(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\b", norm_expr)
+        known = _SAFE_FUNCS.keys() | _SAFE_CONSTS.keys() | {"x", "t", "n"}
+        free_syms = [t for idx, t in enumerate(tokens) if t not in known and t not in tokens[:idx] and len(t) <= 6][:6]
+        if free_syms:
+            try:
+                SafeMathExpression(norm_expr, extra_vars=set(free_syms))
+                ps = [{"id": s, "label": f"Parameter {s}", "default": 1.0 if s != "c" else 0.0, "min": -5.0, "max": 5.0, "step": 0.1} for s in free_syms]
+                is_q = {"a", "b", "c"}.issubset(set(free_syms)) and ("x^2" in norm_expr.replace(" ", "") or "x**2" in norm_expr.replace(" ", ""))
+                return _make_explorer(
+                    title=f"Interactive Explorer: {inline_expr}",
+                    expr=norm_expr,
+                    label=f"y = {inline_expr}",
+                    params_spec=ps,
+                    domain=(0.1, 10.0) if ("log(" in norm_expr or "sqrt(" in norm_expr) else (-6.283185, 6.283185),
+                    analysis="quadratic" if is_q else "general",
+                )
+            except Exception:
+                pass
+        else:
+            try:
+                SafeMathExpression(norm_expr)
+                wrapped = f"A * ({norm_expr}) + c"
+                dom = (0.1, 10.0) if ("log(" in norm_expr or "sqrt(" in norm_expr) else (-6.283185, 6.283185)
+                if "^3" in norm_expr or "^2" in norm_expr or "exp(" in norm_expr:
+                    dom = (-6.0, 6.0)
+                return _make_explorer(
+                    title=f"Interactive Graph: {inline_expr}",
+                    expr=wrapped,
+                    label=f"y = A·({inline_expr}) + c",
+                    params_spec=[
+                        {"id": "A", "label": "Scale Factor (A)", "default": 1.0, "min": -4.0, "max": 4.0, "step": 0.1},
+                        {"id": "c", "label": "Vertical Offset (c)", "default": 0.0, "min": -8.0, "max": 8.0, "step": 0.2},
+                    ],
+                    domain=dom,
+                )
+            except Exception:
+                pass
+
+    if re.search(r"\b(?:cosine|cos\b)", eff_low):
+        return _make_explorer(
+            title="Interactive Cosine Function Explorer",
+            expr="A * cos(w * x + phi) + c",
+            label="y = A·cos(ωx + φ) + c",
+            params_spec=[
+                {"id": "A", "label": "Amplitude (A)", "default": 1.0, "min": -4.0, "max": 4.0, "step": 0.1},
+                {"id": "w", "label": "Frequency (ω)", "default": 1.0, "min": 0.2, "max": 5.0, "step": 0.1},
+                {"id": "phi", "label": "Phase (φ)", "default": 0.0, "min": -3.14, "max": 3.14, "step": 0.1},
+                {"id": "c", "label": "Vertical Shift (c)", "default": 0.0, "min": -4.0, "max": 4.0, "step": 0.2},
+            ],
+            domain=(-6.283185, 6.283185),
+        )
+    if any(k in eff_low for k in ("sine wave", "frequency and phase", "amplitude", "sine", "sin wave", "wave")):
+        return _make_explorer(
+            title="Interactive Wave Explorer",
+            expr="A * sin(f * x + phi) + c",
+            label="y = A·sin(fx + φ) + c",
+            params_spec=[
+                {"id": "A", "label": "Amplitude (A)", "default": 1.0, "min": 0.1, "max": 4.0, "step": 0.1},
+                {"id": "f", "label": "Frequency (f)", "default": 1.0, "min": 0.2, "max": 5.0, "step": 0.1},
+                {"id": "phi", "label": "Phase (φ)", "default": 0.0, "min": -3.14, "max": 3.14, "step": 0.1},
+                {"id": "c", "label": "Offset (c)", "default": 0.0, "min": -3.0, "max": 3.0, "step": 0.2},
+            ],
+            domain=(-6.283185, 6.283185),
+        )
+    if any(k in eff_low for k in ("normal distribution", "gaussian", "bell curve")):
+        return _make_explorer(
+            title="Interactive Normal Distribution Explorer",
+            expr="normpdf(x, mu, sigma)",
+            label="N(μ, σ²)",
+            params_spec=[
+                {"id": "mu", "label": "Mean (μ)", "default": 0.0, "min": -3.0, "max": 3.0, "step": 0.1},
+                {"id": "sigma", "label": "Std Dev (σ)", "default": 1.0, "min": 0.3, "max": 2.5, "step": 0.1},
+            ],
+            domain=(-5.0, 5.0),
+            y_label="p(x)",
+        )
+    if "exponential" in eff_low or "exp(" in low:
+        return _make_explorer(
+            title="Interactive Exponential Function Explorer",
+            expr="a * exp(k * x) + c",
+            label="y = a·exp(kx) + c",
+            params_spec=[
+                {"id": "a", "label": "Initial Scale (a)", "default": 1.0, "min": -3.0, "max": 3.0, "step": 0.1},
+                {"id": "k", "label": "Growth / Decay Rate (k)", "default": 0.5, "min": -2.0, "max": 2.0, "step": 0.1},
+                {"id": "c", "label": "Asymptote Shift (c)", "default": 0.0, "min": -4.0, "max": 4.0, "step": 0.2},
+            ],
+            domain=(-4.0, 4.0),
+        )
+    if "cubic" in eff_low or "polynomial" in eff_low:
+        return _make_explorer(
+            title="Interactive Polynomial Function Explorer",
+            expr="a * x^3 + b * x^2 + c * x + d",
+            label="y = ax³ + bx² + cx + d",
+            params_spec=[
+                {"id": "a", "label": "Cubic (a)", "default": 1.0, "min": -3.0, "max": 3.0, "step": 0.1},
+                {"id": "b", "label": "Quadratic (b)", "default": 0.0, "min": -5.0, "max": 5.0, "step": 0.25},
+                {"id": "c", "label": "Linear (c)", "default": -2.0, "min": -6.0, "max": 6.0, "step": 0.25},
+                {"id": "d", "label": "Constant (d)", "default": 0.0, "min": -6.0, "max": 6.0, "step": 0.25},
+            ],
+            domain=(-4.0, 4.0),
+        )
+    return None
+
+
+def detect_canvas_request(
+    command: str,
+    resolved_topic: str = "",
+    attachments: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
     """
     Detect mathematical plotting, data visualization, educational SVG diagram,
-    flowchart, or interactive widget intent cleanly so numerical curves and
-    interactive tools are synthesized deterministically rather than hallucinated.
+    flowchart, structured comparison, local attachments, or interactive widget
+    intent cleanly so numerical curves and adaptive modules are synthesized
+    deterministically rather than hallucinated.
     """
     from core.canvas_schema import SafeMathExpression, compute_fourier_series
 
@@ -820,8 +1275,28 @@ def detect_canvas_request(command: str, resolved_topic: str = "") -> dict[str, A
         if not re.search(r"\b(?:and\s+(?:also\s+)?(?:plot|render|show\s+(?:the\s+)?graph)|in\s+(?:the\s+)?chat|using\s+equations\s+and\s+graphs)\b", low):
             return None
 
+    # 0. Attached Local Images & Spreadsheets (strictly offline, exact values)
+    img_req = _extract_local_image_gallery(attachments, low)
+    if img_req is not None:
+        return img_req
+    sheet_req = _build_chart_from_spreadsheet_attachment(attachments, low)
+    if sheet_req is not None:
+        return sheet_req
+
+    # Keep adaptive study/quiz/flashcard/timeline generation routed to tool/JSON synthesis
+    if re.search(r"\b(?:quiz|mcq|test\s+me|practice\s+questions?|multiple\s+choice|flash\s*cards?|study\s+cards?|revision\s+cards?)\b", low):
+        return None
+
+    # Canonical visual side-by-side comparisons (e.g. Stack vs Queue with inline SVG diagrams)
+    cmp_req = _detect_structured_comparison(low)
+    if cmp_req is not None:
+        return cmp_req
+
     # 1. Interactive Calculators, Fourier Explorer & Educational Demos
-    if "fourier" in eff_low and any(w in low for w in ("interactive", "slider", "sliders", "adjust", "explorer", "live", "tune", "demo", "widget")):
+    is_interactive_req = any(
+        w in low for w in ("interactive", "slider", "sliders", "adjust", "explorer", "live", "tune", "demo", "widget", "dynamic", "manipulate")
+    )
+    if "fourier" in eff_low and is_interactive_req:
         wf = "sawtooth" if "sawtooth" in eff_low else ("triangle" if "triangle" in eff_low else ("pulse" if "pulse" in eff_low else "square"))
         return {
             "component": {
@@ -835,6 +1310,10 @@ def detect_canvas_request(command: str, resolved_topic: str = "") -> dict[str, A
             },
             "response_mode": ResponseMode.INTERACTIVE_EXPLANATION,
         }
+    if is_interactive_req:
+        math_widget = _build_interactive_math_widget(cmd, low, eff_low)
+        if math_widget is not None:
+            return math_widget
     if "compound interest" in eff_low and ("calculator" in low or "interactive" in low or "widget" in low or "calculate" in low):
         return {
             "component": {
@@ -843,7 +1322,7 @@ def detect_canvas_request(command: str, resolved_topic: str = "") -> dict[str, A
                 "title": "Compound Interest Calculator",
                 "data": {
                     "template": "compound_interest",
-                    "params": {"principal": 10000, "rate": 7.5, "years": 10, "compounds_per_year": 12},
+                    "params": _parse_compound_interest_params(cmd),
                 },
             },
             "response_mode": ResponseMode.INTERACTIVE_EXPLANATION,
@@ -856,11 +1335,6 @@ def detect_canvas_request(command: str, resolved_topic: str = "") -> dict[str, A
     if "percentage calculator" in eff_low:
         return {
             "component": {"version": 1, "type": "interactive_calculator", "title": "Percentage Calculator", "data": {"template": "percentage_calculator", "params": {"value": 250, "percent": 15}}},
-            "response_mode": ResponseMode.INTERACTIVE_EXPLANATION,
-        }
-    if any(k in eff_low for k in ("sine wave", "frequency and phase", "amplitude", "wave")) and any(w in low for w in ("slider", "adjust", "interactive", "explorer", "demonstration")):
-        return {
-            "component": {"version": 1, "type": "interactive_demo", "title": "Interactive Wave Explorer", "data": {"template": "wave_explorer", "params": {"amplitude": 1.0, "frequency": 1.0, "phase": 0.0}}},
             "response_mode": ResponseMode.INTERACTIVE_EXPLANATION,
         }
     if any(w in low for w in ("interactive", "visualization", "demonstration", "simulator", "stepper")):
@@ -1032,9 +1506,11 @@ def detect_canvas_request(command: str, resolved_topic: str = "") -> dict[str, A
         }
 
     # 5. Explicit Numeric Data Charts
-    if any(k in low for k in ("bar chart", "pie chart", "line chart", "scatter plot", "histogram")) and re.search(r"\d", cmd):
+    if any(k in low for k in ("bar chart", "pie chart", "donut chart", "line chart", "scatter plot", "histogram")) and re.search(r"\d", cmd):
         ctype = "bar_chart"
-        if "pie" in low:
+        if "donut" in low:
+            ctype = "donut_chart"
+        elif "pie" in low:
             ctype = "pie_chart"
         elif "line" in low:
             ctype = "line_chart"
@@ -1083,7 +1559,7 @@ def build_task_contract(
     entities = extract_named_entities(raw)
     decision = classify_intent(raw, has_attachments=has_att)
     resolved_topic = resolve_contextual_topic(raw, context_text)
-    deliverables, code_requested, clean_topic, code_only_visual = classify_deliverables(raw, resolved_topic)
+    deliverables, code_requested, clean_topic, code_only_visual = classify_deliverables(raw, resolved_topic, attachments=attachments)
 
     # 1. Deterministic Time / Math / SysInfo / App Open
     if decision.kind == "deterministic_time":
@@ -1222,10 +1698,14 @@ def build_task_contract(
 
     # 4. Explicit or Contextual Visualization / Interactive Widget / Diagram / Flowchart Deliverables
     has_visual_deliverable = any(d.required and d.type in VISUAL_DELIVERABLE_TYPES for d in deliverables)
-    canvas_req = None if code_only_visual else detect_canvas_request(raw, resolved_topic)
-    is_desktop_doc_or_file = any(w in cmd_l for w in ("word", ".docx", ".xlsx", ".pptx", ".pdf", "save file", "organize"))
+    canvas_req = None if code_only_visual else detect_canvas_request(raw, resolved_topic, attachments=attachments)
+    is_desktop_doc_or_file = (
+        any(w in cmd_l for w in ("word", ".docx", ".pptx", ".pdf", "save file", "organize"))
+        or any(w in cmd_l for w in ("create excel", "create spreadsheet", "new spreadsheet", "write to excel"))
+        or (".xlsx" in cmd_l and not canvas_req)
+    )
     if (canvas_req or has_visual_deliverable) and not code_only_visual and not is_desktop_doc_or_file:
-        comp = (canvas_req or {}).get("component", {})
+        comp = (canvas_req or {}).get("component") or (((canvas_req or {}).get("components") or [{}])[0])
         comp_type = comp.get("type", "")
         is_interactive = "interactive" in comp_type or any(d.type == DeliverableType.INTERACTIVE_WIDGET for d in deliverables)
         if canvas_req and "response_mode" in canvas_req:

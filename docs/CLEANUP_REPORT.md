@@ -51,3 +51,24 @@
 | Git Repository (`.git`) | `71.50 MB` | Preserves checkpoint branch `backup/pre-reengineering-baseline` |
 | ARIA Application Source + `web/` Assets | `2.41 MB` (`web/`: `132.01 KB`) | Zero CDN assets; zero `node_modules` |
 | Application Data (`~/.aria/`: DB, logs, temp, cache) | `8.97 MB` | Bounded logs (`75 MB` ceiling), 24h auto-clean temp, dry-run/clean UI |
+
+---
+
+## 5. v7.0 Offline Adaptive Upgrade & Debloat Addendum (2026-11-29)
+
+**Branch:** `upgrade/aria-v7-adaptive-ui` (branched off verified v6.1 baseline checkpoint `8b46950`, tag `checkpoint-pre-v7`).
+
+### 5.1 Pre-vs-Post Debloat Storage Audit (Measured)
+- **Removed Unused Runtime Packages (`pip check` -> 0 errors):** Uninstalled `pydantic`, `pydantic-core`, `annotated-types`, `typing-inspection` (0 reverse dependencies via `importlib.metadata`, 0 repo imports). `.venv` dropped from `563.20 MB` -> **`554.04 MB`** (`-9.16 MB`).
+- **Preserved Transitive / Core Dependencies:** Kept `XlsxWriter` (`python-pptx`), `bottle` (`pywebview`), `httpx2` (`huggingface_hub`), and `numpy` (`ctranslate2`, `onnxruntime`, `sounddevice`, `huggingface_hub`).
+- **Removed Stale Artifacts & Duplicate Rendering:** Deleted stale pre-v7 `dist/` + `build/` (`~414.74 MB`), legacy `memory/logs/` (`0.96 MB`), obsolete `design_plan.md` (`1.1 KB`), `26+` orphan `.pyc` files, and duplicate `.msg-body` rules in `web/style.css` + redundant stepper/SVG helpers across `web/canvas/`. Immediately reclaimed **`415.98 MB`** (`SAFE_CLEANUP_RECLAIMED_MB`).
+- **Streamdown Decision (Evaluated & Rejected):** Declined adding React 18+ / `unified` / `rehype` / JSX build dependencies (`Streamdown`) because ARIA's offline SPA (`955.83 KB` total `web/`) runs zero-build vanilla JS; upgraded native `web/canvas/markdown.js` directly with `WeakMap` block-memoized streaming (`streamBlockCache`).
+- **Ollama Shared Models Preserved:** Both configured local models (`qwen3.5:4b` `3.3 GB`, `qwen3.5:2b` `2.7 GB`, total `5.595 GB`) kept intact.
+- **Post-v7.0 Footprint (`hardware_monitor.get_storage_breakdown`):** `app_code_mb=3.22 MB`, `dist_build_mb=0.0 MB`, `venv_mb=554.04 MB`, `browser_profile_mb=110.95 MB` (`browser_cache_mb=11.74 MB` reclaimable), `pycache_mb=1.17 MB`, `logs_mb=0.35 MB`, `reclaimable_mb=12.92 MB`, `total_app_mb=669.53 MB` (down from `1,094.40 MB` pre-cleanup).
+- **Packaging Tooling Note:** `ARIA.spec` excludes unused dev/pydantic modules; runtime `.venv` omits `pyinstaller` (`requirements-dev.txt`) and Inno Setup 6 (`ISCC.exe`) is not installed on the host, so installer compilation remains a separate host build step.
+
+---
+
+## 6. v7.1 Canvas Consolidation & Database Hygiene Addendum
+- **Consolidated Interactive Math Plotters (`web/canvas/`):** Replaced legacy duplicated `wave_explorer` / `exponential_explorer` / `normal_explorer` / stub `function_explorer` rendering paths in `web/canvas/widgets.js` with one generalized AST-safe `renderFunctionExplorer()` + `compileSafeExpr()` engine, factored shared SVG axis/box/label helpers (`svgAxesGrid`, `svgTxt`, `svgLn`, `sLn`, `sTx`, `btn`) across `widgets.js`, `diagrams.js`, `charts.js`, and `index.js` cleanly keeping `web/canvas/*.js` below `120,000 B`.
+- **SQLite Leak Remediation (`aria.db`):** Fixed case-sensitive Playwright test cleanup in `tests/test_comprehensive_audit_18.py` and deleted 6 previously leaked synthetic `Ui_wave_notes` / `Ui_stopped_doc` test conversations while preserving user conversations (`Understanding Fourier Series` and `Open word and then a blanked document and inside…`).

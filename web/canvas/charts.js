@@ -27,6 +27,9 @@
     return Number.isInteger(v) ? String(v) : String(Number(v.toFixed(2)));
   }
 
+  const sLn = (x1, y1, x2, y2, cls = "chart-grid") => `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" class="${cls}"/>`;
+  const sTx = (x, y, txt, cls = "chart-tick", anc = "middle") => `<text x="${x}" y="${y}" text-anchor="${anc}" class="${cls}">${txt}</text>`;
+
   function downloadBlob(blob, filename) {
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
@@ -60,62 +63,29 @@
   function openExpandModal(title, svgEl, legendHtml) {
     if (!svgEl) return;
     document.querySelector(".chart-expand-overlay")?.remove();
-    const overlay = document.createElement("div");
-    overlay.className = "chart-expand-overlay";
+    const ov = document.createElement("div");
+    ov.className = "chart-expand-overlay";
     const clone = svgEl.cloneNode(true);
-    clone.style.maxHeight = "72vh";
-    clone.style.width = "100%";
-    overlay.innerHTML = `
-      <div class="chart-expand-card" role="dialog" aria-modal="true" aria-label="${esc(title || "Expanded Chart")}">
-        <div class="canvas-card-head">
-          <strong>${esc(title || "Expanded Visualization")}</strong>
-          <button type="button" class="tiny-btn chart-expand-close">Close (Esc)</button>
-        </div>
-        <div class="chart-expand-body"></div>
-        ${legendHtml ? `<div class="canvas-legend">${legendHtml}</div>` : ""}
-      </div>`;
-    overlay.querySelector(".chart-expand-body").appendChild(clone);
-    const close = () => {
-      document.removeEventListener("keydown", onEsc);
-      overlay.remove();
-    };
+    clone.style.maxHeight = "72vh"; clone.style.width = "100%";
+    ov.innerHTML = `<div class="chart-expand-card" role="dialog" aria-modal="true" aria-label="${esc(title || "Expanded Chart")}"><div class="canvas-card-head"><strong>${esc(title || "Expanded Visualization")}</strong><button type="button" class="tiny-btn chart-expand-close">Close (Esc)</button></div><div class="chart-expand-body"></div>${legendHtml ? `<div class="canvas-legend">${legendHtml}</div>` : ""}</div>`;
+    ov.querySelector(".chart-expand-body").appendChild(clone);
+    const close = () => { document.removeEventListener("keydown", onEsc); ov.remove(); };
     const onEsc = (ev) => { if (ev.key === "Escape") close(); };
     document.addEventListener("keydown", onEsc);
-    overlay.querySelector(".chart-expand-close").onclick = close;
-    overlay.onclick = (ev) => { if (ev.target === overlay) close(); };
-    document.body.appendChild(overlay);
+    ov.querySelector(".chart-expand-close").onclick = close;
+    ov.onclick = (ev) => { if (ev.target === ov) close(); };
+    document.body.appendChild(ov);
   }
 
   function attachExportHeader(container, title, subtitle, getDataCsv, getSvgEl, onReset = null, onExpand = null) {
     const head = document.createElement("div");
     head.className = "canvas-card-head";
-    head.innerHTML = `
-      <div>
-        <strong>${esc(title || "Visualization")}</strong>
-        ${subtitle ? `<div class="canvas-sub">${esc(subtitle)}</div>` : ""}
-      </div>
-      <div class="canvas-actions">
-        ${onReset ? `<button type="button" class="tiny-btn act-reset" title="Reset view & show all series">Reset View</button>` : ""}
-        ${onExpand ? `<button type="button" class="tiny-btn act-expand" title="Expand visualization">Expand</button>` : ""}
-        <button type="button" class="tiny-btn act-csv">Copy Data</button>
-        <button type="button" class="tiny-btn act-svg">SVG</button>
-        <button type="button" class="tiny-btn act-png">PNG</button>
-      </div>`;
+    head.innerHTML = `<div><strong>${esc(title || "Visualization")}</strong>${subtitle ? `<div class="canvas-sub">${esc(subtitle)}</div>` : ""}</div><div class="canvas-actions">${onReset ? '<button type="button" class="tiny-btn act-reset" title="Reset view & show all series">Reset View</button>' : ""}${onExpand ? '<button type="button" class="tiny-btn act-expand" title="Expand visualization">Expand</button>' : ""}<button type="button" class="tiny-btn act-csv">Copy Data</button><button type="button" class="tiny-btn act-svg">SVG</button><button type="button" class="tiny-btn act-png">PNG</button></div>`;
     if (onReset) head.querySelector(".act-reset").onclick = onReset;
     if (onExpand) head.querySelector(".act-expand").onclick = onExpand;
-    head.querySelector(".act-csv").onclick = () => {
-      navigator.clipboard?.writeText(getDataCsv());
-      head.querySelector(".act-csv").textContent = "Copied";
-      setTimeout(() => (head.querySelector(".act-csv").textContent = "Copy Data"), 1300);
-    };
-    head.querySelector(".act-svg").onclick = () => {
-      const svgEl = getSvgEl();
-      if (svgEl) downloadBlob(new Blob([svgEl.outerHTML], { type: "image/svg+xml" }), "aria_chart.svg");
-    };
-    head.querySelector(".act-png").onclick = () => {
-      const svgEl = getSvgEl();
-      if (svgEl) exportSvgAsPng(svgEl, "aria_chart.png");
-    };
+    head.querySelector(".act-csv").onclick = () => { navigator.clipboard?.writeText(getDataCsv()); head.querySelector(".act-csv").textContent = "Copied"; setTimeout(() => (head.querySelector(".act-csv").textContent = "Copy Data"), 1300); };
+    head.querySelector(".act-svg").onclick = () => { const svg = getSvgEl(); if (svg) downloadBlob(new Blob([svg.outerHTML], { type: "image/svg+xml" }), "aria_chart.svg"); };
+    head.querySelector(".act-png").onclick = () => { const svg = getSvgEl(); if (svg) exportSvgAsPng(svg, "aria_chart.png"); };
     container.appendChild(head);
   }
 
@@ -126,56 +96,31 @@
     const pw = W - M.left - M.right;
     const ph = H - M.top - M.bottom;
 
-    const series = (data.series || []).slice(0, 8);
-    const labels = data.labels || [];
-    const allPts = [];
-
-    series.forEach((s) => {
-      const arr = s.points || s.values || [];
-      arr.forEach((p, idx) => {
-        if (p === null || p === undefined) return;
-        const x = typeof p === "object" ? Number(p.x) : idx;
-        const y = typeof p === "object" ? p.y : Number(p);
-        if (y !== null && y !== undefined && Number.isFinite(Number(y)) && Number.isFinite(x)) {
-          allPts.push({ x, y: Number(y) });
-        }
-      });
+    const series = (data.series || []).slice(0, 8), labels = data.labels || [];
+    const eachPt = (s, fn) => (s.points || s.values || []).forEach((p, idx) => {
+      if (p === null || p === undefined) return;
+      const x = typeof p === "object" ? Number(p.x) : idx, y = typeof p === "object" ? p.y : Number(p);
+      if (y !== null && y !== undefined && Number.isFinite(Number(y)) && Number.isFinite(x)) fn(x, Number(y));
     });
-
-    if (!allPts.length) {
-      container.innerHTML = `<div class="empty-hint">No valid numerical coordinates to plot.</div>`;
-      return;
-    }
+    const allPts = [];
+    series.forEach((s) => eachPt(s, (x, y) => allPts.push({ x, y })));
+    if (!allPts.length) { container.innerHTML = `<div class="empty-hint">No valid numerical coordinates to plot.</div>`; return; }
 
     let baseXMin = data.x_min != null ? Number(data.x_min) : Math.min(...allPts.map((p) => p.x));
     let baseXMax = data.x_max != null ? Number(data.x_max) : Math.max(...allPts.map((p) => p.x));
     if (baseXMin === baseXMax) { baseXMin -= 1; baseXMax += 1; }
-    let xMin = baseXMin;
-    let xMax = baseXMax;
+    let xMin = baseXMin, xMax = baseXMax;
     const hiddenSeries = new Set();
 
     const calcYRange = () => {
       const activePts = [];
-      series.forEach((s, si) => {
-        if (hiddenSeries.has(si)) return;
-        (s.points || s.values || []).forEach((p, idx) => {
-          if (p === null || p === undefined) return;
-          const x = typeof p === "object" ? Number(p.x) : idx;
-          const y = typeof p === "object" ? p.y : Number(p);
-          if (y !== null && y !== undefined && Number.isFinite(Number(y)) && x >= xMin - 1e-6 && x <= xMax + 1e-6) {
-            activePts.push(Number(y));
-          }
-        });
-      });
+      series.forEach((s, si) => { if (!hiddenSeries.has(si)) eachPt(s, (x, y) => { if (x >= xMin - 1e-6 && x <= xMax + 1e-6) activePts.push(y); }); });
       const srcY = activePts.length ? activePts : allPts.map((p) => p.y);
-      let yLo = Math.min(...srcY);
-      let yHi = Math.max(...srcY);
+      let yLo = Math.min(...srcY), yHi = Math.max(...srcY);
       if (type === "bar_chart" || type === "histogram") yLo = Math.min(0, yLo);
       if (yLo === yHi) { yLo -= 1; yHi += 1; }
       const yPad = (yHi - yLo) * 0.08;
-      yLo -= (type === "bar_chart" || type === "histogram") && yLo === 0 ? 0 : yPad;
-      yHi += yPad;
-      return [yLo, yHi];
+      return [yLo - ((type === "bar_chart" || type === "histogram") && yLo === 0 ? 0 : yPad), yHi + yPad];
     };
 
     const subtitle = data.illustrative
@@ -243,121 +188,65 @@
 
       let g = "";
       for (const yt of yTicks) {
-        const py = sy(yt);
-        g += `<line x1="${M.left}" y1="${py.toFixed(1)}" x2="${W - M.right}" y2="${py.toFixed(1)}" class="chart-grid"/>`;
-        g += `<text x="${M.left - 8}" y="${(py + 3.5).toFixed(1)}" text-anchor="end" class="chart-tick">${esc(fmtNum(yt))}</text>`;
+        const py = sy(yt).toFixed(1);
+        g += sLn(M.left, py, W - M.right, py) + sTx(M.left - 8, (Number(py) + 3.5).toFixed(1), esc(fmtNum(yt)), "chart-tick", "end");
       }
-
-      if (yMin < 0 && yMax > 0) {
-        const zy = sy(0);
-        g += `<line x1="${M.left}" y1="${zy.toFixed(1)}" x2="${W - M.right}" y2="${zy.toFixed(1)}" class="chart-zero-axis"/>`;
-      }
-      if (xMin < 0 && xMax > 0 && type !== "bar_chart") {
-        const zx = sx(0);
-        g += `<line x1="${zx.toFixed(1)}" y1="${M.top}" x2="${zx.toFixed(1)}" y2="${H - M.bottom}" class="chart-zero-axis"/>`;
-      }
-
+      if (yMin < 0 && yMax > 0) g += sLn(M.left, sy(0).toFixed(1), W - M.right, sy(0).toFixed(1), "chart-zero-axis");
+      if (xMin < 0 && xMax > 0 && type !== "bar_chart") g += sLn(sx(0).toFixed(1), M.top, sx(0).toFixed(1), H - M.bottom, "chart-zero-axis");
       if (type === "bar_chart" && labels.length) {
-        const slotW = pw / labels.length;
-        const maxChars = Math.max(10, Math.min(24, Math.floor((slotW - 10) / 6.2)));
+        const slotW = pw / labels.length, maxChars = Math.max(10, Math.min(24, Math.floor((slotW - 10) / 6.2)));
         labels.forEach((lbl, idx) => {
-          const px = M.left + (idx + 0.5) * slotW;
-          const sLbl = String(lbl);
-          const shown = sLbl.length > maxChars ? sLbl.slice(0, maxChars - 1) + "…" : sLbl;
-          g += `<text x="${px.toFixed(1)}" y="${H - M.bottom + 15}" text-anchor="middle" class="chart-tick">${esc(shown)}</text>`;
+          const sLbl = String(lbl), shown = sLbl.length > maxChars ? sLbl.slice(0, maxChars - 1) + "…" : sLbl;
+          g += sTx((M.left + (idx + 0.5) * slotW).toFixed(1), H - M.bottom + 15, esc(shown));
         });
       } else {
         for (const xt of xTicks) {
-          const px = sx(xt);
-          g += `<line x1="${px.toFixed(1)}" y1="${M.top}" x2="${px.toFixed(1)}" y2="${H - M.bottom}" class="chart-grid"/>`;
-          g += `<text x="${px.toFixed(1)}" y="${H - M.bottom + 15}" text-anchor="middle" class="chart-tick">${esc(fmtNum(xt))}</text>`;
+          const px = sx(xt).toFixed(1);
+          g += sLn(px, M.top, px, H - M.bottom) + sTx(px, H - M.bottom + 15, esc(fmtNum(xt)));
         }
       }
-
-      g += `<line x1="${M.left}" y1="${M.top}" x2="${M.left}" y2="${H - M.bottom}" class="chart-axis"/>`;
-      g += `<line x1="${M.left}" y1="${H - M.bottom}" x2="${W - M.right}" y2="${H - M.bottom}" class="chart-axis"/>`;
-      if (data.x_label) g += `<text x="${M.left + pw / 2}" y="${H - 6}" text-anchor="middle" class="chart-axis-lbl">${esc(data.x_label)}${data.x_unit ? " (" + esc(data.x_unit) + ")" : ""}</text>`;
+      g += sLn(M.left, M.top, M.left, H - M.bottom, "chart-axis") + sLn(M.left, H - M.bottom, W - M.right, H - M.bottom, "chart-axis");
+      if (data.x_label) g += sTx(M.left + pw / 2, H - 6, `${esc(data.x_label)}${data.x_unit ? " (" + esc(data.x_unit) + ")" : ""}`, "chart-axis-lbl");
       if (data.y_label) g += `<text x="14" y="${M.top + ph / 2}" text-anchor="middle" transform="rotate(-90 14 ${M.top + ph / 2})" class="chart-axis-lbl">${esc(data.y_label)}${data.y_unit || data.unit ? " (" + esc(data.y_unit || data.unit) + ")" : ""}</text>`;
 
       if (type === "bar_chart" || type === "histogram") {
-        const visibleIdx = series.map((_, i) => i).filter((i) => !hiddenSeries.has(i));
-        const nCats = Math.max(labels.length, ...series.map((s) => (s.values || []).length));
-        const slotW = pw / Math.max(1, nCats);
-        const barW = Math.max(8, (slotW * 0.72) / Math.max(1, visibleIdx.length));
+        const visibleIdx = series.map((_, i) => i).filter((i) => !hiddenSeries.has(i)), nCats = Math.max(labels.length, ...series.map((s) => (s.values || []).length)), slotW = pw / Math.max(1, nCats), barW = Math.max(8, (slotW * 0.72) / Math.max(1, visibleIdx.length));
         visibleIdx.forEach((si, vPos) => {
-          const s = series[si];
-          const col = PALETTE[si % PALETTE.length];
+          const s = series[si], col = PALETTE[si % PALETTE.length];
           (s.values || []).forEach((val, ci) => {
-            const y = Number(val);
-            if (!Number.isFinite(y)) return;
-            const bx = M.left + ci * slotW + slotW * 0.14 + vPos * barW;
-            const by = y >= 0 ? sy(y) : sy(0);
-            const bh = Math.max(1, Math.abs(sy(0) - sy(y)));
+            const y = Number(val); if (!Number.isFinite(y)) return;
+            const bx = M.left + ci * slotW + slotW * 0.14 + vPos * barW, by = y >= 0 ? sy(y) : sy(0), bh = Math.max(1, Math.abs(sy(0) - sy(y)));
             g += `<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${Math.max(4, barW - 2).toFixed(1)}" height="${bh.toFixed(1)}" rx="2" fill="${col}" class="bar-rect chart-hover-target" data-tip="${esc((labels[ci] || ci) + ': ' + fmtNum(y))}"/>`;
-            if (nCats <= 12 && visibleIdx.length <= 2) {
-              const tx = bx + Math.max(4, barW - 2) / 2;
-              const ty = y >= 0 ? Math.max(M.top + 10, by - 5) : by + bh + 12;
-              g += `<text x="${tx.toFixed(1)}" y="${ty.toFixed(1)}" text-anchor="middle" class="chart-val-lbl">${esc(fmtNum(y))}</text>`;
-            }
+            if (nCats <= 12 && visibleIdx.length <= 2) g += sTx((bx + Math.max(4, barW - 2) / 2).toFixed(1), (y >= 0 ? Math.max(M.top + 10, by - 5) : by + bh + 12).toFixed(1), esc(fmtNum(y)), "chart-val-lbl");
           });
         });
-      } else if (type === "scatter_plot") {
+      } else if (type === "scatter_plot" || data.discrete) {
+        const zy = sy(Math.max(yMin, Math.min(yMax, 0))).toFixed(1);
         series.forEach((s, si) => {
           if (hiddenSeries.has(si)) return;
           const col = PALETTE[si % PALETTE.length];
-          (s.points || s.values || []).forEach((p, idx) => {
-            const x = typeof p === "object" ? Number(p.x) : idx;
-            const y = typeof p === "object" ? Number(p.y) : Number(p);
-            if (!Number.isFinite(x) || !Number.isFinite(y)) return;
-            g += `<circle cx="${sx(x).toFixed(1)}" cy="${sy(y).toFixed(1)}" r="4" fill="${col}" class="chart-hover-target" data-tip="(${fmtNum(x)}, ${fmtNum(y)})"/>`;
-          });
-        });
-      } else if (data.discrete) {
-        series.forEach((s, si) => {
-          if (hiddenSeries.has(si)) return;
-          const col = PALETTE[si % PALETTE.length];
-          const zy = sy(Math.max(yMin, Math.min(yMax, 0)));
-          (s.points || s.values || []).forEach((p, idx) => {
-            const x = typeof p === "object" ? Number(p.x) : idx;
-            const y = typeof p === "object" ? p.y : p;
-            if (y === null || y === undefined || !Number.isFinite(Number(y))) return;
-            const px = sx(x).toFixed(1);
-            const py = sy(Number(y)).toFixed(1);
-            g += `<line x1="${px}" y1="${zy.toFixed(1)}" x2="${px}" y2="${py}" stroke="${col}" stroke-width="2"/>`;
-            g += `<circle cx="${px}" cy="${py}" r="3.5" fill="${col}" class="chart-hover-target" data-tip="n=${fmtNum(x)}: ${fmtNum(Number(y))}"/>`;
+          eachPt(s, (x, y) => {
+            const px = sx(x).toFixed(1), py = sy(y).toFixed(1);
+            if (type !== "scatter_plot") g += `<line x1="${px}" y1="${zy}" x2="${px}" y2="${py}" stroke="${col}" stroke-width="2"/>`;
+            g += `<circle cx="${px}" cy="${py}" r="${type === "scatter_plot" ? 4 : 3.5}" fill="${col}" class="chart-hover-target" data-tip="${type === "scatter_plot" ? `(${fmtNum(x)}, ${fmtNum(y)})` : `n=${fmtNum(x)}: ${fmtNum(y)}`}"/>`;
           });
         });
       } else {
         series.forEach((s, si) => {
           if (hiddenSeries.has(si)) return;
-          const col = PALETTE[si % PALETTE.length];
-          const pts = s.points || s.values || [];
-          const isTarget = String(s.label || s.name || "").toLowerCase().includes("target");
-          let segs = [];
-          let cur = [];
-          let prevY = null;
-          pts.forEach((p, idx) => {
-            const x = typeof p === "object" ? Number(p.x) : idx;
-            const y = typeof p === "object" ? p.y : p;
-            if (y === null || y === undefined || !Number.isFinite(Number(y))) {
-              if (cur.length > 1) segs.push(cur);
-              cur = [];
-              prevY = null;
-              return;
-            }
+          const col = PALETTE[si % PALETTE.length], isTarget = String(s.label || s.name || "").toLowerCase().includes("target");
+          let segs = [], cur = [], prevY = null;
+          (s.points || s.values || []).forEach((p, idx) => {
+            const x = typeof p === "object" ? Number(p.x) : idx, y = typeof p === "object" ? p.y : p;
+            if (y === null || y === undefined || !Number.isFinite(Number(y))) { if (cur.length > 1) segs.push(cur); cur = []; prevY = null; return; }
             const ny = Number(y);
-            if (prevY !== null && Math.abs(ny - prevY) > (yMax - yMin) * 0.75) {
-              if (cur.length > 1) segs.push(cur);
-              cur = [];
-            }
+            if (prevY !== null && Math.abs(ny - prevY) > (yMax - yMin) * 0.75) { if (cur.length > 1) segs.push(cur); cur = []; }
             cur.push(`${sx(x).toFixed(1)},${sy(ny).toFixed(1)}`);
             prevY = ny;
           });
           if (cur.length > 1) segs.push(cur);
           const dashAttr = isTarget ? ` stroke-dasharray="5 3" opacity="0.88"` : "";
-          for (const sg of segs) {
-            g += `<polyline fill="none" stroke="${col}" stroke-width="${isTarget ? "1.9" : "2.2"}"${dashAttr} points="${sg.join(" ")}"/>`;
-          }
+          segs.forEach((sg) => { g += `<polyline fill="none" stroke="${col}" stroke-width="${isTarget ? "1.9" : "2.2"}"${dashAttr} points="${sg.join(" ")}"/>`; });
         });
       }
 
@@ -420,52 +309,30 @@
     svgEl.addEventListener("mouseleave", () => tip.classList.add("hidden"));
   }
 
-  function renderPieChart(container, data) {
-    const s = (data.series || [])[0] || { values: [] };
-    const labels = data.labels || [];
-    const vals = (s.values || []).map((v) => Math.max(0, Number(v) || 0));
-    const total = vals.reduce((a, b) => a + b, 0) || 1;
+  function renderPieChart(container, data, isDonut = false) {
+    const s = (data.series || [])[0] || { values: [] }, labels = data.labels || [], vals = (s.values || []).map((v) => Math.max(0, Number(v) || 0)), total = vals.reduce((a, b) => a + b, 0) || 1;
     let svgEl = null;
-
-    attachExportHeader(
-      container,
-      data.title,
-      data.source_note || "",
-      () => "label,value\n" + vals.map((v, i) => `"${labels[i] || i}",${v}`).join("\n"),
-      () => svgEl
-    );
-
-    const ns = "http://www.w3.org/2000/svg";
-    svgEl = document.createElementNS(ns, "svg");
-    svgEl.setAttribute("viewBox", "0 0 420 230");
-    svgEl.setAttribute("class", "aria-svg-chart");
-
-    const cx = 120, cy = 115, r = 82;
-    let ang = -Math.PI / 2;
-    let body = "";
+    attachExportHeader(container, data.title, data.source_note || "", () => "label,value\n" + vals.map((v, i) => `"${labels[i] || i}",${v}`).join("\n"), () => svgEl);
+    svgEl = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svgEl.setAttribute("viewBox", "0 0 420 230"); svgEl.setAttribute("class", "aria-svg-chart");
+    const cx = 120, cy = 115, r = 82; let ang = -Math.PI / 2, body = "";
     vals.forEach((v, i) => {
       if (v <= 0) return;
-      const frac = v / total;
-      const slice = frac * Math.PI * 2;
-      const x1 = cx + r * Math.cos(ang);
-      const y1 = cy + r * Math.sin(ang);
-      const x2 = cx + r * Math.cos(ang + slice);
-      const y2 = cy + r * Math.sin(ang + slice);
-      const large = slice > Math.PI ? 1 : 0;
-      const col = PALETTE[i % PALETTE.length];
-      body += `<path d="M ${cx} ${cy} L ${x1.toFixed(1)} ${y1.toFixed(1)} A ${r} ${r} 0 ${large} 1 ${x2.toFixed(1)} ${y2.toFixed(1)} Z" fill="${col}" stroke="var(--bg-surface)" stroke-width="1.5"/>`;
-      const ly = 28 + i * 22;
-      body += `<rect x="236" y="${ly - 10}" width="11" height="11" rx="2" fill="${col}"/>`;
-      body += `<text x="254" y="${ly}" class="chart-tick">${esc(String(labels[i] || `Item ${i + 1}`).slice(0, 18))} (${(frac * 100).toFixed(1)}%)</text>`;
+      const frac = v / total, slice = frac * Math.PI * 2, x1 = cx + r * Math.cos(ang), y1 = cy + r * Math.sin(ang), x2 = cx + r * Math.cos(ang + slice), y2 = cy + r * Math.sin(ang + slice), col = PALETTE[i % PALETTE.length], ly = 28 + i * 22;
+      body += `<path d="M ${cx} ${cy} L ${x1.toFixed(1)} ${y1.toFixed(1)} A ${r} ${r} 0 ${slice > Math.PI ? 1 : 0} 1 ${x2.toFixed(1)} ${y2.toFixed(1)} Z" fill="${col}" stroke="var(--bg-surface)" stroke-width="1.5"/><rect x="236" y="${ly - 10}" width="11" height="11" rx="2" fill="${col}"/>` + sTx(254, ly, `${esc(String(labels[i] || `Item ${i + 1}`).slice(0, 18))} (${(frac * 100).toFixed(1)}%)`, "chart-tick", "start");
       ang += slice;
     });
+    if (isDonut) {
+      const lblTot = Math.abs(total) >= 1000 ? total.toLocaleString(undefined, { maximumFractionDigits: 1 }) : fmtNum(total);
+      body += `<circle cx="${cx}" cy="${cy}" r="45" fill="var(--bg-card, var(--bg-surface))"/>` + sTx(cx, cy + 5, esc(String(data.center_label || lblTot).slice(0, 14)), "chart-title");
+    }
     svgEl.innerHTML = body;
     container.appendChild(svgEl);
   }
 
   window.AriaCanvasCharts = {
     render(container, type, data) {
-      if (type === "pie_chart") renderPieChart(container, data);
+      if (type === "pie_chart" || type === "donut_chart") renderPieChart(container, data, type === "donut_chart");
       else renderXYPlot(container, type, data);
     },
   };

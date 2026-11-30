@@ -128,12 +128,25 @@ def derive_conversation_title(command: str, allow_greeting_provisional: bool = T
         r"^(?:can\s+you\s+|could\s+you\s+|would\s+you\s+|please\s+|hey\s+aria[,]?\s*|"
         r"tell\s+me\s+(?:and\s+)?|explain\s+(?:to\s+)?me\s+|the\s+concept\s+of\s+|"
         r"explain\s+|describe\s+|show\s+me\s+|give\s+me\s+|create\s+|make\s+|build\s+|"
+        r"(?:a\s+|an\s+|the\s+)?word\s+(?:blank\s+)?document\s+(?:named\s+\S+\s+(?:on|about|for|covering)\s+|(?:on|about|for)\s+)?|"
         r"open\s+a\s+word\s+(?:blank\s+)?document\s+and\s+(?:inside\s+)?(?:add|write)\s+|"
         r"detailed\s+notes\s+(?:for|on|about)\s+|notes\s+(?:for|on|about)\s+|"
         r"plot\s+(?:an?\s+)?(?:example\s+)?(?:graph|chart|curve)\s+(?:of|for)\s+|what\s+is\s+|what\s+are\s+|how\s+does\s+)+",
         re.IGNORECASE,
     )
     topic = prefix_re.sub("", cleaned).strip(" ?!.")
+    # Normalize interactive math/widget titles concisely (e.g. "an interactive graph for parabola" -> "Interactive Parabola Explorer")
+    low_raw = raw.lower()
+    im = re.match(
+        r"^(?:an?\s+)?interactive\s+(?:graph|plot|chart|widget|visualization|explorer|demo)\s+(?:of|for|about)\s+(.+)$",
+        topic,
+        re.IGNORECASE,
+    )
+    if im:
+        subj = re.sub(r"\s+(?:with\s+.*|using\s+.*)$", "", im.group(1), flags=re.IGNORECASE).strip(" ?!.,;:")
+        if subj and len(subj.split()) <= 5:
+            return f"Interactive {_to_title_case(subj)} Explorer"[:52]
+
     # Strip trailing fluff clauses
     topic = re.sub(
         r"\s+(?:with\s+the\s+help\s+of\s+.*|with\s+(?:equations|graphs|examples|diagrams).*|"
@@ -149,14 +162,13 @@ def derive_conversation_title(command: str, allow_greeting_provisional: bool = T
     if topic.lower() in ("assistant", "user", "system", "model"):
         return "New Chat"
 
-    # Contextual prefix when user asked to understand/explain vs plot
-    low_raw = raw.lower()
+    # Contextual prefix when user asked to understand/explain vs notes vs plot
     if re.search(r"\b(?:explain|understand|concept|what\s+is)\b", low_raw) and not topic.lower().startswith("understanding "):
         if len(topic.split()) <= 5 and not any(k in low_raw for k in ("document", "notes", "plot ", "chart", "code")):
             topic = f"Understanding {_to_title_case(topic)}"
         else:
             topic = _to_title_case(topic)
-    elif re.search(r"\bnotes\b", low_raw) and "notes" not in topic.lower() and len(topic.split()) <= 4:
+    elif (re.search(r"\bnotes\b", low_raw) or "word document" in low_raw) and "notes" not in topic.lower() and len(topic.split()) <= 4:
         topic = f"{_to_title_case(topic)} Notes"
     else:
         topic = _to_title_case(topic)

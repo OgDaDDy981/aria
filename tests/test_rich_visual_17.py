@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import server
-from config import WEB_DIR
+from config import TEMP_DIR, WEB_DIR
 from core.canvas_schema import SafeMathExpression, compute_fourier_series, validate_visual_component
 from core.content_validator import sanitize_model_output
 from core.contracts import DeliverableType, IntentCategory, OutcomeStatus, ResponseMode
@@ -36,7 +36,7 @@ from core.verifier import VerificationEngine
 from memory.database import db, derive_conversation_title
 
 SCRATCH_SHOT_DIR = Path(
-    r"C:\Users\SHASHANK\.gemini\antigravity\brain\c28a6ed5-029c-421a-b811-8cffd16285aa\scratch"
+    os.environ.get("ARIA_TEST_SCREENSHOT_DIR") or (TEMP_DIR / "test_screenshots")
 )
 
 
