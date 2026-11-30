@@ -9,7 +9,10 @@
 
   const state = {
     theme: "obsidian",
+    motionMode: localStorage.getItem("aria_motion_mode") || "full",
+    focusMode: false,
     view: "command",
+    libraryTab: "memories",
     settingsSec: "sec-general",
     activeConversationId: localStorage.getItem("aria_active_conv_id") || "",
     activeTask: null,         // Authoritative running/paused backend task summary
@@ -17,6 +20,13 @@
     isPaused: false,
     isRecording: false,
     attachments: [],
+    citedVaultDocs: [],
+    responseMode: "auto",
+    activeProjectId: "",
+    includeProjectContext: false,
+    includeArchived: false,
+    projects: [],
+    bookmarks: [],
     promptHistory: [],
     historyIndex: -1,
     activeEventSource: null,
@@ -216,7 +226,11 @@
     } else if (view === "artifacts") {
       loadArtifacts();
     } else if (view === "memory") {
-      loadMemories();
+      if (window.AriaAtelier?.switchLibraryTab) {
+        window.AriaAtelier.switchLibraryTab(state.libraryTab || "memories");
+      } else {
+        loadMemories();
+      }
     } else if (view === "settings") {
       refreshCurrentSettingsTab();
     }
@@ -346,21 +360,33 @@
   // ── Command Feed, Live Progress & Attachments ──────────────────────────────
   function renderAttachments() {
     const tray = $("#attachments-tray");
-    if (!state.attachments.length) {
+    const hasCited = Boolean(state.citedVaultDocs && state.citedVaultDocs.length);
+    if (!state.attachments.length && !hasCited) {
       tray.classList.add("hidden");
       tray.innerHTML = "";
       return;
     }
     tray.classList.remove("hidden");
     tray.innerHTML = state.attachments
-      .map((a, idx) => `<span class="attach-chip"><span>${esc(a.name)}</span><button type="button" data-idx="${idx}" title="Remove">✕</button></span>`)
+      .map((a, idx) => {
+        const ext = (String(a.name || "").split(".").pop() || "FILE").slice(0, 6).toUpperCase();
+        return `<span class="attach-chip"><span class="attach-badge">${esc(ext)}</span><button type="button" class="open-att-studio" data-path="${esc(a.path || "")}" data-name="${esc(a.name || "")}" title="Preview/inspect in Studio">${esc(a.name)}</button><button type="button" class="rm-att" data-idx="${idx}" title="Remove">✕</button></span>`;
+      })
       .join("");
-    tray.querySelectorAll("button").forEach((btn) => {
+    tray.querySelectorAll(".rm-att").forEach((btn) => {
       btn.onclick = () => {
         state.attachments.splice(Number(btn.dataset.idx), 1);
         renderAttachments();
       };
     });
+    tray.querySelectorAll(".open-att-studio").forEach((btn) => {
+      btn.onclick = () => {
+        if (btn.dataset.path && typeof window.openPathInStudio === "function") {
+          window.openPathInStudio(btn.dataset.path, btn.dataset.name);
+        }
+      };
+    });
+    window.AriaAtelier?.renderCitedVaultChips?.();
   }
 
   window.ariaHandleNativeDrop = function (paths) {
@@ -725,9 +751,13 @@
 
     if (role === "assistant") {
       attachAssistantActionBar(card, content, recoveryMeta?.command || richOpts.command || "");
+      window.AriaAtelier?.decorateAssistantMessage?.(card, content, richOpts);
+    } else if (role === "user") {
+      window.AriaAtelier?.attachUserMessageUI?.(card, content, richOpts.messageId || null);
     }
 
     list.appendChild(card);
+    window.AriaAtelier?.refreshTimeline?.();
     scrollFeedToBottomIfNear(true);
     return card;
   }
@@ -1059,6 +1089,13 @@
               liveCard.appendChild(rec);
             }
             attachAssistantActionBar(liveCard, out, cmdLabel);
+            window.AriaAtelier?.decorateAssistantMessage?.(liveCard, out, {
+              components: comps,
+              activity: act,
+              messageId: msgDbId,
+              command: cmdLabel,
+            });
+            window.AriaAtelier?.refreshTimeline?.();
             scrollFeedToBottomIfNear(false);
           } else {
             appendMessage("assistant", out, metaStr, arts, {
@@ -1167,11 +1204,14 @@
     }
 
     const atts = [...state.attachments];
+    const citedDocs = [...(state.citedVaultDocs || [])];
+    const prevConvId = state.activeConversationId;
     state.attachments = [];
+    state.citedVaultDocs = [];
     renderAttachments();
 
     const attLabel = atts.length ? `📎 ${atts.map((a) => a.name).join(", ")}` : "";
-    appendMessage("user", cmd, attLabel);
+    const userCard = appendMessage("user", cmd, attLabel);
     updateLiveChatProgress("Understanding your request...", "QUEUED");
     resetInspector(cmd);
     syncInspectorVisibility("collapse_unless_pinned");
@@ -1186,8 +1226,16 @@
           command: cmd,
           conversation_id: state.activeConversationId,
           attachments: atts,
+          response_mode: state.responseMode || "auto",
+          include_project_context: Boolean(state.includeProjectContext),
+          vault_doc_ids: citedDocs.map((d) => d.id),
+          project_id: state.activeProjectId || "",
         }),
       });
+      if (userCard && start.user_message_id) {
+        window.AriaAtelier?.attachUserMessageUI?.(userCard, cmd, start.user_message_id);
+      }
+      window.AriaAtelier?.clearDraftForConv?.(prevConvId || start.conversation_id);
       state.activeConversationId = start.conversation_id;
       localStorage.setItem("aria_active_conv_id", start.conversation_id);
       state.activeTask = {
@@ -1220,12 +1268,20 @@
   async function loadConversations() {
     try {
       const q = ($("#conv-search")?.value || "").trim();
-      const data = await api(`/api/conversations?q=${encodeURIComponent(q)}`);
+      const incArch = state.includeArchived ? "1" : "0";
+      const pid = encodeURIComponent(state.activeProjectId || "");
+      const data = await api(`/api/conversations?q=${encodeURIComponent(q)}&include_archived=${incArch}&project_id=${pid}`);
       state.conversations = data.conversations || [];
       if (!state.activeConversationId && data.active_conversation_id) {
         state.activeConversationId = data.active_conversation_id;
       }
       renderActiveTaskBanner();
+
+      if (window.AriaAtelier?.renderGroupedConversations) {
+        window.AriaAtelier.renderGroupedConversations(state.conversations, state.activeConversationId);
+        window.AriaAtelier.refreshWelcome();
+        return;
+      }
 
       const el = $("#tasks-history-list");
       if (!state.conversations.length) {
@@ -1308,6 +1364,7 @@
   async function selectConversation(convId, switchToCommand = true) {
     if (!convId) return;
     if (switchToCommand) state.userNavigated = true;
+    window.AriaAtelier?.saveConvScroll?.(state.activeConversationId);
     try {
       const res = await api(`/api/conversations/${encodeURIComponent(convId)}`);
       const conv = res.conversation;
@@ -1332,6 +1389,7 @@
       });
       if (!msgs.length) {
         $("#empty-welcome").classList.remove("hidden");
+        window.AriaAtelier?.refreshWelcome?.();
       } else {
         $("#empty-welcome").classList.add("hidden");
         for (const m of msgs) {
@@ -1360,6 +1418,9 @@
       }
 
       applyTaskSnapshotToInspector(snap);
+      window.AriaAtelier?.restoreDraftForConv?.(conv);
+      window.AriaAtelier?.refreshTimeline?.();
+      window.AriaAtelier?.restoreConvScroll?.(conv.id);
 
       if (snap && ACTIVE_STATES.has(snap.state)) {
         state.activeTask = snap;
@@ -1380,11 +1441,12 @@
 
   async function createNewChat() {
     state.userNavigated = true;
+    window.AriaAtelier?.saveConvScroll?.(state.activeConversationId);
     try {
       const res = await api("/api/conversations", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title: "New Chat" }),
+        body: JSON.stringify({ title: "New Chat", project_id: state.activeProjectId || "" }),
       });
       const conv = res.conversation;
       state.activeConversationId = conv.id;
@@ -1396,6 +1458,9 @@
       if (!state.isExecuting) {
         setExecutionUI(false, "IDLE", "idle");
       }
+      window.AriaAtelier?.restoreDraftForConv?.(conv);
+      window.AriaAtelier?.refreshTimeline?.();
+      window.AriaAtelier?.refreshWelcome?.();
       renderActiveTaskBanner();
       loadConversations();
       $("#command-input").focus();
@@ -1476,7 +1541,8 @@
             </div>
             <div class="art-verified">${a.verified ? "✓ " + esc(a.verification_summary || "Verified") : "Unverified"}</div>
             <div class="art-actions">
-              ${a.exists ? `<button type="button" class="tiny-btn prev-art" data-id="${esc(a.id)}" data-name="${esc(a.name)}" data-path="${esc(a.file_path)}">Preview</button>
+              ${a.exists ? `<button type="button" class="tiny-btn accent studio-art" data-id="${esc(a.id)}" data-name="${esc(a.name)}" data-path="${esc(a.file_path)}">Studio</button>
+              <button type="button" class="tiny-btn prev-art" data-id="${esc(a.id)}" data-name="${esc(a.name)}" data-path="${esc(a.file_path)}">Preview</button>
               <button type="button" class="tiny-btn open-art" data-path="${esc(a.file_path)}">Open</button>
               <button type="button" class="tiny-btn reveal-art" data-path="${esc(a.file_path)}">Folder</button>
               <button type="button" class="tiny-btn copy-art" data-path="${esc(a.file_path)}">Copy Path</button>
@@ -1486,6 +1552,10 @@
             </div>
           </div>
         `).join("");
+
+      grid.querySelectorAll(".studio-art").forEach((b) => {
+        b.onclick = () => window.AriaAtelier?.openArtifactInStudio?.({ id: b.dataset.id, name: b.dataset.name, file_path: b.dataset.path });
+      });
 
       grid.querySelectorAll(".open-art").forEach((b) => (b.onclick = () => openArtifactOnDisk(b.dataset.path)));
       grid.querySelectorAll(".reveal-art").forEach((b) => (b.onclick = () => revealArtifactOnDisk(b.dataset.path)));
@@ -1607,6 +1677,13 @@
     try {
       const s = await api("/api/settings");
       $("#set-theme").value = s.theme || "obsidian";
+      if ($("#set-motion") && (!state._userSetMotion || Date.now() - state._userSetMotion > 2000)) {
+        $("#set-motion").value = s.motion_mode || "full";
+        window.AriaAtelier?.applyMotionMode?.(s.motion_mode || "full");
+      }
+      if (typeof s.focus_mode === "boolean") {
+        window.AriaAtelier?.toggleFocusMode?.(s.focus_mode);
+      }
       $("#set-profile").value = s.performance_profile || "balanced";
       $("#set-auto-adapt").checked = Boolean(s.auto_adapt_profile);
       $("#set-sandbox").checked = Boolean(s.sandbox_enabled);
@@ -1807,18 +1884,20 @@
 
   function renderPaletteItems(query) {
     const q = query.toLowerCase().trim();
+    const extraActions = window.AriaAtelier?.getExtraPaletteItems ? window.AriaAtelier.getExtraPaletteItems(query) : [];
     const actions = [
-      { label: "New Chat Conversation", hint: "Reset", run: createNewChat },
+      { label: "New Chat Conversation", hint: "Ctrl+N", run: createNewChat },
       { label: "Switch to Command Center", hint: "Alt+1", run: () => switchView("command") },
       { label: "Open Artifacts Workspace", hint: "Alt+2", run: () => switchView("artifacts") },
-      { label: "Open Memory & Workflows", hint: "Alt+3", run: () => switchView("memory") },
+      { label: "Open Library (Memory, Bookmarks & Vault)", hint: "Alt+3", run: () => switchView("memory") },
       { label: "Open Settings & Hardware Diagnostics", hint: "Alt+4", run: () => switchView("settings") },
-      { label: "Toggle Theme (Obsidian / Ivory)", hint: "Theme", run: () => saveSettingsPatch({ theme: state.theme === "obsidian" ? "ivory" : "obsidian" }) },
+      { label: "Toggle Theme (Obsidian Ink / Warm Porcelain)", hint: "Theme", run: () => saveSettingsPatch({ theme: state.theme === "obsidian" ? "ivory" : "obsidian" }) },
       { label: "Unload AI Model from GPU VRAM", hint: "VRAM", run: () => api("/api/models/unload", { method: "POST" }).then(() => { toast("GPU VRAM released."); refreshMiniTelemetry(); }).catch((e) => toast(e.message, "err")) },
       { label: "Clean Temporary Files & Cache", hint: "Storage", run: () => { switchView("settings"); switchSettingsSection("sec-storage"); } },
       ...state.workflows.map((w) => ({ label: `Run Workflow: ${w.name}`, hint: "Workflow", run: () => executeCommand(w.command_template) })),
-      ...state.conversations.slice(0, 8).map((c) => ({ label: `Open Chat: ${c.title}`, hint: c.is_running ? "Running" : "Chat", run: () => selectConversation(c.id, true) })),
-    ].filter((a) => !q || a.label.toLowerCase().includes(q));
+      ...state.conversations.slice(0, 12).map((c) => ({ label: `Open Chat: ${c.title}`, hint: c.is_running ? "Running" : "Chat", run: () => selectConversation(c.id, true) })),
+      ...extraActions,
+    ].filter((a) => !q || a.label.toLowerCase().includes(q) || String(a.hint || "").toLowerCase().includes(q));
 
     state.paletteActions = actions;
     if (state.paletteIdx >= actions.length) state.paletteIdx = 0;
@@ -1896,7 +1975,16 @@
   function bindEvents() {
     $$(".nav-tab").forEach((b) => (b.onclick = () => switchView(b.dataset.view)));
     $$(".subnav-btn").forEach((b) => (b.onclick = () => switchSettingsSection(b.dataset.sec)));
-    $$(".starter-card").forEach((b) => (b.onclick = () => executeCommand(b.dataset.prompt)));
+    $$(".starter-card").forEach((b) => {
+      b.onclick = () => {
+        if (b.dataset.action === "open-vault") {
+          switchView("memory");
+          window.AriaAtelier?.switchLibraryTab?.("vault");
+        } else if (b.dataset.prompt) {
+          executeCommand(b.dataset.prompt);
+        }
+      };
+    });
 
     $("#btn-toggle-nav").onclick = () => $("#workspace-grid").classList.toggle("nav-collapsed");
     $("#btn-toggle-inspector").onclick = () => {
@@ -1904,7 +1992,6 @@
       grid.classList.toggle("insp-collapsed");
       state.inspectorPinned = !grid.classList.contains("insp-collapsed");
     };
-    $("#pill-status").onclick = () => { switchView("settings"); switchSettingsSection("sec-diagnostics"); };
     $("#btn-quick-storage").onclick = () => { switchView("settings"); switchSettingsSection("sec-storage"); };
     $("#btn-palette").onclick = openPalette;
 
@@ -2289,6 +2376,23 @@
   // ── Bootstrap ──────────────────────────────────────────────────────────────
   async function init() {
     bindEvents();
+    window.AriaAtelier?.init?.({
+      state,
+      api,
+      toast,
+      confirmDialog,
+      promptInputDialog,
+      switchView,
+      switchSettingsSection,
+      loadConversations,
+      selectConversation,
+      createNewChat,
+      executeCommand,
+      loadMemories,
+      saveSettingsPatch,
+      formatRelTime,
+      ACTIVE_STATES,
+    });
     const [st] = await Promise.all([refreshStatus(), loadConversations()]);
 
     // Fire slow secondary telemetry & lists without blocking initial chat readiness

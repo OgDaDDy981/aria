@@ -205,6 +205,9 @@ DEFAULT_PREFERENCES: dict[str, Any] = {
     "global_shortcut": "ctrl+shift+space",
     "onboarding_completed": False,
     "active_conversation_id": "",
+    "active_project_id": "",
+    "motion_mode": "full",
+    "focus_mode": False,
     "installed_packs": [],
 }
 
@@ -402,6 +405,76 @@ class AriaDatabase:
                     command, summary, final_output, content='tasks', content_rowid='rowid'
                 );
 
+                CREATE TABLE IF NOT EXISTS projects (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT DEFAULT '',
+                    context_note TEXT DEFAULT '',
+                    folder_path TEXT DEFAULT '',
+                    archived INTEGER DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS bookmarks (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'answer',
+                    content TEXT NOT NULL,
+                    payload_json TEXT DEFAULT '{}',
+                    conversation_id TEXT DEFAULT '',
+                    message_id INTEGER DEFAULT 0,
+                    project_id TEXT DEFAULT '',
+                    tags TEXT DEFAULT '',
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS vault_folders (
+                    id TEXT PRIMARY KEY,
+                    folder_path TEXT NOT NULL UNIQUE,
+                    label TEXT NOT NULL,
+                    last_indexed_at REAL DEFAULT 0,
+                    doc_count INTEGER DEFAULT 0,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS vault_docs (
+                    id TEXT PRIMARY KEY,
+                    folder_id TEXT NOT NULL,
+                    file_path TEXT NOT NULL UNIQUE,
+                    file_name TEXT NOT NULL,
+                    page_num INTEGER DEFAULT 0,
+                    mtime REAL NOT NULL,
+                    content TEXT NOT NULL,
+                    indexed_at REAL NOT NULL
+                );
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS vault_docs_fts USING fts5(
+                    file_name, content, content='vault_docs', content_rowid='rowid'
+                );
+
+                CREATE TABLE IF NOT EXISTS todo_items (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    due_at REAL DEFAULT 0,
+                    completed INTEGER DEFAULT 0,
+                    project_id TEXT DEFAULT '',
+                    conversation_id TEXT DEFAULT '',
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS undo_journal (
+                    id TEXT PRIMARY KEY,
+                    op_type TEXT NOT NULL,
+                    source_path TEXT NOT NULL,
+                    target_path TEXT DEFAULT '',
+                    backup_path TEXT DEFAULT '',
+                    reversible INTEGER DEFAULT 0,
+                    detail TEXT DEFAULT '',
+                    undone INTEGER DEFAULT 0,
+                    created_at REAL NOT NULL
+                );
+
                 CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
                     INSERT INTO memories_fts(rowid, category, key, content)
                     VALUES (new.id, new.category, new.key, new.content);
@@ -436,6 +509,12 @@ class AriaDatabase:
 
             # Safe incremental schema upgrades for existing aria.db databases
             self._ensure_column(conn, "conversations", "manual_title", "INTEGER DEFAULT 0")
+            self._ensure_column(conn, "conversations", "pinned", "INTEGER DEFAULT 0")
+            self._ensure_column(conn, "conversations", "archived", "INTEGER DEFAULT 0")
+            self._ensure_column(conn, "conversations", "project_id", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "conversations", "draft_text", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "conversations", "parent_conv_id", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "conversations", "branch_point_msg_id", "INTEGER DEFAULT 0")
             self._ensure_column(conn, "tasks", "conversation_id", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "tasks", "current_operation", "TEXT DEFAULT ''")
             self._ensure_column(conn, "tasks", "verification_json", "TEXT DEFAULT '{}'")
@@ -444,6 +523,23 @@ class AriaDatabase:
             self._ensure_column(conn, "messages", "task_id", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "messages", "metadata_json", "TEXT DEFAULT '{}'")
             self._ensure_column(conn, "artifacts", "conversation_id", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "artifacts", "project_id", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "artifacts", "bookmarked", "INTEGER DEFAULT 0")
+
+            conn.executescript(
+                """
+                CREATE TRIGGER IF NOT EXISTS vault_docs_ai AFTER INSERT ON vault_docs BEGIN
+                    INSERT INTO vault_docs_fts(rowid, file_name, content) VALUES (new.rowid, new.file_name, new.content);
+                END;
+                CREATE TRIGGER IF NOT EXISTS vault_docs_ad AFTER DELETE ON vault_docs BEGIN
+                    INSERT INTO vault_docs_fts(vault_docs_fts, rowid, file_name, content) VALUES ('delete', old.rowid, old.file_name, old.content);
+                END;
+                CREATE TRIGGER IF NOT EXISTS vault_docs_au AFTER UPDATE ON vault_docs BEGIN
+                    INSERT INTO vault_docs_fts(vault_docs_fts, rowid, file_name, content) VALUES ('delete', old.rowid, old.file_name, old.content);
+                    INSERT INTO vault_docs_fts(rowid, file_name, content) VALUES (new.rowid, new.file_name, new.content);
+                END;
+                """
+            )
 
             conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_conv ON tasks(conversation_id, created_at)")
@@ -614,20 +710,29 @@ class AriaDatabase:
 
     # ── Conversations ─────────────────────────────────────────────────────────
 
-    def create_conversation(self, title: str = "New Chat", conv_id: str | None = None) -> dict[str, Any]:
+    def create_conversation(
+        self,
+        title: str = "New Chat",
+        conv_id: str | None = None,
+        project_id: str = "",
+        parent_conv_id: str = "",
+        branch_point_msg_id: int = 0,
+    ) -> dict[str, Any]:
         now = time.time()
         cid = conv_id or f"conv-{uuid.uuid4().hex[:8]}"
         clean_title = (title or "New Chat").strip()[:80] or "New Chat"
         with self._lock, self._connect() as conn:
             conn.execute(
-                "INSERT OR IGNORE INTO conversations(id, title, status, active_task_id, pending_clarification_json, created_at, updated_at, last_activity_at) "
-                "VALUES (?, ?, 'IDLE', '', '{}', ?, ?, ?)",
-                (cid, clean_title, now, now, now),
+                "INSERT OR IGNORE INTO conversations(id, title, status, active_task_id, pending_clarification_json, project_id, parent_conv_id, branch_point_msg_id, created_at, updated_at, last_activity_at) "
+                "VALUES (?, ?, 'IDLE', '', '{}', ?, ?, ?, ?, ?, ?)",
+                (cid, clean_title, project_id, parent_conv_id, int(branch_point_msg_id or 0), now, now, now),
             )
             row = conn.execute("SELECT * FROM conversations WHERE id = ?", (cid,)).fetchone()
             return self._row_to_conv(row) if row else {
                 "id": cid, "title": clean_title, "status": "IDLE",
                 "active_task_id": "", "pending_clarification": {},
+                "pinned": 0, "archived": 0, "project_id": project_id, "draft_text": "",
+                "parent_conv_id": parent_conv_id, "branch_point_msg_id": branch_point_msg_id,
                 "created_at": now, "updated_at": now, "last_activity_at": now,
             }
 
@@ -638,6 +743,11 @@ class AriaDatabase:
             d["pending_clarification"] = json.loads(d.pop("pending_clarification_json", "{}") or "{}")
         except Exception:
             d["pending_clarification"] = {}
+        d["pinned"] = bool(d.get("pinned", 0))
+        d["archived"] = bool(d.get("archived", 0))
+        d["project_id"] = str(d.get("project_id") or "")
+        d["draft_text"] = str(d.get("draft_text") or "")
+        d["parent_conv_id"] = str(d.get("parent_conv_id") or "")
         return d
 
     def update_conversation(
@@ -649,6 +759,10 @@ class AriaDatabase:
         pending_clarification: dict | None = None,
         bump_activity: bool = True,
         manual_title: bool | None = None,
+        pinned: bool | None = None,
+        archived: bool | None = None,
+        project_id: str | None = None,
+        draft_text: str | None = None,
     ) -> bool:
         if not conv_id:
             return False
@@ -676,12 +790,30 @@ class AriaDatabase:
         if pending_clarification is not None:
             sets.append("pending_clarification_json = ?")
             vals.append(json.dumps(pending_clarification))
+        if pinned is not None:
+            sets.append("pinned = ?")
+            vals.append(1 if pinned else 0)
+        if archived is not None:
+            sets.append("archived = ?")
+            vals.append(1 if archived else 0)
+        if project_id is not None:
+            sets.append("project_id = ?")
+            vals.append(str(project_id or ""))
+        if draft_text is not None:
+            sets.append("draft_text = ?")
+            vals.append(str(draft_text or "")[:12000])
         vals.append(conv_id)
         with self._lock, self._connect() as conn:
             cur = conn.execute(f"UPDATE conversations SET {', '.join(sets)} WHERE id = ?", vals)
             return cur.rowcount > 0
 
-    def list_conversations(self, query: str = "", limit: int = 60) -> list[dict[str, Any]]:
+    def list_conversations(
+        self,
+        query: str = "",
+        limit: int = 80,
+        include_archived: bool = False,
+        project_id: str = "",
+    ) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
             sql = """
                 SELECT c.*,
@@ -692,12 +824,20 @@ class AriaDatabase:
                     (SELECT COUNT(*) FROM artifacts a WHERE a.conversation_id = c.id) AS artifact_count
                 FROM conversations c
             """
+            where: list[str] = []
             params: list[Any] = []
+            if not include_archived:
+                where.append("COALESCE(c.archived, 0) = 0")
+            if project_id:
+                where.append("COALESCE(c.project_id, '') = ?")
+                params.append(project_id)
             if query.strip():
-                sql += " WHERE c.title LIKE ? OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.content LIKE ?)"
+                where.append("(c.title LIKE ? OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.content LIKE ?))")
                 like = f"%{query.strip()}%"
                 params.extend([like, like])
-            sql += " ORDER BY (CASE WHEN c.active_task_id != '' THEN 0 ELSE 1 END), c.last_activity_at DESC LIMIT ?"
+            if where:
+                sql += " WHERE " + " AND ".join(where)
+            sql += " ORDER BY (CASE WHEN c.active_task_id != '' THEN 0 ELSE 1 END), COALESCE(c.pinned, 0) DESC, c.last_activity_at DESC LIMIT ?"
             params.append(limit)
             rows = conn.execute(sql, params).fetchall()
             out = []
@@ -706,6 +846,37 @@ class AriaDatabase:
                 d["is_running"] = bool(d.get("active_task_id")) or d.get("status") in _ACTIVE_DB_STATES
                 out.append(d)
             return out
+
+    def branch_conversation(self, source_conv_id: str, before_message_id: int) -> dict[str, Any] | None:
+        """Create a non-destructive branched conversation preserving original history intact."""
+        src = self.get_conversation(source_conv_id)
+        if not src:
+            return None
+        base_title = str(src.get("title") or "Branch").strip()
+        branch_title = f"{base_title[:68]} (Branch)" if "(Branch)" not in base_title else base_title[:80]
+        branched = self.create_conversation(
+            title=branch_title,
+            project_id=str(src.get("project_id") or ""),
+            parent_conv_id=source_conv_id,
+            branch_point_msg_id=int(before_message_id),
+        )
+        prior_msgs = [m for m in (src.get("messages") or []) if int(m["id"]) < int(before_message_id)]
+        with self._lock, self._connect() as conn:
+            for m in prior_msgs:
+                conn.execute(
+                    "INSERT INTO messages(session_id, conversation_id, task_id, role, content, attachments_json, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        "default",
+                        branched["id"],
+                        str(m.get("task_id") or ""),
+                        str(m.get("role") or "user"),
+                        str(m.get("content") or ""),
+                        json.dumps(m.get("attachments") or []),
+                        json.dumps(m.get("metadata") or {}),
+                        float(m.get("created_at") or time.time()),
+                    ),
+                )
+        return self.get_conversation(branched["id"])
 
     def get_conversation(self, conv_id: str) -> dict[str, Any] | None:
         if not conv_id:
@@ -1014,13 +1185,16 @@ class AriaDatabase:
             "created_at": now,
         }
 
-    def list_artifacts(self, query: str = "", limit: int = 100, conversation_id: str = "") -> list[dict]:
+    def list_artifacts(self, query: str = "", limit: int = 100, conversation_id: str = "", project_id: str = "") -> list[dict]:
         with self._lock, self._connect() as conn:
             where = []
             params: list[Any] = []
             if conversation_id:
                 where.append("conversation_id = ?")
                 params.append(conversation_id)
+            if project_id:
+                where.append("COALESCE(project_id, '') = ?")
+                params.append(project_id)
             if query.strip():
                 like = f"%{query.strip()}%"
                 where.append("(name LIKE ? OR file_path LIKE ?)")
@@ -1028,15 +1202,36 @@ class AriaDatabase:
             sql = "SELECT * FROM artifacts"
             if where:
                 sql += " WHERE " + " AND ".join(where)
-            sql += " ORDER BY created_at DESC LIMIT ?"
+            sql += " ORDER BY COALESCE(bookmarked, 0) DESC, created_at DESC LIMIT ?"
             params.append(limit)
             rows = conn.execute(sql, params).fetchall()
             items = []
             for r in rows:
                 d = dict(r)
                 d["exists"] = Path(d["file_path"]).exists()
+                d["bookmarked"] = bool(d.get("bookmarked", 0))
+                d["project_id"] = str(d.get("project_id") or "")
                 items.append(d)
             return items
+
+    def update_artifact_meta(self, artifact_id: str, project_id: str | None = None, bookmarked: bool | None = None) -> dict | None:
+        sets: list[str] = []
+        vals: list[Any] = []
+        if project_id is not None:
+            sets.append("project_id = ?")
+            vals.append(str(project_id or ""))
+        if bookmarked is not None:
+            sets.append("bookmarked = ?")
+            vals.append(1 if bookmarked else 0)
+        if not sets:
+            return None
+        vals.append(artifact_id)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(f"UPDATE artifacts SET {', '.join(sets)} WHERE id = ?", vals)
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute("SELECT * FROM artifacts WHERE id = ?", (artifact_id,)).fetchone()
+            return dict(row) if row else None
 
     def delete_artifact_record(self, artifact_id: str) -> bool:
         with self._lock, self._connect() as conn:
@@ -1454,6 +1649,340 @@ class AriaDatabase:
         with self._lock, self._connect() as conn:
             rows = conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
             return [dict(r) for r in rows]
+
+    # ── Project Workspaces ────────────────────────────────────────────────────
+
+    def create_project(self, name: str, description: str = "", context_note: str = "", folder_path: str = "") -> dict[str, Any]:
+        pid = f"proj-{uuid.uuid4().hex[:8]}"
+        now = time.time()
+        clean_name = (name or "Workspace").strip()[:64] or "Workspace"
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO projects(id, name, description, context_note, folder_path, archived, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+                (pid, clean_name, description.strip()[:400], context_note.strip()[:2000], folder_path.strip()[:500], now, now),
+            )
+            row = conn.execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone()
+            return dict(row) if row else {"id": pid, "name": clean_name}
+
+    def list_projects(self, include_archived: bool = False) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            where = "" if include_archived else " WHERE COALESCE(archived, 0) = 0"
+            rows = conn.execute(
+                f"""
+                SELECT p.*,
+                    (SELECT COUNT(*) FROM conversations c WHERE c.project_id = p.id AND COALESCE(c.archived, 0) = 0) AS conversation_count,
+                    (SELECT COUNT(*) FROM bookmarks b WHERE b.project_id = p.id) AS bookmark_count,
+                    (SELECT COUNT(*) FROM artifacts a WHERE a.project_id = p.id) AS artifact_count
+                FROM projects p{where} ORDER BY p.updated_at DESC
+                """
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["archived"] = bool(d.get("archived", 0))
+                out.append(d)
+            return out
+
+    def get_project(self, project_id: str) -> dict[str, Any] | None:
+        if not project_id:
+            return None
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+            return dict(row) if row else None
+
+    def update_project(
+        self,
+        project_id: str,
+        name: str | None = None,
+        description: str | None = None,
+        context_note: str | None = None,
+        folder_path: str | None = None,
+        archived: bool | None = None,
+    ) -> dict[str, Any] | None:
+        sets = ["updated_at = ?"]
+        vals: list[Any] = [time.time()]
+        if name is not None:
+            sets.append("name = ?")
+            vals.append(name.strip()[:64] or "Workspace")
+        if description is not None:
+            sets.append("description = ?")
+            vals.append(description.strip()[:400])
+        if context_note is not None:
+            sets.append("context_note = ?")
+            vals.append(context_note.strip()[:2000])
+        if folder_path is not None:
+            sets.append("folder_path = ?")
+            vals.append(folder_path.strip()[:500])
+        if archived is not None:
+            sets.append("archived = ?")
+            vals.append(1 if archived else 0)
+        vals.append(project_id)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(f"UPDATE projects SET {', '.join(sets)} WHERE id = ?", vals)
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+            return dict(row) if row else None
+
+    def delete_project(self, project_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            conn.execute("UPDATE conversations SET project_id = '' WHERE project_id = ?", (project_id,))
+            conn.execute("UPDATE bookmarks SET project_id = '' WHERE project_id = ?", (project_id,))
+            conn.execute("UPDATE artifacts SET project_id = '' WHERE project_id = ?", (project_id,))
+            cur = conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+            return cur.rowcount > 0
+
+    # ── Bookmarks & Saved Response Library ────────────────────────────────────
+
+    def add_bookmark(
+        self,
+        title: str,
+        content: str,
+        kind: str = "answer",
+        payload: dict[str, Any] | None = None,
+        conversation_id: str = "",
+        message_id: int = 0,
+        project_id: str = "",
+        tags: str = "",
+    ) -> dict[str, Any]:
+        bid = f"bm-{uuid.uuid4().hex[:8]}"
+        now = time.time()
+        clean_title = (title or "Saved Response").strip()[:120]
+        clean_kind = kind if kind in ("answer", "code", "diagram", "widget", "chart") else "answer"
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO bookmarks(id, title, kind, content, payload_json, conversation_id, message_id, project_id, tags, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (bid, clean_title, clean_kind, str(content or "")[:12000], json.dumps(payload or {}), conversation_id, int(message_id or 0), project_id, tags[:120], now),
+            )
+            row = conn.execute("SELECT * FROM bookmarks WHERE id = ?", (bid,)).fetchone()
+            return self._row_to_bookmark(row) if row else {"id": bid, "title": clean_title, "kind": clean_kind}
+
+    @staticmethod
+    def _row_to_bookmark(r: sqlite3.Row) -> dict[str, Any]:
+        d = dict(r)
+        try:
+            d["payload"] = json.loads(d.pop("payload_json", "{}") or "{}")
+        except Exception:
+            d["payload"] = {}
+        return d
+
+    def list_bookmarks(self, query: str = "", kind: str = "", project_id: str = "", limit: int = 120) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            sql = (
+                "SELECT b.*, COALESCE(c.title, '') AS conversation_title "
+                "FROM bookmarks b LEFT JOIN conversations c ON b.conversation_id = c.id"
+            )
+            where: list[str] = []
+            params: list[Any] = []
+            if kind:
+                where.append("b.kind = ?")
+                params.append(kind)
+            if project_id:
+                where.append("b.project_id = ?")
+                params.append(project_id)
+            if query.strip():
+                like = f"%{query.strip()}%"
+                where.append("(b.title LIKE ? OR b.content LIKE ? OR b.tags LIKE ?)")
+                params.extend([like, like, like])
+            if where:
+                sql += " WHERE " + " AND ".join(where)
+            sql += " ORDER BY b.created_at DESC LIMIT ?"
+            params.append(limit)
+            return [self._row_to_bookmark(r) for r in conn.execute(sql, params).fetchall()]
+
+    def delete_bookmark(self, bookmark_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM bookmarks WHERE id = ?", (bookmark_id,))
+            return cur.rowcount > 0
+
+    # ── Local Knowledge Vault (User-Selected Folders + SQLite FTS5) ───────────
+
+    def register_vault_folder(self, folder_path: str, label: str = "") -> dict[str, Any]:
+        p = str(Path(folder_path).resolve())
+        fid = uuid.uuid5(uuid.NAMESPACE_URL, p.lower()).hex[:10]
+        now = time.time()
+        lbl = (label or Path(p).name or p)[:64]
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO vault_folders(id, folder_path, label, last_indexed_at, doc_count, created_at) VALUES (?, ?, ?, 0, 0, ?) "
+                "ON CONFLICT(folder_path) DO UPDATE SET label = excluded.label",
+                (fid, p, lbl, now),
+            )
+            row = conn.execute("SELECT * FROM vault_folders WHERE folder_path = ?", (p,)).fetchone()
+            return dict(row) if row else {"id": fid, "folder_path": p, "label": lbl}
+
+    def list_vault_folders(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            return [dict(r) for r in conn.execute("SELECT * FROM vault_folders ORDER BY created_at DESC").fetchall()]
+
+    def remove_vault_folder(self, folder_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM vault_docs WHERE folder_id = ?", (folder_id,))
+            cur = conn.execute("DELETE FROM vault_folders WHERE id = ?", (folder_id,))
+            return cur.rowcount > 0
+
+    def upsert_vault_doc(self, folder_id: str, file_path: str, file_name: str, page_num: int, mtime: float, content: str) -> None:
+        key = f"{file_path}#p{page_num}"
+        did = uuid.uuid5(uuid.NAMESPACE_URL, key.lower()).hex[:14]
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO vault_docs(id, folder_id, file_path, file_name, page_num, mtime, content, indexed_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(file_path) DO UPDATE SET
+                    file_name = excluded.file_name,
+                    page_num = excluded.page_num,
+                    mtime = excluded.mtime,
+                    content = excluded.content,
+                    indexed_at = excluded.indexed_at
+                """,
+                (did, folder_id, key, file_name[:120], int(page_num or 0), float(mtime), content[:24000], now),
+            )
+
+    def finalize_vault_folder_index(self, folder_id: str) -> int:
+        with self._lock, self._connect() as conn:
+            cnt = int(conn.execute("SELECT COUNT(*) FROM vault_docs WHERE folder_id = ?", (folder_id,)).fetchone()[0])
+            conn.execute("UPDATE vault_folders SET last_indexed_at = ?, doc_count = ? WHERE id = ?", (time.time(), cnt, folder_id))
+            return cnt
+
+    def get_vault_doc_mtimes(self, folder_id: str) -> dict[str, float]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT file_path, mtime FROM vault_docs WHERE folder_id = ?", (folder_id,)).fetchall()
+            return {str(r["file_path"]).split("#p", 1)[0]: float(r["mtime"]) for r in rows}
+
+    def search_vault_fts(self, query: str, limit: int = 12) -> list[dict[str, Any]]:
+        tokens = [
+            t.lower()
+            for t in "".join(c if c.isalnum() else " " for c in (query or "")).split()
+            if len(t) >= 2 and t.lower() not in self._SEARCH_STOPWORDS
+        ]
+        if not tokens:
+            return []
+        fts_q = " OR ".join(f'"{t}"' for t in tokens[:8])
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT d.id, d.folder_id, d.file_path, d.file_name, d.page_num, snippet(vault_docs_fts, 1, '<b>', '</b>', '…', 24) AS snippet "
+                    "FROM vault_docs_fts f JOIN vault_docs d ON d.rowid = f.rowid "
+                    "WHERE vault_docs_fts MATCH ? ORDER BY bm25(vault_docs_fts) LIMIT ?",
+                    (fts_q, limit),
+                ).fetchall()
+                out = []
+                for r in rows:
+                    d = dict(r)
+                    d["excerpt"] = d.get("snippet", "")
+                    d["real_path"] = str(d.get("file_path") or "").split("#p", 1)[0]
+                    out.append(d)
+                return out
+            except Exception:
+                return []
+            finally:
+                conn.close()
+
+    def get_vault_docs_by_ids(self, doc_ids: list[str]) -> list[dict[str, Any]]:
+        ids = [str(x).strip() for x in (doc_ids or []) if str(x).strip()][:5]
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT id, file_name, file_path, page_num, content FROM vault_docs WHERE id IN ({placeholders})",
+                ids,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ── Local Tasks & Reminders ───────────────────────────────────────────────
+
+    def add_todo(self, title: str, due_at: float = 0.0, project_id: str = "", conversation_id: str = "") -> dict[str, Any]:
+        tid = f"todo-{uuid.uuid4().hex[:8]}"
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO todo_items(id, title, due_at, completed, project_id, conversation_id, created_at) VALUES (?, ?, ?, 0, ?, ?, ?)",
+                (tid, (title or "").strip()[:240], float(due_at or 0.0), project_id, conversation_id, now),
+            )
+            row = conn.execute("SELECT * FROM todo_items WHERE id = ?", (tid,)).fetchone()
+            return dict(row) if row else {"id": tid, "title": title, "completed": False}
+
+    def list_todos(self, project_id: str = "", include_completed: bool = True) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            sql = "SELECT * FROM todo_items"
+            where: list[str] = []
+            params: list[Any] = []
+            if project_id:
+                where.append("project_id = ?")
+                params.append(project_id)
+            if not include_completed:
+                where.append("completed = 0")
+            if where:
+                sql += " WHERE " + " AND ".join(where)
+            sql += " ORDER BY completed ASC, CASE WHEN due_at > 0 THEN 0 ELSE 1 END, due_at ASC, created_at DESC LIMIT 120"
+            rows = conn.execute(sql, params).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["completed"] = bool(d.get("completed", 0))
+                out.append(d)
+            return out
+
+    def toggle_todo(self, todo_id: str, completed: bool) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("UPDATE todo_items SET completed = ? WHERE id = ?", (1 if completed else 0, todo_id))
+            return cur.rowcount > 0
+
+    def delete_todo(self, todo_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM todo_items WHERE id = ?", (todo_id,))
+            return cur.rowcount > 0
+
+    # ── Scoped File Undo Journal ──────────────────────────────────────────────
+
+    def log_file_op(
+        self,
+        op_type: str,
+        source_path: str,
+        target_path: str = "",
+        backup_path: str = "",
+        reversible: bool = False,
+        detail: str = "",
+    ) -> str:
+        oid = f"op-{uuid.uuid4().hex[:8]}"
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO undo_journal(id, op_type, source_path, target_path, backup_path, reversible, detail, undone, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)",
+                (oid, op_type[:32], source_path[:500], target_path[:500], backup_path[:500], 1 if reversible else 0, detail[:300], time.time()),
+            )
+            conn.execute("DELETE FROM undo_journal WHERE id NOT IN (SELECT id FROM undo_journal ORDER BY created_at DESC LIMIT 80)")
+        return oid
+
+    def list_file_ops(self, limit: int = 30) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT * FROM undo_journal ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["reversible"] = bool(d.get("reversible", 0))
+                d["undone"] = bool(d.get("undone", 0))
+                out.append(d)
+            return out
+
+    def get_file_op(self, op_id: str) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM undo_journal WHERE id = ?", (op_id,)).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["reversible"] = bool(d.get("reversible", 0))
+            d["undone"] = bool(d.get("undone", 0))
+            return d
+
+    def mark_file_op_undone(self, op_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("UPDATE undo_journal SET undone = 1 WHERE id = ?", (op_id,))
+            return cur.rowcount > 0
 
 
 db = AriaDatabase()

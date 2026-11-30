@@ -13,6 +13,9 @@ from typing import Any
 
 from core.canvas_schema import (
     ALLOWED_WIDGET_TEMPLATES,
+    SafeMathExpression,
+    _SAFE_CONSTS,
+    _SAFE_FUNCS,
     get_component_capabilities,
     get_component_visualization_families,
     normalize_component_type,
@@ -183,50 +186,212 @@ def verify_visual_contract_alignment(
         if family_req not in families:
             return False, f"Component '{ctype}' (families={sorted(families)}) does not match visualization family '{family_req}'."
 
-    # Guard against flowcharts masquerading as probability distributions or continuous curves
+    # Only block unrequested flowcharts masquerading as probability density / curve explanations
+    # when the user did NOT explicitly ask for a flowchart or procedural step diagram.
     cmd_low = f"{(contract.raw_command if contract else '')} {subj_req}".lower()
-    if ctype == "flowchart" and re.search(
+    explicit_flow_intent = (
+        normalize_component_type(exact_req) == "flowchart"
+        or family_req == VisualizationFamily.PROCESS_FLOWCHART
+        or (dv is not None and dv.type == DeliverableType.FLOWCHART)
+        or bool(re.search(r"\b(?:flow\s*chart|process\s+flow|procedure|algorithm|steps\s+to\s+(?:calculate|compute|derive|find)|workflow|decision\s+tree)\b", cmd_low))
+    )
+    if ctype == "flowchart" and not explicit_flow_intent and re.search(
         r"\b(?:probability\s+distribution|probability\s+density|bell\s+curve|normal\s+distribution|gaussian|\bpdf\b|\bcdf\b)\b",
         cmd_low,
     ):
         return False, "A flowchart cannot satisfy a probability distribution / density curve explanation."
 
-    # 4. Data fidelity for user-supplied or attached datasets
+    # 4. Exact dataset fidelity (category-to-value mapping, ordering, duplicates, units, series, scatter pairs)
     if provenance in ("user_supplied", "attached_file") and isinstance(eq_or_data, dict):
         exp_labels = [str(x).strip() for x in (eq_or_data.get("labels") or []) if str(x).strip()]
-        exp_vals = [float(v) for v in (eq_or_data.get("values") or []) if isinstance(v, (int, float))]
+        exp_vals = [float(v) for v in (eq_or_data.get("values") or []) if isinstance(v, (int, float)) and not isinstance(v, bool)]
         exp_pts = eq_or_data.get("points") or []
-        if exp_labels:
-            got_labels_low = [str(l).strip().lower() for l in (data.get("labels") or [])]
-            for el in exp_labels:
-                el_low = el.lower()
-                if not any(el_low == gl or el_low in gl or gl in el_low for gl in got_labels_low):
-                    return False, f"Supplied category label '{el}' missing from {ctype}."
-        if exp_vals:
-            got_vals = _extract_numeric_series_values(comp)
-            for ev in exp_vals:
-                tol = max(1e-3, abs(ev) * 1e-3)
-                if not any(abs(gv - ev) <= tol for gv in got_vals):
-                    return False, f"Supplied numerical value {ev} missing from {ctype}."
+        exp_series = eq_or_data.get("series") or []
+        exp_unit = str(
+            eq_or_data.get("unit")
+            or ((dv.required_labels_units.get("unit") if dv and isinstance(dv.required_labels_units, dict) else "") or "")
+        ).strip()
+        got_series = [s for s in (data.get("series") or []) if isinstance(s, dict)]
+
+        if exp_unit:
+            unit_corpus = " ".join([
+                str(data.get("unit") or ""),
+                str(data.get("y_unit") or ""),
+                str(data.get("x_unit") or ""),
+                str(data.get("y_label") or ""),
+                str(data.get("title") or ""),
+                str(comp.get("title") or ""),
+                " ".join(str(s.get("name") or "") for s in got_series),
+            ]).lower()
+            if exp_unit.lower() not in unit_corpus:
+                return False, f"Expected unit '{exp_unit}' missing from {ctype}."
+
+        if exp_labels and exp_vals and len(exp_labels) == len(exp_vals):
+            got_labels = [str(l).strip() for l in (data.get("labels") or [])]
+            if not got_series:
+                return False, f"Chart '{ctype}' contains no numerical data series."
+            got_vals_primary = [
+                float(v) for v in (got_series[0].get("values") or [])
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+            ]
+            if len(got_labels) != len(exp_labels) or len(got_vals_primary) != len(exp_vals):
+                return False, (
+                    f"Dataset cardinality mismatch in {ctype}: expected {len(exp_labels)} categories/values, "
+                    f"got {len(got_labels)} labels and {len(got_vals_primary)} values."
+                )
+            for idx_item, (el, ev) in enumerate(zip(exp_labels, exp_vals)):
+                gl_l = got_labels[idx_item].lower()
+                el_l = el.lower()
+                if not (el_l == gl_l or el_l in gl_l or gl_l in el_l):
+                    return False, f"Category order/mapping mismatch at position {idx_item + 1}: expected '{el}', got '{got_labels[idx_item]}'."
+                gv = got_vals_primary[idx_item]
+                tol = max(1e-3, abs(ev) * 1e-4)
+                if abs(gv - ev) > tol:
+                    return False, f"Value mismatch for category '{el}': expected {ev}, got {gv}."
+            if isinstance(exp_series, list) and len(exp_series) > 1:
+                if len(got_series) < len(exp_series):
+                    return False, f"Expected {len(exp_series)} series in {ctype}, got {len(got_series)}."
+                for s_idx, es in enumerate(exp_series):
+                    es_vals = [float(v) for v in (es.get("values") or []) if isinstance(v, (int, float))]
+                    gs_vals = [float(v) for v in (got_series[s_idx].get("values") or []) if isinstance(v, (int, float))]
+                    if len(es_vals) != len(gs_vals) or any(abs(gv - ev) > max(1e-3, abs(ev) * 1e-4) for ev, gv in zip(es_vals, gs_vals)):
+                        return False, f"Series {s_idx + 1} ('{es.get('name', '')}') values do not match supplied data."
+        else:
+            if exp_labels:
+                got_labels_low = [str(l).strip().lower() for l in (data.get("labels") or [])]
+                if len(got_labels_low) != len(exp_labels):
+                    return False, f"Expected {len(exp_labels)} category labels in {ctype}, got {len(got_labels_low)}."
+                used_lbl_idx: set[int] = set()
+                for el in exp_labels:
+                    el_low = el.lower()
+                    hit = next(
+                        (j for j, gl in enumerate(got_labels_low) if j not in used_lbl_idx and (el_low == gl or el_low in gl or gl in el_low)),
+                        None,
+                    )
+                    if hit is None:
+                        return False, f"Supplied category label '{el}' missing or duplicate count mismatch in {ctype}."
+                    used_lbl_idx.add(hit)
+            if exp_vals:
+                got_vals = _extract_numeric_series_values(comp)
+                if len(got_vals) != len(exp_vals):
+                    return False, f"Expected {len(exp_vals)} numerical values in {ctype}, got {len(got_vals)}."
+                used_val_idx: set[int] = set()
+                for ev in exp_vals:
+                    tol = max(1e-3, abs(ev) * 1e-4)
+                    hit = next((j for j, gv in enumerate(got_vals) if j not in used_val_idx and abs(gv - ev) <= tol), None)
+                    if hit is None:
+                        return False, f"Supplied numerical value {ev} missing or duplicate mismatch in {ctype}."
+                    used_val_idx.add(hit)
         if exp_pts:
             got_pts = _extract_scatter_points(comp)
+            if len(got_pts) != len(exp_pts):
+                return False, f"Expected {len(exp_pts)} scatter points in {ctype}, got {len(got_pts)}."
+            used_pt_idx: set[int] = set()
             for pt in exp_pts:
                 px, py = float(pt["x"]), float(pt["y"])
-                if not any(abs(gx - px) <= 1e-3 and abs(gy - py) <= 1e-3 for gx, gy in got_pts):
-                    return False, f"Supplied scatter point ({px}, {py}) missing from {ctype}."
+                hit = next(
+                    (j for j, (gx, gy) in enumerate(got_pts) if j not in used_pt_idx and abs(gx - px) <= 1e-3 and abs(gy - py) <= 1e-3),
+                    None,
+                )
+                if hit is None:
+                    return False, f"Supplied scatter point ({px}, {py}) missing or unmatched in {ctype}."
+                used_pt_idx.add(hit)
 
-    # 5. Equation fidelity for user-supplied formulas
+    # 5. Normalized expression & bounded numerical equivalence verification for user-supplied equations
     if provenance == "user_supplied" and isinstance(eq_or_data, str) and eq_or_data.strip():
         if ctype in ("math_graph", "interactive_widget", "interactive_demo"):
-            expr_corpus = " ".join(
-                [str(data.get("expression") or "")]
-                + [str(e.get("expr") if isinstance(e, dict) else e) for e in (data.get("expressions") or [])]
-            ).lower().replace("**", "^")
-            req_expr_l = eq_or_data.lower().replace("**", "^")
+            req_rhs = re.sub(r"^\s*[A-Za-z_][A-Za-z0-9_]{0,15}(?:\s*\([^)]*\))?\s*=\s*", "", eq_or_data.strip())
+            got_exprs: list[str] = []
+            if str(data.get("expression") or "").strip():
+                got_exprs.append(str(data["expression"]).strip())
+            for item_e in (data.get("expressions") or []):
+                e_txt = str(item_e.get("expr") if isinstance(item_e, dict) else item_e or "").strip()
+                if e_txt and e_txt not in got_exprs:
+                    got_exprs.append(e_txt)
+            for item_s in (data.get("series") or []):
+                if isinstance(item_s, dict) and str(item_s.get("expr") or "").strip():
+                    s_txt = str(item_s["expr"]).strip()
+                    if s_txt not in got_exprs:
+                        got_exprs.append(s_txt)
+            if not got_exprs:
+                return False, "Mathematical component contains no plottable expression."
+            got_rhs = re.sub(r"^\s*[A-Za-z_][A-Za-z0-9_]{0,15}(?:\s*\([^)]*\))?\s*=\s*", "", got_exprs[0])
+
+            expr_corpus = " ".join(got_exprs).lower().replace("**", "^")
+            req_expr_l = req_rhs.lower().replace("**", "^")
             for fn_tok in ("sin", "cos", "tan", "exp", "log", "sqrt", "normpdf"):
                 if re.search(rf"\b{fn_tok}\b", req_expr_l) and fn_tok not in expr_corpus:
                     if not (fn_tok == "log" and "ln" in expr_corpus):
                         return False, f"Requested function '{fn_tok}' missing from plotted expression."
+
+            var_sym = str(data.get("variable") or "x").strip() or "x"
+            got_env: dict[str, float] = {}
+            for ck, cv in (data.get("constants") or {}).items():
+                try:
+                    got_env[str(ck).strip()] = float(cv["value"] if isinstance(cv, dict) else cv)
+                except Exception:
+                    pass
+            for p in (data.get("parameters") or []):
+                if isinstance(p, dict) and p.get("id"):
+                    try:
+                        got_env[str(p["id"]).strip()] = float(p.get("default", 1.0))
+                    except Exception:
+                        pass
+            extra_vars = set(got_env.keys())
+            req_tokens = [
+                t for t in re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", req_rhs)
+                if t not in _SAFE_FUNCS and t not in _SAFE_CONSTS
+            ]
+            req_var = var_sym if var_sym in req_tokens else (req_tokens[0] if len(set(req_tokens) - extra_vars) == 1 else var_sym)
+            req_extra = set(req_tokens) - {req_var}
+            missing_params = req_extra - extra_vars
+            if missing_params and any(len(s) > 1 or s not in (var_sym,) for s in missing_params):
+                # Allow default constant parameters to be compared only if model bound same parameter names
+                return False, f"Requested symbol(s) {sorted(missing_params)} missing from component parameters/constants."
+
+            dom_raw = data.get("domain") if isinstance(data.get("domain"), dict) else {}
+            x_min = float(dom_raw["min"]) if "min" in dom_raw else float(data.get("x_min", -5.0))
+            x_max = float(dom_raw["max"]) if "max" in dom_raw else float(data.get("x_max", 5.0))
+            if x_max <= x_min:
+                return False, f"Invalid mathematical domain [{x_min}, {x_max}]."
+
+            try:
+                c_req = SafeMathExpression(req_rhs, extra_vars=req_extra | extra_vars, variable=req_var)
+                c_got = SafeMathExpression(got_rhs, extra_vars=extra_vars, variable=var_sym)
+                span = x_max - x_min
+                eps = min(1e-3, span * 1e-4)
+                probe_xs = [
+                    x_min + eps,
+                    x_min + span * 0.15,
+                    x_min + span * 0.35,
+                    x_min + span * 0.50,
+                    x_min + span * 0.65,
+                    x_min + span * 0.85,
+                    x_max - eps,
+                ]
+                if x_min < 0.0 < x_max:
+                    probe_xs.append(0.0)
+                checked_pts = 0
+                for px in probe_xs:
+                    env_req = {**got_env, req_var: px}
+                    env_got = {**got_env, var_sym: px}
+                    y_req = c_req.eval(env_req)
+                    y_got = c_got.eval(env_got)
+                    if y_req is None:
+                        continue
+                    if y_got is None:
+                        return False, f"Plotted formula failed at valid point {var_sym}={px:g}."
+                    checked_pts += 1
+                    tol = max(1e-3, abs(y_req) * 1e-3)
+                    if abs(y_got - y_req) > tol:
+                        return False, (
+                            f"Plotted equation '{got_rhs}' diverges numerically from requested '{req_rhs}' "
+                            f"at {var_sym}={px:g} (expected {y_req}, got {y_got})."
+                        )
+                if checked_pts < 2:
+                    return False, f"Requested domain [{x_min}, {x_max}] yielded insufficient valid sample points."
+            except ValueError as ve:
+                return False, f"Equation compilation failed verification: {ve}"
 
     # 6. Offline ungrounded empirical chart guard
     if provenance == "unavailable_offline" and ctype in ("bar_chart", "line_chart", "pie_chart", "donut_chart", "scatter_plot", "histogram"):
@@ -246,7 +411,8 @@ def verify_visual_contract_alignment(
     # Anti-sine fallback guard when user did NOT ask for trig/waves/harmonics
     if ctype == "math_graph" and not re.search(r"\b(?:sin|cos|trig|wave|oscill|harmonic|fourier|periodic|pendulum|ac|signal|frequency|phase|circle)\b", cmd_low):
         exprs_text = " ".join(
-            str(e.get("expr") if isinstance(e, dict) else e) for e in (data.get("expressions") or [])
+            [str(e.get("expr") if isinstance(e, dict) else e) for e in (data.get("expressions") or [])]
+            + [str(s.get("expr") or "") for s in (data.get("series") or []) if isinstance(s, dict)]
         ).lower()
         if re.fullmatch(r"[\s\d.*+\-/()]*\b(?:sin|cos)\s*\([^()]+\)[\s\d.*+\-/()]*", exprs_text.strip() or ""):
             return False, "Unrelated trigonometric sine/cosine function substituted for non-periodic subject."
@@ -595,10 +761,18 @@ class VerificationEngine:
                 else:
                     status = OutcomeStatus.VERIFIED
                     caps_summary = sorted({cap for c in valid_comps for cap in get_component_capabilities(c)})
+                    has_assumptions = any(isinstance(c.get("data"), dict) and bool(c["data"].get("assumptions")) for c in valid_comps)
+                    has_math_plot = any(normalize_component_type(c.get("type")) in ("math_graph", "interactive_widget", "interactive_demo") for c in valid_comps)
+                    notes: list[str] = []
+                    if has_math_plot:
+                        notes.append("bounded domain sampling")
+                    if has_assumptions:
+                        notes.append("includes model-stated scientific assumptions")
+                    note_str = f"; notes={'; '.join(notes)}" if notes else ""
                     detail = (
                         f"Validated {len(valid_comps)} visual component(s) "
                         f"({', '.join(normalize_component_type(c.get('type')) for c in valid_comps)}; "
-                        f"capabilities={caps_summary})"
+                        f"capabilities={caps_summary}{note_str})"
                     )
 
             elif key == "source_code_included":

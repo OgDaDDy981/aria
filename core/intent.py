@@ -960,10 +960,12 @@ def _has_explicit_math_formula(cmd: str) -> bool:
         return True
     if re.search(r"[A-Za-z_]\w*\s*\(\s*[A-Za-z_]\w*\s*\)\s*=", s):
         return True
-    if re.search(r"\b[yYfFgGhHpPvVsS]\s*=\s*[-+A-Za-z0-9_.\s\+\-\*/\^\(\)]{2,}", s):
-        # Exclude plain category assignments like "Q1 = 120" when no variable/operator exists
-        rhs = s.split("=", 1)[1]
-        if re.search(r"[a-zA-Z]|\^|[\+\-\*/]", rhs):
+    m_assign = re.search(r"\b(?:[yYfFgGhHpPvVsS]|[A-Za-z_]\w*\s*\([^)]*\))\s*=\s*([^\n,;]{2,80})", s)
+    if m_assign:
+        # Never treat multiple "Label = Number" data pairs (e.g. "X=10, Y=10, Z=30") as an algebraic equation
+        pair_cnt = len(re.findall(r"\b[A-Za-z0-9_]+\s*=\s*-?\d+(?:\.\d+)?(?:\s*%?)(?=\s*(?:[,;\n]|$))", s))
+        rhs = m_assign.group(1).strip()
+        if pair_cnt < 2 and re.search(r"[a-zA-Z]|\^|[\*/]|(?:\S\s*[\+\-]\s*\S)", rhs):
             return True
     if re.search(r"[a-zA-Z]\s*\^\s*[-+]?\d|\d+\s*\*?\s*[a-zA-Z]\s*[\+\-\^]", s):
         return True
@@ -1002,11 +1004,61 @@ def _extract_inline_dataset(cmd: str) -> dict[str, Any] | None:
     if not text or _has_explicit_math_formula(text):
         return None
 
+    # 0. Markdown 2-column or multi-column numeric table (e.g. "| Category | Value |\n|---|---|\n| Auth | 14 |")
+    md_rows: list[list[str]] = []
+    for raw_ln in text.splitlines():
+        st = raw_ln.strip()
+        if st.startswith("|") and st.endswith("|") and "|" in st[1:-1]:
+            cells = [c.strip() for c in st.strip("|").split("|")]
+            if cells and not all(re.fullmatch(r"[:\-\s]+", c or "-") for c in cells):
+                md_rows.append(cells)
+    if len(md_rows) >= 3 and len(md_rows[0]) >= 2:
+        hdr_cells = md_rows[0]
+        data_rows = md_rows[1:]
+        num_re = re.compile(r"^([\$₹€£])?\s*(-?\d+(?:,\d{3})*(?:\.\d+)?)\s*(%|GW|MW|kW|USD|EUR|INR|ms|s|m)?$", re.IGNORECASE)
+        parsed_lbls: list[str] = []
+        parsed_vals: list[float] = []
+        parsed_units: list[str] = []
+        for r in data_rows[:60]:
+            if len(r) < 2:
+                continue
+            nm = num_re.match(r[1].strip())
+            if nm and r[0]:
+                parsed_lbls.append(r[0][:60])
+                parsed_vals.append(float(nm.group(2).replace(",", "")))
+                u = (nm.group(1) or nm.group(3) or "").strip()
+                if u:
+                    parsed_units.append(u)
+        if len(parsed_lbls) >= 2 and len(parsed_lbls) == len(parsed_vals):
+            unit = parsed_units[0] if parsed_units and len(set(parsed_units)) == 1 else ""
+            out_tbl: dict[str, Any] = {
+                "labels": parsed_lbls,
+                "values": parsed_vals,
+                "points": [],
+                "unit": unit,
+                "ordered": True,
+                "x_label": hdr_cells[0][:40],
+                "y_label": hdr_cells[1][:40],
+            }
+            if len(hdr_cells) >= 3:
+                extra_series: list[dict[str, Any]] = [{"name": hdr_cells[1][:40], "values": parsed_vals}]
+                for ci in range(2, min(len(hdr_cells), 6)):
+                    col_vals: list[float] = []
+                    for r in data_rows[:60]:
+                        nm_c = num_re.match(r[ci].strip()) if ci < len(r) else None
+                        if nm_c:
+                            col_vals.append(float(nm_c.group(2).replace(",", "")))
+                    if len(col_vals) == len(parsed_lbls):
+                        extra_series.append({"name": hdr_cells[ci][:40], "values": col_vals})
+                if len(extra_series) >= 2:
+                    out_tbl["series"] = extra_series
+            return out_tbl
+
     # 1. Explicit scatter coordinate tuples: (x1, y1), (x2, y2), ...
     tuples = re.findall(r"\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)", text)
     if len(tuples) >= 2:
         pts = [{"x": float(a), "y": float(b)} for a, b in tuples[:60]]
-        return {"labels": [], "values": [], "points": pts, "unit": ""}
+        return {"labels": [], "values": [], "points": pts, "unit": "", "ordered": True}
 
     # Focus on data segment after leading request intro colon if that intro isn't itself a Label: Number pair
     data_text = text
@@ -1018,7 +1070,7 @@ def _extract_inline_dataset(cmd: str) -> dict[str, Any] | None:
 
     # 2. Label: Value or Label = Value pairs (supports years like 2021: 3.4%, currency $1,200, negative values)
     pair_re = re.compile(
-        r"""(?:^|[,;\n•\-]\s*|\band\s+)["']?([A-Za-z0-9][A-Za-z0-9 _\-&./()]{0,90}?)["']?\s*(?::|=|\bis\b)\s*([\$₹€£])?\s*(-?\d+(?:,\d{3})*(?:\.\d+)?)\s*(%|GW|MW|kW|kg|g|m|km|USD|EUR|INR|M|B|K)?(?=$|\s*[,;\n.]|\s+and\b)""",
+        r"""(?:^|[,;\n•\-]\s*|\band\s+)["']?([A-Za-z0-9][A-Za-z0-9 _\-&./()]{0,90}?)["']?\s*(?::|=|\bis\b)\s*([\$₹€£])?\s*(-?\d+(?:,\d{3})*(?:\.\d+)?)\s*(%|GW|MW|kW|kg|g|m|km|USD|EUR|INR|M|B|K)?(?=$|\s*[,;\n.]|\s+and\b|\s*\([^)]{1,28}\))""",
         re.IGNORECASE,
     )
     matches = list(pair_re.finditer(data_text))
@@ -1049,7 +1101,6 @@ def _extract_inline_dataset(cmd: str) -> dict[str, Any] | None:
             u = (m.group(2) or m.group(4) or "").strip()
             raw_pairs.append((lbl, val, u))
         if len(raw_pairs) >= 2:
-            # If pair 0 had extra narrative preamble (e.g. 'monthly coffee sales Q1'), trim to trailing label width matching peer labels
             peer_words = [len(p[0].split()) for p in raw_pairs[1:] if p[0].split()]
             max_peer_w = max(peer_words) if peer_words else 1
             first_words = raw_pairs[0][0].split()
@@ -1059,12 +1110,10 @@ def _extract_inline_dataset(cmd: str) -> dict[str, Any] | None:
             values = [p[1] for p in raw_pairs]
             units = [p[2] for p in raw_pairs if p[2]]
             unit = units[0] if units and len(set(units)) == 1 else ""
-            return {"labels": labels, "values": values, "points": [], "unit": unit}
+            return {"labels": labels, "values": values, "points": [], "unit": unit, "ordered": True}
 
-    # 3. Delimited "Label Value" items (e.g. "Solar 42, Wind 35, Hydro 28, Nuclear 19")
-    # Only run when prompt explicitly has a list separator (comma/semicolon/newline)
+    # 3. Delimited "Label Value" / "Label (Value)" / "Label - Value" items (e.g. "Solar 42, Wind 35")
     if any(sep in data_text for sep in (",", ";", "\n")):
-        # Strip leading natural-language wrapper up to 'of/for/with/comparing/data/values' if no colon was used
         seg_src = data_text
         if first_colon <= 0:
             m_lead = re.search(
@@ -1076,7 +1125,7 @@ def _extract_inline_dataset(cmd: str) -> dict[str, Any] | None:
                 seg_src = m_lead.group(1)
         chunks = [c.strip() for c in re.split(r"\s*[,;\n]+\s*|\s+\band\b\s+", seg_src) if c.strip()]
         item_re = re.compile(
-            r"""^["']?([A-Za-z0-9][A-Za-z0-9 _\-&./()]{0,36}?)["']?\s+([\$₹€£])?\s*(-?\d+(?:,\d{3})*(?:\.\d+)?)\s*(%|GW|MW|kW|kg|g|m|km|USD|EUR|INR|M|B|K)?$""",
+            r"""^["']?([A-Za-z0-9][A-Za-z0-9 _&./]{0,36}?)["']?\s*(?:-|\(|at)?\s*([\$₹€£])?\s*(-?\d+(?:,\d{3})*(?:\.\d+)?)\s*(%|GW|MW|kW|kg|g|m|km|USD|EUR|INR|M|B|K)?\)?$""",
             re.IGNORECASE,
         )
         labels = []
@@ -1087,7 +1136,7 @@ def _extract_inline_dataset(cmd: str) -> dict[str, Any] | None:
             im = item_re.match(ch_clean)
             if not im:
                 continue
-            lbl = im.group(1).strip(" .\"'")
+            lbl = im.group(1).strip(" .\"'-")
             if not lbl or re.match(r"^(?:bar|line|pie|donut|chart|graph|data|values|plot|create|make|show)$", lbl, re.I):
                 continue
             try:
@@ -1101,7 +1150,7 @@ def _extract_inline_dataset(cmd: str) -> dict[str, Any] | None:
                 units.append(u)
         if len(labels) >= 2:
             unit = units[0] if units and len(set(units)) == 1 else ""
-            return {"labels": labels, "values": values, "points": [], "unit": unit}
+            return {"labels": labels, "values": values, "points": [], "unit": unit, "ordered": True}
 
     return None
 
@@ -1196,6 +1245,7 @@ def classify_deliverables(
             explicit_widget_cues
             or (re.search(r"\bcalculator\b", low) and not code_requested)
         )
+        and explicit_chart_type not in ("flowchart", "bar_chart", "line_chart", "pie_chart", "donut_chart", "scatter_plot", "histogram")
         and not (code_requested and not re.search(r"\b(?:interactive(?:ly)?|sliders?|widget|explorer)\b", low))
     )
     has_explicit_compare = bool(
@@ -1872,7 +1922,7 @@ def detect_canvas_request(
                 labels_payload = []
             elif inline_dataset.get("labels") and inline_dataset.get("values"):
                 labels_payload = inline_dataset["labels"]
-                series_payload = [{"name": req_lu.get("y_label") or "Values", "values": inline_dataset["values"]}]
+                series_payload = inline_dataset.get("series") or [{"name": req_lu.get("y_label") or inline_dataset.get("y_label") or "Values", "values": inline_dataset["values"]}]
             else:
                 return None
             return {
@@ -1884,8 +1934,8 @@ def detect_canvas_request(
                         "title": subj[:100],
                         "labels": labels_payload,
                         "series": series_payload,
-                        "x_label": req_lu.get("x_label") or "",
-                        "y_label": req_lu.get("y_label") or "",
+                        "x_label": req_lu.get("x_label") or inline_dataset.get("x_label") or "",
+                        "y_label": req_lu.get("y_label") or inline_dataset.get("y_label") or "",
                         "unit": req_lu.get("unit") or inline_dataset.get("unit") or "",
                         "illustrative": False,
                         "source_note": "Exact values supplied by user",
@@ -1946,8 +1996,15 @@ def detect_canvas_request(
     is_interactive_req = any(
         w in low for w in ("interactive", "slider", "sliders", "adjust", "explorer", "live", "tune", "widget", "manipulate")
     )
-    if "fourier" in eff_low and is_interactive_req:
+    has_fourier_series_cue = bool(
+        re.search(r"\b(?:fourier\s+series|square\s+wave|sawtooth|triangle\s+wave|pulse\s+wave|harmonics|gibbs)\b", eff_low)
+    )
+    if has_fourier_series_cue and is_interactive_req:
         wf = "sawtooth" if "sawtooth" in eff_low else ("triangle" if "triangle" in eff_low else ("pulse" if "pulse" in eff_low else "square"))
+        m_harm = re.search(r"\b(\d{1,2})\s+harmonics?\b", eff_low)
+        m_freq = re.search(r"\bfreq(?:uency)?\s*=?\s*(\d+(?:\.\d+)?)\b", eff_low)
+        harm_v = max(1, min(15, int(m_harm.group(1)))) if m_harm else 5
+        freq_v = max(0.1, min(10.0, float(m_freq.group(1)))) if m_freq else 1.0
         return {
             "component": {
                 "version": 1,
@@ -1955,7 +2012,7 @@ def detect_canvas_request(
                 "title": "Interactive Fourier Series Explorer",
                 "data": {
                     "template": "fourier_explorer",
-                    "params": {"waveform": wf, "harmonics": 5, "frequency": 1.0, "amplitude": 1.0},
+                    "params": {"waveform": wf, "harmonics": harm_v, "frequency": freq_v, "amplitude": 1.0},
                 },
             },
             "response_mode": ResponseMode.INTERACTIVE_EXPLANATION,
@@ -1969,12 +2026,16 @@ def detect_canvas_request(
     has_visual_cue = bool(
         re.search(r"\b(?:plots?|plotting|graphs?|curves?|waveforms?|harmonics|visuali[sz]e|draw|render|show\s+it|example\s+graph)\b", low)
     )
-    if "fourier" in eff_low and has_visual_cue:
+    if has_fourier_series_cue and has_visual_cue:
         wf = "sawtooth" if "sawtooth" in eff_low else ("triangle" if "triangle" in eff_low else ("pulse" if "pulse" in eff_low else "square"))
+        m_harm = re.search(r"\b(\d{1,2})\s+harmonics?\b", eff_low)
+        m_freq = re.search(r"\bfreq(?:uency)?\s*=?\s*(\d+(?:\.\d+)?)\b", eff_low)
+        harm_v = max(1, min(15, int(m_harm.group(1)))) if m_harm else 7
+        freq_v = max(0.1, min(10.0, float(m_freq.group(1)))) if m_freq else 1.0
         fourier_data = compute_fourier_series(
             waveform=wf,
-            harmonics=7,
-            frequency=1.0,
+            harmonics=harm_v,
+            frequency=freq_v,
             amplitude=1.0,
             x_min=-3.141593,
             x_max=3.141593,
@@ -2056,6 +2117,7 @@ def build_task_contract(
     context_text: str = "",
     attachments: list[dict[str, Any]] | None = None,
     inference_manager: Any = None,
+    requested_mode: str = "auto",
 ) -> TaskContract:
     """
     Build the authoritative TaskContract before tool selection or execution.
@@ -2066,6 +2128,9 @@ def build_task_contract(
     cmd = normalize_informal_command(raw)
     cmd_l = cmd.lower()
     has_att = bool(attachments)
+    mode_hint = str(requested_mode or "auto").strip().lower()
+    if mode_hint not in ("auto", "quick", "explain", "create", "operate"):
+        mode_hint = "auto"
     entities = extract_named_entities(raw)
     decision = classify_intent(raw, has_attachments=has_att)
     resolved_topic = resolve_contextual_topic(raw, context_text)
@@ -2294,6 +2359,14 @@ def build_task_contract(
             rmode = ResponseMode.SHORT_ANSWER
             intent_cat = IntentCategory.GENERAL_CONVERSATION
 
+        if mode_hint == "quick":
+            rmode = ResponseMode.SHORT_ANSWER
+        elif mode_hint == "explain" and rmode == ResponseMode.SHORT_ANSWER:
+            rmode = ResponseMode.DETAILED_EXPLANATION
+            intent_cat = IntentCategory.KNOWLEDGE_EXPLANATION
+        elif mode_hint == "create" and intent_cat == IntentCategory.KNOWLEDGE_EXPLANATION and not code_requested:
+            rmode = ResponseMode.MIXED_RICH
+
         vis_meta = (
             {
                 "family": "",
@@ -2305,7 +2378,7 @@ def build_task_contract(
                 "source_provenance": "local_knowledge",
                 "necessity": "educational",
             }
-            if (intent_cat == IntentCategory.KNOWLEDGE_EXPLANATION and not code_requested and rmode != ResponseMode.SHORT_ANSWER)
+            if (intent_cat == IntentCategory.KNOWLEDGE_EXPLANATION and not code_requested and rmode != ResponseMode.SHORT_ANSWER and mode_hint != "quick")
             else {}
         )
 
@@ -2320,6 +2393,10 @@ def build_task_contract(
             deliverables=deliverables,
             code_requested=code_requested,
             resolved_context_topic=resolved_topic,
+            constraints={
+                "requested_mode": mode_hint,
+                "concise_quick_mode": mode_hint == "quick",
+            },
             allowed_tools=[],
             forbidden_tools=[
                 "code_runner",
@@ -2418,19 +2495,24 @@ def build_task_contract(
         has_att
         or _CONSEQUENTIAL_FILE_OR_SYSTEM_RE.search(cmd)
         or re.search(r"\b(?:downloads|documents|desktop|files?|folder|directory|app|window|web|online|system)\b", cmd_l)
+        or (mode_hint == "operate" and len(cmd.split()) > 1)
     )
     if not has_ambiguous_action:
         return TaskContract(
             raw_command=raw,
             normalized_command=cmd,
             intent=IntentCategory.CODE_GENERATION if code_requested else IntentCategory.KNOWLEDGE_EXPLANATION,
-            response_mode=ResponseMode.PROGRAMMING if code_requested else ResponseMode.DETAILED_EXPLANATION,
+            response_mode=(
+                ResponseMode.SHORT_ANSWER if mode_hint == "quick"
+                else (ResponseMode.PROGRAMMING if code_requested else ResponseMode.DETAILED_EXPLANATION)
+            ),
             objective=f"Answer concisely and clearly without external tools: {raw[:120]}",
             topic=clean_topic,
             entities=entities,
             deliverables=deliverables,
             code_requested=code_requested,
             resolved_context_topic=resolved_topic,
+            constraints={"requested_mode": mode_hint, "concise_quick_mode": mode_hint == "quick"},
             allowed_tools=[],
             forbidden_tools=["code_runner", "browser_control", "desktop_automation", "file_manager", "office_suite", "content_generator", "visualizer"],
             required_outcomes=[OutcomeRequirement("answer_streamed", "Relevant direct explanation delivered")],

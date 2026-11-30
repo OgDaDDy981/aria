@@ -186,6 +186,26 @@
     }
 
     parentEl.appendChild(card);
+    // Attach subtle Studio inspect trigger to rich visual/data cards when Studio host is active
+    if (
+      ctype !== "task_result" &&
+      card.dataset.renderOk === "true" &&
+      typeof window.openComponentInStudio === "function"
+    ) {
+      const head = card.querySelector(".canvas-card-head");
+      if (head && !head.querySelector(".studio-open-btn")) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "tiny-btn studio-open-btn";
+        btn.title = "Inspect in ARIA Studio side-by-side";
+        btn.textContent = "Studio";
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          window.openComponentInStudio(comp);
+        };
+        head.appendChild(btn);
+      }
+    }
     return card;
   }
 

@@ -7,6 +7,7 @@ and two-phase directory organization (preview plan -> approved execution -> veri
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import uuid
@@ -15,9 +16,48 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from config import DESKTOP_DIR, DOCUMENTS_DIR, DOWNLOADS_DIR, WORKSPACE_DIR
+from config import APP_DATA_DIR, DESKTOP_DIR, DOCUMENTS_DIR, DOWNLOADS_DIR, WORKSPACE_DIR
 from safety.security import Sandbox
 from tools.registry import ToolResult
+
+_UNDO_BACKUP_DIR = APP_DATA_DIR / "undo_backups"
+_MAX_UNDO_BACKUP_BYTES = 2 * 1024 * 1024
+
+
+def _record_undo_op(
+    op_type: str,
+    source_path: str,
+    target_path: str = "",
+    backup_path: str = "",
+    reversible: bool = False,
+    detail: str = "",
+) -> None:
+    try:
+        from memory.database import db
+        db.log_file_op(
+            op_type=op_type,
+            source_path=source_path,
+            target_path=target_path,
+            backup_path=backup_path,
+            reversible=reversible,
+            detail=detail,
+        )
+    except Exception:
+        pass
+
+
+def _make_undo_backup(src: Path) -> str:
+    try:
+        if not src.exists() or not src.is_file():
+            return ""
+        if src.stat().st_size > _MAX_UNDO_BACKUP_BYTES:
+            return ""
+        _UNDO_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        bak = _UNDO_BACKUP_DIR / f"{uuid.uuid4().hex[:12]}_{src.name}"
+        shutil.copy2(src, bak)
+        return str(bak) if bak.exists() else ""
+    except Exception:
+        return ""
 
 CATEGORY_MAP = {
     "Documents": {".pdf", ".doc", ".docx", ".txt", ".md", ".rtf", ".odt"},
@@ -131,9 +171,18 @@ class FileManagerTool:
         if isinstance(p, ToolResult):
             return p
         try:
+            existed = p.exists() and p.is_file()
+            bak = _make_undo_backup(p) if existed else ""
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(content, encoding="utf-8")
             written = p.read_text(encoding="utf-8")
+            _record_undo_op(
+                "overwrite" if existed else "create",
+                str(p),
+                backup_path=bak,
+                reversible=(not existed) or bool(bak),
+                detail=f"{'Overwrote' if existed else 'Created'} {p.name}",
+            )
             return ToolResult(
                 success=True,
                 output=f"Created and verified '{p}' ({len(written)} chars, {p.stat().st_size} bytes).",
@@ -280,6 +329,8 @@ class FileManagerTool:
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
             verified = dst.exists() and dst.stat().st_size == src.stat().st_size
+            if verified:
+                _record_undo_op("copy", str(src), target_path=str(dst), reversible=True, detail=f"Copied {src.name} to {dst}")
             return ToolResult(
                 success=verified,
                 output=f"Copied {src} -> {dst} ({dst.stat().st_size:,} bytes)",
@@ -305,6 +356,8 @@ class FileManagerTool:
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src), str(dst))
             verified = dst.exists() and not src.exists()
+            if verified:
+                _record_undo_op("move", str(src), target_path=str(dst), reversible=True, detail=f"Moved {src.name} -> {dst}")
             return ToolResult(
                 success=verified,
                 output=f"Moved {src} -> {dst}",
@@ -321,10 +374,19 @@ class FileManagerTool:
         if not p.exists():
             return ToolResult(success=False, error=f"Not found: {p}")
         try:
+            bak = _make_undo_backup(p) if p.is_file() else ""
             if p.is_dir():
                 shutil.rmtree(p)
             else:
                 p.unlink()
+            if not p.exists():
+                _record_undo_op(
+                    "delete",
+                    str(p),
+                    backup_path=bak,
+                    reversible=bool(bak),
+                    detail=f"Deleted {p.name}" + (" (backup kept)" if bak else " (no backup for dir/large file)"),
+                )
             return ToolResult(success=not p.exists(), output=f"Deleted: {p}", verified=not p.exists())
         except Exception as e:
             return ToolResult(success=False, error=f"Delete failed: {e}")
@@ -575,6 +637,20 @@ class FileManagerTool:
 
         total_bytes_after = sum(Path(m["dst"]).stat().st_size for m in moved if Path(m["dst"]).exists())
         data_preserved = total_bytes_after == total_bytes_before and len(errors) == 0
+        if moved:
+            try:
+                _UNDO_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+                manifest = _UNDO_BACKUP_DIR / f"org_{uuid.uuid4().hex[:10]}.json"
+                manifest.write_text(json.dumps(moved, ensure_ascii=False), encoding="utf-8")
+                _record_undo_op(
+                    "organize",
+                    str(target_dir),
+                    backup_path=str(manifest),
+                    reversible=True,
+                    detail=f"Organized {len(moved)} file(s) in {target_dir.name}",
+                )
+            except Exception:
+                pass
 
         return ToolResult(
             success=len(moved) > 0 and len(errors) == 0,

@@ -142,6 +142,83 @@ class TestStrictCapabilityAndVerification(unittest.TestCase):
         self.assertFalse(ok_off_a)
         self.assertIn("offline", off_reason.lower())
 
+        # Swapped category-to-value mapping MUST fail positional dataset check
+        swapped_bar = {
+            "type": "bar_chart",
+            "title": "Swapped",
+            "data": {"labels": ["A", "B", "C"], "series": [{"name": "Val", "values": [25, 10, 15]}]},
+        }
+        _, clean_swap, _ = validate_visual_component(swapped_bar)
+        ok_sw, sw_reason = verify_visual_contract_alignment(clean_swap, contract_bar.primary_visual_deliverable(), contract_bar)
+        self.assertFalse(ok_sw)
+        self.assertIn("mismatch", sw_reason.lower())
+
+        # Duplicate values must match multiplicities 1-to-1
+        c_dup = build_task_contract("Create a bar chart: X=10, Y=10, Z=30")
+        wrong_dup = {
+            "type": "bar_chart",
+            "title": "Wrong Dups",
+            "data": {"labels": ["X", "Y", "Z"], "series": [{"name": "Val", "values": [10, 20, 30]}]},
+        }
+        _, clean_dup, _ = validate_visual_component(wrong_dup)
+        self.assertFalse(verify_visual_contract_alignment(clean_dup, c_dup.primary_visual_deliverable(), c_dup)[0])
+
+        # Expected unit must be present when specified
+        c_unit = build_task_contract("Draw a bar graph: North=40%, South=60%")
+        missing_unit_bar = {
+            "type": "bar_chart",
+            "title": "Regional Share",
+            "data": {"labels": ["North", "South"], "series": [{"name": "Values", "values": [40, 60]}]},
+        }
+        _, clean_mu, _ = validate_visual_component(missing_unit_bar)
+        ok_mu, mu_reason = verify_visual_contract_alignment(clean_mu, c_unit.primary_visual_deliverable(), c_unit)
+        self.assertFalse(ok_mu)
+        self.assertIn("%", mu_reason)
+
+        # User-supplied mathematical formula numerical equivalence check
+        c_eq = build_task_contract("Plot y = 2*x^2 - 3*x + 1 from -4 to 4")
+        wrong_eq_plot = {
+            "type": "math_graph",
+            "title": "Wrong Parabola",
+            "data": {"variable": "x", "x_min": -4, "x_max": 4, "expressions": [{"expr": "x^2 + 1", "label": "Wrong"}]},
+        }
+        _, clean_weq, _ = validate_visual_component(wrong_eq_plot)
+        ok_weq, weq_reason = verify_visual_contract_alignment(clean_weq, c_eq.primary_visual_deliverable(), c_eq)
+        self.assertFalse(ok_weq)
+        self.assertIn("diverges", weq_reason.lower())
+
+        right_eq_plot = {
+            "type": "math_graph",
+            "title": "Exact Parabola",
+            "data": {"variable": "x", "x_min": -4, "x_max": 4, "expressions": [{"expr": "(2*x - 1)*(x - 1)", "label": "Factored form"}]},
+        }
+        _, clean_req, _ = validate_visual_component(right_eq_plot)
+        self.assertTrue(verify_visual_contract_alignment(clean_req, c_eq.primary_visual_deliverable(), c_eq)[0])
+
+        # Explicitly requested procedural flowchart for calculating probability distribution MUST pass
+        c_prob_flow = build_task_contract("Create a flowchart explaining the procedure for calculating a probability distribution")
+        self.assertEqual(c_prob_flow.primary_visual_deliverable().exact_component_type, "flowchart")
+        flow_prob = {
+            "type": "flowchart",
+            "title": "Calculating a Probability Distribution",
+            "data": {
+                "direction": "TD",
+                "nodes": [{"id": "n1", "label": "Compute Mean & Variance"}, {"id": "n2", "label": "Evaluate Probability Distribution"}],
+                "edges": [{"from": "n1", "to": "n2"}],
+            },
+        }
+        _, clean_fp, _ = validate_visual_component(flow_prob)
+        self.assertTrue(verify_visual_contract_alignment(clean_fp, c_prob_flow.primary_visual_deliverable(), c_prob_flow)[0])
+
+    def test_structural_pseudo_chart_x64_barchart_rejected_while_real_code_kept(self) -> None:
+        self.assertTrue(Orchestrator._is_structural_pseudo_chart_fence("x64", "barChart\ntitle \"Metrics\"\nx-axis [A, B]\nvalues [10, 20]"))
+        self.assertFalse(Orchestrator._is_structural_pseudo_chart_fence("c", "#include <stdio.h>\nint main() { int values[2] = {10, 20}; return 0; }"))
+        cleaned = Orchestrator._strip_unrequested_plotting_code(
+            "Summary:\n```x64\nbarChart\ntitle \"Outages\"\nx-axis [Auth, Billing]\nbar [14, 29]\n```\n```python\ndef add(a, b):\n    return a + b\n```"
+        )
+        self.assertNotIn("barChart", cleaned)
+        self.assertIn("def add(a, b):", cleaned)
+
 
 class TestMermaidStrictParsingAndOrchChatVisuals(unittest.TestCase):
     def test_mermaid_subgraph_br_chain_and_unsupported_rejection(self) -> None:

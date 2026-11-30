@@ -1,0 +1,1472 @@
+/* ARIA Atelier — Productive Workspace, Studio, Library, Motion & Convenience Modules (v8.0) */
+"use strict";
+
+(() => {
+  const $ = (sel) => document.querySelector(sel);
+  const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+  const MODE_PLACEHOLDERS = {
+    auto: "Ask a question, draft notes, plot curves, or request an action...",
+    quick: "Ask for a concise, direct answer...",
+    explain: "Ask for a structured walkthrough with examples and diagrams...",
+    create: "Describe a document, spreadsheet, deck, chart, or program to build...",
+    operate: "Describe a local file, folder, app, or browser action (approval-gated)...",
+  };
+
+  let ctx = null;
+  let draftSaveTimer = null;
+  let activeMenuEl = null;
+  let studioState = {
+    open: false,
+    mode: "empty", // empty | text | preview | visual
+    title: "",
+    path: "",
+    artifactId: "",
+    component: null,
+    code: "",
+    lang: "",
+  };
+  let vaultSearchTimer = null;
+  let bookmarkSearchTimer = null;
+
+  const esc = (s) =>
+    String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+
+  function closeFloatingMenus() {
+    if (activeMenuEl) {
+      activeMenuEl.remove();
+      activeMenuEl = null;
+    }
+    $$(".rail-item.menu-open").forEach((r) => r.classList.remove("menu-open"));
+    const tools = $("#composer-tools-menu");
+    if (tools && !tools.classList.contains("hidden")) {
+      tools.classList.add("hidden");
+      $("#btn-composer-plus")?.setAttribute("aria-expanded", "false");
+    }
+  }
+
+  // ── Motion & Focus Mode ────────────────────────────────────────────────────
+  function applyMotionMode(mode) {
+    const clean = ["full", "subtle", "reduced"].includes(mode) ? mode : "full";
+    if (ctx) ctx.state.motionMode = clean;
+    document.documentElement.dataset.motion = clean;
+    localStorage.setItem("aria_motion_mode", clean);
+    const sel = $("#set-motion");
+    if (sel) sel.value = clean;
+  }
+
+  function toggleFocusMode(forceVal = null) {
+    const next = forceVal === null ? !document.body.classList.contains("focus-mode") : Boolean(forceVal);
+    document.body.classList.toggle("focus-mode", next);
+    if (ctx) ctx.state.focusMode = next;
+    const btn = $("#btn-focus-mode");
+    if (btn) {
+      btn.classList.toggle("active-toggle", next);
+      btn.setAttribute("aria-pressed", String(next));
+    }
+    return next;
+  }
+
+  function toggleHardwarePopover(forceOpen = null) {
+    const pop = $("#hardware-popover");
+    const pill = $("#pill-status");
+    if (!pop || !pill) return;
+    const open = forceOpen === null ? pop.classList.contains("hidden") : Boolean(forceOpen);
+    pop.classList.toggle("hidden", !open);
+    pill.setAttribute("aria-expanded", String(open));
+  }
+
+  // ── Response Mode & Project Context ────────────────────────────────────────
+  function setResponseMode(mode) {
+    const clean = MODE_PLACEHOLDERS[mode] ? mode : "auto";
+    if (ctx) ctx.state.responseMode = clean;
+    $$(".mode-pill").forEach((b) => b.classList.toggle("active", b.dataset.mode === clean));
+    const inp = $("#command-input");
+    if (inp) inp.placeholder = MODE_PLACEHOLDERS[clean];
+  }
+
+  function syncProjectContextBtn() {
+    const btn = $("#btn-attach-project-ctx");
+    if (!btn || !ctx) return;
+    const hasProj = Boolean(ctx.state.activeProjectId);
+    btn.classList.toggle("hidden", !hasProj);
+    btn.setAttribute("aria-pressed", String(Boolean(ctx.state.includeProjectContext)));
+  }
+
+  async function loadProjects() {
+    if (!ctx) return;
+    try {
+      const res = await ctx.api("/api/projects");
+      ctx.state.projects = res.projects || [];
+      if (res.active_project_id !== undefined && !ctx.state._projectInitialized) {
+        ctx.state.activeProjectId = res.active_project_id || "";
+        ctx.state._projectInitialized = true;
+      }
+      const opts = [
+        `<option value="">All Workspaces</option>`,
+        ...ctx.state.projects.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`),
+      ].join("");
+      ["#topbar-project-select", "#project-filter-select"].forEach((id) => {
+        const el = $(id);
+        if (el) {
+          el.innerHTML = opts;
+          el.value = ctx.state.activeProjectId || "";
+        }
+      });
+      syncProjectContextBtn();
+      renderProjectsModalList();
+      refreshWelcome();
+    } catch (_) {}
+  }
+
+  async function setActiveProject(projectId) {
+    if (!ctx) return;
+    const pid = String(projectId || "");
+    ctx.state.activeProjectId = pid;
+    if (!pid) ctx.state.includeProjectContext = false;
+    else ctx.state.includeProjectContext = true;
+    try {
+      await ctx.api("/api/projects/active", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project_id: pid }),
+      });
+    } catch (_) {}
+    ["#topbar-project-select", "#project-filter-select"].forEach((id) => {
+      const el = $(id);
+      if (el) el.value = pid;
+    });
+    syncProjectContextBtn();
+    renderProjectsModalList();
+    refreshWelcome();
+    ctx.loadConversations();
+  }
+
+  function renderProjectsModalList() {
+    const box = $("#projects-modal-list");
+    if (!box || !ctx) return;
+    const projs = ctx.state.projects || [];
+    if (!projs.length) {
+      box.innerHTML = `<div class="empty-hint">No workspaces yet. Create one to group chats, notes, and local folders.</div>`;
+      return;
+    }
+    box.innerHTML = projs
+      .map((p) => {
+        const active = p.id === ctx.state.activeProjectId;
+        return `
+          <div class="proj-item-card ${active ? "active" : ""}">
+            <div class="lib-card-head">
+              <strong>${esc(p.name)}</strong>
+              <span class="rail-item-meta">${active ? "Active" : ""}</span>
+            </div>
+            ${p.description ? `<small class="muted">${esc(p.description)}</small>` : ""}
+            ${p.folder_path ? `<small class="attach-meta-sub">${esc(p.folder_path)}</small>` : ""}
+            <div class="lib-card-actions">
+              <button type="button" class="tiny-btn accent act-proj-use" data-id="${esc(p.id)}">${active ? "Active" : "Switch"}</button>
+              <button type="button" class="tiny-btn danger act-proj-del" data-id="${esc(p.id)}">Delete</button>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+    box.querySelectorAll(".act-proj-use").forEach((b) => {
+      b.onclick = async () => {
+        await setActiveProject(b.dataset.id);
+        $("#modal-project").classList.add("hidden");
+      };
+    });
+    box.querySelectorAll(".act-proj-del").forEach((b) => {
+      b.onclick = async () => {
+        const ok = await ctx.confirmDialog("Delete Project Workspace?", "Conversations remain intact but unlinked from this workspace.");
+        if (!ok) return;
+        await ctx.api(`/api/projects/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
+        if (ctx.state.activeProjectId === b.dataset.id) ctx.state.activeProjectId = "";
+        await loadProjects();
+        ctx.loadConversations();
+      };
+    });
+  }
+
+  function openProjectModal() {
+    renderProjectsModalList();
+    $("#modal-project")?.classList.remove("hidden");
+    $("#proj-name-input")?.focus();
+  }
+
+  // ── Persistent Drafts ──────────────────────────────────────────────────────
+  function _draftMap() {
+    try {
+      return JSON.parse(localStorage.getItem("aria_drafts_v1") || "{}");
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function saveLocalDraft(convId, text) {
+    const key = convId || "__new__";
+    const map = _draftMap();
+    if (text && text.trim()) map[key] = text;
+    else delete map[key];
+    try {
+      localStorage.setItem("aria_drafts_v1", JSON.stringify(map));
+    } catch (_) {}
+  }
+
+  function onComposerInput() {
+    if (!ctx) return;
+    const inp = $("#command-input");
+    if (!inp) return;
+    const cid = ctx.state.activeConversationId || "";
+    const txt = inp.value;
+    saveLocalDraft(cid, txt);
+    const stEl = $("#composer-draft-status");
+    if (stEl) stEl.textContent = txt.trim() ? "Draft saved" : "";
+    clearTimeout(draftSaveTimer);
+    if (cid) {
+      draftSaveTimer = setTimeout(() => {
+        ctx.api(`/api/conversations/${encodeURIComponent(cid)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ draft_text: txt }),
+        }).catch(() => {});
+      }, 550);
+    }
+  }
+
+  function restoreDraftForConv(conv) {
+    const inp = $("#command-input");
+    if (!inp) return;
+    if (document.activeElement === inp && inp.value.trim()) return;
+    const cid = conv?.id || (ctx?.state?.activeConversationId || "");
+    const localVal = _draftMap()[cid || "__new__"] || "";
+    const dbVal = conv?.draft_text || "";
+    const best = localVal || dbVal;
+    inp.value = best;
+    inp.style.height = "auto";
+    if (best) inp.style.height = Math.min(inp.scrollHeight, 150) + "px";
+    const stEl = $("#composer-draft-status");
+    if (stEl) stEl.textContent = best.trim() ? "Draft restored" : "";
+  }
+
+  function clearDraftForConv(convId) {
+    saveLocalDraft(convId || "", "");
+    const stEl = $("#composer-draft-status");
+    if (stEl) stEl.textContent = "";
+    if (convId && ctx) {
+      ctx.api(`/api/conversations/${encodeURIComponent(convId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ draft_text: "" }),
+      }).catch(() => {});
+    }
+  }
+
+  // ── Cited Vault Pills & Clipboard Helper ───────────────────────────────────
+  function renderCitedVaultChips() {
+    if (!ctx) return;
+    const tray = $("#attachments-tray");
+    if (!tray) return;
+    const cited = ctx.state.citedVaultDocs || [];
+    tray.querySelectorAll(".vault-cite-chip").forEach((n) => n.remove());
+    if (!cited.length) {
+      if (!ctx.state.attachments.length) tray.classList.add("hidden");
+      return;
+    }
+    tray.classList.remove("hidden");
+    cited.forEach((doc, idx) => {
+      const chip = document.createElement("span");
+      chip.className = "attach-chip vault-cite-chip";
+      chip.innerHTML =
+        `<span class="attach-badge">VAULT</span>` +
+        `<span>${esc(doc.file_name)} (p.${Number(doc.page_num || 1)})</span>` +
+        `<button type="button" title="Remove citation">✕</button>`;
+      chip.querySelector("button").onclick = () => {
+        ctx.state.citedVaultDocs.splice(idx, 1);
+        renderCitedVaultChips();
+      };
+      tray.appendChild(chip);
+    });
+  }
+
+  async function pasteClipboardIntoComposer() {
+    closeFloatingMenus();
+    try {
+      const txt = await navigator.clipboard.readText();
+      if (!txt || !txt.trim()) {
+        ctx?.toast("Clipboard text is empty.");
+        return;
+      }
+      const inp = $("#command-input");
+      if (!inp) return;
+      const clean = txt.trim();
+      if (clean.length > 360 || clean.includes("\n")) {
+        const prefix = inp.value.trim() ? inp.value.trim() + "\n\n" : "Analyze / summarize this excerpt:\n\n";
+        inp.value = `${prefix}\`\`\`\n${clean.slice(0, 6000)}\n\`\`\``;
+      } else {
+        inp.value = (inp.value ? inp.value + " " : "") + clean;
+      }
+      inp.style.height = "auto";
+      inp.style.height = Math.min(inp.scrollHeight, 150) + "px";
+      inp.focus();
+      onComposerInput();
+      ctx?.toast("Clipboard pasted cleanly.");
+    } catch (e) {
+      ctx?.toast("Clipboard read unavailable in this context; press Ctrl+V directly inside the composer.");
+    }
+  }
+
+  // ── Smart Welcome Personalization ──────────────────────────────────────────
+  function refreshWelcome() {
+    if (!ctx) return;
+    const welcome = $("#empty-welcome");
+    if (!welcome) return;
+    const h1 = $("#welcome-heading");
+    const activeProj = (ctx.state.projects || []).find((p) => p.id === ctx.state.activeProjectId);
+    if (h1) {
+      h1.textContent = activeProj ? `${activeProj.name} Workspace` : "What are we working on today?";
+    }
+    const sub = welcome.querySelector(".welcome-sub");
+    if (sub && activeProj) {
+      sub.textContent = activeProj.description || "Focused offline workspace with project-scoped chats, Knowledge Vault search, and Studio artifacts.";
+    } else if (sub) {
+      sub.textContent = "Private local reasoning, mathematical & data visualization, formatted documents, code building, and calm desktop orchestration.";
+    }
+
+    const contSlot = $("#welcome-continue-slot");
+    const recentRow = $("#welcome-recent-row");
+    const convs = (ctx.state.conversations || []).filter((c) => !c.archived && (c.message_count || 0) > 0);
+    if (contSlot) {
+      if (convs.length) {
+        const latest = convs[0];
+        contSlot.classList.remove("hidden");
+        contSlot.innerHTML = `<button type="button" class="continue-pill" data-cid="${esc(latest.id)}">Continue <strong>${esc(latest.title)}</strong> →</button>`;
+        contSlot.querySelector("button").onclick = () => ctx.selectConversation(latest.id, true);
+      } else {
+        contSlot.classList.add("hidden");
+        contSlot.innerHTML = "";
+      }
+    }
+    if (recentRow) {
+      const rest = convs.slice(1, 4);
+      if (rest.length) {
+        recentRow.classList.remove("hidden");
+        recentRow.innerHTML =
+          `<span class="muted" style="font-size:11.5px;">Recent:</span>` +
+          rest.map((c) => `<button type="button" class="recent-chip-btn" data-cid="${esc(c.id)}">${esc(c.title)}</button>`).join("");
+        recentRow.querySelectorAll("button").forEach((b) => (b.onclick = () => ctx.selectConversation(b.dataset.cid, true)));
+      } else {
+        recentRow.classList.add("hidden");
+        recentRow.innerHTML = "";
+      }
+    }
+  }
+
+  // ── Grouped Conversations + Contextual Menu ────────────────────────────────
+  function _bucketLabel(c, showingArchived) {
+    if (showingArchived && c.archived) return "Archived";
+    if (c.pinned) return "Pinned";
+    const ts = Number(c.last_activity_at || c.updated_at || c.created_at || 0) * 1000;
+    if (!ts) return "Older";
+    const now = new Date();
+    const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const startYest = startToday - 86400000;
+    const start7d = startToday - 7 * 86400000;
+    if (ts >= startToday) return "Today";
+    if (ts >= startYest) return "Yesterday";
+    if (ts >= start7d) return "Previous 7 Days";
+    return "Older";
+  }
+
+  function renderGroupedConversations(convs, activeId) {
+    if (!ctx) return;
+    const el = $("#tasks-history-list");
+    if (!el) return;
+    if (!convs.length) {
+      el.innerHTML = `<div class="empty-hint">${ctx.state.includeArchived ? "No archived conversations." : "No conversations yet."}</div>`;
+      return;
+    }
+
+    const order = ctx.state.includeArchived
+      ? ["Pinned", "Today", "Yesterday", "Previous 7 Days", "Older", "Archived"]
+      : ["Pinned", "Today", "Yesterday", "Previous 7 Days", "Older"];
+    const groups = new Map(order.map((k) => [k, []]));
+    const projById = new Map((ctx.state.projects || []).map((p) => [p.id, p]));
+
+    for (const c of convs) {
+      const b = _bucketLabel(c, ctx.state.includeArchived);
+      if (!groups.has(b)) groups.set(b, []);
+      groups.get(b).push(c);
+    }
+
+    const html = [];
+    for (const [label, items] of groups.entries()) {
+      if (!items.length) continue;
+      html.push(`<div class="conv-group-label">${esc(label)}</div>`);
+      for (const c of items) {
+        const st = String(c.latest_task_status || c.status || "IDLE").toUpperCase();
+        const isRun = Boolean(c.is_running) || ctx.ACTIVE_STATES.has(st);
+        const cls = isRun ? "running" : st === "COMPLETED" ? "ok" : st === "FAILED" ? "err" : "";
+        const icon = isRun ? "●" : c.pinned ? "★" : st === "COMPLETED" ? "✓" : st === "FAILED" ? "✗" : "•";
+        const activeCls = c.id === activeId ? "active-conv" : "";
+        const proj = c.project_id ? projById.get(c.project_id) : null;
+        html.push(`
+          <div class="rail-item ${activeCls}" data-id="${esc(c.id)}">
+            <button type="button" class="conv-main open-conv" data-id="${esc(c.id)}" title="${esc(c.title)}">
+              <span class="rail-item-title">${esc(c.title)}</span>
+              <span class="conv-sub">
+                <span class="rail-item-meta ${cls}">${icon} ${esc(isRun ? st : ctx.formatRelTime(c.last_activity_at))}</span>
+                ${proj ? `<span class="conv-proj-dot">${esc(proj.name)}</span>` : ""}
+              </span>
+            </button>
+            <button type="button" class="conv-more-btn" data-id="${esc(c.id)}" aria-label="Conversation actions">⋯</button>
+          </div>
+        `);
+      }
+    }
+    el.innerHTML = html.join("");
+
+    el.querySelectorAll(".open-conv").forEach((btn) => {
+      btn.onclick = () => ctx.selectConversation(btn.dataset.id, true);
+    });
+    el.querySelectorAll(".conv-more-btn").forEach((btn) => {
+      btn.onclick = (ev) => {
+        ev.stopPropagation();
+        const conv = convs.find((x) => x.id === btn.dataset.id);
+        if (conv) openConvOverflowMenu(btn, conv);
+      };
+    });
+  }
+
+  function openConvOverflowMenu(anchorEl, conv) {
+    closeFloatingMenus();
+    const row = anchorEl.closest(".rail-item");
+    if (row) row.classList.add("menu-open");
+    const rect = anchorEl.getBoundingClientRect();
+    const menu = document.createElement("div");
+    menu.className = "conv-context-menu";
+    menu.style.top = `${Math.min(window.innerHeight - 210, rect.bottom + 4)}px`;
+    menu.style.left = `${Math.min(window.innerWidth - 190, Math.max(8, rect.left - 130))}px`;
+
+    const isRun = Boolean(conv.is_running) || ctx.ACTIVE_STATES.has(String(conv.latest_task_status || conv.status || "").toUpperCase());
+    const projs = ctx.state.projects || [];
+    menu.innerHTML =
+      `<button type="button" class="menu-row-btn m-pin">${conv.pinned ? "Unpin conversation" : "Pin to top"}</button>` +
+      `<button type="button" class="menu-row-btn m-ren">Rename</button>` +
+      (projs.length
+        ? `<button type="button" class="menu-row-btn m-proj">${conv.project_id ? "Change workspace…" : "Assign to workspace…"}</button>`
+        : "") +
+      `<button type="button" class="menu-row-btn m-arch">${conv.archived ? "Unarchive" : "Archive"}</button>` +
+      `<button type="button" class="menu-row-btn danger m-del">Delete</button>`;
+
+    menu.querySelector(".m-pin").onclick = async () => {
+      closeFloatingMenus();
+      await ctx.api(`/api/conversations/${encodeURIComponent(conv.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pinned: !conv.pinned }),
+      });
+      ctx.loadConversations();
+    };
+    menu.querySelector(".m-ren").onclick = async () => {
+      closeFloatingMenus();
+      const res = await ctx.promptInputDialog({ title: "Rename Conversation", label1: "Title", val1: conv.title || "" });
+      if (!res || !res.val1.trim()) return;
+      await ctx.api(`/api/conversations/${encodeURIComponent(conv.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: res.val1.trim() }),
+      });
+      ctx.loadConversations();
+    };
+    const projBtn = menu.querySelector(".m-proj");
+    if (projBtn) {
+      projBtn.onclick = async () => {
+        closeFloatingMenus();
+        const names = projs.map((p, i) => `${i + 1}. ${p.name}`).join("  |  ");
+        const dlg = await ctx.promptInputDialog({
+          title: "Assign to Workspace",
+          label1: `Enter number (${names}) or empty for none`,
+          val1: "",
+        });
+        if (!dlg) return;
+        const idx = parseInt(dlg.val1.trim(), 10);
+        const pid = idx >= 1 && idx <= projs.length ? projs[idx - 1].id : "";
+        await ctx.api(`/api/conversations/${encodeURIComponent(conv.id)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ project_id: pid }),
+        });
+        ctx.loadConversations();
+      };
+    }
+    menu.querySelector(".m-arch").onclick = async () => {
+      closeFloatingMenus();
+      await ctx.api(`/api/conversations/${encodeURIComponent(conv.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ archived: !conv.archived }),
+      });
+      ctx.loadConversations();
+    };
+    menu.querySelector(".m-del").onclick = async () => {
+      closeFloatingMenus();
+      const ok = await ctx.confirmDialog(
+        isRun ? "Delete Active Conversation?" : "Delete Conversation?",
+        isRun
+          ? "This conversation has an active running task. Stop the task and delete this conversation permanently?"
+          : "Remove this conversation and its message history?"
+      );
+      if (!ok) return;
+      const delRes = await ctx.api(`/api/conversations/${encodeURIComponent(conv.id)}?force=true`, { method: "DELETE" });
+      if (ctx.state.activeConversationId === conv.id) {
+        ctx.state.activeConversationId = delRes.active_conversation_id || "";
+        localStorage.setItem("aria_active_conv_id", ctx.state.activeConversationId);
+        if (ctx.state.activeConversationId) {
+          await ctx.selectConversation(ctx.state.activeConversationId, false);
+        } else {
+          $("#messages-list").innerHTML = "";
+          $("#empty-welcome").classList.remove("hidden");
+          refreshWelcome();
+        }
+      }
+      ctx.loadConversations();
+    };
+
+    document.body.appendChild(menu);
+    activeMenuEl = menu;
+  }
+
+  // ── Timeline Outline & Scroll Memory ───────────────────────────────────────
+  function refreshTimeline() {
+    const tl = $("#conv-timeline");
+    const list = $("#messages-list");
+    if (!tl || !list) return;
+    const cards = Array.from(list.querySelectorAll(".msg-card"));
+    if (cards.length < 2) {
+      tl.classList.add("hidden");
+      tl.innerHTML = "";
+      return;
+    }
+    const entries = [];
+    cards.forEach((card, idx) => {
+      if (card.classList.contains("user")) {
+        const txt = (card.querySelector(".msg-body")?.textContent || "").trim().slice(0, 28);
+        if (txt) entries.push({ el: card, label: `• ${txt}` });
+      } else {
+        const h = card.querySelector(".msg-body h2, .msg-body h1, .canvas-card-head strong");
+        if (h && h.textContent.trim()) {
+          entries.push({ el: card, label: `  ${h.textContent.trim().slice(0, 26)}` });
+        } else if (idx === cards.length - 1) {
+          entries.push({ el: card, label: "  Response" });
+        }
+      }
+    });
+    if (entries.length < 2) {
+      tl.classList.add("hidden");
+      tl.innerHTML = "";
+      return;
+    }
+    tl.classList.remove("hidden");
+    tl.innerHTML = entries
+      .slice(-14)
+      .map((e, i) => `<button type="button" class="tl-jump-btn" data-i="${i}" title="${esc(e.label)}">${esc(e.label)}</button>`)
+      .join("");
+    const shown = entries.slice(-14);
+    tl.querySelectorAll(".tl-jump-btn").forEach((b) => {
+      b.onclick = () => {
+        shown[Number(b.dataset.i)]?.el?.scrollIntoView({ behavior: "smooth", block: "start" });
+      };
+    });
+  }
+
+  function saveConvScroll(convId) {
+    const feed = $("#chat-feed");
+    if (!convId || !feed) return;
+    try {
+      sessionStorage.setItem(`aria_scroll_${convId}`, String(Math.round(feed.scrollTop)));
+    } catch (_) {}
+  }
+
+  function restoreConvScroll(convId) {
+    const feed = $("#chat-feed");
+    if (!feed) return;
+    try {
+      const saved = sessionStorage.getItem(`aria_scroll_${convId}`);
+      if (saved !== null) {
+        requestAnimationFrame(() => {
+          feed.scrollTop = Number(saved) || 0;
+          updateJumpLatestBtn();
+        });
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function updateJumpLatestBtn() {
+    const feed = $("#chat-feed");
+    const btn = $("#btn-jump-latest");
+    if (!feed || !btn) return;
+    const farUp = feed.scrollHeight - feed.scrollTop - feed.clientHeight > 240;
+    const hasMsgs = Boolean($("#messages-list")?.children.length);
+    btn.classList.toggle("hidden", !(farUp && hasMsgs));
+  }
+
+  // ── Non-Destructive Edit & Branch on User Messages ─────────────────────────
+  function attachUserMessageUI(card, content, messageId) {
+    if (!card || !messageId) return;
+    card.dataset.msgId = String(messageId);
+    if (card.querySelector(".user-msg-actions")) return;
+    const bar = document.createElement("div");
+    bar.className = "user-msg-actions";
+    bar.innerHTML = `<button type="button" class="tiny-btn btn-edit-branch" title="Edit and branch into a new conversation">Edit &amp; Branch</button>`;
+    bar.querySelector(".btn-edit-branch").onclick = () => startEditBranch(card, content, messageId);
+    card.appendChild(bar);
+  }
+
+  function startEditBranch(card, origText, messageId) {
+    if (!ctx || ctx.state.isExecuting) {
+      ctx?.toast("Finish or stop the running task before branching.", "err");
+      return;
+    }
+    const body = card.querySelector(".msg-body");
+    if (!body || card.querySelector(".user-edit-box")) return;
+    const editWrap = document.createElement("div");
+    editWrap.className = "user-edit-box";
+    editWrap.innerHTML =
+      `<textarea aria-label="Edit message">${esc(origText)}</textarea>` +
+      `<div class="user-edit-actions">` +
+      `<button type="button" class="tiny-btn act-cancel-edit">Cancel</button>` +
+      `<button type="button" class="tiny-btn accent act-run-branch">Branch &amp; Run</button>` +
+      `</div>`;
+    body.classList.add("hidden");
+    card.insertBefore(editWrap, body.nextSibling);
+    const ta = editWrap.querySelector("textarea");
+    ta.focus();
+
+    editWrap.querySelector(".act-cancel-edit").onclick = () => {
+      editWrap.remove();
+      body.classList.remove("hidden");
+    };
+    editWrap.querySelector(".act-run-branch").onclick = async () => {
+      const nextCmd = ta.value.trim();
+      if (!nextCmd) return;
+      const cid = ctx.state.activeConversationId;
+      try {
+        let br = await ctx.api(`/api/conversations/${encodeURIComponent(cid)}/branch`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message_id: messageId, confirmed: false }),
+        });
+        if (br.requires_confirmation) {
+          const ok = await ctx.confirmDialog("Branch After Action Step?", br.warning);
+          if (!ok) return;
+          br = await ctx.api(`/api/conversations/${encodeURIComponent(cid)}/branch`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ message_id: messageId, confirmed: true }),
+          });
+        }
+        if (br.success && br.conversation) {
+          ctx.toast(`Branched safely into "${br.conversation.title}". Original thread kept intact.`);
+          await ctx.selectConversation(br.conversation.id, true);
+          await ctx.executeCommand(nextCmd);
+        }
+      } catch (e) {
+        ctx.toast(e.message, "err");
+      }
+    };
+  }
+
+  // ── Assistant Adaptive Summary + Bookmarks ─────────────────────────────────
+  function decorateAssistantMessage(card, rawMarkdown, richOpts = {}) {
+    if (!card) return;
+    if (richOpts.messageId) card.dataset.msgId = String(richOpts.messageId);
+
+    // Subtle inline execution summary strip (never noisy raw telemetry!)
+    const actCount = Array.isArray(richOpts.activity) ? richOpts.activity.length : 0;
+    const compCount = Array.isArray(richOpts.components) ? richOpts.components.length : 0;
+    const existingStrip = card.querySelector(".exec-summary-strip");
+    if (existingStrip) existingStrip.remove();
+    if (actCount > 0 || compCount > 0) {
+      const parts = [];
+      if (compCount > 0) parts.push(`${compCount} interactive visual${compCount > 1 ? "s" : ""}`);
+      if (actCount > 0) parts.push(`${actCount} checked step${actCount > 1 ? "s" : ""}`);
+      const strip = document.createElement("div");
+      strip.className = "exec-summary-strip";
+      strip.innerHTML = `<strong>Verified Output</strong><span>• ${esc(parts.join(" • "))}</span>`;
+      const body = card.querySelector(".msg-body");
+      if (body) card.insertBefore(strip, body);
+    }
+
+    // Add Bookmark button cleanly inside existing .msg-action-bar
+    const bar = card.querySelector(".msg-action-bar");
+    if (bar && !bar.querySelector(".act-bookmark-msg")) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "tiny-btn act-bookmark-msg";
+      btn.textContent = "Bookmark";
+      btn.onclick = async () => {
+        const firstH = card.querySelector(".msg-body h1, .msg-body h2, .canvas-card-head strong")?.textContent?.trim();
+        const title = firstH || String(rawMarkdown || "").split(/\r?\n/)[0].replace(/^#+\s*/, "").slice(0, 60) || "Saved Response";
+        try {
+          await ctx.api("/api/bookmarks", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              title,
+              content: rawMarkdown || "",
+              kind: compCount > 0 ? "visual" : "answer",
+              payload: { components: richOpts.components || [] },
+              conversation_id: ctx.state.activeConversationId || "",
+              message_id: Number(richOpts.messageId || card.dataset.msgId || 0),
+              project_id: ctx.state.activeProjectId || "",
+            }),
+          });
+          btn.textContent = "Bookmarked ✓";
+          ctx.toast("Saved to Library Bookmarks", "ok");
+        } catch (e) {
+          ctx.toast(e.message, "err");
+        }
+      };
+      bar.appendChild(btn);
+    }
+  }
+
+  // ── ARIA Studio Side-by-Side Split Workspace ───────────────────────────────
+  function toggleStudio(forceOpen = null) {
+    const drawer = $("#studio-drawer");
+    const btn = $("#btn-studio-toggle");
+    if (!drawer) return;
+    const next = forceOpen === null ? drawer.classList.contains("hidden") : Boolean(forceOpen);
+    studioState.open = next;
+    drawer.classList.toggle("hidden", !next);
+    if (btn) {
+      btn.classList.toggle("active-toggle", next);
+      btn.setAttribute("aria-pressed", String(next));
+    }
+  }
+
+  function _resetStudioHeader({ badge = "STUDIO", title = "Workspace Preview", canSave = false, canBookmark = false }) {
+    $("#studio-kind-badge").textContent = badge;
+    $("#studio-title").textContent = title;
+    $("#btn-studio-save")?.classList.toggle("hidden", !canSave);
+    $("#btn-studio-bookmark")?.classList.toggle("hidden", !canBookmark);
+  }
+
+  function openComponentInStudio(comp) {
+    if (!comp) return;
+    studioState = { open: true, mode: "visual", title: comp.title || comp.type || "Visual", path: "", artifactId: "", component: comp, code: "", lang: "" };
+    if (ctx && ctx.state.view !== "command") ctx.switchView("command");
+    toggleStudio(true);
+    _resetStudioHeader({ badge: String(comp.type || "VISUAL").toUpperCase(), title: studioState.title, canSave: false, canBookmark: true });
+    const body = $("#studio-body");
+    body.innerHTML = `<div class="studio-canvas-host"></div>`;
+    const host = body.querySelector(".studio-canvas-host");
+    if (window.AriaCanvas) window.AriaCanvas.renderComponent(host, comp, {});
+    const bmBtn = $("#btn-studio-bookmark");
+    if (bmBtn) {
+      bmBtn.onclick = async () => {
+        await ctx?.api("/api/bookmarks", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: studioState.title,
+            content: `${comp.type}: ${studioState.title}`,
+            kind: "visual",
+            payload: { components: [comp] },
+            conversation_id: ctx?.state?.activeConversationId || "",
+            project_id: ctx?.state?.activeProjectId || "",
+          }),
+        });
+        ctx?.toast("Visual bookmarked.", "ok");
+      };
+    }
+  }
+
+  function openCodeInStudio(code, lang = "text", title = "") {
+    const cleanTitle = title || `${lang.toUpperCase()} Snippet`;
+    studioState = { open: true, mode: "code", title: cleanTitle, path: "", artifactId: "", component: null, code: String(code || ""), lang };
+    if (ctx && ctx.state.view !== "command") ctx.switchView("command");
+    toggleStudio(true);
+    _resetStudioHeader({ badge: lang.toUpperCase(), title: cleanTitle, canSave: false, canBookmark: true });
+    const body = $("#studio-body");
+    const lines = studioState.code.split("\n").length;
+    body.innerHTML =
+      `<textarea id="studio-editor" class="studio-editor" spellcheck="false">${esc(studioState.code)}</textarea>` +
+      `<div class="studio-meta-bar"><span>Scratch buffer (${lines} lines) • Copy or save to disk</span><button type="button" class="tiny-btn act-studio-copy">Copy</button></div>`;
+    body.querySelector(".act-studio-copy").onclick = () => {
+      navigator.clipboard?.writeText($("#studio-editor").value || "");
+      ctx?.toast("Copied code from Studio.");
+    };
+    const bmBtn = $("#btn-studio-bookmark");
+    if (bmBtn) {
+      bmBtn.onclick = async () => {
+        const val = $("#studio-editor")?.value || studioState.code;
+        await ctx?.api("/api/bookmarks", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: cleanTitle,
+            content: "```" + lang + "\n" + val + "\n```",
+            kind: "code",
+            conversation_id: ctx?.state?.activeConversationId || "",
+            project_id: ctx?.state?.activeProjectId || "",
+          }),
+        });
+        ctx?.toast("Code snippet bookmarked.", "ok");
+      };
+    }
+  }
+
+  async function openPathInStudio(filePath, name = "", artifactId = "") {
+    if (!filePath || !ctx) return;
+    if (ctx.state.view !== "command") ctx.switchView("command");
+    toggleStudio(true);
+    const body = $("#studio-body");
+    body.innerHTML = `<div class="empty-hint">Loading ${esc(name || filePath)}...</div>`;
+    try {
+      const res = await ctx.api(`/api/artifacts/read_text?path=${encodeURIComponent(filePath)}`);
+      studioState = { open: true, mode: "text", title: res.name, path: res.path, artifactId, component: null, code: res.content, lang: res.ext };
+      _resetStudioHeader({ badge: (res.ext || "FILE").replace(".", "").toUpperCase(), title: res.name, canSave: true, canBookmark: false });
+      body.innerHTML =
+        `<textarea id="studio-editor" class="studio-editor" spellcheck="false"></textarea>` +
+        `<div class="studio-meta-bar"><span id="studio-file-meta">${esc(res.path)}</span><span id="studio-char-count">${res.content.length} chars</span></div>`;
+      const ta = $("#studio-editor");
+      ta.value = res.content;
+      ta.oninput = () => {
+        const cc = $("#studio-char-count");
+        if (cc) cc.textContent = `${ta.value.length} chars`;
+      };
+      $("#btn-studio-save").onclick = async () => {
+        try {
+          const sv = await ctx.api("/api/artifacts/save_text", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ path: studioState.path, content: ta.value }),
+          });
+          ctx.toast(`Saved ${res.name} (${sv.size} bytes). Backup logged in Undo Journal.`, "ok");
+        } catch (e) {
+          ctx.toast(e.message, "err");
+        }
+      };
+    } catch (e) {
+      if (artifactId) {
+        try {
+          const prev = await ctx.api(`/api/artifacts/preview/${encodeURIComponent(artifactId)}`);
+          _resetStudioHeader({ badge: "PREVIEW", title: name || "Document Preview", canSave: false, canBookmark: false });
+          body.innerHTML = `<pre class="preview-box" style="max-height:none;flex:1;">${esc(prev.content || "")}</pre>`;
+          return;
+        } catch (_) {}
+      }
+      _resetStudioHeader({ badge: "FILE", title: name || filePath, canSave: false, canBookmark: false });
+      body.innerHTML = `<div class="empty-hint">${esc(e.message)}</div>`;
+    }
+  }
+
+  function initStudioResizer() {
+    const handle = $("#studio-resizer");
+    const drawer = $("#studio-drawer");
+    if (!handle || !drawer) return;
+    let dragging = false;
+    handle.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      dragging = true;
+    });
+    window.addEventListener("mousemove", (e) => {
+      if (!dragging) return;
+      const w = Math.max(300, Math.min(window.innerWidth * 0.62, window.innerWidth - e.clientX - 12));
+      drawer.style.width = `${Math.round(w)}px`;
+    });
+    window.addEventListener("mouseup", () => {
+      dragging = false;
+    });
+  }
+
+  // ── Personal Knowledge Library (Bookmarks, Vault, Todos, Undo) ─────────────
+  function switchLibraryTab(tabName) {
+    const clean = ["memories", "bookmarks", "vault", "todos", "undo"].includes(tabName) ? tabName : "memories";
+    if (ctx) ctx.state.libraryTab = clean;
+    $$(".lib-tab").forEach((b) => b.classList.toggle("active", b.dataset.lib === clean));
+    $$(".lib-panel").forEach((p) => p.classList.toggle("active", p.id === `lib-panel-${clean}`));
+    if (clean === "memories") ctx?.loadMemories();
+    else if (clean === "bookmarks") loadBookmarks();
+    else if (clean === "vault") {
+      loadVaultFolders();
+      searchVault();
+    } else if (clean === "todos") loadTodos();
+    else if (clean === "undo") loadUndoJournal();
+  }
+
+  async function loadBookmarks() {
+    if (!ctx) return;
+    const q = ($("#bookmark-search")?.value || "").trim();
+    const kind = ($("#bookmark-kind-filter")?.value || "").trim();
+    const box = $("#bookmarks-list");
+    if (!box) return;
+    try {
+      const res = await ctx.api(`/api/bookmarks?q=${encodeURIComponent(q)}&kind=${encodeURIComponent(kind)}`);
+      const items = res.bookmarks || [];
+      ctx.state.bookmarks = items;
+      if (!items.length) {
+        box.innerHTML = `<div class="empty-hint">No bookmarks yet. Save any answer, code snippet, or diagram from chat.</div>`;
+        return;
+      }
+      box.innerHTML = items
+        .map((b) => `
+          <div class="lib-card">
+            <div class="lib-card-head">
+              <strong>${esc(b.title)}</strong>
+              <span class="art-ext">${esc(b.kind || "answer")}</span>
+            </div>
+            <div class="lib-card-preview">${esc((b.content || "").slice(0, 220))}</div>
+            <div class="lib-card-actions">
+              ${b.conversation_id ? `<button type="button" class="tiny-btn accent bm-jump" data-cid="${esc(b.conversation_id)}" data-mid="${Number(b.message_id || 0)}">Open Chat</button>` : ""}
+              ${(b.payload?.components || []).length ? `<button type="button" class="tiny-btn bm-studio" data-id="${esc(b.id)}">Studio</button>` : ""}
+              <button type="button" class="tiny-btn bm-copy" data-id="${esc(b.id)}">Copy</button>
+              <button type="button" class="tiny-btn danger bm-del" data-id="${esc(b.id)}">Delete</button>
+            </div>
+          </div>
+        `)
+        .join("");
+
+      box.querySelectorAll(".bm-jump").forEach((btn) => {
+        btn.onclick = async () => {
+          await ctx.selectConversation(btn.dataset.cid, true);
+          const mid = Number(btn.dataset.mid || 0);
+          if (mid) {
+            const target = document.querySelector(`[data-msg-id="${mid}"]`);
+            target?.scrollIntoView({ behavior: "smooth", block: "center" });
+          }
+        };
+      });
+      box.querySelectorAll(".bm-studio").forEach((btn) => {
+        btn.onclick = () => {
+          const item = items.find((x) => x.id === btn.dataset.id);
+          const comp = item?.payload?.components?.[0];
+          if (comp) openComponentInStudio(comp);
+        };
+      });
+      box.querySelectorAll(".bm-copy").forEach((btn) => {
+        btn.onclick = () => {
+          const item = items.find((x) => x.id === btn.dataset.id);
+          navigator.clipboard?.writeText(item?.content || "");
+          ctx.toast("Copied bookmark content.");
+        };
+      });
+      box.querySelectorAll(".bm-del").forEach((btn) => {
+        btn.onclick = async () => {
+          await ctx.api(`/api/bookmarks/${encodeURIComponent(btn.dataset.id)}`, { method: "DELETE" });
+          loadBookmarks();
+        };
+      });
+    } catch (_) {}
+  }
+
+  async function loadVaultFolders() {
+    if (!ctx) return;
+    const box = $("#vault-folders-list");
+    if (!box) return;
+    try {
+      const res = await ctx.api("/api/vault/folders");
+      const folders = res.folders || [];
+      if (!folders.length) {
+        box.innerHTML = `<div class="empty-hint">No local folders added yet.</div>`;
+        return;
+      }
+      box.innerHTML = folders
+        .map((f) => `
+          <div class="vault-row">
+            <div style="min-width:0;flex:1;">
+              <strong>${esc(f.label || f.folder_path)}</strong>
+              <div class="attach-meta-sub">${esc(f.folder_path)} • ${Number(f.doc_count || 0)} indexed chunk(s)</div>
+            </div>
+            <div class="row-actions">
+              <button type="button" class="tiny-btn v-reidx" data-id="${esc(f.id)}">Reindex</button>
+              <button type="button" class="tiny-btn danger v-del" data-id="${esc(f.id)}">Remove</button>
+            </div>
+          </div>
+        `)
+        .join("");
+      box.querySelectorAll(".v-reidx").forEach((b) => {
+        b.onclick = async () => {
+          ctx.toast("Reindexing local folder...");
+          const r = await ctx.api(`/api/vault/folders/${encodeURIComponent(b.dataset.id)}/reindex`, { method: "POST" });
+          ctx.toast(`Indexed ${r.stats?.indexed_files || 0} updated file(s).`, "ok");
+          loadVaultFolders();
+          searchVault();
+        };
+      });
+      box.querySelectorAll(".v-del").forEach((b) => {
+        b.onclick = async () => {
+          await ctx.api(`/api/vault/folders/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
+          loadVaultFolders();
+          searchVault();
+        };
+      });
+    } catch (_) {}
+  }
+
+  async function searchVault() {
+    if (!ctx) return;
+    const q = ($("#vault-search")?.value || "").trim();
+    const box = $("#vault-results-list");
+    if (!box) return;
+    if (!q) {
+      box.innerHTML = `<div class="empty-hint">Enter search keywords to query indexed local notes and PDFs via SQLite FTS5.</div>`;
+      return;
+    }
+    try {
+      const res = await ctx.api(`/api/vault/search?q=${encodeURIComponent(q)}`);
+      const items = res.results || [];
+      if (!items.length) {
+        box.innerHTML = `<div class="empty-hint">No matches found for "${esc(q)}".</div>`;
+        return;
+      }
+      box.innerHTML = items
+        .map((r) => {
+          const safeSnip = esc(r.snippet || "").replace(/&lt;b&gt;(.*?)&lt;\/b&gt;/gi, "<mark>$1</mark>");
+          return `
+            <div class="vault-res-card">
+              <div class="vault-res-head">
+                <strong>${esc(r.file_name)} <span class="canvas-badge">p.${Number(r.page_num || 1)}</span></strong>
+                <button type="button" class="tiny-btn accent v-cite" data-id="${esc(r.id)}" data-name="${esc(r.file_name)}" data-page="${Number(r.page_num || 1)}" data-path="${esc(r.file_path)}">Cite in Chat</button>
+              </div>
+              <div class="attach-meta-sub">${esc(r.file_path)}</div>
+              <div class="vault-snippet">${safeSnip}</div>
+            </div>
+          `;
+        })
+        .join("");
+      box.querySelectorAll(".v-cite").forEach((b) => {
+        b.onclick = () => {
+          if (!ctx.state.citedVaultDocs.some((d) => d.id === b.dataset.id)) {
+            ctx.state.citedVaultDocs.push({
+              id: b.dataset.id,
+              file_name: b.dataset.name,
+              page_num: Number(b.dataset.page || 1),
+              file_path: b.dataset.path,
+            });
+          }
+          renderCitedVaultChips();
+          ctx.switchView("command");
+          $("#command-input")?.focus();
+          ctx.toast(`Attached citation: ${b.dataset.name} (p.${b.dataset.page})`);
+        };
+      });
+    } catch (_) {}
+  }
+
+  async function addVaultFolderFlow() {
+    if (!ctx) return;
+    let folderPath = "";
+    try {
+      if (window.pywebview?.api?.pick_folder) {
+        folderPath = await window.pywebview.api.pick_folder();
+      }
+    } catch (_) {}
+    if (!folderPath) {
+      const dlg = await ctx.promptInputDialog({
+        title: "Add Folder to Knowledge Vault",
+        label1: "Local folder path (PDF, Markdown, Text, Code)",
+        val1: "",
+      });
+      if (!dlg || !dlg.val1.trim()) return;
+      folderPath = dlg.val1.trim();
+    }
+    try {
+      ctx.toast("Indexing local folder into offline Vault...");
+      const res = await ctx.api("/api/vault/folders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ folder_path: folderPath }),
+      });
+      ctx.toast(`Indexed ${res.stats?.indexed_files || 0} file(s) (${res.folder?.doc_count || 0} chunks total).`, "ok");
+      loadVaultFolders();
+    } catch (e) {
+      ctx.toast(e.message, "err");
+    }
+  }
+
+  async function loadTodos() {
+    if (!ctx) return;
+    const box = $("#todos-list");
+    if (!box) return;
+    try {
+      const res = await ctx.api(`/api/todos?project_id=${encodeURIComponent(ctx.state.activeProjectId || "")}`);
+      const todos = res.todos || [];
+      if (!todos.length) {
+        box.innerHTML = `<div class="empty-hint">No tasks yet. Add study items or follow-up reminders above.</div>`;
+        return;
+      }
+      box.innerHTML = todos
+        .map((t) => `
+          <div class="todo-row ${t.completed ? "done" : ""}">
+            <label class="inline-form" style="flex:1;cursor:pointer;">
+              <input type="checkbox" class="todo-chk" data-id="${esc(t.id)}" ${t.completed ? "checked" : ""} />
+              <span class="todo-title-text">${esc(t.title)}</span>
+            </label>
+            <button type="button" class="tiny-btn danger todo-del" data-id="${esc(t.id)}">✕</button>
+          </div>
+        `)
+        .join("");
+      box.querySelectorAll(".todo-chk").forEach((c) => {
+        c.onchange = async () => {
+          await ctx.api(`/api/todos/${encodeURIComponent(c.dataset.id)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ completed: c.checked }),
+          });
+          loadTodos();
+        };
+      });
+      box.querySelectorAll(".todo-del").forEach((b) => {
+        b.onclick = async () => {
+          await ctx.api(`/api/todos/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
+          loadTodos();
+        };
+      });
+    } catch (_) {}
+  }
+
+  async function loadUndoJournal() {
+    if (!ctx) return;
+    const box = $("#undo-list");
+    if (!box) return;
+    try {
+      const res = await ctx.api("/api/undo");
+      const ops = res.operations || [];
+      if (!ops.length) {
+        box.innerHTML = `<div class="empty-hint">No file operations recorded yet in this workspace.</div>`;
+        return;
+      }
+      box.innerHTML = ops
+        .map((op) => {
+          const canRevert = Boolean(op.reversible && !op.undone);
+          const badge = op.undone ? "Undone" : op.reversible ? "Reversible" : "Not Reversible";
+          return `
+            <div class="undo-row">
+              <div style="min-width:0;flex:1;">
+                <strong>[${esc(op.op_type.toUpperCase())}] ${esc(op.detail || op.source_path)}</strong>
+                <div class="attach-meta-sub">${esc(op.source_path)}${op.target_path ? ` → ${esc(op.target_path)}` : ""} • ${esc(ctx.formatRelTime(op.created_at))}</div>
+              </div>
+              <div class="row-actions">
+                <span class="canvas-badge">${esc(badge)}</span>
+                ${canRevert ? `<button type="button" class="tiny-btn accent undo-rev-btn" data-id="${esc(op.id)}">Undo</button>` : ""}
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+      box.querySelectorAll(".undo-rev-btn").forEach((b) => {
+        b.onclick = async () => {
+          try {
+            const r = await ctx.api(`/api/undo/${encodeURIComponent(b.dataset.id)}/revert`, { method: "POST" });
+            ctx.toast(r.message || "Operation reverted.", "ok");
+            loadUndoJournal();
+          } catch (e) {
+            ctx.toast(e.message, "err");
+          }
+        };
+      });
+    } catch (_) {}
+  }
+
+  // ── Command Palette Federated Results ──────────────────────────────────────
+  function getExtraPaletteItems(query) {
+    if (!ctx) return [];
+    const q = (query || "").toLowerCase().trim();
+    const out = [
+      { label: "Toggle Reading Focus Mode", hint: "Alt+F", run: () => toggleFocusMode() },
+      { label: "Toggle ARIA Studio Split Pane", hint: "Alt+S", run: () => toggleStudio() },
+      { label: "Manage Project Workspaces", hint: "Projects", run: () => openProjectModal() },
+      { label: "Open Bookmarks Library", hint: "Library", run: () => { ctx.switchView("memory"); switchLibraryTab("bookmarks"); } },
+      { label: "Open Local Knowledge Vault", hint: "Vault", run: () => { ctx.switchView("memory"); switchLibraryTab("vault"); } },
+      { label: "Open Local Tasks", hint: "Tasks", run: () => { ctx.switchView("memory"); switchLibraryTab("todos"); } },
+      { label: "Open Undo Journal", hint: "Undo", run: () => { ctx.switchView("memory"); switchLibraryTab("undo"); } },
+    ];
+    for (const p of ctx.state.projects || []) {
+      out.push({ label: `Switch Workspace: ${p.name}`, hint: "Project", run: () => setActiveProject(p.id) });
+    }
+    for (const b of ctx.state.bookmarks || []) {
+      out.push({
+        label: `Bookmark: ${b.title}`,
+        hint: b.kind || "Saved",
+        run: () => {
+          if (b.conversation_id) ctx.selectConversation(b.conversation_id, true);
+          else {
+            ctx.switchView("memory");
+            switchLibraryTab("bookmarks");
+          }
+        },
+      });
+    }
+    for (const a of (ctx.state.artifacts || []).slice(0, 12)) {
+      out.push({
+        label: `Artifact: ${a.name}`,
+        hint: "Studio",
+        run: () => openPathInStudio(a.file_path, a.name, a.id),
+      });
+    }
+    if (q.length >= 2) {
+      clearTimeout(vaultSearchTimer);
+      vaultSearchTimer = setTimeout(async () => {
+        if ($("#modal-palette")?.classList.contains("hidden")) return;
+        const curQ = ($("#palette-input")?.value || "").trim().toLowerCase();
+        if (curQ !== q) return;
+        try {
+          const r = await ctx.api(`/api/vault/search?q=${encodeURIComponent(curQ)}`);
+          const hits = (r.results || []).slice(0, 5);
+          if (!hits.length || $("#modal-palette")?.classList.contains("hidden")) return;
+          const container = $("#palette-results");
+          if (!container) return;
+          container.querySelectorAll(".palette-vault-hit").forEach((n) => n.remove());
+          hits.forEach((doc) => {
+            const idx = ctx.state.paletteActions.length;
+            const item = {
+              label: `Vault: ${doc.file_name} (p.${Number(doc.page_num || 1)})`,
+              hint: "Cite Vault",
+              run: () => {
+                if (!ctx.state.citedVaultDocs.some((d) => d.id === doc.id)) {
+                  ctx.state.citedVaultDocs.push({
+                    id: doc.id,
+                    file_name: doc.file_name,
+                    page_num: Number(doc.page_num || 1),
+                    file_path: doc.file_path,
+                  });
+                }
+                renderCitedVaultChips();
+                ctx.switchView("command");
+                $("#command-input")?.focus();
+                ctx.toast(`Attached citation: ${doc.file_name}`);
+              },
+            };
+            ctx.state.paletteActions.push(item);
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "palette-item palette-vault-hit";
+            btn.dataset.idx = String(idx);
+            btn.innerHTML = `<span>${esc(item.label)}</span><span class="rail-item-meta">${esc(item.hint)}</span>`;
+            btn.onclick = () => {
+              $("#modal-palette")?.classList.add("hidden");
+              item.run();
+            };
+            container.appendChild(btn);
+          });
+        } catch (_) {}
+      }, 140);
+    }
+    return out.filter((item) => !q || item.label.toLowerCase().includes(q) || String(item.hint || "").toLowerCase().includes(q));
+  }
+
+  // ── Event Binding & Initialization ─────────────────────────────────────────
+  function bindAtelierEvents() {
+    $("#pill-status")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleHardwarePopover();
+    });
+    $("#btn-focus-mode")?.addEventListener("click", () => toggleFocusMode());
+    $("#btn-studio-toggle")?.addEventListener("click", () => toggleStudio());
+    $("#btn-studio-close")?.addEventListener("click", () => toggleStudio(false));
+
+    $("#topbar-project-select")?.addEventListener("change", (e) => setActiveProject(e.target.value));
+    $("#project-filter-select")?.addEventListener("change", (e) => setActiveProject(e.target.value));
+    $("#btn-new-project")?.addEventListener("click", openProjectModal);
+    $("#btn-proj-modal-close")?.addEventListener("click", () => $("#modal-project")?.classList.add("hidden"));
+    $("#btn-proj-clear-active")?.addEventListener("click", async () => {
+      await setActiveProject("");
+      $("#modal-project")?.classList.add("hidden");
+    });
+    $("#btn-proj-pick-folder")?.addEventListener("click", async () => {
+      try {
+        const p = window.pywebview?.api?.pick_folder ? await window.pywebview.api.pick_folder() : "";
+        if (p) $("#proj-folder-input").value = p;
+      } catch (_) {}
+    });
+    $("#form-project-create")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const name = ($("#proj-name-input").value || "").trim();
+      if (!name) return;
+      await ctx.api("/api/projects", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name,
+          description: $("#proj-desc-input").value || "",
+          context_note: $("#proj-note-input").value || "",
+          folder_path: $("#proj-folder-input").value || "",
+          activate: true,
+        }),
+      });
+      $("#proj-name-input").value = "";
+      $("#proj-desc-input").value = "";
+      $("#proj-note-input").value = "";
+      $("#proj-folder-input").value = "";
+      ctx.state._projectInitialized = false;
+      await loadProjects();
+      $("#modal-project")?.classList.add("hidden");
+      ctx.loadConversations();
+      ctx.toast(`Workspace "${name}" created.`, "ok");
+    });
+
+    $("#btn-toggle-archived")?.addEventListener("click", (e) => {
+      ctx.state.includeArchived = !ctx.state.includeArchived;
+      e.currentTarget.classList.toggle("active-pill", ctx.state.includeArchived);
+      ctx.loadConversations();
+    });
+
+    const wfSec = $("#workflows-sec");
+    if (wfSec && localStorage.getItem("aria_wf_open") === "1") {
+      wfSec.classList.remove("collapsed");
+      $("#btn-workflows-toggle")?.setAttribute("aria-expanded", "true");
+    }
+    $("#btn-workflows-toggle")?.addEventListener("click", () => {
+      if (!wfSec) return;
+      const collapsed = wfSec.classList.toggle("collapsed");
+      $("#btn-workflows-toggle")?.setAttribute("aria-expanded", String(!collapsed));
+      localStorage.setItem("aria_wf_open", collapsed ? "0" : "1");
+    });
+
+    $$(".mode-pill").forEach((b) => (b.onclick = () => setResponseMode(b.dataset.mode)));
+    $("#btn-attach-project-ctx")?.addEventListener("click", () => {
+      ctx.state.includeProjectContext = !ctx.state.includeProjectContext;
+      syncProjectContextBtn();
+    });
+    $("#btn-cite-vault")?.addEventListener("click", () => {
+      ctx.switchView("memory");
+      switchLibraryTab("vault");
+      $("#vault-search")?.focus();
+    });
+
+    $("#btn-composer-plus")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const m = $("#composer-tools-menu");
+      if (!m) return;
+      const open = m.classList.toggle("hidden") === false;
+      e.currentTarget.setAttribute("aria-expanded", String(open));
+    });
+    $("#btn-menu-attach")?.addEventListener("click", () => {
+      closeFloatingMenus();
+      $("#btn-attach")?.click();
+    });
+    $("#btn-menu-paste")?.addEventListener("click", pasteClipboardIntoComposer);
+    $("#btn-menu-vault")?.addEventListener("click", () => {
+      closeFloatingMenus();
+      ctx.switchView("memory");
+      switchLibraryTab("vault");
+      $("#vault-search")?.focus();
+    });
+    $("#btn-menu-project")?.addEventListener("click", () => {
+      closeFloatingMenus();
+      openProjectModal();
+    });
+
+    $("#command-input")?.addEventListener("input", onComposerInput);
+    $("#chat-feed")?.addEventListener("scroll", () => {
+      saveConvScroll(ctx?.state?.activeConversationId);
+      updateJumpLatestBtn();
+    });
+    $("#btn-jump-latest")?.addEventListener("click", () => {
+      const feed = $("#chat-feed");
+      if (feed) feed.scrollTo({ top: feed.scrollHeight, behavior: "smooth" });
+    });
+
+    $$(".lib-tab").forEach((b) => (b.onclick = () => switchLibraryTab(b.dataset.lib)));
+    $("#bookmark-search")?.addEventListener("input", () => {
+      clearTimeout(bookmarkSearchTimer);
+      bookmarkSearchTimer = setTimeout(loadBookmarks, 160);
+    });
+    $("#bookmark-kind-filter")?.addEventListener("change", loadBookmarks);
+    $("#btn-vault-add-folder")?.addEventListener("click", addVaultFolderFlow);
+    $("#vault-search")?.addEventListener("input", () => {
+      clearTimeout(vaultSearchTimer);
+      vaultSearchTimer = setTimeout(searchVault, 180);
+    });
+    $("#form-add-todo")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const inp = $("#todo-title-input");
+      const title = (inp?.value || "").trim();
+      if (!title) return;
+      await ctx.api("/api/todos", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title, project_id: ctx.state.activeProjectId || "" }),
+      });
+      inp.value = "";
+      loadTodos();
+    });
+    $("#btn-refresh-undo")?.addEventListener("click", loadUndoJournal);
+    $("#set-motion")?.addEventListener("change", async (e) => {
+      if (ctx) ctx.state._userSetMotion = Date.now();
+      applyMotionMode(e.target.value);
+      await ctx.saveSettingsPatch({ motion_mode: e.target.value });
+    });
+
+    document.addEventListener("click", (e) => {
+      if (!e.target.closest(".conv-context-menu") && !e.target.closest(".conv-more-btn") && !e.target.closest(".composer-plus-wrap")) {
+        closeFloatingMenus();
+      }
+      if (!e.target.closest(".status-popover-wrap")) {
+        toggleHardwarePopover(false);
+      }
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.altKey && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        toggleStudio();
+      } else if (e.altKey && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        toggleFocusMode();
+      } else if (e.ctrlKey && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        ctx?.createNewChat();
+      } else if (e.key === "Escape") {
+        closeFloatingMenus();
+        toggleHardwarePopover(false);
+        $("#modal-project")?.classList.add("hidden");
+        if (studioState.open) toggleStudio(false);
+      }
+    });
+
+    initStudioResizer();
+  }
+
+  function init(appCtx) {
+    ctx = appCtx;
+    window.openComponentInStudio = openComponentInStudio;
+    window.openCodeInStudio = openCodeInStudio;
+    window.openPathInStudio = openPathInStudio;
+    applyMotionMode(localStorage.getItem("aria_motion_mode") || "full");
+    bindAtelierEvents();
+    loadProjects();
+    loadBookmarks();
+  }
+
+  window.AriaAtelier = {
+    init,
+    applyMotionMode,
+    toggleFocusMode,
+    setResponseMode,
+    loadProjects,
+    refreshWelcome,
+    renderGroupedConversations,
+    refreshTimeline,
+    saveConvScroll,
+    restoreConvScroll,
+    restoreDraftForConv,
+    clearDraftForConv,
+    renderCitedVaultChips,
+    attachUserMessageUI,
+    decorateAssistantMessage,
+    switchLibraryTab,
+    openArtifactInStudio: (art) => openPathInStudio(art.file_path, art.name, art.id),
+    openComponentInStudio,
+    openCodeInStudio,
+    getExtraPaletteItems,
+  };
+})();

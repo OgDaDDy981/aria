@@ -17,13 +17,13 @@
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
         </button>
         <div class="brand-lockup">
-          <img src="/aria_logo.svg" alt="" class="brand-logo" width="24" height="24" />
+          <img src="/aria_logo.svg" alt="" class="brand-logo" width="22" height="22" />
           <span class="brand-name">ARIA</span>
-          <span class="brand-badge">LOCAL AI</span>
+          <span class="brand-badge">ATELIER</span>
         </div>
 
         <nav class="main-nav" role="tablist" aria-label="Primary views">
-          <button class="nav-tab active" data-view="command" role="tab" aria-selected="true" title="Command Center (Alt+1)">
+          <button class="nav-tab active" data-view="command" role="tab" aria-selected="true" title="Workspace & Chat (Alt+1)">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
             <span>Command</span>
           </button>
@@ -32,9 +32,9 @@
             <span>Artifacts</span>
             <span id="badge-artifacts-count" class="count-pill hidden">0</span>
           </button>
-          <button class="nav-tab" data-view="memory" role="tab" aria-selected="false" title="Memory & Workflows (Alt+3)">
+          <button class="nav-tab" data-view="memory" role="tab" aria-selected="false" title="Library: Memory, Bookmarks, Vault & Tasks (Alt+3)">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
-            <span>Memory</span>
+            <span>Library</span>
           </button>
           <button class="nav-tab" data-view="settings" role="tab" aria-selected="false" title="Settings & Diagnostics (Alt+4)">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -44,14 +44,62 @@
       </div>
 
       <div class="topbar-right">
-        <button id="pill-status" class="status-pill" title="Open Hardware Diagnostics & Model Manager">
-          <span id="status-dot" class="dot online"></span>
-          <span id="status-model">qwen3.5:4b</span>
-          <span class="sep">•</span>
-          <span id="status-profile">Balanced</span>
-          <span class="sep">•</span>
-          <span id="status-tps">— tok/s</span>
+        <div class="topbar-project-wrap">
+          <select id="topbar-project-select" class="topbar-project-select" title="Active Project Workspace" aria-label="Active Project Workspace">
+            <option value="">All Workspaces</option>
+          </select>
+        </div>
+
+        <button id="btn-studio-toggle" class="btn-ghost" title="Toggle ARIA Studio Split Pane (Alt+S)" aria-pressed="false">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="12" y1="3" x2="12" y2="21"/></svg>
+          <span>Studio</span>
         </button>
+
+        <button id="btn-focus-mode" class="btn-ghost" title="Toggle Reading Focus Mode (Alt+F)" aria-pressed="false">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+          <span>Focus</span>
+        </button>
+
+        <div class="status-popover-wrap">
+          <button id="pill-status" class="status-pill" aria-expanded="false" aria-controls="hardware-popover" title="Local Engine &amp; Hardware Controls">
+            <span id="status-dot" class="dot online"></span>
+            <span id="status-model">qwen3.5:4b</span>
+            <span class="sep">•</span>
+            <span id="status-profile">Balanced</span>
+            <span class="sep">•</span>
+            <span id="status-tps">— tok/s</span>
+          </button>
+
+          <div id="hardware-popover" class="hardware-popover hidden" role="dialog" aria-label="Local Hardware &amp; Performance">
+            <div class="hw-pop-head">
+              <strong>Local Runtime</strong>
+              <span class="muted">Offline Inference</span>
+            </div>
+            <div class="mini-telemetry">
+              <div class="tele-row">
+                <span>RAM</span>
+                <strong id="mini-ram">—</strong>
+              </div>
+              <div class="tele-row">
+                <span>VRAM</span>
+                <strong id="mini-vram">—</strong>
+              </div>
+              <div class="tele-row">
+                <span>CPU</span>
+                <strong id="mini-cpu">—</strong>
+              </div>
+            </div>
+            <div class="profile-switcher" role="group" aria-label="Performance Mode">
+              <button class="prof-btn" data-prof="eco" title="Minimum RAM/VRAM (qwen3.5:2b)">Eco</button>
+              <button class="prof-btn active" data-prof="balanced" title="Balanced RTX 3050 Default (qwen3.5:4b)">Balanced</button>
+              <button class="prof-btn" data-prof="performance" title="Extended Context &amp; Reasoning">Perf</button>
+            </div>
+            <div class="rail-quick-actions">
+              <button id="btn-unload-vram" class="tiny-link" title="Immediately release Ollama GPU VRAM">Unload VRAM</button>
+              <button id="btn-quick-storage" class="tiny-link" title="Inspect &amp; clean temporary files">Storage &amp; Models</button>
+            </div>
+          </div>
+        </div>
 
         <button id="btn-palette" class="btn-ghost" title="Command Palette (Ctrl+K)">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
@@ -59,67 +107,57 @@
           <kbd>Ctrl K</kbd>
         </button>
 
-        <button id="btn-theme" class="icon-btn" title="Switch Theme (Obsidian / Ivory)" aria-label="Toggle color theme">
+        <button id="btn-theme" class="icon-btn" title="Switch Theme (Obsidian Ink / Warm Porcelain)" aria-label="Toggle color theme">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
         </button>
 
         <button id="btn-toggle-inspector" class="icon-btn" title="Toggle Execution Inspector (Alt+I)" aria-label="Toggle execution inspector">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="15" y1="4" x2="15" y2="20"/></svg>
         </button>
-
-        <button id="btn-new-session" class="btn-ghost" title="Clear Current Session Thread">New Chat</button>
       </div>
     </header>
 
     <!-- Main 3-Region Workspace -->
     <div id="workspace-grid" class="workspace-grid insp-collapsed">
       <!-- Left Navigation Rail -->
-      <aside id="left-rail" class="left-rail" aria-label="Workflows and task history">
-        <div class="rail-section">
-          <div class="rail-header">
-            <span>SAVED WORKFLOWS</span>
-            <button id="btn-add-workflow" class="tiny-btn" title="Save New Workflow Template">+ Add</button>
-          </div>
-          <div id="workflows-list" class="rail-list">
-            <div class="empty-hint">No workflows saved yet.</div>
+      <aside id="left-rail" class="left-rail" aria-label="Conversations, workspaces and workflows">
+        <div class="rail-top-actions">
+          <button id="btn-new-session" class="btn-new-chat" title="Start a New Conversation (Ctrl+N)">
+            <span>+ New Conversation</span>
+          </button>
+          <div class="rail-project-row">
+            <select id="project-filter-select" class="input-field rail-proj-sel" title="Filter conversations by project" aria-label="Filter by workspace">
+              <option value="">All Workspaces</option>
+            </select>
+            <button id="btn-new-project" class="tiny-btn" title="Create or manage Project Workspaces">+ Proj</button>
           </div>
         </div>
 
         <div class="rail-section rail-grow">
           <div class="rail-header">
             <span>CONVERSATIONS</span>
-            <button id="btn-refresh-tasks" class="tiny-btn" title="Refresh conversation history">↻</button>
+            <div class="rail-hdr-btns">
+              <button id="btn-toggle-archived" class="tiny-btn" title="Show archived conversations">Archived</button>
+              <button id="btn-refresh-tasks" class="tiny-btn" title="Refresh conversation history">↻</button>
+            </div>
           </div>
-          <input id="conv-search" type="search" class="input-field rail-search" placeholder="Search conversations..." aria-label="Search conversations" />
+          <input id="conv-search" type="search" class="input-field rail-search" placeholder="Filter conversations..." aria-label="Search conversations" />
           <div id="tasks-history-list" class="rail-list scrollable">
             <div class="empty-hint">No conversations yet.</div>
           </div>
         </div>
 
-        <!-- Pinned Live Resource & Profile Strip -->
-        <div class="rail-footer">
-          <div class="mini-telemetry">
-            <div class="tele-row">
-              <span>RAM</span>
-              <strong id="mini-ram">—</strong>
-            </div>
-            <div class="tele-row">
-              <span>VRAM</span>
-              <strong id="mini-vram">—</strong>
-            </div>
-            <div class="tele-row">
-              <span>CPU</span>
-              <strong id="mini-cpu">—</strong>
-            </div>
+        <!-- Collapsible Saved Workflows Drawer -->
+        <div id="workflows-sec" class="rail-section rail-workflows collapsed">
+          <div class="rail-header">
+            <button id="btn-workflows-toggle" class="rail-collapse-btn" aria-expanded="false">
+              <span>SAVED WORKFLOWS</span>
+              <span class="wf-chevron">▾</span>
+            </button>
+            <button id="btn-add-workflow" class="tiny-btn" title="Save New Workflow Template">+ Add</button>
           </div>
-          <div class="profile-switcher" role="group" aria-label="Performance Mode">
-            <button class="prof-btn" data-prof="eco" title="Minimum RAM/VRAM (qwen3.5:2b)">Eco</button>
-            <button class="prof-btn active" data-prof="balanced" title="Balanced RTX 3050 Default (qwen3.5:4b)">Balanced</button>
-            <button class="prof-btn" data-prof="performance" title="Extended Context & Reasoning">Perf</button>
-          </div>
-          <div class="rail-quick-actions">
-            <button id="btn-unload-vram" class="tiny-link" title="Immediately release Ollama GPU VRAM">Unload VRAM</button>
-            <button id="btn-quick-storage" class="tiny-link" title="Inspect & clean temporary files">Storage Clean</button>
+          <div id="workflows-list" class="rail-list">
+            <div class="empty-hint">No workflows saved yet.</div>
           </div>
         </div>
       </aside>
@@ -143,77 +181,139 @@
           </div>
         </div>
 
-        <!-- VIEW 1: COMMAND CENTER -->
+        <!-- VIEW 1: COMMAND CENTER + ATELIER SPLIT STUDIO -->
         <section id="view-command" class="view-panel active">
-          <div id="chat-feed" class="chat-feed scrollable">
-            <div id="empty-welcome" class="empty-welcome">
-              <div class="welcome-mark">
-                <img src="/aria_logo.svg" alt="ARIA" width="44" height="44" />
+          <div id="command-split-wrap" class="command-split-wrap">
+            <div class="command-main-col">
+              <div class="chat-feed-stage">
+                <div id="chat-feed" class="chat-feed scrollable">
+                  <div id="empty-welcome" class="empty-welcome">
+                    <div class="welcome-mark">
+                      <img src="/aria_logo.svg" alt="ARIA" width="44" height="44" />
+                    </div>
+                    <p class="welcome-kicker">ARIA ATELIER • PRIVATE LOCAL WORKBENCH</p>
+                    <h1 id="welcome-heading">What are we working on today?</h1>
+                    <p class="welcome-sub">Private local reasoning, mathematical &amp; data visualization, formatted documents, code building, and calm desktop orchestration.</p>
+                    <div id="welcome-continue-slot" class="welcome-continue-slot hidden"></div>
+                    <div class="starter-grid">
+                      <button class="starter-card" data-prompt="Explain normal distribution intuitively and plot a standard normal probability density curve.">
+                        <span class="starter-tag">Learn something</span>
+                        <strong>Visual Concept Mastery</strong>
+                        <span>Equations, bell curves, interactive widgets &amp; step-by-step clarity</span>
+                      </button>
+                      <button class="starter-card" data-prompt="Create a 6-slide PowerPoint presentation about Renewable Microgrids and verify the slide count.">
+                        <span class="starter-tag">Create something</span>
+                        <strong>Documents, Decks &amp; Code</strong>
+                        <span>Verified PowerPoint, Word, Excel formulas, or compiled code</span>
+                      </button>
+                      <button class="starter-card" data-prompt="Preview organizing my Downloads folder cleanly by file category and show the proposed plan first.">
+                        <span class="starter-tag">Get things done</span>
+                        <strong>Safe Desktop Orchestration</strong>
+                        <span>Preview-first file cleanup, duplicate scan &amp; reversible moves</span>
+                      </button>
+                      <button class="starter-card" data-action="open-vault">
+                        <span class="starter-tag">Explore my files</span>
+                        <strong>Local Knowledge Vault</strong>
+                        <span>Search your indexed study PDFs, Markdown notes &amp; project code offline</span>
+                      </button>
+                    </div>
+                    <div id="welcome-recent-row" class="welcome-recent-row hidden"></div>
+                  </div>
+                  <div id="messages-list" class="messages-list"></div>
+                </div>
+                <nav id="conv-timeline" class="conv-timeline hidden" aria-label="Conversation outline"></nav>
+                <button id="btn-jump-latest" class="btn-jump-latest hidden" type="button" title="Scroll to newest message">↓ Latest</button>
               </div>
-              <h1>Autonomous Local Windows Intelligence</h1>
-              <p>Offline-first reasoning, file orchestration, verified Office documents, C/Python compilation, and desktop control.</p>
-              <div class="starter-grid">
-                <button class="starter-card" data-prompt="Create a 6-slide PowerPoint presentation about Artificial Intelligence in Modern Healthcare and verify the slide count.">
-                  <strong>PowerPoint Deck</strong>
-                  <span>Generate &amp; verify 6 formatted slides</span>
-                </button>
-                <button class="starter-card" data-prompt="Preview organizing my Downloads folder safely by category and show the proposed moves first.">
-                  <strong>Organize Downloads</strong>
-                  <span>Two-phase preview &amp; verified move</span>
-                </button>
-                <button class="starter-card" data-prompt="Write a C program for insertion sort, compile it with gcc, and verify it against test cases.">
-                  <strong>Compile &amp; Test C</strong>
-                  <span>Build with gcc &amp; verify outputs</span>
-                </button>
-                <button class="starter-card" data-prompt="Create an Excel monthly expense tracker with formulas (=SUM) and a bar chart.">
-                  <strong>Excel + Chart</strong>
-                  <span>Real formulas, chart &amp; verification</span>
-                </button>
-              </div>
-            </div>
-            <div id="messages-list" class="messages-list"></div>
-          </div>
 
-          <!-- Native Drag & Drop Overlay -->
-          <div id="drop-overlay" class="drop-overlay hidden">
-            <div class="drop-box">
-              <strong>Drop files to attach to ARIA</strong>
-              <span>PDF, DOCX, XLSX, code, CSV, images, or folders</span>
-            </div>
-          </div>
-
-          <!-- Unified Command Bar -->
-          <div class="composer-wrap">
-            <div id="attachments-tray" class="attachments-tray hidden"></div>
-            <div id="voice-live-banner" class="voice-live-banner hidden">
-              <span class="rec-dot"></span>
-              <span id="voice-live-label">Listening locally on CPU INT8...</span>
-              <button id="btn-voice-stop" class="tiny-btn danger">Stop &amp; Transcribe</button>
-            </div>
-            <div class="composer-box">
-              <input id="file-picker-input" type="file" multiple class="hidden" />
-              <button id="btn-attach" class="composer-icon-btn" title="Attach local file(s)">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
-              </button>
-              <button id="btn-voice-mic" class="composer-icon-btn" title="Push-to-Talk Local Whisper Dictation (Ctrl+Space)">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
-              </button>
-              <textarea id="command-input" rows="1" placeholder="Ask ARIA to build documents, organize folders, compile code, or automate..." aria-label="Command input"></textarea>
-              <div id="running-controls" class="running-controls hidden">
-                <button id="btn-pause" class="btn-ctrl" title="Pause between steps">Pause</button>
-                <button id="btn-resume" class="btn-ctrl hidden" title="Resume execution">Resume</button>
-                <button id="btn-takeover" class="btn-ctrl" title="Pause so you can take manual control">Take Over</button>
-                <button id="btn-stop" class="btn-danger" title="Emergency Stop (Esc)">Stop</button>
+              <!-- Native Drag & Drop Overlay -->
+              <div id="drop-overlay" class="drop-overlay hidden">
+                <div class="drop-box">
+                  <strong>Drop files to attach to ARIA</strong>
+                  <span>PDF, DOCX, XLSX, code, CSV, images, or study notes</span>
+                </div>
               </div>
-              <button id="btn-send" class="btn-primary" title="Execute Command (Enter)">
-                <span>Execute</span>
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
-              </button>
+
+              <!-- Unified Atelier Composer -->
+              <div class="composer-wrap">
+                <div class="composer-mode-bar">
+                  <div class="mode-pills" role="group" aria-label="Response mode">
+                    <button type="button" class="mode-pill active" data-mode="auto">Auto</button>
+                    <button type="button" class="mode-pill" data-mode="quick" title="Brief, direct answer">Quick answer</button>
+                    <button type="button" class="mode-pill" data-mode="explain" title="Deep editorial explanation + visuals">Explain</button>
+                    <button type="button" class="mode-pill" data-mode="create" title="Generate docs, code, charts, or slides">Create</button>
+                    <button type="button" class="mode-pill" data-mode="operate" title="File, app, or browser actions (approval-gated)">Operate</button>
+                  </div>
+                  <div class="composer-ctx-controls">
+                    <button type="button" id="btn-attach-project-ctx" class="ctx-toggle hidden" aria-pressed="false" title="Include active workspace notes in this turn">Project Context</button>
+                    <button type="button" id="btn-cite-vault" class="ctx-toggle" title="Search &amp; cite indexed local files">Cite Vault</button>
+                    <span id="composer-draft-status" class="draft-status"></span>
+                  </div>
+                </div>
+
+                <div id="attachments-tray" class="attachments-tray hidden"></div>
+                <div id="voice-live-banner" class="voice-live-banner hidden">
+                  <span class="rec-dot"></span>
+                  <span id="voice-live-label">Listening locally on CPU INT8...</span>
+                  <button id="btn-voice-stop" class="tiny-btn danger">Stop &amp; Transcribe</button>
+                </div>
+
+                <div class="composer-box">
+                  <input id="file-picker-input" type="file" multiple class="hidden" />
+                  <div class="composer-plus-wrap">
+                    <button id="btn-composer-plus" type="button" class="composer-icon-btn" title="Attachments, Clipboard &amp; Vault Tools" aria-expanded="false">+</button>
+                    <div id="composer-tools-menu" class="composer-tools-menu hidden" role="menu">
+                      <button type="button" id="btn-menu-attach" class="menu-row-btn">Attach local file(s)…</button>
+                      <button type="button" id="btn-menu-paste" class="menu-row-btn">Paste &amp; inspect clipboard</button>
+                      <button type="button" id="btn-menu-vault" class="menu-row-btn">Search Knowledge Vault…</button>
+                      <button type="button" id="btn-menu-project" class="menu-row-btn">Manage Project Workspaces…</button>
+                    </div>
+                  </div>
+                  <button id="btn-attach" class="composer-icon-btn" title="Attach local file(s)">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                  </button>
+                  <button id="btn-voice-mic" class="composer-icon-btn" title="Push-to-Talk Local Whisper Dictation (Ctrl+Space)">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+                  </button>
+                  <textarea id="command-input" rows="1" placeholder="Ask a question, draft notes, plot curves, or request an action..." aria-label="Command input"></textarea>
+                  <div id="running-controls" class="running-controls hidden">
+                    <button id="btn-pause" class="btn-ctrl" title="Pause between steps">Pause</button>
+                    <button id="btn-resume" class="btn-ctrl hidden" title="Resume execution">Resume</button>
+                    <button id="btn-takeover" class="btn-ctrl" title="Pause so you can take manual control">Take Over</button>
+                    <button id="btn-stop" class="btn-danger" title="Emergency Stop (Esc)">Stop</button>
+                  </div>
+                  <button id="btn-send" class="btn-primary" title="Execute Command (Enter)">
+                    <span>Send</span>
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+                  </button>
+                </div>
+                <div class="composer-hints">
+                  <span>Enter sends • Shift+Enter newline • Ctrl+K palette • Esc stops</span>
+                  <span id="tts-pill-status" class="tts-indicator">TTS Off</span>
+                </div>
+              </div>
             </div>
-            <div class="composer-hints">
-              <span>Enter to execute • Shift+Enter newline • Esc stops active task • Drag files anywhere</span>
-              <span id="tts-pill-status" class="tts-indicator">TTS Off</span>
-            </div>
+
+            <!-- Slide-out Side-by-Side ARIA Studio -->
+            <aside id="studio-drawer" class="studio-drawer hidden" aria-label="ARIA Studio workspace">
+              <div id="studio-resizer" class="studio-resizer" title="Drag to resize Studio"></div>
+              <div class="studio-head">
+                <div class="studio-title-group">
+                  <span id="studio-kind-badge" class="canvas-badge">STUDIO</span>
+                  <strong id="studio-title">Workspace Preview</strong>
+                </div>
+                <div class="studio-head-actions">
+                  <button type="button" id="btn-studio-save" class="tiny-btn accent hidden">Save Changes</button>
+                  <button type="button" id="btn-studio-bookmark" class="tiny-btn hidden">Bookmark</button>
+                  <button type="button" id="btn-studio-close" class="tiny-btn" title="Close Studio (Esc)">✕</button>
+                </div>
+              </div>
+              <div id="studio-body" class="studio-body scrollable">
+                <div class="studio-empty">
+                  <strong>ARIA Studio</strong>
+                  <p class="muted">Open any code block, chart, diagram, formula, or editable artifact side-by-side without leaving your conversation.</p>
+                </div>
+              </div>
+            </aside>
           </div>
         </section>
 
@@ -235,21 +335,28 @@
           </div>
         </section>
 
-        <!-- VIEW 3: MEMORY & WORKFLOWS -->
+        <!-- VIEW 3: ATELIER LIBRARY (MEMORY, BOOKMARKS, VAULT, TASKS, UNDO) -->
         <section id="view-memory" class="view-panel">
           <div class="view-header">
             <div>
-              <h2>Persistent Memory &amp; Workflows</h2>
-              <p class="muted">Local SQLite FTS5 knowledge base — inspect, search, edit, export, or clear any stored fact.</p>
+              <h2>Personal Knowledge Library</h2>
+              <p class="muted">Private SQLite memories, saved bookmarks, indexed local files, tasks, and reversible file history.</p>
             </div>
-            <div class="view-toolbar">
+            <div class="lib-subtabs" role="tablist" aria-label="Library sections">
+              <button type="button" class="lib-tab active" data-lib="memories">Memories</button>
+              <button type="button" class="lib-tab" data-lib="bookmarks">Bookmarks</button>
+              <button type="button" class="lib-tab" data-lib="vault">Knowledge Vault</button>
+              <button type="button" class="lib-tab" data-lib="todos">Tasks</button>
+              <button type="button" class="lib-tab" data-lib="undo">Undo Journal</button>
+            </div>
+          </div>
+
+          <div id="lib-panel-memories" class="lib-panel active scrollable">
+            <div class="lib-toolbar">
               <input id="memory-search" type="search" class="input-field" placeholder="Search stored facts or preferences..." />
               <button id="btn-export-memory" class="btn-ghost">Export JSON</button>
               <button id="btn-clear-memory" class="btn-danger-outline">Clear All</button>
             </div>
-          </div>
-
-          <div class="two-col-body scrollable">
             <div class="panel-card">
               <h3>Add Memory Fact</h3>
               <form id="form-add-memory" class="inline-form">
@@ -264,6 +371,66 @@
                 <button type="submit" class="btn-primary">Save</button>
               </form>
               <div id="memory-list" class="memory-list"></div>
+            </div>
+          </div>
+
+          <div id="lib-panel-bookmarks" class="lib-panel scrollable">
+            <div class="lib-toolbar">
+              <input id="bookmark-search" type="search" class="input-field" placeholder="Search saved answers, diagrams, formulas, code..." />
+              <select id="bookmark-kind-filter" class="input-field">
+                <option value="">All Kinds</option>
+                <option value="answer">Answers</option>
+                <option value="visual">Visuals &amp; Diagrams</option>
+                <option value="code">Code Snippets</option>
+              </select>
+            </div>
+            <div id="bookmarks-list" class="library-cards-grid">
+              <div class="empty-hint">No bookmarks saved yet. Click Save on any answer or Studio view.</div>
+            </div>
+          </div>
+
+          <div id="lib-panel-vault" class="lib-panel scrollable">
+            <div class="lib-toolbar">
+              <input id="vault-search" type="search" class="input-field grow" placeholder="Full-text search across indexed PDFs, Markdown, text &amp; code..." />
+              <button id="btn-vault-add-folder" class="btn-primary">+ Add Local Folder</button>
+            </div>
+            <div class="vault-split">
+              <div class="panel-card">
+                <h3>Indexed Folders</h3>
+                <div id="vault-folders-list" class="vault-folders-list">
+                  <div class="empty-hint">No folders indexed yet. Add a study notes or project folder to search it locally offline.</div>
+                </div>
+              </div>
+              <div class="panel-card">
+                <h3>Search Results</h3>
+                <div id="vault-results-list" class="vault-results-list">
+                  <div class="empty-hint">Type keywords above to search indexed documents with local SQLite FTS5.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="lib-panel-todos" class="lib-panel scrollable">
+            <div class="panel-card">
+              <h3>Local Tasks &amp; Reminders</h3>
+              <form id="form-add-todo" class="inline-form">
+                <input id="todo-title-input" type="text" class="input-field grow" placeholder="Add a study task or local reminder..." required />
+                <button type="submit" class="btn-primary">Add Task</button>
+              </form>
+              <div id="todos-list" class="todos-list"></div>
+            </div>
+          </div>
+
+          <div id="lib-panel-undo" class="lib-panel scrollable">
+            <div class="panel-card">
+              <div class="lib-toolbar">
+                <div>
+                  <h3>Scoped File Undo Journal</h3>
+                  <p class="muted">Reversible file moves, copies, renames, creations &amp; edits performed via ARIA's sandboxed File Manager or Studio. External OS or app actions cannot be undone automatically.</p>
+                </div>
+                <button id="btn-refresh-undo" class="btn-ghost">Refresh</button>
+              </div>
+              <div id="undo-list" class="undo-list"></div>
             </div>
           </div>
         </section>
@@ -291,11 +458,22 @@
                   <div class="setting-row">
                     <div>
                       <strong>Color Theme</strong>
-                      <p>Switch between matte Obsidian Dark and archival Ivory Light.</p>
+                      <p>Switch between matte Obsidian Ink dark and Warm Porcelain light.</p>
                     </div>
                     <select id="set-theme" class="input-field">
-                      <option value="obsidian">Obsidian Dark (Default)</option>
-                      <option value="ivory">Warm Ivory Light</option>
+                      <option value="obsidian">Obsidian Ink (Default)</option>
+                      <option value="ivory">Warm Porcelain Light</option>
+                    </select>
+                  </div>
+                  <div class="setting-row">
+                    <div>
+                      <strong>Interface Motion</strong>
+                      <p>Control transition and spring motion intensity across the workspace.</p>
+                    </div>
+                    <select id="set-motion" class="input-field">
+                      <option value="full">Full (Smooth &amp; Expressive)</option>
+                      <option value="subtle">Subtle (Quiet Transitions)</option>
+                      <option value="reduced">Reduced (Instant)</option>
                     </select>
                   </div>
                   <div class="setting-row">
@@ -524,6 +702,36 @@
     </div>
   </div>
 
+  <!-- Project Workspace Modal -->
+  <div id="modal-project" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="proj-modal-title">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h3 id="proj-modal-title">Project Workspaces</h3>
+        <button id="btn-proj-modal-close" type="button" class="tiny-btn">✕</button>
+      </div>
+      <div class="proj-modal-grid">
+        <div>
+          <div id="projects-modal-list" class="projects-modal-list"></div>
+        </div>
+        <form id="form-project-create" class="modal-form">
+          <label>Workspace Name <input id="proj-name-input" type="text" class="input-field" placeholder="e.g. Signals &amp; Systems Prep" required /></label>
+          <label>Short Goal / Subject <input id="proj-desc-input" type="text" class="input-field" placeholder="e.g. Fourier, Laplace &amp; Exam notes" /></label>
+          <label>Pinned Workspace Note (optional context) <textarea id="proj-note-input" rows="3" class="input-field" placeholder="Background assumptions or notation preferences (only sent when Project Context is toggled on)..."></textarea></label>
+          <label>Linked Local Folder (optional)
+            <div class="inline-form">
+              <input id="proj-folder-input" type="text" class="input-field grow" placeholder="C:\Users\...\Notes" />
+              <button type="button" id="btn-proj-pick-folder" class="btn-ghost">Browse…</button>
+            </div>
+          </label>
+          <div class="modal-actions">
+            <button type="button" id="btn-proj-clear-active" class="btn-ghost">Clear Active Filter</button>
+            <button type="submit" class="btn-primary">Create &amp; Activate</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
   <!-- HITL Approval Modal -->
   <div id="modal-permission" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="perm-title">
     <div class="modal-card">
@@ -643,6 +851,7 @@
   <script src="/canvas/diagrams.js"></script>
   <script src="/canvas/widgets.js"></script>
   <script src="/canvas/index.js"></script>
+  <script src="/atelier.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

@@ -269,11 +269,17 @@
           const b64 = btoa(unescape(encodeURIComponent(codeText)));
           return `<div class="aria-flowchart-embed" data-mermaid-b64="${b64}"></div>`;
         }
-        if (/^(?:xychart(?:-beta)?|quadrantChart|sankey(?:-beta)?)\b/i.test(hdr) || /\bxychart(?:-beta)?\b/i.test(codeText)) {
+        if (/^(?:xychart(?:-beta)?|quadrantChart|sankey(?:-beta)?|barChart|lineChart|pieChart)\b/i.test(hdr) || /\bxychart(?:-beta)?\b/i.test(codeText)) {
           const tokHdr = escapeHtml((hdr.split(/\s+/)[0] || "xychart").slice(0, 28));
-          return `<div class="canvas-error" style="margin:8px 0">Unsupported Mermaid chart format (<code>${tokHdr}</code>) was not converted into a flowchart.</div>`;
+          return `<div class="canvas-error" style="margin:8px 0">Unsupported chart pseudo-syntax (<code>${tokHdr}</code>) was not converted into a diagram.</div>`;
         }
         // Unsupported non-flowchart Mermaid formats (sequenceDiagram, erDiagram, gantt, etc.): keep safely as code block instead of parsing as flowchart nodes
+      }
+
+      if (/^(?:vega|vega-lite|chartjs|echarts|plotly|barchart|linechart|piechart|ascii-chart)$/i.test(low)
+          || (!/^(?:python|py|c|cpp|c\+\+|javascript|js|ts|tsx|jsx|rust|go|java|sql|bash|sh|html|css|json)$/i.test(low)
+              && /^\s*(?:xychart(?:-beta)?|barChart|lineChart|pieChart)\b/i.test(codeText))) {
+        return `<div class="canvas-error" style="margin:8px 0">Unsupported chart pseudo-syntax (<code>${escapeHtml(lang)}</code>) was not rendered as a chart.</div>`;
       }
 
       const canRun = ["python", "py", "c", "cpp", "c++"].includes(low);
@@ -287,6 +293,7 @@
         `<span class="code-lang-pill">${escapeHtml(lang.toUpperCase())} <small>${lineCount}L</small></span>` +
         `<div class="code-actions">` +
         `<button type="button" class="tiny-btn copy-code-btn">Copy</button>` +
+        `<button type="button" class="tiny-btn studio-code-btn" data-lang="${escapeHtml(low)}">Studio</button>` +
         `<button type="button" class="tiny-btn save-code-btn" data-lang="${escapeHtml(low)}">Save</button>` +
         runnableBtn +
         `</div></div>` +
@@ -379,6 +386,12 @@
         const b = ev.currentTarget;
         b.textContent = "Copied";
         setTimeout(() => (b.textContent = "Copy"), 1400);
+      });
+
+      wrap.querySelector(".studio-code-btn")?.addEventListener("click", () => {
+        if (typeof window.openCodeInStudio === "function") {
+          window.openCodeInStudio(rawCode, lang, `${lang.toUpperCase()} Snippet`);
+        }
       });
 
       wrap.querySelector(".save-code-btn")?.addEventListener("click", () => {

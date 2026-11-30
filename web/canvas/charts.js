@@ -2,7 +2,7 @@
 "use strict";
 
 (() => {
-  const PALETTE = ["#C8AA76", "#8DA18D", "#6DA6B8", "#D4A359", "#B88EA8", "#92B47D", "#DF7A7A", "#9FA8B2"];
+  const PALETTE = ["#D2B48C", "#A5B69C", "#B77D65", "#9C8F7A", "#C4B49A", "#788B70", "#C5705D", "#A89B8C"];
   const esc = (s) => (window.AriaMarkdown?.escapeHtml ? window.AriaMarkdown.escapeHtml(s) : String(s ?? ""));
 
   function niceTicks(minVal, maxVal, count = 5) {

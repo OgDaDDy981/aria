@@ -253,6 +253,8 @@ class Orchestrator:
         pause_event: Optional[threading.Event] = None,
         pending_clarification: Optional[dict[str, Any]] = None,
         browser_headless: Optional[bool] = None,
+        requested_mode: str = "auto",
+        extra_context: str = "",
     ) -> ExecutionResult:
         # Clear legacy standalone flags when launching standalone (no external task_id)
         if not task_id:
@@ -323,7 +325,15 @@ class Orchestrator:
             )
             att_ctx = self._attachment_context_preview(attachments)
             reference_context = self._format_non_authoritative_context(context_bundle, att_ctx)
-            combined_context = "\n\n".join(p for p in (ctx_snippet, att_ctx) if p)
+            clean_extra = str(extra_context or "").strip()
+            if clean_extra:
+                reference_context = (
+                    f"{reference_context}\n\n"
+                    f"[USER-SELECTED WORKSPACE / VAULT CONTEXT START]\n"
+                    f"{clean_extra[:4500]}\n"
+                    f"[USER-SELECTED WORKSPACE / VAULT CONTEXT END]"
+                ).strip()
+            combined_context = "\n\n".join(p for p in (ctx_snippet, att_ctx, clean_extra[:2000]) if p)
 
             # Build authoritative TaskContract before any tool selection or planning
             contract = build_task_contract(
@@ -331,6 +341,7 @@ class Orchestrator:
                 context_text=combined_context,
                 attachments=attachments,
                 inference_manager=self.inference,
+                requested_mode=requested_mode,
             )
             ctx.contract = contract
             logger.info(f"Contract [{contract.intent}] for: {effective_command[:70]}", "ORCHESTRATOR")
@@ -644,36 +655,64 @@ class Orchestrator:
             cancel_event=cancel_event,
         )
 
-    @staticmethod
-    def _strip_unrequested_plotting_code(text: str) -> str:
-        """Remove unsolicited plotting scripts, pseudo-chart fences (xychart-beta/vega/chartjs), aria-canvas fences, and fake HTML widgets while preserving ordinary code blocks."""
+    _PSEUDO_CHART_HDR_RE = re.compile(
+        r"^\s*(?:%%[^\n]*\n\s*)*(?:xychart(?:-beta)?|barchart|linechart|piechart|areachart|scatterchart|quadrantchart|sankey(?:-beta)?)\b",
+        re.IGNORECASE,
+    )
+    _CODE_SYNTAX_GUARD_RE = re.compile(
+        r"\b(?:def\s+\w+|class\s+\w+|function\s+\w+|const\s+\w+\s*=|let\s+\w+\s*=|#include\s*<|SELECT\s+\w+\s+FROM|public\s+static|mov\s+[er]?[abcd]x)\b",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _is_structural_pseudo_chart_fence(cls, lang: str, body: str) -> bool:
+        """Detect unsupported chart pseudo-DSL fences (e.g. ```x64 barchart, xychart-beta, vega, ascii bars) via structural cues while preserving genuine source code."""
+        low_lang = (lang or "").strip().lower()
+        if low_lang in ("vega", "vega-lite", "chartjs", "echarts", "plotly", "ascii-chart", "barchart", "linechart", "piechart"):
+            return True
+        txt = (body or "").strip()
+        if not txt:
+            return False
+        if cls._CODE_SYNTAX_GUARD_RE.search(txt):
+            return False
+        if cls._PSEUDO_CHART_HDR_RE.search(txt):
+            return True
+        # Structural chart spec: multiple chart-axis/series keys alongside numeric arrays or tabular bars
+        chart_keys = len(re.findall(
+            r"(?im)^\s*(?:x-axis|y-axis|x_axis|y_axis|title|series|categories|values|bars?|labels|datasets?|chart_type)\s*[:\[=]",
+            txt,
+        ))
+        has_num_array = bool(re.search(r"\[\s*-?\d+(?:\.\d+)?(?:\s*,\s*-?\d+(?:\.\d+)?){1,}\s*\]", txt))
+        if chart_keys >= 2 and (has_num_array or re.search(r'(?m)^\s*(?:bar|line|slice)\s+["\']?[A-Za-z]', txt)):
+            return True
+        # ASCII/Unicode bar chart lines (e.g. "Auth | ██████ 14")
+        unicode_bars = len(re.findall(r"(?m)^[A-Za-z0-9 _\-]{2,24}\|\s*[█▓▒░▇▆▅=*#]{3,}", txt))
+        if unicode_bars >= 2:
+            return True
+        return False
+
+    @classmethod
+    def _strip_unrequested_plotting_code(cls, text: str) -> str:
+        """Remove unsolicited plotting scripts, pseudo-chart fences (xychart-beta/x64 barChart/vega/chartjs), aria-canvas fences, and fake HTML widgets while preserving ordinary code blocks."""
+        def _clean_fence(m: re.Match[str]) -> str:
+            full = m.group(0)
+            lang = (m.group(1) or "").strip().lower()
+            body = m.group(2) or ""
+            if lang == "aria-canvas" or cls._is_structural_pseudo_chart_fence(lang, body):
+                return "\n"
+            if lang in ("python", "py", "") and re.search(r"\b(?:import\s+matplotlib|from\s+matplotlib|plt\.(?:plot|show|figure))\b", body, re.I):
+                return "\n"
+            return full
+
         cleaned = re.sub(
             r"(?:^|\n)(?:#{1,4}\s*Python[^\n]*\n+|(?:Here(?:'s| is)\s+(?:a\s+)?Python[^\n]*:\s*\n+))?"
-            r"```(?:python|py)?[\t ]*\n?[\s\S]*?(?:import\s+matplotlib|from\s+matplotlib|plt\.plot|plt\.show|plt\.figure)[\s\S]*?(?:```(?:\s*\n+)?|\Z)",
-            "\n",
+            r"```([a-zA-Z0-9_+#-]*)[ \t]*\n([\s\S]*?)```[ \t]*\n?",
+            _clean_fence,
             text or "",
             flags=re.IGNORECASE,
         )
-        # Strip pseudo-chart source fences (mermaid xychart-beta, vega-lite, chartjs, echarts, plotly)
-        cleaned = re.sub(
-            r"(?:^|\n)```(?:mermaid|gnuplot|ascii|vega|vega-lite|chartjs|echarts|plotly)?[\t ]*\n"
-            r"[\s\S]*?\bxychart(?:-beta)?\b[\s\S]*?(?:```(?:\s*\n+)?|\Z)",
-            "\n",
-            cleaned,
-            flags=re.IGNORECASE,
-        )
-        cleaned = re.sub(
-            r"(?:^|\n)```(?:vega|vega-lite|chartjs|echarts|plotly|ascii-chart)[\t ]*\n[\s\S]*?(?:```(?:\s*\n+)?|\Z)",
-            "\n",
-            cleaned,
-            flags=re.IGNORECASE,
-        )
-        cleaned = re.sub(
-            r"(?:^|\n)```aria-canvas[\t ]*\n[\s\S]*?(?:```(?:\s*\n+)?|\Z)",
-            "\n",
-            cleaned,
-            flags=re.IGNORECASE,
-        )
+        # Handle truncated trailing aria-canvas fence if unclosed
+        cleaned = re.sub(r"(?:^|\n)```aria-canvas[ \t]*\n[\s\S]*\Z", "\n", cleaned, flags=re.IGNORECASE)
         # Strip raw inline fake widget HTML/range controls accidentally emitted in prose
         cleaned = re.sub(
             r"(?:^|\n)<div[^>]*class=[\"'][^\"']*(?:aria-interactive-widget|control-group|widget-container)[^\"']*[\"'][\s\S]*?(?:</div>\s*$|\Z)",
@@ -1229,23 +1268,6 @@ class Orchestrator:
             self._push_activity(ctx, emit, "Recovered incomplete visual schema deterministically", "completed")
             return
 
-        # Pass A2: Fourier safe inline interactive promotion ONLY if explicitly requested
-        if DeliverableType.INTERACTIVE_WIDGET in missing:
-            subj_low = f"{command} {contract.resolved_context_topic or ''}".lower()
-            if "fourier" in subj_low:
-                w_res = self.tools.execute("visualizer", {
-                    "action": "create_interactive_widget",
-                    "widget_template": "fourier_explorer",
-                    "title": "Interactive Fourier Series Harmonic Explorer",
-                    "params": {"waveform": "square", "harmonics": 5, "frequency": 1.0, "amplitude": 1.0},
-                })
-                if w_res.success and (w_res.data or {}).get("component"):
-                    w_comp = w_res.data["component"]
-                    ok_a, _ = self._component_matches_contract(w_comp, contract)
-                    if ok_a:
-                        ctx.components.append(w_comp)
-                        emit({"type": "visual_component", "component": w_comp, "message_id": msg_id})
-
         missing, _ = self._inspect_visual_deliverables(contract, ctx.components)
         if (ctx.components and not missing) or ctx.cancel_event.is_set() or ctx.visual_repairs_used >= 1:
             return
@@ -1724,12 +1746,10 @@ class Orchestrator:
                         continue
 
             if not contract.code_requested:
-                is_pseudo_chart = lang in ("vega", "vega-lite", "chartjs", "echarts", "plotly", "ascii-chart") or bool(
-                    re.search(r"^\s*(?:%%[^\n]*\n\s*)*xychart(?:-beta)?\b", body, re.I)
-                )
+                is_pseudo_chart = self._is_structural_pseudo_chart_fence(lang, body)
                 if is_pseudo_chart:
                     attempted_visual = True
-                    visual_errs.append("Pseudo-chart Markdown syntax is unsupported; generate a structured ARIA chart component.")
+                    visual_errs.append("Unsupported pseudo-chart Markdown syntax is not rendered as a chart; generate a structured ARIA component.")
                     parts.append("\n")
                     continue
 
@@ -1946,9 +1966,15 @@ class Orchestrator:
                 emit({"type": "answer_delta", "message_id": msg_id, "delta": chunk})
 
         ctx.inference_calls += 1
+        quick_mode = bool((contract.constraints or {}).get("concise_quick_mode"))
+        if quick_mode:
+            sys_prompt = f"{sys_prompt}\n\nUser selected Quick Answer mode: answer concisely and directly without long preambles."
         chat_max_tokens = (
-            2200 if contract.response_mode == ResponseMode.PROGRAMMING
-            else (1600 if contract.response_mode in (ResponseMode.DETAILED_EXPLANATION, ResponseMode.TUTORIAL, ResponseMode.COMPARISON) else 1024)
+            640 if quick_mode
+            else (
+                2200 if contract.response_mode == ResponseMode.PROGRAMMING
+                else (1600 if contract.response_mode in (ResponseMode.DETAILED_EXPLANATION, ResponseMode.TUTORIAL, ResponseMode.COMPARISON) else 1024)
+            )
         )
         resp = self._call_structured_chat(
             messages=chat_msgs,

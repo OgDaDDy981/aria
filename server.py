@@ -321,15 +321,24 @@ def api_diagnostics():
 def api_conversations():
     if request.method == "GET":
         q = request.args.get("q", "").strip()
-        convs = db.list_conversations(query=q, limit=60)
+        include_archived = request.args.get("include_archived", "").lower() in ("1", "true", "yes")
+        project_id = request.args.get("project_id", "").strip()
+        convs = db.list_conversations(
+            query=q,
+            limit=80,
+            include_archived=include_archived,
+            project_id=project_id,
+        )
         return jsonify({
             "conversations": convs,
             "active_conversation_id": db.get_pref("active_conversation_id", ""),
+            "active_project_id": db.get_pref("active_project_id", ""),
         })
 
     data = request.json or {}
     title = str(data.get("title") or "New Chat").strip()
-    conv = db.create_conversation(title=title)
+    project_id = str(data.get("project_id") or "").strip()
+    conv = db.create_conversation(title=title, project_id=project_id)
     db.set_pref("active_conversation_id", conv["id"])
     return jsonify({"success": True, "conversation": conv})
 
@@ -392,11 +401,24 @@ def api_conversation_detail(conv_id: str):
             return jsonify({"success": False, "error": "Conversation not found"}), 404
         if data.get("select"):
             db.set_pref("active_conversation_id", conv_id)
+        updates: dict[str, Any] = {}
         if "title" in data:
             new_title = str(data.get("title") or "").strip()
             if not new_title:
                 return jsonify({"success": False, "error": "Title cannot be empty"}), 400
-            db.update_conversation(conv_id, title=new_title, bump_activity=False, manual_title=True)
+            updates["title"] = new_title
+            updates["manual_title"] = True
+        if "pinned" in data:
+            updates["pinned"] = bool(data.get("pinned"))
+        if "archived" in data:
+            updates["archived"] = bool(data.get("archived"))
+        if "project_id" in data:
+            updates["project_id"] = str(data.get("project_id") or "").strip()
+        if "draft_text" in data:
+            updates["draft_text"] = str(data.get("draft_text") or "")
+        if updates:
+            updates["bump_activity"] = False
+            db.update_conversation(conv_id, **updates)
         return jsonify({"success": True, "conversation": db.get_conversation(conv_id)})
 
     # DELETE
@@ -429,6 +451,10 @@ def api_chat():
     command = str(data.get("command") or "").strip()
     attachments = data.get("attachments") or []
     conv_id = str(data.get("conversation_id") or "").strip()
+    requested_mode = str(data.get("response_mode") or "auto").strip().lower()
+    include_project_context = bool(data.get("include_project_context", False))
+    vault_doc_ids = [str(x).strip() for x in (data.get("vault_doc_ids") or []) if str(x).strip()]
+    req_project_id = str(data.get("project_id") or "").strip()
 
     if not command:
         return jsonify({"success": False, "error": "Please enter a command."}), 400
@@ -440,7 +466,11 @@ def api_chat():
         # Ensure conversation exists and promote provisional greeting title cleanly on first substantive subject
         conv = db.get_conversation(conv_id) if conv_id else None
         if not conv:
-            conv = db.create_conversation(title=derive_conversation_title(command), conv_id=conv_id or None)
+            conv = db.create_conversation(
+                title=derive_conversation_title(command),
+                conv_id=conv_id or None,
+                project_id=req_project_id or str(db.get_pref("active_project_id", "") or ""),
+            )
             conv_id = conv["id"]
         else:
             cur_t = str(conv.get("title") or "").strip()
@@ -450,6 +480,28 @@ def api_chat():
                 if cand_title != "New Chat":
                     db.update_conversation(conv_id, title=cand_title)
 
+        extra_ctx_parts: list[str] = []
+        eff_proj_id = (conv or {}).get("project_id") or req_project_id or str(db.get_pref("active_project_id", "") or "")
+        if include_project_context and eff_proj_id:
+            proj = db.get_project(eff_proj_id)
+            if proj:
+                p_lines = [f"Project: {proj.get('name', '')}"]
+                if proj.get("description"):
+                    p_lines.append(f"Goal: {proj['description']}")
+                if proj.get("context_note"):
+                    p_lines.append(f"Workspace Note:\n{proj['context_note']}")
+                if proj.get("folder_path"):
+                    p_lines.append(f"Linked Folder: {proj['folder_path']}")
+                extra_ctx_parts.append("\n".join(p_lines))
+
+        if vault_doc_ids:
+            for vr in db.get_vault_docs_by_ids(vault_doc_ids[:5]):
+                extra_ctx_parts.append(
+                    f"[Vault Citation: {vr['file_name']} (p.{vr['page_num']}) | {vr['file_path']}]\n"
+                    f"{str(vr['content'] or '')[:1400]}"
+                )
+
+        assembled_extra_ctx = "\n\n".join(extra_ctx_parts)
         pending_clar = conv.get("pending_clarification") or {}
         db.set_pref("active_conversation_id", conv_id)
 
@@ -464,6 +516,7 @@ def api_chat():
             conversation_id=conv_id,
             task_id=task.task_id,
             attachments=attachments,
+            metadata={"response_mode": requested_mode, "project_id": eff_proj_id} if (requested_mode != "auto" or eff_proj_id) else {},
         )
         db.save_task_record(
             task_id=task.task_id,
@@ -551,6 +604,8 @@ def api_chat():
                 cancel_event=task.cancel_event,
                 pause_event=task.pause_event,
                 pending_clarification=pending_clar if pending_clar else None,
+                requested_mode=requested_mode,
+                extra_context=assembled_extra_ctx,
             )
             from core.content_validator import sanitize_model_output
             clean_final = sanitize_model_output(res.final_output or res.summary or "")
@@ -693,6 +748,7 @@ def api_chat():
         "type": "stream",
         "task_id": task.task_id,
         "conversation_id": conv_id,
+        "user_message_id": user_msg_id,
         "model": active_model,
         "profile": eff_profile,
     })
@@ -887,7 +943,8 @@ def api_upload_attachment():
 def api_artifacts():
     q = request.args.get("q", "")
     conv_id = request.args.get("conversation_id", "")
-    return jsonify({"artifacts": db.list_artifacts(query=q, limit=100, conversation_id=conv_id)})
+    project_id = request.args.get("project_id", "")
+    return jsonify({"artifacts": db.list_artifacts(query=q, limit=100, conversation_id=conv_id, project_id=project_id)})
 
 
 @app.route("/api/artifacts/<artifact_id>", methods=["DELETE", "PATCH"])
@@ -897,6 +954,16 @@ def api_artifact_delete(artifact_id: str):
         return jsonify({"success": ok}), (200 if ok else 404)
 
     data = request.json or {}
+    if "project_id" in data or "bookmarked" in data:
+        kw = {}
+        if "project_id" in data:
+            kw["project_id"] = str(data.get("project_id") or "")
+        if "bookmarked" in data:
+            kw["bookmarked"] = bool(data.get("bookmarked"))
+        ok = db.update_artifact_meta(artifact_id, **kw)
+        if not data.get("name"):
+            return jsonify({"success": ok})
+
     new_name = Path(str(data.get("name") or "").strip()).name
     if not new_name:
         return jsonify({"success": False, "error": "Valid filename is required"}), 400
@@ -1463,6 +1530,451 @@ def api_pack_remove():
             p.unlink(missing_ok=True)
         return jsonify({"success": True})
     return jsonify({"success": False, "error": "Unknown pack"}), 400
+
+
+_VAULT_ALLOWED_EXTS = {
+    ".txt", ".md", ".markdown", ".py", ".js", ".ts", ".css", ".html",
+    ".json", ".csv", ".yml", ".yaml", ".pdf",
+}
+_VAULT_SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache"}
+_MAX_VAULT_FILE_BYTES = 10 * 1024 * 1024
+_MAX_VAULT_FILES = 400
+
+
+def _is_safe_vault_dir(p: Path) -> tuple[bool, str]:
+    try:
+        resolved = p.resolve()
+    except Exception:
+        return False, "Invalid folder path."
+    if not resolved.exists() or not resolved.is_dir():
+        return False, f"Folder not found: {p}"
+    low = str(resolved).lower()
+    blocked_prefixes = ("c:\\windows", "c:\\program files", "c:\\programdata")
+    if any(low.startswith(bp) for bp in blocked_prefixes) or "\\.ssh" in low:
+        return False, "System or credential folders cannot be indexed into the Knowledge Vault."
+    return True, ""
+
+
+def _index_vault_folder(folder_id: str, folder_path: str) -> dict[str, Any]:
+    root = Path(folder_path)
+    ok, err = _is_safe_vault_dir(root)
+    if not ok:
+        return {"indexed_files": 0, "skipped_files": 0, "error": err}
+
+    existing_mtimes = db.get_vault_doc_mtimes(folder_id)
+    indexed_files = 0
+    skipped_files = 0
+    seen_files = 0
+
+    for cur_root, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in _VAULT_SKIP_DIRS and not d.startswith(".")]
+        for fname in files:
+            if seen_files >= _MAX_VAULT_FILES:
+                break
+            fpath = Path(cur_root) / fname
+            ext = fpath.suffix.lower()
+            if ext not in _VAULT_ALLOWED_EXTS:
+                continue
+            seen_files += 1
+            try:
+                st = fpath.stat()
+                if st.st_size == 0 or st.st_size > _MAX_VAULT_FILE_BYTES:
+                    skipped_files += 1
+                    continue
+                if existing_mtimes.get(str(fpath)) == float(st.st_mtime):
+                    skipped_files += 1
+                    continue
+                if ext == ".pdf":
+                    import pypdf
+                    reader = pypdf.PdfReader(str(fpath))
+                    any_txt = False
+                    for idx, page in enumerate(reader.pages[:120], start=1):
+                        txt = (page.extract_text() or "").strip()
+                        if txt:
+                            db.upsert_vault_doc(folder_id, str(fpath), fname, idx, float(st.st_mtime), txt[:32000])
+                            any_txt = True
+                    if any_txt:
+                        indexed_files += 1
+                    else:
+                        skipped_files += 1
+                else:
+                    txt = fpath.read_text(encoding="utf-8", errors="replace").strip()
+                    if txt:
+                        db.upsert_vault_doc(folder_id, str(fpath), fname, 1, float(st.st_mtime), txt[:120000])
+                        indexed_files += 1
+                    else:
+                        skipped_files += 1
+            except Exception:
+                skipped_files += 1
+        if seen_files >= _MAX_VAULT_FILES:
+            break
+
+    total_docs = db.finalize_vault_folder_index(folder_id)
+    return {"indexed_files": indexed_files, "skipped_files": skipped_files, "doc_count": total_docs, "error": ""}
+
+
+def _atelier_file_backup(p: Path) -> str:
+    try:
+        if not p.exists() or not p.is_file() or p.stat().st_size > 2 * 1024 * 1024:
+            return ""
+        bak_dir = APP_DATA_DIR / "undo_backups"
+        bak_dir.mkdir(parents=True, exist_ok=True)
+        bak = bak_dir / f"{uuid.uuid4().hex[:12]}_{p.name}"
+        shutil.copy2(p, bak)
+        return str(bak)
+    except Exception:
+        return ""
+
+
+@app.route("/api/conversations/<conv_id>/meta", methods=["PATCH", "POST"])
+def api_conversation_meta(conv_id: str):
+    conv = db.get_conversation(conv_id)
+    if not conv:
+        return jsonify({"success": False, "error": "Conversation not found"}), 404
+    data = request.json or {}
+    updates: dict[str, Any] = {}
+    if "pinned" in data:
+        updates["pinned"] = bool(data.get("pinned"))
+    if "archived" in data:
+        updates["archived"] = bool(data.get("archived"))
+    if "project_id" in data:
+        updates["project_id"] = str(data.get("project_id") or "").strip()
+    if "draft_text" in data:
+        updates["draft_text"] = str(data.get("draft_text") or "")
+    if "title" in data and str(data.get("title") or "").strip():
+        updates["title"] = str(data["title"]).strip()
+        updates["manual_title"] = True
+    if "bump_activity" not in updates and set(updates.keys()).issubset({"draft_text", "pinned", "archived", "project_id"}):
+        updates["bump_activity"] = False
+    if updates:
+        db.update_conversation(conv_id, **updates)
+    return jsonify({"success": True, "conversation": db.get_conversation(conv_id)})
+
+
+@app.route("/api/conversations/<conv_id>/branch", methods=["POST"])
+def api_conversation_branch(conv_id: str):
+    conv = db.get_conversation(conv_id)
+    if not conv:
+        return jsonify({"success": False, "error": "Conversation not found"}), 404
+    data = request.json or {}
+    try:
+        message_id = int(data.get("message_id") or 0)
+    except (TypeError, ValueError):
+        return jsonify({"success": False, "error": "Valid message_id is required."}), 400
+    confirmed = bool(data.get("confirmed", False))
+
+    msgs = conv.get("messages") or []
+    side_effect_risk = False
+    for m in msgs:
+        if int(m.get("id") or 0) >= message_id:
+            meta = m.get("metadata") or {}
+            rmode = str(meta.get("response_mode") or "")
+            acts = meta.get("activity") or []
+            if rmode in ("action_completion", "artifact_completion") or any(
+                k in str(acts).lower() for k in ("file_manager", "desktop_automation", "office_suite", "moved", "deleted", "created")
+            ):
+                side_effect_risk = True
+                break
+
+    if side_effect_risk and not confirmed:
+        return jsonify({
+            "success": False,
+            "requires_confirmation": True,
+            "warning": "This earlier turn or later steps involved file, desktop, or browser actions. Editing branches into a new conversation without undoing past OS/file changes.",
+        })
+
+    branched = db.branch_conversation(conv_id, before_message_id=message_id)
+    if not branched:
+        return jsonify({"success": False, "error": "Could not create branched conversation."}), 400
+    db.set_pref("active_conversation_id", branched["id"])
+    return jsonify({"success": True, "conversation": branched})
+
+
+@app.route("/api/projects", methods=["GET", "POST"])
+def api_projects():
+    if request.method == "GET":
+        include_archived = request.args.get("include_archived", "").lower() in ("1", "true")
+        return jsonify({
+            "projects": db.list_projects(include_archived=include_archived),
+            "active_project_id": db.get_pref("active_project_id", ""),
+        })
+    data = request.json or {}
+    name = str(data.get("name") or "").strip()
+    if not name:
+        return jsonify({"success": False, "error": "Project name is required."}), 400
+    proj = db.create_project(
+        name=name,
+        description=str(data.get("description") or "").strip(),
+        context_note=str(data.get("context_note") or "").strip(),
+        folder_path=str(data.get("folder_path") or "").strip(),
+    )
+    if data.get("activate", True):
+        db.set_pref("active_project_id", proj["id"])
+    return jsonify({"success": True, "project": proj})
+
+
+@app.route("/api/projects/<project_id>", methods=["PATCH", "DELETE"])
+def api_project_detail(project_id: str):
+    if request.method == "DELETE":
+        if db.get_pref("active_project_id", "") == project_id:
+            db.set_pref("active_project_id", "")
+        ok = db.delete_project(project_id)
+        return jsonify({"success": ok})
+    data = request.json or {}
+    if data.get("activate") is True:
+        db.set_pref("active_project_id", project_id)
+    elif data.get("activate") is False and db.get_pref("active_project_id", "") == project_id:
+        db.set_pref("active_project_id", "")
+    updates = {}
+    for k in ("name", "description", "context_note", "folder_path", "archived"):
+        if k in data:
+            updates[k] = data[k]
+    if updates:
+        db.update_project(project_id, **updates)
+    return jsonify({"success": True, "project": db.get_project(project_id), "active_project_id": db.get_pref("active_project_id", "")})
+
+
+@app.route("/api/projects/active", methods=["POST"])
+def api_project_active():
+    data = request.json or {}
+    pid = str(data.get("project_id") or "").strip()
+    if pid and not db.get_project(pid):
+        return jsonify({"success": False, "error": "Project not found."}), 404
+    db.set_pref("active_project_id", pid)
+    return jsonify({"success": True, "active_project_id": pid})
+
+
+@app.route("/api/bookmarks", methods=["GET", "POST"])
+def api_bookmarks():
+    if request.method == "GET":
+        q = request.args.get("q", "").strip()
+        kind = request.args.get("kind", "").strip()
+        project_id = request.args.get("project_id", "").strip()
+        return jsonify({"bookmarks": db.list_bookmarks(query=q, kind=kind, project_id=project_id)})
+    data = request.json or {}
+    title = str(data.get("title") or "").strip() or "Saved Item"
+    content = str(data.get("content") or "")
+    bm = db.add_bookmark(
+        title=title,
+        content=content,
+        kind=str(data.get("kind") or "answer"),
+        payload=data.get("payload") or {},
+        conversation_id=str(data.get("conversation_id") or ""),
+        message_id=int(data.get("message_id") or 0),
+        project_id=str(data.get("project_id") or ""),
+        tags=str(data.get("tags") or ""),
+    )
+    return jsonify({"success": True, "bookmark": bm})
+
+
+@app.route("/api/bookmarks/<bookmark_id>", methods=["DELETE"])
+def api_bookmark_delete(bookmark_id: str):
+    return jsonify({"success": db.delete_bookmark(bookmark_id)})
+
+
+def _resolve_studio_path(raw_path: str) -> Path:
+    from config import WORKSPACE_DIR
+    expanded = os.path.expandvars(os.path.expanduser(raw_path))
+    p = Path(expanded)
+    if not p.is_absolute():
+        p = WORKSPACE_DIR / p
+    return p.resolve()
+
+
+@app.route("/api/artifacts/read_text", methods=["GET"])
+def api_artifact_read_text():
+    raw_path = request.args.get("path", "").strip()
+    if not raw_path:
+        return jsonify({"success": False, "error": "Path required."}), 400
+    p = _resolve_studio_path(raw_path)
+    ok, reason = backend.security.sandbox.validate_path(str(p), "read")
+    if not ok and not _is_authorized_artifact_path(p):
+        return jsonify({"success": False, "error": reason}), 403
+    if not p.exists() or not p.is_file():
+        return jsonify({"success": False, "error": "File not found."}), 404
+    text_exts = {".txt", ".md", ".py", ".js", ".ts", ".html", ".css", ".json", ".csv", ".yml", ".yaml", ".svg"}
+    if p.suffix.lower() not in text_exts:
+        return jsonify({"success": False, "error": f"Preview editing not supported for binary {p.suffix or 'file'}."}), 400
+    try:
+        content = p.read_text(encoding="utf-8", errors="replace")[:250000]
+        return jsonify({"success": True, "path": str(p), "name": p.name, "ext": p.suffix.lower(), "content": content})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route("/api/artifacts/save_text", methods=["POST"])
+def api_artifact_save_text():
+    data = request.json or {}
+    raw_path = str(data.get("path") or "").strip()
+    content = str(data.get("content") or "")
+    if not raw_path:
+        return jsonify({"success": False, "error": "Path is required."}), 400
+    p = _resolve_studio_path(raw_path)
+    ok, reason = backend.security.sandbox.validate_path(str(p), "create")
+    if not ok and not _is_authorized_artifact_path(p):
+        return jsonify({"success": False, "error": reason}), 403
+    try:
+        existed = p.exists() and p.is_file()
+        bak = _atelier_file_backup(p) if existed else ""
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        db.log_file_op(
+            "overwrite" if existed else "create",
+            str(p),
+            backup_path=bak,
+            reversible=(not existed) or bool(bak),
+            detail=f"Studio edited {p.name}",
+        )
+        return jsonify({"success": True, "path": str(p), "size": p.stat().st_size})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route("/api/vault/folders", methods=["GET", "POST"])
+def api_vault_folders():
+    if request.method == "GET":
+        return jsonify({"folders": db.list_vault_folders()})
+    data = request.json or {}
+    raw_path = str(data.get("folder_path") or "").strip()
+    label = str(data.get("label") or "").strip()
+    if not raw_path:
+        return jsonify({"success": False, "error": "Folder path is required."}), 400
+    p = Path(os.path.expandvars(os.path.expanduser(raw_path))).resolve()
+    ok, err = _is_safe_vault_dir(p)
+    if not ok:
+        return jsonify({"success": False, "error": err}), 400
+    folder = db.register_vault_folder(str(p), label=label or p.name)
+    stats = _index_vault_folder(folder["id"], str(p))
+    folders = db.list_vault_folders()
+    updated = next((f for f in folders if f["id"] == folder["id"]), folder)
+    return jsonify({"success": True, "folder": updated, "stats": stats})
+
+
+@app.route("/api/vault/folders/<folder_id>/reindex", methods=["POST"])
+def api_vault_reindex(folder_id: str):
+    folders = {f["id"]: f for f in db.list_vault_folders()}
+    f = folders.get(folder_id)
+    if not f:
+        return jsonify({"success": False, "error": "Vault folder not found."}), 404
+    stats = _index_vault_folder(folder_id, f["folder_path"])
+    return jsonify({"success": not stats.get("error"), "stats": stats})
+
+
+@app.route("/api/vault/folders/<folder_id>", methods=["DELETE"])
+def api_vault_delete(folder_id: str):
+    return jsonify({"success": db.remove_vault_folder(folder_id)})
+
+
+@app.route("/api/vault/search", methods=["GET"])
+def api_vault_search():
+    q = request.args.get("q", "").strip()
+    return jsonify({"results": db.search_vault_fts(q, limit=12)})
+
+
+@app.route("/api/todos", methods=["GET", "POST"])
+def api_todos():
+    if request.method == "GET":
+        pid = request.args.get("project_id", "").strip()
+        inc = request.args.get("include_completed", "1").lower() in ("1", "true", "yes")
+        return jsonify({"todos": db.list_todos(project_id=pid, include_completed=inc)})
+    data = request.json or {}
+    title = str(data.get("title") or "").strip()
+    if not title:
+        return jsonify({"success": False, "error": "Task title is required."}), 400
+    todo = db.add_todo(
+        title=title,
+        due_at=float(data.get("due_at") or 0.0),
+        project_id=str(data.get("project_id") or ""),
+        conversation_id=str(data.get("conversation_id") or ""),
+    )
+    return jsonify({"success": True, "todo": todo})
+
+
+@app.route("/api/todos/<todo_id>", methods=["PATCH", "DELETE"])
+def api_todo_detail(todo_id: str):
+    if request.method == "DELETE":
+        return jsonify({"success": db.delete_todo(todo_id)})
+    data = request.json or {}
+    ok = db.toggle_todo(todo_id, bool(data.get("completed", True)))
+    return jsonify({"success": ok})
+
+
+@app.route("/api/undo", methods=["GET"])
+def api_undo_list():
+    return jsonify({"operations": db.list_file_ops(limit=30)})
+
+
+@app.route("/api/undo/<op_id>/revert", methods=["POST"])
+def api_undo_revert(op_id: str):
+    rec = db.get_file_op(op_id)
+    if not rec:
+        return jsonify({"success": False, "error": "Operation record not found."}), 404
+    if rec.get("undone"):
+        return jsonify({"success": False, "error": "Operation was already undone."}), 400
+    if not rec.get("reversible"):
+        return jsonify({
+            "success": False,
+            "error": "This operation is not reversible automatically (no backup available or external OS action).",
+        }), 400
+
+    op_type = str(rec.get("op_type") or "")
+    src = Path(rec["source_path"]) if rec.get("source_path") else None
+    dst = Path(rec["target_path"]) if rec.get("target_path") else None
+    bak = Path(rec["backup_path"]) if rec.get("backup_path") else None
+
+    for check_p in (src, dst):
+        if check_p is not None:
+            ok, reason = backend.security.sandbox.validate_path(str(check_p), "move")
+            if not ok:
+                return jsonify({"success": False, "error": reason}), 403
+
+    try:
+        if op_type == "move" and src is not None and dst is not None:
+            if not dst.exists() or src.exists():
+                return jsonify({"success": False, "error": "Cannot revert move safely: target missing or source already exists."}), 400
+            src.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(dst), str(src))
+        elif op_type == "copy" and dst is not None:
+            if dst.exists() and dst.is_file():
+                dst.unlink()
+            else:
+                return jsonify({"success": False, "error": "Copied file no longer present."}), 400
+        elif op_type == "create" and src is not None:
+            if src.exists() and src.is_file():
+                src.unlink()
+            else:
+                return jsonify({"success": False, "error": "Created file no longer present."}), 400
+        elif op_type in ("delete", "overwrite") and src is not None and bak is not None:
+            if not bak.exists():
+                return jsonify({"success": False, "error": "Backup file missing; cannot restore."}), 400
+            src.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(bak, src)
+        elif op_type == "organize" and bak is not None:
+            if not bak.exists():
+                return jsonify({"success": False, "error": "Organization manifest missing; cannot revert."}), 400
+            moves = json.loads(bak.read_text(encoding="utf-8"))
+            restored = 0
+            for m in reversed(moves):
+                m_src = Path(m["src"])
+                m_dst = Path(m["dst"])
+                if m_dst.exists() and not m_src.exists():
+                    m_src.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(m_dst), str(m_src))
+                    restored += 1
+                    try:
+                        if m_dst.parent.exists() and not any(m_dst.parent.iterdir()):
+                            m_dst.parent.rmdir()
+                    except OSError:
+                        pass
+            if restored == 0:
+                return jsonify({"success": False, "error": "No moved files could be restored (files changed externally)."}), 400
+        else:
+            return jsonify({"success": False, "error": "Unsupported undo entry."}), 400
+
+        db.mark_file_op_undone(op_id)
+        return jsonify({"success": True, "message": f"Reverted {op_type}: {rec.get('detail', '')}"})
+    except Exception as e:
+        return jsonify({"success": False, "error": f"Undo failed: {e}"}), 500
 
 
 @app.route("/api/logs", methods=["GET"])

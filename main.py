@@ -31,11 +31,11 @@ def _create_tray_image() -> Image.Image:
             return Image.open(ico_path)
         except Exception:
             pass
-    img = Image.new("RGBA", (64, 64), (20, 22, 20, 255))
+    img = Image.new("RGBA", (64, 64), (21, 20, 17, 255))
     draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle([4, 4, 60, 60], radius=14, outline=(200, 170, 118, 255), width=3)
-    draw.polygon([(32, 14), (48, 48), (40, 48), (32, 30), (24, 48), (16, 48)], fill=(233, 229, 219, 255))
-    draw.rectangle([26, 38, 38, 42], fill=(200, 170, 118, 255))
+    draw.rounded_rectangle([4, 4, 60, 60], radius=14, outline=(210, 180, 140, 255), width=3)
+    draw.polygon([(32, 14), (48, 48), (40, 48), (32, 30), (24, 48), (16, 48)], fill=(241, 235, 223, 255))
+    draw.rectangle([26, 38, 38, 42], fill=(210, 180, 140, 255))
     return img
 
 
@@ -75,6 +75,22 @@ class DesktopBridge:
             except Exception:
                 return []
 
+    def pick_folder(self) -> str:
+        """Open native Windows folder picker returning local folder path."""
+        import webview
+        w = self._window_ref.get("window")
+        if not w:
+            return ""
+        try:
+            paths = w.create_file_dialog(webview.FileDialog.FOLDER)
+            return str(paths[0]) if paths else ""
+        except Exception:
+            try:
+                paths = w.create_file_dialog(webview.FOLDER_DIALOG)
+                return str(paths[0]) if paths else ""
+            except Exception:
+                return ""
+
 
 def _start_embedded_server(port: int) -> Any:
     from werkzeug.serving import make_server
@@ -99,7 +115,7 @@ def _run_desktop_shell(port: int, smoke_window: bool = False) -> None:
         width=WINDOW_WIDTH,
         height=WINDOW_HEIGHT,
         min_size=(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
-        background_color="#141614",
+        background_color="#151411",
         js_api=bridge,
         text_select=True,
     )
