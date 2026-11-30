@@ -60,3 +60,104 @@ class BaseLLMClient(ABC):
     @abstractmethod
     def generate_json(self, prompt: str, system_prompt: str = "") -> LLMResponse:
         pass
+
+
+@dataclass
+class StructuredJSONResponse:
+    """Typed structured JSON extraction result over an LLMResponse."""
+
+    parsed: Any | None
+    tokens_used: int = 0
+    error: str = ""
+    user_cancelled: bool = False
+    success: bool = False
+
+
+def parse_llm_json_response(resp: LLMResponse) -> StructuredJSONResponse:
+    """
+    Validate an LLMResponse dataclass instance and extract parsed JSON cleanly.
+    Never treats LLMResponse as a dict (.get()); preserves cancellation, tokens, and error state.
+    """
+    import json
+    import re
+
+    if not isinstance(resp, LLMResponse):
+        raise TypeError(f"Expected LLMResponse, got {type(resp).__name__}")
+
+    tokens_used = int(resp.tokens_used or 0)
+    if resp.user_cancelled:
+        return StructuredJSONResponse(
+            parsed=None,
+            tokens_used=tokens_used,
+            error=str(resp.error or "Generation cancelled by user."),
+            user_cancelled=True,
+            success=False,
+        )
+    if not resp.success:
+        return StructuredJSONResponse(
+            parsed=None,
+            tokens_used=tokens_used,
+            error=str(resp.error or "Model generation failed."),
+            user_cancelled=False,
+            success=False,
+        )
+
+    raw = (resp.text or "").strip()
+    if not raw:
+        return StructuredJSONResponse(
+            parsed=None,
+            tokens_used=tokens_used,
+            error="Empty JSON response from model.",
+            user_cancelled=False,
+            success=False,
+        )
+
+    cleaned = raw
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", raw, re.IGNORECASE)
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
+
+    try:
+        parsed = json.loads(cleaned)
+        return StructuredJSONResponse(parsed=parsed, tokens_used=tokens_used, success=True)
+    except Exception:
+        pass
+
+    for opener, closer in (("{", "}"), ("[", "]")):
+        start = cleaned.find(opener)
+        if start == -1:
+            continue
+        depth = 0
+        in_str = False
+        esc = False
+        for idx in range(start, len(cleaned)):
+            ch = cleaned[idx]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == opener:
+                    depth += 1
+                elif ch == closer:
+                    depth -= 1
+                    if depth == 0:
+                        try:
+                            parsed = json.loads(cleaned[start : idx + 1])
+                            return StructuredJSONResponse(parsed=parsed, tokens_used=tokens_used, success=True)
+                        except Exception:
+                            break
+                        break
+
+    return StructuredJSONResponse(
+        parsed=None,
+        tokens_used=tokens_used,
+        error="Invalid JSON returned by model.",
+        user_cancelled=False,
+        success=False,
+    )

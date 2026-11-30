@@ -453,13 +453,18 @@ def api_chat():
         pending_clar = conv.get("pending_clarification") or {}
         db.set_pref("active_conversation_id", conv_id)
 
-        # Save user message immediately so restart/navigation never loses it
-        db.add_message("user", command, conversation_id=conv_id, attachments=attachments)
-
         _, active_model = backend.inference.get_preferred_info()
         eff_profile, _, _ = backend.inference.get_profile_config()
 
         task = task_manager.create_task(command, model_used=active_model, conversation_id=conv_id, profile=eff_profile)
+        # Save user message immediately bound to task_id and stable DB message ID
+        user_msg_id = db.add_message(
+            "user",
+            command,
+            conversation_id=conv_id,
+            task_id=task.task_id,
+            attachments=attachments,
+        )
         db.save_task_record(
             task_id=task.task_id,
             conversation_id=conv_id,
@@ -540,6 +545,7 @@ def api_chat():
                 command=command,
                 task_id=task.task_id,
                 conversation_id=conv_id,
+                current_message_id=user_msg_id,
                 attachments=attachments,
                 event_callback=on_event,
                 cancel_event=task.cancel_event,
@@ -669,10 +675,10 @@ def api_chat():
                 final_output=err_out,
                 completed_at=task.completed_at,
             )
-            db.update_conversation(conv_id, status=TaskState.FAILED, active_task_id="")
+            db.update_conversation(conv_id, status=TaskState.FAILED, active_task_id="", pending_clarification={})
             task.emit_event(
                 "complete",
-                {"success": False, "summary": err_out, "final_output": err_out, "error": str(e)},
+                {"success": False, "conversation_id": conv_id, "summary": err_out, "final_output": err_out, "error": str(e)},
                 new_state=TaskState.FAILED,
                 current_operation="Failed",
             )

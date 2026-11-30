@@ -1610,7 +1610,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .fe-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 10px; align-items: end; margin-bottom: 10px; }
 .fe-param-inputs { display: flex; align-items: center; gap: 8px; }
 .fe-param-inputs input[type="range"] { flex: 1; min-width: 80px; }
-.fe-param-inputs .fe-num { width: 66px; padding: 3px 6px; font-size: 12px; font-family: var(--font-mono); text-align: right; }
+.fe-param-inputs .fe-num { width: 78px; padding: 3px 6px; font-size: 12px; font-family: var(--font-mono); text-align: right; }
 .fe-svg-wrap { position: relative; }
 .fe-hover-readout { position: absolute; top: 8px; right: 12px; font-size: 11px; font-family: var(--font-mono); padding: 2px 7px; border-radius: 5px; background: var(--bg-surface); border: 1px solid var(--border); color: var(--text-primary); pointer-events: none; opacity: 0; transition: opacity 0.12s; }
 .fe-hover-readout.active { opacity: 0.95; }

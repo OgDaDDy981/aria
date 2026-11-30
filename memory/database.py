@@ -1108,50 +1108,279 @@ class AriaDatabase:
             rows = conn.execute("SELECT * FROM memories ORDER BY updated_at DESC LIMIT ?", (limit,)).fetchall()
             return [dict(r) for r in rows]
 
+    _SEARCH_STOPWORDS = frozenset({
+        "a", "an", "and", "any", "are", "about", "above", "after", "all", "also", "am", "as", "at",
+        "be", "been", "being", "below", "between", "both", "but", "by", "can", "could", "did", "do",
+        "does", "doing", "down", "during", "each", "easy", "easiest", "few", "for", "from", "further",
+        "had", "has", "have", "having", "he", "her", "here", "hers", "him", "his", "how", "into", "is",
+        "it", "its", "just", "me", "more", "most", "much", "my", "need", "no", "nor", "not", "now",
+        "of", "off", "on", "once", "only", "or", "other", "our", "out", "over", "own", "please", "pls",
+        "plz", "same", "she", "should", "simple", "so", "some", "such", "than", "that", "the", "their",
+        "them", "then", "there", "these", "they", "this", "those", "through", "to", "too", "under",
+        "until", "up", "very", "want", "was", "way", "possible", "we", "were", "what", "when", "where",
+        "which", "while", "who", "whom", "whose", "why", "will", "with", "would", "you", "your",
+    })
+
     def search_relevant_context(self, query: str, limit: int = 5) -> list[dict]:
-        """Selective FTS5 keyword retrieval without passing the whole database to the LLM."""
-        tokens = [t for t in "".join(c if c.isalnum() else " " for c in query).split() if len(t) >= 3]
-        if not tokens:
+        """Relevance-scored FTS5 memory retrieval with stopword removal and minimum relevance threshold."""
+        raw_tokens = [
+            t.lower()
+            for t in "".join(c if c.isalnum() else " " for c in (query or "")).split()
+            if len(t) >= 3
+        ]
+        dedup_tokens: list[str] = []
+        seen_tok: set[str] = set()
+        for t in raw_tokens:
+            if t not in self._SEARCH_STOPWORDS and t not in seen_tok:
+                seen_tok.add(t)
+                dedup_tokens.append(t)
+        if not dedup_tokens:
             return []
-        fts_query = " OR ".join(f'"{t}"' for t in tokens[:8])
-        results: list[dict] = []
-        with self._lock, self._connect() as conn:
+
+        fts_query = " OR ".join(f'"{t}"' for t in dedup_tokens[:10])
+        candidates: list[dict] = []
+        with self._lock:
+            conn = self._connect()
             try:
                 rows = conn.execute(
-                    "SELECT m.id, m.category, m.key, m.content FROM memories_fts f "
-                    "JOIN memories m ON m.id = f.rowid WHERE memories_fts MATCH ? LIMIT ?",
-                    (fts_query, limit),
+                    "SELECT m.id, m.category, m.key, m.content, bm25(memories_fts) AS rank_score "
+                    "FROM memories_fts f "
+                    "JOIN memories m ON m.id = f.rowid "
+                    "WHERE memories_fts MATCH ? ORDER BY rank_score LIMIT ?",
+                    (fts_query, max(limit * 4, 16)),
                 ).fetchall()
-                results.extend(dict(r) for r in rows)
+                candidates.extend(dict(r) for r in rows)
             except Exception:
                 pass
-        return results
+            finally:
+                conn.close()
 
-    def get_selective_prompt_context(self, current_command: str, conversation_id: str = "") -> str:
-        """Build a compact, conversation-isolated context snippet from relevant memories + current thread."""
+        scored: list[tuple[tuple[int, int, float, int, float], dict]] = []
+        tok_set = set(dedup_tokens)
+        for row in candidates:
+            hay_key = str(row.get("key") or "").lower()
+            hay_all = f"{row.get('category', '')} {hay_key} {row.get('content', '')}".lower()
+            hay_words = set("".join(c if c.isalnum() else " " for c in hay_all).split())
+            matched = tok_set & hay_words
+            key_words = set("".join(c if c.isalnum() else " " for c in hay_key).split())
+            key_hits = len(tok_set & key_words)
+            matched_count = len(matched)
+            overlap = matched_count / max(1, len(tok_set))
+
+            if matched_count == 0:
+                continue
+            if len(tok_set) >= 4 and matched_count < 2 and key_hits == 0:
+                continue
+            if overlap < 0.25 and matched_count < 2 and key_hits == 0:
+                continue
+
+            pref_bonus = 1 if str(row.get("category") or "").lower() == "preference" else 0
+            bm25_val = float(row.get("rank_score") or 0.0)
+            row.pop("rank_score", None)
+            sort_key = (matched_count, key_hits, round(overlap, 4), pref_bonus, -bm25_val)
+            scored.append((sort_key, row))
+
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [item[1] for item in scored[:limit]]
+
+    def get_context_bundle(
+        self,
+        current_command: str,
+        conversation_id: str = "",
+        exclude_message_id: int | None = None,
+        max_history_turns: int = 8,
+        max_history_chars: int = 3600,
+    ) -> dict[str, Any]:
+        """
+        Build a structured, separated, conversation-scoped context bundle:
+        - `memories`: relevant saved memories/preferences (reference-only)
+        - `history_messages`: chronological clean user/assistant turns excluding failed/cancelled/crashed turns
+        - `referenced_artifacts`: latest generated visuals/files from valid turns in this conversation
+        - `last_valid_topic`: clean topic label from the newest valid exchange
+        """
+        cmd = (current_command or "").strip()
+        is_troubleshooting = bool(
+            re.search(
+                r"\b(?:retry|try\s+again|why\s+did\s+(?:that|it|the\s+task|that\s+previous\s+task)\s+fail|"
+                r"what\s+went\s+wrong|fix\s+(?:the\s+)?(?:error|failure|crash)|"
+                r"debug\s+(?:previous|last|earlier)|troubleshoot)\b",
+                cmd,
+                re.IGNORECASE,
+            )
+        )
+
+        memories = self.search_relevant_context(cmd, limit=4)
+        history_messages: list[dict[str, Any]] = []
+        referenced_artifacts: list[dict[str, Any]] = []
+        last_valid_topic = ""
+
+        if conversation_id:
+            with self._lock:
+                conn = self._connect()
+                try:
+                    rows = conn.execute(
+                        "SELECT m.id, m.conversation_id, m.task_id, m.role, m.content, m.attachments_json, m.metadata_json, m.created_at, "
+                        "t.status AS task_status "
+                        "FROM messages m "
+                        "LEFT JOIN tasks t ON m.task_id = t.id "
+                        "WHERE m.conversation_id = ? "
+                        "ORDER BY m.id DESC LIMIT ?",
+                        (conversation_id, max_history_turns * 4 + 8),
+                    ).fetchall()
+                finally:
+                    conn.close()
+
+            ordered = list(reversed(rows))
+            failed_task_ids: set[str] = set()
+            parsed_rows: list[dict[str, Any]] = []
+            for r in ordered:
+                msg_id = int(r["id"])
+                if exclude_message_id is not None and msg_id == int(exclude_message_id):
+                    continue
+                role = str(r["role"] or "").strip().lower()
+                if role not in ("user", "assistant"):
+                    continue
+                content = str(r["content"] or "").strip()
+                if not content or content.lower() in ("assistant", "user", "system", "model"):
+                    continue
+                try:
+                    meta = json.loads(r["metadata_json"] or "{}")
+                except Exception:
+                    meta = {}
+                if not isinstance(meta, dict):
+                    meta = {}
+
+                tid = str(r["task_id"] or "")
+                t_status = str(r["task_status"] or "").upper()
+                is_bad_msg = (
+                    t_status in ("FAILED", "CANCELLED", "CRASHED", "REJECTED")
+                    or meta.get("success") is False
+                    or bool(meta.get("cancelled"))
+                    or bool(meta.get("failed"))
+                    or (
+                        role == "assistant"
+                        and (
+                            content.startswith("An unexpected error occurred while executing the task:")
+                            or content in ("Response stopped by user.", "Task finished without output.")
+                        )
+                    )
+                )
+                if is_bad_msg and tid:
+                    failed_task_ids.add(tid)
+                parsed_rows.append(
+                    {
+                        "id": msg_id,
+                        "task_id": tid,
+                        "role": role,
+                        "content": content,
+                        "metadata": meta,
+                        "is_bad": is_bad_msg,
+                    }
+                )
+
+            if exclude_message_id is None and parsed_rows:
+                last_r = parsed_rows[-1]
+                if last_r["role"] == "user" and last_r["content"] == cmd:
+                    parsed_rows = parsed_rows[:-1]
+
+            clean_rows: list[dict[str, Any]] = []
+            for idx, item in enumerate(parsed_rows):
+                if not is_troubleshooting:
+                    if item["is_bad"] or (item["task_id"] and item["task_id"] in failed_task_ids):
+                        continue
+                    # Also drop an orphaned user prompt immediately preceding a failed/cancelled assistant reply without task_id
+                    if item["role"] == "user" and idx + 1 < len(parsed_rows):
+                        nxt = parsed_rows[idx + 1]
+                        if nxt["role"] == "assistant" and nxt["is_bad"]:
+                            continue
+                clean_rows.append(item)
+
+            selected_rev: list[dict[str, Any]] = []
+            total_chars = 0
+            for item in reversed(clean_rows):
+                limit_per_msg = 650 if item["role"] == "user" else 900
+                snippet = item["content"][:limit_per_msg]
+                if len(selected_rev) >= max_history_turns or (total_chars + len(snippet) > max_history_chars and selected_rev):
+                    break
+                meta = item["metadata"]
+                ctr = meta.get("contract") or {}
+                topic_hint = str(ctr.get("topic") or "").strip() if isinstance(ctr, dict) else ""
+                if topic_hint and not last_valid_topic:
+                    last_valid_topic = topic_hint
+                selected_rev.append(
+                    {
+                        "id": item["id"],
+                        "role": item["role"],
+                        "content": snippet,
+                        "topic": topic_hint,
+                        "task_id": item["task_id"],
+                    }
+                )
+                total_chars += len(snippet)
+
+                if item["role"] == "assistant" and not referenced_artifacts:
+                    for comp in (meta.get("components") or [])[:2]:
+                        if isinstance(comp, dict) and comp.get("type"):
+                            referenced_artifacts.append(
+                                {
+                                    "kind": "component",
+                                    "type": str(comp.get("type")),
+                                    "title": str(comp.get("title") or ""),
+                                    "topic": topic_hint,
+                                }
+                            )
+                    for art in (meta.get("artifacts") or [])[:2]:
+                        if isinstance(art, dict) and (art.get("name") or art.get("path")):
+                            referenced_artifacts.append(
+                                {
+                                    "kind": "file",
+                                    "name": str(art.get("name") or art.get("path") or ""),
+                                }
+                            )
+
+            history_messages = list(reversed(selected_rev))
+
+        return {
+            "memories": memories,
+            "history_messages": history_messages,
+            "referenced_artifacts": referenced_artifacts,
+            "last_valid_topic": last_valid_topic,
+        }
+
+    def get_selective_prompt_context(
+        self,
+        current_command: str,
+        conversation_id: str = "",
+        exclude_message_id: int | None = None,
+    ) -> str:
+        """Render separated non-authoritative reference context + clean thread history text."""
+        bundle = self.get_context_bundle(
+            current_command=current_command,
+            conversation_id=conversation_id,
+            exclude_message_id=exclude_message_id,
+        )
         parts: list[str] = []
-        relevant = self.search_relevant_context(current_command, limit=4)
+        relevant = bundle.get("memories") or []
         if relevant:
             mem_lines = [f"- [{m['category']}] {m['key']}: {m['content'][:240]}" for m in relevant]
             parts.append("SAVED PERSONAL MEMORY:\n" + "\n".join(mem_lines))
 
-        if conversation_id:
-            recent_msgs = self.get_conversation_messages(conversation_id, limit=8)
-            # Exclude duplicate trailing copy of the command just submitted
-            cur_norm = (current_command or "").strip()
-            if recent_msgs and recent_msgs[-1].get("role") == "user" and str(recent_msgs[-1].get("content", "")).strip() == cur_norm:
-                recent_msgs = recent_msgs[:-1]
-            recent_msgs = [m for m in recent_msgs if m.get("role") in ("user", "assistant", "system")][-6:]
-            if recent_msgs:
-                msg_lines = []
-                for m in recent_msgs:
-                    meta = m.get("metadata") or {}
-                    t_hint = ""
-                    ctr = meta.get("contract") or {}
-                    if isinstance(ctr, dict) and ctr.get("topic"):
-                        t_hint = f" [Topic: {ctr['topic']}]"
-                    msg_lines.append(f"{m['role'].upper()}{t_hint}: {str(m['content'] or '')[:550]}")
-                parts.append("THREAD HISTORY:\n" + "\n".join(msg_lines))
+        refs = bundle.get("referenced_artifacts") or []
+        if refs:
+            ref_lines = [
+                f"- [{r.get('kind', 'artifact')}] {r.get('title') or r.get('name') or r.get('type', '')}"
+                + (f" ({r['type']})" if r.get("type") else "")
+                for r in refs
+            ]
+            parts.append("REFERENCED CONVERSATION ARTIFACTS:\n" + "\n".join(ref_lines))
+
+        hist = bundle.get("history_messages") or []
+        if hist:
+            msg_lines = []
+            for m in hist:
+                t_hint = f" [Topic: {m['topic']}]" if m.get("topic") else ""
+                msg_lines.append(f"{m['role'].upper()}{t_hint}: {m['content']}")
+            parts.append("THREAD HISTORY:\n" + "\n".join(msg_lines))
 
         return "\n\n".join(parts)
 

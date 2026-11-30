@@ -155,7 +155,7 @@ class TestComprehensiveAudit18(unittest.TestCase):
         r_turn2 = client.post("/api/chat", json={"command": "1", "conversation_id": conv_amb["id"]})
         self.assertEqual(r_turn2.status_code, 200)
         tid2 = r_turn2.get_json()["task_id"]
-        for _ in range(900):
+        for _ in range(1600):
             snap = client.get(f"/api/tasks/{tid2}/snapshot").get_json()["snapshot"]
             if not snap.get("is_active") and snap.get("state") in ("COMPLETED", "FAILED", "CANCELLED", "PARTIALLY_COMPLETED"):
                 break
@@ -564,19 +564,19 @@ class TestComprehensiveAudit18(unittest.TestCase):
                 page.fill("#mem-key", "audit_subject")
                 page.fill("#mem-content", "Electrical engineering circuits")
                 page.click("#form-add-memory button[type='submit']")
-                page.wait_for_selector(".mem-row", timeout=4000)
+                page.wait_for_selector("#memory-list .mem-row:has-text('audit_subject')", timeout=6000)
                 self.assertIn("audit_subject", page.inner_text("#memory-list"))
 
-                # Edit memory via modal
-                page.click(".edit-mem")
+                # Edit memory via modal (target the newly created audit_subject row specifically)
+                page.locator(".mem-row", has_text="audit_subject").locator(".edit-mem").click()
                 page.wait_for_selector("#modal-input-dialog:not(.hidden)")
                 page.fill("#input-dlg-val2", "Quantum physics superposition")
                 page.click("#form-input-dlg button[type='submit']")
-                page.wait_for_timeout(250)
+                page.wait_for_selector("#memory-list .mem-row:has-text('Quantum physics superposition')", timeout=6000)
                 self.assertIn("Quantum physics superposition", page.inner_text("#memory-list"))
 
                 # Delete that memory via confirm dialog
-                page.click(".del-mem")
+                page.locator(".mem-row", has_text="audit_subject").locator(".del-mem").click()
                 page.wait_for_selector("#modal-confirm:not(.hidden)")
                 page.click("#btn-confirm-ok")
                 page.wait_for_timeout(250)

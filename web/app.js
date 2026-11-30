@@ -884,8 +884,13 @@
     }
 
     es.onmessage = (ev) => {
+      if (state.activeStreamTaskId !== taskId) {
+        try { es.close(); } catch (_) {}
+        return;
+      }
       let evt;
       try { evt = JSON.parse(ev.data); } catch (_) { return; }
+      if (evt.task_id && evt.task_id !== taskId) return;
 
       const seq = Number(evt.seq || 0);
       const prevSeq = state.lastEventSeq[taskId] || 0;
@@ -1008,6 +1013,7 @@
         completed = true;
         if (streamTimer) { clearTimeout(streamTimer); streamTimer = null; }
         es.close();
+        if (state.activeStreamTaskId !== taskId) return;
         const modelLabel = evt.model || state.activeTask?.model_used || "ARIA";
         const cmdLabel = evt.command || state.activeTask?.command || "";
         state.activeEventSource = null;
@@ -1081,7 +1087,14 @@
             syncInspectorVisibility("open_action");
           }
         } else {
-          toast(evt.success ? "Background task completed." : "Background task finished with issues.", evt.success ? "ok" : "err");
+          const wasCancelled = Boolean(evt.cancelled || evt.type === "task_cancelled" || String(evt.state || "").toUpperCase() === "CANCELLED");
+          setExecutionUI(false, wasCancelled ? "CANCELLED" : (evt.success ? "COMPLETED" : "IDLE"), wasCancelled ? "cancelled" : (evt.success ? "completed" : "idle"));
+          toast(
+            wasCancelled
+              ? "Background task cancelled."
+              : (evt.success ? "Background task completed." : "Background task finished with issues."),
+            evt.success ? "ok" : (wasCancelled ? "warn" : "err")
+          );
         }
 
         loadConversations();
@@ -1091,7 +1104,10 @@
     };
 
     es.onerror = async () => {
-      if (completed) return;
+      if (completed || state.activeStreamTaskId !== taskId) {
+        try { es.close(); } catch (_) {}
+        return;
+      }
       es.close();
       state.activeEventSource = null;
 
@@ -1099,6 +1115,7 @@
       const attempt = ++state.reconnectAttempt;
       if (attempt <= 4) {
         setTimeout(async () => {
+          if (state.activeStreamTaskId !== taskId) return;
           try {
             const snapRes = await api(`/api/tasks/${encodeURIComponent(taskId)}/snapshot`);
             const snap = snapRes.snapshot;

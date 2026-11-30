@@ -128,10 +128,26 @@ class TestInteractiveMathAudit14(unittest.TestCase):
 
     def _seed_parabola_conv(self, prefix: str = "para") -> tuple[str, int]:
         cmd = "Can you create an interactive graph for parabola?"
-        ch = detect_canvas_request(cmd)
-        self.assertIsNotNone(ch)
-        ok, comp, err = validate_visual_component(ch["component"])
-        self.assertTrue(ok, err)
+        # Seed UI renderer persistence test directly via VisualizationTool schema (since conceptual requests use runtime AI)
+        vis_res = server.backend.tools.execute(
+            "visualizer",
+            {
+                "action": "create_interactive_widget",
+                "widget_template": "function_explorer",
+                "title": "Interactive Parabola Explorer",
+                "variable": "x",
+                "expression": "a * x^2 + b * x + c",
+                "domain": {"min": -10.0, "max": 10.0},
+                "analysis": "quadratic",
+                "parameters": [
+                    {"id": "a", "label": "Quadratic Coefficient (a)", "default": 1.0, "min": -5.0, "max": 5.0, "step": 0.1},
+                    {"id": "b", "label": "Linear Coefficient (b)", "default": 0.0, "min": -10.0, "max": 10.0, "step": 0.5},
+                    {"id": "c", "label": "Constant / Y-Intercept (c)", "default": 0.0, "min": -10.0, "max": 10.0, "step": 0.5},
+                ],
+            },
+        )
+        self.assertTrue(vis_res.success, vis_res.error)
+        comp = vis_res.data["component"]
         cid = self._track_conv(f"conv-{prefix}-{uuid.uuid4().hex[:6]}")
         db.create_conversation(title=derive_conversation_title(cmd), conv_id=cid)
         db.add_message("user", cmd, conversation_id=cid)
@@ -150,6 +166,8 @@ class TestInteractiveMathAudit14(unittest.TestCase):
         deliv_types = {d.type for d in contract.deliverables if d.required}
         self.assertIn(DeliverableType.INTERACTIVE_WIDGET, deliv_types)
         self.assertIn(DeliverableType.MATHEMATICAL_GRAPH, deliv_types)
+        # Conceptual prompt must route to runtime AI synthesis, NOT a synchronous hardcoded shortcut
+        self.assertEqual(contract.canvas_hint, {})
 
         if self.ollama_ok:
             cid = self._track_conv(f"conv-live-para-{uuid.uuid4().hex[:6]}")
@@ -164,9 +182,10 @@ class TestInteractiveMathAudit14(unittest.TestCase):
             self.assertIn(DeliverableType.INTERACTIVE_WIDGET, caps)
             self.assertIn(DeliverableType.MATHEMATICAL_GRAPH, caps)
             self.assertEqual(c0["data"]["widget_type"], "function_explorer")
-            self.assertEqual([p["id"] for p in c0["data"]["parameters"]], ["a", "b", "c"])
+            self.assertGreaterEqual(len(c0["data"]["parameters"]), 2)
         else:
-            ch = detect_canvas_request(cmd)
+            ch = detect_canvas_request("Create an interactive graph for a*x^2 + b*x + c")
+            self.assertIsNotNone(ch)
             ok, comp, err = validate_visual_component(ch["component"])
             self.assertTrue(ok, err)
             vr = VerificationEngine().verify_task(cmd, [{"success": True}], contract=contract, components=[comp], final_output="Rendered $y = ax^2+bx+c$.")
@@ -305,8 +324,11 @@ class TestInteractiveMathAudit14(unittest.TestCase):
         inter_contract = build_task_contract(inter_cmd)
         inter_delivs = {d.type for d in inter_contract.deliverables}
         self.assertIn(DeliverableType.INTERACTIVE_WIDGET, inter_delivs)
-        ch_inter = detect_canvas_request(inter_cmd)
-        self.assertEqual(ch_inter["component"]["type"], "interactive_widget")
+        # Conceptual interactive prompt must go to AI generation, NOT hardcoded shortcut
+        self.assertIsNone(detect_canvas_request(inter_cmd))
+        # Explicit parameterized formula prompt still extracts deterministically
+        ch_explicit = detect_canvas_request("Can you make an interactive graph for a*x^2 + b*x + c?")
+        self.assertEqual(ch_explicit["component"]["type"], "interactive_widget")
 
     # ── Test 06: Generalized Unseen Mathematical Functions ────────────────────
     def test_06_unseen_interactive_math_functions(self) -> None:
@@ -314,13 +336,13 @@ class TestInteractiveMathAudit14(unittest.TestCase):
 
         cases = [
             "Can you make an interactive graph for a*cos(b*x) + c?",
-            "Create an interactive exponential function explorer",
-            "Build an interactive cubic polynomial explorer",
+            "Create an interactive graph for a*exp(k*x) + c",
+            "Build an interactive explorer for a*x^3 + b*x^2 + c*x + d",
         ]
         rendered_comps: list[dict[str, Any]] = []
         for q in cases:
             ch = detect_canvas_request(q)
-            self.assertIsNotNone(ch, f"No hint for {q}")
+            self.assertIsNotNone(ch, f"Expected deterministic formula extraction for {q}")
             ok, comp, err = validate_visual_component(ch["component"])
             self.assertTrue(ok, f"{q}: {err}")
             self.assertEqual(comp["type"], "interactive_widget")
@@ -405,7 +427,14 @@ class TestInteractiveMathAudit14(unittest.TestCase):
                 return _R()
 
             def generate_json(self, **kwargs):
-                return {"parsed": {"blocks": [{"type": "interactive_demo", "template": "eval_box"}]}, "tokens_used": 4, "error": "bad template"}
+                from models.base_client import LLMResponse
+                return LLMResponse(
+                    text='{"blocks": [{"type": "interactive_demo", "template": "eval_box"}]}',
+                    model="mock",
+                    provider="mock",
+                    tokens_used=4,
+                    success=True,
+                )
 
             def generate(self, **kwargs):
                 class _G:
@@ -598,12 +627,12 @@ class TestInteractiveMathAudit14(unittest.TestCase):
         rss_before = proc.memory_info().rss / (1024 * 1024)
         t_start = time.perf_counter()
         prompts = [
-            "Can you create an interactive graph for parabola?",
+            "Can you make an interactive graph for a*x^2 + b*x + c?",
             "Can you make an interactive graph for a*sin(b*x) + c?",
-            "Create an interactive exponential explorer",
+            "Create an interactive graph for a*exp(k*x) + c",
             "Plot y = cos(x)",
-            "Create an interactive cubic polynomial explorer",
-            "Create an interactive normal distribution explorer",
+            "Create an interactive graph for a*x^3 + b*x",
+            "Create an interactive graph for normpdf(x, mu, sigma)",
         ]
         for p in prompts:
             ch = detect_canvas_request(p)

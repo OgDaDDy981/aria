@@ -150,18 +150,18 @@ class RecoveryEngine:
             return False, tool_name, params, "No safe automated recovery available."
 
         self._ai_repair_used.add(tool_name)
+        from models.base_client import parse_llm_json_response
+
         prompt = (
             f"A tool execution failed.\nTool: {tool_name}\nParams: {json.dumps(params, default=str)[:700]}\n"
             f"Error: {error[:500]}\n"
             'Respond with JSON only: {"can_retry": true/false, "reason": "...", "updated_params": {...}}'
         )
         resp = self.inference.generate_json(prompt=prompt, system_prompt="Suggest a safe parameter fix or set can_retry=false.")
-        if resp.success:
-            try:
-                data = json.loads(resp.text)
-                if data.get("can_retry") and isinstance(data.get("updated_params"), dict):
-                    return True, tool_name, data["updated_params"], str(data.get("reason") or "AI-suggested retry")
-            except Exception:
-                pass
+        jr = parse_llm_json_response(resp)
+        if jr.success and isinstance(jr.parsed, dict):
+            data = jr.parsed
+            if data.get("can_retry") and isinstance(data.get("updated_params"), dict):
+                return True, tool_name, data["updated_params"], str(data.get("reason") or "AI-suggested retry")
 
         return False, tool_name, params, "No deterministic or safe recovery available."

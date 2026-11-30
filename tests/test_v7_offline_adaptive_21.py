@@ -190,14 +190,23 @@ class TestAriaV7OfflineAdaptive21(unittest.TestCase):
         q = "Compare stack and queue"
         c = build_task_contract(q)
         self.assertEqual(c.response_mode, ResponseMode.COMPARISON)
-        self.assertTrue(c.canvas_hint)
-        comp = c.canvas_hint["component"]
-        self.assertEqual(comp["type"], "comparison")
-        items = comp["data"]["items"]
-        self.assertEqual(len(items), 2)
-        self.assertEqual(items[0]["diagram"]["kind"], "stack")
-        self.assertEqual(items[1]["diagram"]["kind"], "queue")
-        ok, _, err = validate_visual_component(comp)
+        self.assertIn("visualizer", c.allowed_tools)
+        # Conceptual comparisons route to runtime AI generation (zero hardcoded Stack-vs-Queue payload)
+        self.assertEqual(c.canvas_hint, {})
+        sample_cmp = {
+            "version": 1,
+            "type": "comparison",
+            "title": "Stack vs Queue Comparison",
+            "data": {
+                "title": "Stack vs Queue",
+                "summary": "LIFO vs FIFO",
+                "items": [
+                    {"title": "Stack", "diagram": {"kind": "stack", "items": ["10", "20"]}},
+                    {"title": "Queue", "diagram": {"kind": "queue", "items": ["A", "B"]}},
+                ],
+            },
+        }
+        ok, _, err = validate_visual_component(sample_cmp)
         self.assertTrue(ok, err)
 
         if self.ollama_ok:
@@ -361,12 +370,24 @@ class TestAriaV7OfflineAdaptive21(unittest.TestCase):
         cid_cmp = self._track_conv(f"conv-v7-ui-cmp-{uuid.uuid4().hex[:6]}")
         db.create_conversation(title="Stack vs Queue Comparison", conv_id=cid_cmp)
         db.add_message("user", "Compare stack and queue", conversation_id=cid_cmp)
-        cmp_contract = build_task_contract("Compare stack and queue")
+        _, cmp_fixture, _ = validate_visual_component({
+            "version": 1,
+            "type": "comparison",
+            "title": "Stack vs Queue Comparison",
+            "data": {
+                "title": "Stack (LIFO) vs Queue (FIFO)",
+                "summary": "Ordering differences.",
+                "items": [
+                    {"title": "Stack (LIFO)", "attributes": {"Ordering": "LIFO"}, "diagram": {"kind": "stack", "title": "Stack", "items": ["10", "20"]}},
+                    {"title": "Queue (FIFO)", "attributes": {"Ordering": "FIFO"}, "diagram": {"kind": "queue", "title": "Queue", "items": ["A", "B"]}},
+                ],
+            },
+        })
         db.add_message(
             "assistant",
             "## Stack (LIFO) vs Queue (FIFO)\n\nStacks operate strictly from one end (**Top**), whereas queues decouple **Front** dequeue from **Rear** enqueue.\n\n| Operation | Stack | Queue |\n| --- | --- | --- |\n| Insert | `push(x)` O(1) | `enqueue(x)` O(1) |\n| Remove | `pop()` O(1) | `dequeue()` O(1) |",
             conversation_id=cid_cmp,
-            metadata={"components": [cmp_contract.canvas_hint["component"]]},
+            metadata={"components": [cmp_fixture]},
         )
 
         # Conversation B: Interactive Quiz + Flashcards + Normal Explorer + Highlighted Array

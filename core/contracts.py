@@ -194,6 +194,7 @@ class TaskContract:
     resolved_context_topic: str = ""
     constraints: dict[str, Any] = field(default_factory=dict)
     allowed_tools: list[str] = field(default_factory=list)
+    allow_unscoped_tools: bool = False
     forbidden_tools: list[str] = field(default_factory=list)
     required_outcomes: list[OutcomeRequirement] = field(default_factory=list)
     plan_steps: list[PlanStepContract] = field(default_factory=list)
@@ -217,7 +218,9 @@ class TaskContract:
                 False,
                 f"Tool '{tool_name}' is not permitted for {self.intent} tasks ('{self.objective}').",
             )
-        if self.allowed_tools and tool_name not in self.allowed_tools:
+        if getattr(self, "allow_unscoped_tools", False):
+            return True, "OK"
+        if not self.allowed_tools or tool_name not in self.allowed_tools:
             return (
                 False,
                 f"Tool '{tool_name}' is outside allowed tools {self.allowed_tools} for objective '{self.objective}'.",

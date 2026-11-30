@@ -9,8 +9,13 @@
 
   const fmtM = (n) => Number(n || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const fmtN = (n) => {
-    const v = Math.abs(n) < 1e-9 ? 0 : n;
-    return Math.abs(v) >= 100 || (v !== 0 && Math.abs(v) < 0.01) ? v.toFixed(2) : String(Number(v.toFixed(2)));
+    if (!Number.isFinite(n)) return "—";
+    const v = Math.abs(n) < 1e-14 ? 0 : n;
+    if (v === 0) return "0";
+    const a = Math.abs(v);
+    if (a >= 1e5 || a < 1e-3) return v.toExponential(2);
+    if (a < 0.1) return String(Number(v.toPrecision(3)));
+    return a >= 100 ? v.toFixed(2) : String(Number(v.toFixed(3)));
   };
   const mBox = (l, c, v = "—", ex = "") => `<div class="w-metric"><small>${l}</small><strong class="${c}"${ex}>${v}</strong></div>`;
   const qEl = (r, s) => r.querySelector(s);
@@ -66,12 +71,27 @@
   };
   const BOPS = { "+": (a, b) => a + b, "-": (a, b) => a - b, "*": (a, b) => a * b, "/": (a, b) => b === 0 ? NaN : a / b, "%": (a, b) => b === 0 ? NaN : a % b, "^": Math.pow };
 
-  function compileSafeExpr(expr, pKeys = []) {
-    let s = String(expr || "").trim().replace(/^\s*(?:y|f\s*\(\s*[xtn]\s*\))\s*=\s*/i, "")
-      .replace(/\*\*/g, "^").replace(/×/g, "*").replace(/÷/g, "/").replace(/−/g, "-")
-      .replace(/(\d)\s*(?=[a-zA-Z(])/g, "$1*").replace(/\)\s*(?=[0-9a-zA-Z(])/g, ")*");
+  function compileSafeExpr(expr, pKeys = [], indepVar = "x") {
+    const varName = /^[A-Za-z_][A-Za-z0-9_]{0,15}$/.test(String(indepVar || "").trim()) ? String(indepVar).trim() : "x";
+    let s = String(expr || "").trim()
+      .replace(/^\s*(?:[A-Za-z_][A-Za-z0-9_]{0,15}(?:\s*\(\s*[A-Za-z_][A-Za-z0-9_]{0,15}\s*\))?)\s*=\s*/i, "")
+      .replace(/\*\*/g, "^").replace(/×/g, "*").replace(/÷/g, "/").replace(/−/g, "-").replace(/[\u00b7\u22c5\u2022]/g, "*");
+    // Protect scientific notation (e.g. 1e-3, 2.5E+4) before implicit multiplication or coeff splitting
+    const sciToks = [];
+    s = s.replace(/(?<![A-Za-z0-9_])(\d+(?:\.\d+)?[eE][+-]?\d+)\b/g, (_, tok) => {
+      const idx = sciToks.length;
+      sciToks.push(tok);
+      return `@@SCI${idx}@@`;
+    });
+    s = s.replace(/(\d)\s*(?=[a-zA-Z(])/g, "$1*").replace(/\)\s*(?=[0-9a-zA-Z(])/g, ")*");
+    sciToks.forEach((tok, idx) => { s = s.replace(`@@SCI${idx}@@`, tok); });
+
     const pSet = new Set(pKeys);
-    if (pSet.size) s = s.replace(/\b([a-zA-Z])([xtn])\b/g, (m, c, v) => (!FNS[m] && !CONSTS[m] && !pSet.has(m) && pSet.has(c) ? `${c}*${v}` : m));
+    const singleVars = new Set([...pKeys, varName].filter((k) => k.length === 1));
+    if (pSet.size && varName.length === 1) {
+      const vEsc = varName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      s = s.replace(new RegExp(`\\b([a-zA-Z])(${vEsc})\\b`, "g"), (m, c, v) => (!FNS[m] && !CONSTS[m] && !pSet.has(m) && singleVars.has(c) && v === varName ? `${c}*${v}` : m));
+    }
     const toks = [], re = /\s*([A-Za-z_][A-Za-z0-9_]*|\d*\.?\d+(?:[eE][+-]?\d+)?|[+\-*/%^(),])\s*/g;
     let last = 0, mt;
     while ((mt = re.exec(s)) !== null) { if (mt.index !== last) throw new Error("Invalid token"); toks.push(mt[1]); last = re.lastIndex; }
@@ -79,9 +99,9 @@
     let pos = 0;
     const pk = () => toks[pos], tk = () => toks[pos++];
     const pE = (d) => { if (d > 28) throw new Error("Depth"); let n = pT(d + 1); while (pk() === "+" || pk() === "-") n = { k: "b", o: tk(), l: n, r: pT(d + 1) }; return n; };
-    const pT = (d) => { let n = pP(d + 1); while (pk() === "*" || pk() === "/" || pk() === "%") n = { k: "b", o: tk(), l: n, r: pP(d + 1) }; return n; };
-    const pP = (d) => { const n = pU(d + 1); return pk() === "^" ? { k: "b", o: tk(), l: n, r: pP(d + 1) } : n; };
-    const pU = (d) => (pk() === "-" || pk() === "+") ? { k: "u", o: tk(), a: pU(d + 1) } : pA(d + 1);
+    const pT = (d) => { let n = pU(d + 1); while (pk() === "*" || pk() === "/" || pk() === "%") n = { k: "b", o: tk(), l: n, r: pU(d + 1) }; return n; };
+    const pP = (d) => { const n = pA(d + 1); return pk() === "^" ? { k: "b", o: tk(), l: n, r: pU(d + 1) } : n; };
+    const pU = (d) => (pk() === "-" || pk() === "+") ? { k: "u", o: tk(), a: pU(d + 1) } : pP(d + 1);
     const pA = (d) => {
       const t = tk();
       if (t === undefined) throw new Error("EOF");
@@ -95,14 +115,14 @@
         if (tk() !== ")") throw new Error(")");
         return { k: "fn", fn: t, args };
       }
+      if (t === varName || pSet.has(t)) return { k: "v", id: t };
       if (Object.prototype.hasOwnProperty.call(CONSTS, t)) return { k: "n", v: CONSTS[t] };
-      if (t === "x" || t === "t" || t === "n" || pSet.has(t)) return { k: "v", id: t };
-      throw new Error(t);
+      throw new Error(`Unknown symbol '${t}'`);
     };
     const ast = pE(0);
     if (pos !== toks.length) throw new Error("Trailing");
     const run = (n, sc) => n.k === "n" ? n.v : n.k === "v" ? (Object.prototype.hasOwnProperty.call(sc, n.id) ? Number(sc[n.id]) : NaN) : n.k === "u" ? (n.o === "-" ? -run(n.a, sc) : run(n.a, sc)) : n.k === "fn" ? FNS[n.fn](...n.args.map((a) => run(a, sc))) : BOPS[n.o](run(n.l, sc), run(n.r, sc));
-    return (xv, ps = {}) => { try { const y = run(ast, { ...ps, x: xv, t: xv, n: xv }); return Number.isFinite(y) && Math.abs(y) <= 1e6 ? y : NaN; } catch (_) { return NaN; } };
+    return (xv, ps = {}) => { try { const env = { ...ps }; env[varName] = xv; const y = run(ast, env); return Number.isFinite(y) && Math.abs(y) <= 1e12 ? y : NaN; } catch (_) { return NaN; } };
   }
 
   const safeEvalArithmetic = (expr) => { try { return compileSafeExpr(expr)(0); } catch (_) { return NaN; } };
@@ -207,15 +227,50 @@
   // ── 2. Generalized Interactive Mathematical Function Explorer ─────────────
 
   function normExplorer(st, mode) {
+    const rawConsts = st.constants && typeof st.constants === "object" ? st.constants : {};
+    const constants = {};
+    const constVals = {};
+    Object.entries(rawConsts).forEach(([k, v]) => {
+      if (v && typeof v === "object" && Number.isFinite(Number(v.value))) {
+        constants[k] = { value: Number(v.value), unit: String(v.unit || ""), label: String(v.label || k) };
+        constVals[k] = Number(v.value);
+      } else if (Number.isFinite(Number(v))) {
+        constants[k] = { value: Number(v), unit: "", label: k };
+        constVals[k] = Number(v);
+      }
+    });
+    const varName = typeof st.variable === "object" && st.variable ? String(st.variable.name || st.variable.id || "x") : String(st.variable || "x");
+    const stripLhs = (s) => String(s || "").replace(/^\s*[A-Za-z_][A-Za-z0-9_]{0,15}(?:\s*\([^)]+\))?\s*=\s*/, "").trim();
     if (st.expression || (Array.isArray(st.expressions) && st.expressions.length)) {
-      const exprs = Array.isArray(st.expressions) && st.expressions.length ? st.expressions : [{ expr: st.expression, label: st.expression }];
-      const d = st.domain && Number.isFinite(Number(st.domain.min)) && Number.isFinite(Number(st.domain.max)) ? { min: Number(st.domain.min), max: Number(st.domain.max) } : { min: -10, max: 10 };
-      return { exprs, params: Array.isArray(st.parameters) ? st.parameters : [], dom: d, analysis: st.analysis || "general", sc: Math.max(40, Math.min(400, Number(st.sample_count || 200))) };
+      const exprs = Array.isArray(st.expressions) && st.expressions.length
+        ? st.expressions.map((it) => (typeof it === "string" ? { expr: stripLhs(it), label: stripLhs(it) } : { expr: stripLhs(it.expr || ""), label: String(it.label || stripLhs(it.expr || "")) }))
+        : [{ expr: stripLhs(st.expression), label: stripLhs(st.expression) }];
+      const d = st.domain && Number.isFinite(Number(st.domain.min)) && Number.isFinite(Number(st.domain.max))
+        ? { min: Number(st.domain.min), max: Number(st.domain.max) }
+        : { min: -10, max: 10 };
+      return {
+        variable: varName || "x",
+        xLabel: String(st.x_label || varName || "x"),
+        yLabel: String(st.y_label || `f(${varName || "x"})`),
+        xUnit: String(st.x_unit || ""),
+        yUnit: String(st.y_unit || ""),
+        exprs,
+        params: Array.isArray(st.parameters) ? st.parameters : [],
+        constants,
+        constVals,
+        derivedValues: Array.isArray(st.derived_values) ? st.derived_values : [],
+        selectedPoints: Array.isArray(st.selected_points) ? st.selected_points : [],
+        assumptions: Array.isArray(st.assumptions) ? st.assumptions : [],
+        dom: d,
+        analysis: st.analysis || "general",
+        sc: Math.max(40, Math.min(400, Number(st.sample_count || 200))),
+      };
     }
     const p = (id, label, def, mn, mx, step = 0.1) => ({ id, label, default: Number(def), min: mn, max: mx, step });
-    return mode === "normal" ? { exprs: [{ expr: "normpdf(x, mu, sigma)", label: "PDF" }], dom: { min: -4.5, max: 4.5 }, analysis: "general", sc: 180, params: [p("mu", "Mean (μ)", st.mean ?? st.mu ?? 0, -3, 3), p("sigma", "Std Dev (σ)", st.sigma ?? 1, 0.3, 2.5)] }
-      : mode === "exp" ? { exprs: [{ expr: "a * exp(k * x) + shift", label: "Exp" }], dom: { min: -4, max: 4 }, analysis: "general", sc: 180, params: [p("a", "Scale (a)", st.a ?? 1, -3, 3), p("k", "Rate (k)", st.k ?? 0.6, -1.5, 2.5), p("shift", "Shift (c)", st.shift ?? 0, -3, 3, 0.2)] }
-      : { exprs: [{ expr: "amplitude * sin(frequency * x + phase)", label: "Wave" }], dom: { min: -6.283, max: 6.283 }, analysis: "wave", sc: 200, params: [p("amplitude", "Amplitude (A)", st.amplitude ?? 1, 0.2, 3), p("frequency", "Frequency (f)", st.frequency ?? 1, 0.2, 4), p("phase", "Phase (φ)", st.phase ?? 0, -3.14, 3.14)] };
+    const base = { variable: "x", xLabel: "x", yLabel: "f(x)", xUnit: "", yUnit: "", constants: {}, constVals: {}, derivedValues: [], selectedPoints: [], assumptions: [] };
+    return mode === "normal" ? { ...base, exprs: [{ expr: "normpdf(x, mu, sigma)", label: "PDF" }], dom: { min: -4.5, max: 4.5 }, analysis: "general", sc: 180, params: [p("mu", "Mean (μ)", st.mean ?? st.mu ?? 0, -3, 3), p("sigma", "Std Dev (σ)", st.sigma ?? 1, 0.3, 2.5)] }
+      : mode === "exp" ? { ...base, exprs: [{ expr: "a * exp(k * x) + shift", label: "Exp" }], dom: { min: -4, max: 4 }, analysis: "general", sc: 180, params: [p("a", "Scale (a)", st.a ?? 1, -3, 3), p("k", "Rate (k)", st.k ?? 0.6, -1.5, 2.5), p("shift", "Shift (c)", st.shift ?? 0, -3, 3, 0.2)] }
+      : { ...base, exprs: [{ expr: "amplitude * sin(frequency * x + phase)", label: "Wave" }], dom: { min: -6.283, max: 6.283 }, analysis: "wave", sc: 200, params: [p("amplitude", "Amplitude (A)", st.amplitude ?? 1, 0.2, 3), p("frequency", "Frequency (f)", st.frequency ?? 1, 0.2, 4), p("phase", "Phase (φ)", st.phase ?? 0, -3.14, 3.14)] };
   }
 
   function quadTelemetry(vals, xMin, xMax, toX, toY, oyT, gh) {
@@ -246,35 +301,78 @@
 
   function renderFunctionExplorer(root, state, saveState, legacyMode = "") {
     const cfg = normExplorer(state, legacyMode), pIds = cfg.params.map((p) => p.id), vals = {};
+    const cIds = Object.keys(cfg.constVals || {}), allSymIds = [...pIds, ...cIds];
     cfg.params.forEach((p) => { const sv = state.values?.[p.id] ?? state[p.id] ?? p.default; vals[p.id] = Number.isFinite(Number(sv)) ? Number(sv) : Number(p.default); });
-    const fns = cfg.exprs.map((it) => ({ raw: it.expr || it, fn: compileSafeExpr(it.expr || it, pIds) }));
-    const ctrls = cfg.params.map((p, i) => fld(`${esc(p.label)}: <strong class="fe-pval" data-p="${esc(p.id)}">${fmtN(vals[p.id])}</strong>`, `<div class="fe-param-inputs">${rngIn(`fe-rng${legacyMode ? " w-s" + (i + 1) : ""}`, vals[p.id], p.min, p.max, p.step, `data-param="${esc(p.id)}"`)}${numIn("fe-num", vals[p.id], p.min, p.max, p.step, `data-param="${esc(p.id)}"`)}</div>`)).join("");
-    root.innerHTML = `<div class="widget-controls fe-controls">${ctrls}</div><div class="fe-svg-wrap"><svg class="aria-svg-chart fe-svg${legacyMode ? " wave-svg" : ""}" viewBox="0 0 640 240"></svg><div class="fe-hover-readout"></div></div><div class="fe-foot"><div class="widget-formula fe-eq"></div><button type="button" class="tiny-btn fe-reset-btn">Reset</button></div><div class="fe-telemetry"></div>`;
+    const fns = cfg.exprs.map((it) => ({ raw: it.expr || it, label: it.label || it.expr || it, fn: compileSafeExpr(it.expr || it, allSymIds, cfg.variable) }));
+    const derivedFns = (cfg.derivedValues || []).map((dv) => {
+      try { return { ...dv, fn: compileSafeExpr(dv.expr, allSymIds, cfg.variable) }; } catch (_) { return null; }
+    }).filter(Boolean);
+    const ctrls = cfg.params.map((p, i) => fld(`${esc(p.label)}${p.unit ? ` (${esc(p.unit)})` : ""}: <strong class="fe-pval" data-p="${esc(p.id)}">${fmtN(vals[p.id])}</strong>${p.unit ? ` <small>${esc(p.unit)}</small>` : ""}`, `<div class="fe-param-inputs">${rngIn(`fe-rng${legacyMode ? " w-s" + (i + 1) : ""}`, vals[p.id], p.min, p.max, p.step, `data-param="${esc(p.id)}"`)}${numIn("fe-num", vals[p.id], p.min, p.max, p.step, `data-param="${esc(p.id)}"`)}</div>`)).join("");
+    const constChips = Object.entries(cfg.constants || {}).map(([k, info]) => `<span class="chip fe-const-chip">${esc(k)} = ${fmtN(info.value)}${info.unit ? ` ${esc(info.unit)}` : ""}</span>`).join("");
+    const assumpHtml = (cfg.assumptions || []).length ? `<div class="fe-assumptions">${cfg.assumptions.map((a) => `<span>• ${esc(a)}</span>`).join(" ")}</div>` : "";
+    const cols = ["var(--accent)", "var(--sage)", "#6DA6B8", "#D98A6C"];
+    const legendHtml = fns.length > 1 ? `<div class="chart-legend fe-legend">${fns.map((f, si) => `<span class="legend-item"><i style="background:${cols[si % cols.length]}"></i>${esc(f.label)}</span>`).join("")}</div>` : "";
+    root.innerHTML = `<div class="widget-controls fe-controls">${ctrls}</div>${constChips ? `<div class="fe-constants" style="display:flex;flex-wrap:wrap;gap:6px;margin:6px 0">${constChips}</div>` : ""}${legendHtml}<div class="fe-svg-wrap"><svg class="aria-svg-chart fe-svg${legacyMode ? " wave-svg" : ""}" viewBox="0 0 640 256"></svg><div class="fe-hover-readout"></div></div><div class="fe-foot"><div class="widget-formula fe-eq"></div><button type="button" class="tiny-btn fe-reset-btn">Reset</button></div><div class="fe-telemetry"></div>${assumpHtml}`;
 
-    const ox = 48, oyT = 16, gw = 572, gh = 194, [xMin, xMax] = [cfg.dom.min, cfg.dom.max];
+    const ox = 72, oyT = 16, gw = 548, gh = 190, [xMin, xMax] = [cfg.dom.min, cfg.dom.max];
+    const hasUnitIn = (lbl, u) => Boolean(u && (lbl.includes(`(${u})`) || lbl.toLowerCase().endsWith(u.toLowerCase())));
+    const xAxisTitle = (cfg.xUnit && !hasUnitIn(cfg.xLabel, cfg.xUnit)) ? `${cfg.xLabel} (${cfg.xUnit})` : cfg.xLabel;
+    const yAxisTitle = (cfg.yUnit && !hasUnitIn(cfg.yLabel, cfg.yUnit)) ? `${cfg.yLabel} (${cfg.yUnit})` : cfg.yLabel;
+    const midX = (xMin + xMax) / 2;
     const defVals = {}; cfg.params.forEach((p) => { defVals[p.id] = Number(p.default); });
-    const defY = fns.flatMap((s) => Array.from({ length: 49 }, (_, i) => s.fn(xMin + (i / 48) * (xMax - xMin), defVals))).filter(Number.isFinite);
-    const dLo = defY.length ? Math.min(...defY) : -5, dHi = defY.length ? Math.max(...defY) : 5, hasNeg = cfg.params.some((p) => p.min < 0);
-    const baseSpan = Math.max(4, dHi - dLo), refLo = hasNeg ? Math.min(dLo - baseSpan * 0.2, -Math.abs(dHi) * 1.15, -4) : Math.min(dLo - baseSpan * 0.15, 0);
-    const refHi = Math.max(dHi * 2.2, dHi + baseSpan * 0.4, 6);
+    const defEnv = { ...cfg.constVals, ...defVals };
+    const defY = fns.flatMap((s) => Array.from({ length: 49 }, (_, i) => s.fn(xMin + (i / 48) * (xMax - xMin), defEnv))).filter(Number.isFinite);
+    const dLo = defY.length ? Math.min(...defY) : -1, dHi = defY.length ? Math.max(...defY) : 1;
+    const hasNeg = cfg.params.some((p) => p.min < 0);
+    const refSpan = Math.max(dHi - dLo, Math.abs(dHi) * 0.25, Math.abs(dLo) * 0.25, 1e-6);
+    const refLo = hasNeg ? Math.min(dLo - refSpan * 0.2, -Math.abs(dHi) * 1.15) : (dLo < 0 ? dLo - refSpan * 0.15 : dLo - refSpan * 0.18);
+    const refHi = dHi > 0 ? Math.max(dHi * 1.85, dHi + refSpan * 0.45) : dHi + refSpan * 0.25;
     const draw = () => {
       cfg.params.forEach((p) => { const el = qEl(root, `.fe-pval[data-p="${CSS.escape(p.id)}"]`); if (el) el.textContent = fmtN(vals[p.id]); });
-      const sPts = fns.map((s) => Array.from({ length: cfg.sc + 1 }, (_, i) => { const x = xMin + (i / cfg.sc) * (xMax - xMin); return { x, y: s.fn(x, vals) }; }));
+      const evalEnv = { ...cfg.constVals, ...vals };
+      const sPts = fns.map((s) => Array.from({ length: cfg.sc + 1 }, (_, i) => { const x = xMin + (i / cfg.sc) * (xMax - xMin); return { x, y: s.fn(x, evalEnv) }; }));
       const fin = sPts.flat().map((p) => p.y).filter(Number.isFinite);
-      let yLo = fin.length && Math.min(...fin) < refLo * 1.15 ? Math.min(...fin) * 1.1 : refLo;
-      let yHi = fin.length && Math.max(...fin) > refHi * 1.15 ? Math.max(...fin) * 1.15 : refHi;
-      if (yHi - yLo < 1e-4) { yLo -= 2; yHi += 2; }
+      const minFin = fin.length ? Math.min(...fin) : refLo;
+      const maxFin = fin.length ? Math.max(...fin) : refHi;
+      let yLo = fin.length && minFin < refLo * (refLo < 0 ? 1.05 : 0.85) ? minFin - Math.abs(maxFin - minFin || refSpan) * 0.1 : refLo;
+      let yHi = fin.length && maxFin > refHi * (refHi > 0 ? 1.05 : 0.85) ? maxFin + Math.abs(maxFin - minFin || refSpan) * 0.12 : refHi;
+      if (!Number.isFinite(yHi - yLo) || (yHi - yLo) < 1e-12) {
+        const pad = Math.max(Math.abs(yLo) * 0.25, 1);
+        yLo -= pad; yHi += pad;
+      }
       const toX = (x) => ox + ((x - xMin) / (xMax - xMin)) * gw, toY = (y) => oyT + ((yHi - y) / (yHi - yLo)) * gh;
-      const bg = svgAxesGrid(ox, oyT, gw, gh, xMin, xMax, yLo, yHi, toX, toY), cols = ["var(--accent)", "var(--sage)", "#6DA6B8", "#D98A6C"];
+      const bg = svgAxesGrid(ox, oyT, gw, gh, xMin, xMax, yLo, yHi, toX, toY);
+      const axisLabelsSvg = `<text x="${(ox + gw / 2).toFixed(1)}" y="250" text-anchor="middle" class="chart-tick" style="font-weight:600">${esc(xAxisTitle)}</text>` +
+        `<text x="14" y="${(oyT + gh / 2).toFixed(1)}" text-anchor="middle" transform="rotate(-90 14 ${(oyT + gh / 2).toFixed(1)})" class="chart-tick" style="font-weight:600">${esc(yAxisTitle)}</text>`;
       const paths = sPts.map((pts, si) => {
         const d = []; let pY = NaN;
         pts.forEach((pt) => { if (!Number.isFinite(pt.y)) { pY = NaN; return; } d.push(`${!Number.isFinite(pY) || Math.abs(pt.y - pY) > (yHi - yLo) * 0.85 ? "M" : "L"}${toX(pt.x).toFixed(1)},${toY(pt.y).toFixed(1)}`); pY = pt.y; });
         return d.length ? `<path class="fe-curve" data-series="${si}" d="${d.join(" ")}" fill="none" stroke="${cols[si % cols.length]}" stroke-width="2.5"/>` : "";
       }).join("");
-      const isQ = cfg.analysis === "quadratic" && ["a", "b", "c"].every((k) => k in vals), qt = isQ ? quadTelemetry(vals, xMin, xMax, toX, toY, oyT, gh) : null, y0 = fns[0].fn(0, vals);
-      qEl(root, ".fe-eq").textContent = qt ? qt.eq : `y = ${fns[0].raw}`;
-      qEl(root, ".fe-svg").innerHTML = bg + (qt ? qt.markers : "") + paths + `<circle class="fe-hover-dot" cx="-10" cy="-10" r="3.5" fill="var(--accent)" style="display:none"/>`;
-      qEl(root, ".fe-telemetry").innerHTML = qt ? qt.html : mBox("Y-Intercept f(0)", "fe-t-yint", Number.isFinite(y0) ? `(0, ${fmtN(y0)})` : "Undef") + mBox("Range", "fe-t-range", fin.length ? `${fmtN(Math.min(...fin))} .. ${fmtN(Math.max(...fin))}` : "N/A") + mBox("Domain", "fe-t-dom", `[${fmtN(xMin)}, ${fmtN(xMax)}]`);
+      let selMarkers = "", selBoxes = "";
+      (cfg.selectedPoints || []).forEach((sp, si) => {
+        const xv = Number(sp.x);
+        if (!Number.isFinite(xv)) return;
+        const yv = fns[0].fn(xv, evalEnv);
+        if (xv >= xMin && xv <= xMax && Number.isFinite(yv)) {
+          const sx = toX(xv).toFixed(1), sy = toY(yv).toFixed(1);
+          selMarkers += `<line x1="${sx}" y1="${oyT}" x2="${sx}" y2="${oyT + gh}" stroke="#D98A6C" stroke-dasharray="4 3"/><circle class="fe-sel-dot" data-idx="${si}" cx="${sx}" cy="${sy}" r="4.5" fill="#D98A6C"/>`;
+        }
+        selBoxes += mBox(esc(sp.label || `${cfg.variable}=${fmtN(xv)}`), `fe-t-sel-${si}`, Number.isFinite(yv) ? `${fmtN(yv)}${cfg.yUnit ? " " + esc(cfg.yUnit) : ""}` : "Undef");
+      });
+      const dvBoxes = derivedFns.map((dv, di) => {
+        const atX = Number.isFinite(Number(dv.at)) ? Number(dv.at) : midX;
+        const dvVal = dv.fn(atX, evalEnv);
+        return mBox(esc(dv.label), `fe-t-dv-${di}`, Number.isFinite(dvVal) ? `${fmtN(dvVal)}${dv.unit ? " " + esc(dv.unit) : ""}` : "Undef");
+      }).join("");
+      const isQ = cfg.analysis === "quadratic" && cfg.variable === "x" && ["a", "b", "c"].every((k) => k in vals), qt = isQ ? quadTelemetry(vals, xMin, xMax, toX, toY, oyT, gh) : null;
+      const refVal0 = (0 >= xMin && 0 <= xMax) ? fns[0].fn(0, evalEnv) : fns[0].fn(midX, evalEnv);
+      const yBaseName = String(cfg.yLabel || "y").replace(/\s*\([^)]+\)\s*$/, "").trim() || cfg.yLabel;
+      const refLabel0 = (0 >= xMin && 0 <= xMax) ? `${yBaseName}(0)` : `${yBaseName}(${fmtN(midX)})`;
+      qEl(root, ".fe-eq").textContent = qt ? qt.eq : `${cfg.yLabel} = ${fns[0].raw}`;
+      qEl(root, ".fe-svg").innerHTML = bg + axisLabelsSvg + (qt ? qt.markers : "") + selMarkers + paths + `<circle class="fe-hover-dot" cx="-10" cy="-10" r="3.5" fill="var(--accent)" style="display:none"/>`;
+      const baseHtml = qt ? qt.html : mBox(esc(refLabel0), "fe-t-yint", Number.isFinite(refVal0) ? `${fmtN(refVal0)}${cfg.yUnit ? " " + esc(cfg.yUnit) : ""}` : "Undef") + mBox("Range", "fe-t-range", fin.length ? `${fmtN(Math.min(...fin))} .. ${fmtN(Math.max(...fin))}${cfg.yUnit ? " " + esc(cfg.yUnit) : ""}` : "N/A") + mBox("Domain", "fe-t-dom", `[${fmtN(xMin)}, ${fmtN(xMax)}]${cfg.xUnit ? " " + esc(cfg.xUnit) : ""}`);
+      qEl(root, ".fe-telemetry").innerHTML = baseHtml + dvBoxes + selBoxes;
       root._toY = toY; saveState({ values: { ...vals }, ...vals });
     };
 
@@ -289,8 +387,9 @@
     qEl(root, ".fe-reset-btn").onclick = () => { cfg.params.forEach((p) => { vals[p.id] = p.default; root.querySelectorAll(`[data-param="${CSS.escape(p.id)}"]`).forEach((pr) => { pr.value = p.default; }); }); draw(); };
     const svg = qEl(root, ".fe-svg"), tip = qEl(root, ".fe-hover-readout");
     svg.onmousemove = (e) => {
-      const r = svg.getBoundingClientRect(), sx = Math.max(ox, Math.min(ox + gw, ((e.clientX - r.left) / r.width) * 640)), xv = xMin + ((sx - ox) / gw) * (xMax - xMin), yv = fns[0].fn(xv, vals);
-      tip.textContent = Number.isFinite(yv) ? `x=${fmtN(xv)}, y=${fmtN(yv)}` : `x=${fmtN(xv)}, undef`; tip.classList.add("active");
+      const r = svg.getBoundingClientRect(), sx = Math.max(ox, Math.min(ox + gw, ((e.clientX - r.left) / r.width) * 640)), xv = xMin + ((sx - ox) / gw) * (xMax - xMin), yv = fns[0].fn(xv, { ...cfg.constVals, ...vals });
+      const xStr = `${cfg.variable}=${fmtN(xv)}${cfg.xUnit ? " " + cfg.xUnit : ""}`, yStr = Number.isFinite(yv) ? `${cfg.yLabel}=${fmtN(yv)}${cfg.yUnit ? " " + cfg.yUnit : ""}` : "undef";
+      tip.textContent = `${xStr}, ${yStr}`; tip.classList.add("active");
       const dot = svg.querySelector(".fe-hover-dot"); if (dot && Number.isFinite(yv) && root._toY) { dot.setAttribute("cx", sx.toFixed(1)); dot.setAttribute("cy", root._toY(yv).toFixed(1)); dot.style.display = "block"; }
     };
     svg.onmouseleave = () => { tip.classList.remove("active"); const d = svg.querySelector(".fe-hover-dot"); if (d) d.style.display = "none"; };

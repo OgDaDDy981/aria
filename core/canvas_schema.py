@@ -399,24 +399,47 @@ _BIN_OPS = {
 _UNARY_OPS = {ast.UAdd: operator.pos, ast.USub: operator.neg}
 
 
-def _preprocess_math_expr(expr: str, extra_vars: set[str] | None = None) -> str:
+_SCI_NOT_RE = re.compile(r"(?<![A-Za-z0-9_])(\d+(?:\.\d+)?[eE][+-]?\d+)\b")
+
+
+def _preprocess_math_expr(expr: str, extra_vars: set[str] | None = None, variable: str = "x") -> str:
     s = (expr or "").strip()
-    s = re.sub(r"^\s*(?:y|f\s*\(\s*[xtn]\s*\)|g\s*\(\s*[xtn]\s*\))\s*=\s*", "", s, flags=re.IGNORECASE)
-    s = s.replace("^", "**").replace("×", "*").replace("÷", "/").replace("−", "-")
-    # Handle implicit multiplication conservatively: "2x" -> "2*x", "2pi" -> "2*pi", ")(" -> ")*("
+    s = re.sub(
+        r"^\s*(?:[a-zA-Z_][a-zA-Z0-9_]{0,15}(?:\s*\(\s*[a-zA-Z_][a-zA-Z0-9_]{0,15}\s*\))?)\s*=\s*",
+        "",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = s.replace("^", "**").replace("×", "*").replace("÷", "/").replace("−", "-").replace("·", "*").replace("⋅", "*").replace("•", "*")
+
+    # Protect scientific notation (e.g. 1e-3, 2.5E+4) before implicit multiplication or coeff splitting
+    sci_tokens: list[str] = []
+
+    def _stash_sci(m: re.Match[str]) -> str:
+        idx = len(sci_tokens)
+        sci_tokens.append(m.group(1))
+        return f"@@SCI{idx}@@"
+
+    s = _SCI_NOT_RE.sub(_stash_sci, s)
     s = re.sub(r"(\d)\s*(?=[a-zA-Z\(])", r"\1*", s)
     s = re.sub(r"\)\s*(?=[0-9a-zA-Z\(])", r")*", s)
-    if extra_vars:
-        known = _SAFE_FUNCS.keys() | _SAFE_CONSTS.keys() | extra_vars | {"x", "t", "n"}
+    # Restore scientific notation tokens
+    for idx, tok in enumerate(sci_tokens):
+        s = s.replace(f"@@SCI{idx}@@", tok)
+
+    indep = variable or "x"
+    single_vars = {v for v in ((extra_vars or set()) | {indep}) if len(v) == 1}
+    if extra_vars and len(indep) == 1:
+        known = _SAFE_FUNCS.keys() | _SAFE_CONSTS.keys() | set(extra_vars) | {indep}
 
         def _split_coeff(m: re.Match[str]) -> str:
             tok = m.group(0)
             c, v = m.group(1), m.group(2)
-            if tok not in known and c in extra_vars:
+            if tok not in known and c in single_vars and v == indep:
                 return f"{c}*{v}"
             return tok
 
-        s = re.sub(r"\b([a-zA-Z])([xtn])\b", _split_coeff, s)
+        s = re.sub(rf"\b([a-zA-Z])({re.escape(indep)})\b", _split_coeff, s)
     return s
 
 
@@ -432,12 +455,18 @@ def _validate_param_name(name: str) -> str:
 class SafeMathExpression:
     """Compiled AST math expression safe for repeated deterministic & parameterized sampling."""
 
-    def __init__(self, expr: str, extra_vars: set[str] | list[str] | tuple[str, ...] | None = None) -> None:
+    def __init__(
+        self,
+        expr: str,
+        extra_vars: set[str] | list[str] | tuple[str, ...] | None = None,
+        variable: str = "x",
+    ) -> None:
         raw = (expr or "").strip()
         if not raw or len(raw) > 200:
             raise ValueError("Expression must be 1..200 characters")
+        self.variable: str = _validate_param_name(variable or "x")
         self.extra_vars: set[str] = {_validate_param_name(v) for v in (extra_vars or [])}
-        cleaned = _preprocess_math_expr(raw, extra_vars=self.extra_vars)
+        cleaned = _preprocess_math_expr(raw, extra_vars=self.extra_vars, variable=self.variable)
         self.expr = raw
         self._tree = ast.parse(cleaned, mode="eval")
         self._validate_node(self._tree, depth=0)
@@ -451,7 +480,7 @@ class SafeMathExpression:
             if not isinstance(node.value, (int, float)) or isinstance(node.value, bool):
                 raise ValueError("Only numeric constants allowed")
         elif isinstance(node, ast.Name):
-            if node.id not in ("x", "t", "n", *self.extra_vars, *_SAFE_FUNCS.keys(), *_SAFE_CONSTS.keys()):
+            if node.id not in (self.variable, *self.extra_vars, *_SAFE_FUNCS.keys(), *_SAFE_CONSTS.keys()):
                 raise ValueError(f"Unknown symbol '{node.id}'")
         elif isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
             self._validate_node(node.operand, depth + 1)
@@ -468,6 +497,15 @@ class SafeMathExpression:
         else:
             raise ValueError(f"Disallowed AST construct: {type(node).__name__}")
 
+    def eval(self, env: dict[str, float] | None = None) -> float | None:
+        """Evaluate expression using a single environment dict binding independent variable + parameters + constants."""
+        env_map = env or {}
+        var_val = float(env_map.get(self.variable, 0.0))
+        return self.eval_at(var_val, params=env_map)
+
+    def evaluate(self, env: dict[str, float] | None = None) -> float | None:
+        return self.eval(env)
+
     def eval_at(self, var_val: float, params: dict[str, float] | None = None) -> float | None:
         p_map = params or {}
 
@@ -477,7 +515,7 @@ class SafeMathExpression:
             if isinstance(node, ast.Constant):
                 return float(node.value)
             if isinstance(node, ast.Name):
-                if node.id in ("x", "t", "n"):
+                if node.id == self.variable:
                     return float(var_val)
                 if node.id in self.extra_vars:
                     return float(p_map.get(node.id, 0.0))
@@ -500,9 +538,9 @@ class SafeMathExpression:
 
         try:
             v = _run(self._tree)
-            if math.isnan(v) or math.isinf(v) or abs(v) > 1e6:
+            if math.isnan(v) or math.isinf(v) or abs(v) > 1e12:
                 return None
-            return round(v, 6)
+            return round(v, 8)
         except Exception:
             return None
 
@@ -513,12 +551,16 @@ def sample_math_graph(
     x_max: float = 6.283185,
     samples: int = 360,
     discrete: bool = False,
+    variable: str = "x",
+    constants: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Deterministically calculate plot series points from safe expressions."""
     if x_max <= x_min:
         raise ValueError("x_max must be greater than x_min")
     n_pts = max(8, min(int(samples), MAX_CHART_POINTS))
     compiled_series: list[dict[str, Any]] = []
+    const_vals = {k: float(v) for k, v in (constants or {}).items()}
+    extra_vars = set(const_vals.keys())
 
     if discrete:
         start_i = int(math.ceil(x_min))
@@ -533,10 +575,10 @@ def sample_math_graph(
     for item in expressions[:MAX_CHART_SERIES]:
         expr_str = str(item.get("expr") or "").strip()
         label = sanitize_plain_text(item.get("label") or expr_str, 80)
-        compiled = SafeMathExpression(expr_str)
+        compiled = SafeMathExpression(expr_str, extra_vars=extra_vars, variable=variable)
         points = []
         for x in xs:
-            y = compiled.eval_at(x)
+            y = compiled.eval({**const_vals, variable: x}) if const_vals else compiled.eval_at(x)
             points.append({"x": x, "y": y})
         compiled_series.append({
             "label": label,
@@ -709,9 +751,19 @@ def parse_mermaid_to_flowchart_spec(src: str) -> dict[str, Any] | None:
 
 def _validate_function_explorer_data(data: dict[str, Any], title: str) -> tuple[bool, dict[str, Any], str]:
     """Validate and normalize a parameterized interactive mathematical function explorer payload."""
-    variable = str(data.get("variable") or "x").strip()
-    if variable not in ("x", "t", "n"):
-        variable = "x"
+    var_in = data.get("variable")
+    if isinstance(var_in, dict):
+        var_raw = str(var_in.get("name") or var_in.get("id") or "x").strip()
+        var_unit_fallback = sanitize_plain_text(var_in.get("unit") or "", 24)
+        var_label_fallback = sanitize_plain_text(var_in.get("label") or var_raw, 40)
+    else:
+        var_raw = str(var_in or "x").strip()
+        var_unit_fallback = ""
+        var_label_fallback = var_raw
+    try:
+        variable = _validate_param_name(var_raw or "x")
+    except ValueError as e:
+        return False, {}, f"Invalid function_explorer independent variable: {e}"
 
     dom_in = data.get("domain") if isinstance(data.get("domain"), dict) else {}
     try:
@@ -719,8 +771,8 @@ def _validate_function_explorer_data(data: dict[str, Any], title: str) -> tuple[
         dmax = float(dom_in.get("max") if dom_in.get("max") is not None else data.get("x_max", 10.0))
     except Exception:
         return False, {}, "function_explorer domain bounds must be numeric."
-    if not (math.isfinite(dmin) and math.isfinite(dmax)) or dmax <= dmin or dmin < -100_000 or dmax > 100_000:
-        return False, {}, "function_explorer domain must satisfy -100000 <= min < max <= 100000."
+    if not (math.isfinite(dmin) and math.isfinite(dmax)) or dmax <= dmin or dmin < -1_000_000_000 or dmax > 1_000_000_000:
+        return False, {}, "function_explorer domain must satisfy -1e9 <= min < max <= 1e9."
 
     raw_sc = data.get("sample_count") if data.get("sample_count") is not None else data.get("samples", 240)
     try:
@@ -729,6 +781,40 @@ def _validate_function_explorer_data(data: dict[str, Any], title: str) -> tuple[
         return False, {}, "function_explorer sample_count must be an integer."
     if sc < 10 or sc > MAX_CHART_POINTS:
         return False, {}, f"function_explorer sample_count must be between 10 and {MAX_CHART_POINTS}."
+
+    # Parse optional physical/domain constants: {"R": 8.314} or {"R": {"value": 8.314, "unit": "..."}}
+    raw_consts = data.get("constants") if isinstance(data.get("constants"), dict) else {}
+    clean_constants: dict[str, dict[str, Any]] = {}
+    const_values: dict[str, float] = {}
+    for k, v in list(raw_consts.items())[:8]:
+        k_str = str(k or "").strip()
+        if isinstance(v, dict):
+            val_raw = v.get("value")
+            unit_raw = sanitize_plain_text(v.get("unit") or "", 24)
+            lbl_raw = sanitize_plain_text(v.get("label") or k_str, 40)
+        else:
+            val_raw = v
+            unit_raw = ""
+            lbl_raw = k_str
+        if k_str in _SAFE_CONSTS:
+            try:
+                fval_builtin = float(val_raw)
+                if math.isfinite(fval_builtin) and abs(fval_builtin - _SAFE_CONSTS[k_str]) <= 0.1:
+                    clean_constants[k_str] = {"value": fval_builtin, "unit": unit_raw, "label": lbl_raw}
+                    continue
+            except Exception:
+                pass
+        try:
+            cid = _validate_param_name(k_str)
+        except ValueError as e:
+            return False, {}, f"Invalid constant name '{k}': {e}"
+        if cid == variable:
+            return False, {}, f"Constant '{cid}' cannot have the same name as independent variable '{variable}'."
+        if isinstance(val_raw, bool) or not isinstance(val_raw, (int, float)) or not math.isfinite(float(val_raw)):
+            return False, {}, f"Constant '{cid}' must have a finite numeric value."
+        fval = float(val_raw)
+        clean_constants[cid] = {"value": fval, "unit": unit_raw, "label": lbl_raw}
+        const_values[cid] = fval
 
     raw_p = data.get("params") if isinstance(data.get("params"), dict) else {}
     raw_params_list = data.get("parameters") if isinstance(data.get("parameters"), list) else []
@@ -742,7 +828,7 @@ def _validate_function_explorer_data(data: dict[str, Any], title: str) -> tuple[
             pid = _validate_param_name(str(p.get("id") or p.get("name") or ""))
         except ValueError as e:
             return False, {}, str(e)
-        if pid in seen_ids or pid == variable:
+        if pid in seen_ids or pid == variable or pid in const_values:
             continue
         seen_ids.add(pid)
         try:
@@ -766,6 +852,7 @@ def _validate_function_explorer_data(data: dict[str, Any], title: str) -> tuple[
             "min": round(pmin, 6),
             "max": round(pmax, 6),
             "step": round(step, 6),
+            "unit": sanitize_plain_text(p.get("unit") or "", 24),
         })
 
     if not clean_params_list and raw_p:
@@ -776,7 +863,7 @@ def _validate_function_explorer_data(data: dict[str, Any], title: str) -> tuple[
                 pid = _validate_param_name(k)
             except ValueError:
                 continue
-            if pid == variable or pid in seen_ids:
+            if pid == variable or pid in seen_ids or pid in const_values:
                 continue
             seen_ids.add(pid)
             fv = float(v)
@@ -789,6 +876,7 @@ def _validate_function_explorer_data(data: dict[str, Any], title: str) -> tuple[
                 "min": pmin,
                 "max": pmax,
                 "step": 0.1 if abs(fv) <= 3.0 else 0.5,
+                "unit": "",
             })
 
     param_defaults = {p["id"]: float(p["default"]) for p in clean_params_list}
@@ -809,26 +897,84 @@ def _validate_function_explorer_data(data: dict[str, Any], title: str) -> tuple[
     if not primary_expr:
         primary_expr = clean_exprs[0]["expr"]
 
-    extra_vars = set(param_defaults.keys())
+    extra_vars = set(param_defaults.keys()) | set(const_values.keys())
+    if extra_vars and not re.search(rf"\b{re.escape(variable)}\b", clean_exprs[0]["expr"]):
+        return (
+            False,
+            {},
+            f"Expression '{clean_exprs[0]['expr']}' does not reference x-axis variable '{variable}'. "
+            f"Rewrite expression in terms of '{variable}' (never use the dependent y-axis symbol inside expression), "
+            f"or set data.variable to the actual independent x-axis symbol in '{clean_exprs[0]['expr']}' and remove it from parameters.",
+        )
     try:
-        compiled = [SafeMathExpression(it["expr"], extra_vars=extra_vars) for it in clean_exprs]
+        compiled = [SafeMathExpression(it["expr"], extra_vars=extra_vars, variable=variable) for it in clean_exprs]
     except Exception as e:
         return False, {}, f"Unsafe or invalid function expression: {e}"
 
+    env_defaults = {**const_values, **param_defaults}
     probe_n = 25
     step_x = (dmax - dmin) / (probe_n - 1)
-    valid_pts = 0
-    for i in range(probe_n):
-        yv = compiled[0].eval_at(dmin + i * step_x, param_defaults)
-        if yv is not None:
-            valid_pts += 1
-    if valid_pts < 2:
-        return False, {}, "function_explorer expression produced fewer than 2 finite coordinates in domain."
+    for idx_expr, comp_expr in enumerate(compiled):
+        valid_pts = 0
+        for i in range(probe_n):
+            yv = comp_expr.eval_at(dmin + i * step_x, env_defaults)
+            if yv is not None:
+                valid_pts += 1
+        if valid_pts < 2:
+            return (
+                False,
+                {},
+                f"function_explorer expression[{idx_expr}] ('{clean_exprs[idx_expr]['expr']}') produced fewer than 2 finite coordinates in domain.",
+            )
+
+    # Validate optional derived_values formulas
+    raw_derived = data.get("derived_values") if isinstance(data.get("derived_values"), list) else []
+    clean_derived: list[dict[str, Any]] = []
+    for dv in raw_derived[:6]:
+        if not isinstance(dv, dict):
+            continue
+        dv_expr = str(dv.get("expr") or "").strip()
+        if not dv_expr:
+            continue
+        try:
+            SafeMathExpression(dv_expr, extra_vars=extra_vars, variable=variable)
+        except Exception as e:
+            return False, {}, f"Unsafe or invalid derived_values expression '{dv_expr}': {e}"
+        dv_item: dict[str, Any] = {
+            "label": sanitize_plain_text(dv.get("label") or dv_expr, 48),
+            "expr": sanitize_plain_text(dv_expr, 200),
+            "unit": sanitize_plain_text(dv.get("unit") or "", 24),
+        }
+        if isinstance(dv.get("at"), (int, float)) and not isinstance(dv.get("at"), bool) and math.isfinite(float(dv["at"])):
+            dv_item["at"] = round(float(dv["at"]), 6)
+        clean_derived.append(dv_item)
+
+    # Validate optional selected_points highlights
+    raw_sel = data.get("selected_points") if isinstance(data.get("selected_points"), list) else []
+    clean_selected: list[dict[str, Any]] = []
+    for sp in raw_sel[:6]:
+        if not isinstance(sp, dict):
+            continue
+        xv_raw = sp.get("x") if sp.get("x") is not None else sp.get(variable)
+        if isinstance(xv_raw, bool) or not isinstance(xv_raw, (int, float)) or not math.isfinite(float(xv_raw)):
+            continue
+        clean_selected.append({
+            "label": sanitize_plain_text(sp.get("label") or f"{variable}={round(float(xv_raw), 4)}", 48),
+            "x": round(float(xv_raw), 6),
+        })
+
+    # Optional assumptions list
+    raw_assump = data.get("assumptions") if isinstance(data.get("assumptions"), list) else []
+    clean_assumptions = [sanitize_plain_text(a, 140) for a in raw_assump[:6] if str(a).strip()]
 
     analysis = str(data.get("analysis") or "").strip().lower()
     if analysis not in ("quadratic", "general"):
         expr_low = primary_expr.lower().replace(" ", "")
-        is_quad = {"a", "b", "c"}.issubset(extra_vars) and ("x^2" in expr_low or "x**2" in expr_low)
+        is_quad = (
+            variable == "x"
+            and {"a", "b", "c"}.issubset(set(param_defaults.keys()))
+            and ("x^2" in expr_low or "x**2" in expr_low)
+        )
         analysis = "quadratic" if is_quad else "general"
 
     clean_data = {
@@ -839,12 +985,18 @@ def _validate_function_explorer_data(data: dict[str, Any], title: str) -> tuple[
         "expression": sanitize_plain_text(primary_expr, 200),
         "expressions": clean_exprs,
         "domain": {"min": round(dmin, 6), "max": round(dmax, 6)},
-        "x_label": sanitize_plain_text(data.get("x_label") or variable, 40),
-        "y_label": sanitize_plain_text(data.get("y_label") or f"f({variable})", 40),
+        "x_label": sanitize_plain_text(data.get("x_label") or var_label_fallback or variable, 48),
+        "y_label": sanitize_plain_text(data.get("y_label") or f"f({variable})", 48),
+        "x_unit": sanitize_plain_text(data.get("x_unit") or var_unit_fallback, 24),
+        "y_unit": sanitize_plain_text(data.get("y_unit") or "", 24),
         "sample_count": sc,
         "analysis": analysis,
         "parameters": clean_params_list,
         "params": param_defaults,
+        "constants": clean_constants,
+        "derived_values": clean_derived,
+        "selected_points": clean_selected,
+        "assumptions": clean_assumptions,
     }
     return True, clean_data, ""
 
@@ -873,10 +1025,40 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
         x_min = float(data.get("x_min", -6.283185))
         x_max = float(data.get("x_max", 6.283185))
         discrete = bool(data.get("discrete", False))
+        var_name = str(data.get("variable") or ("n" if discrete else "x")).strip() or "x"
+        raw_consts = data.get("constants")
+        const_map: dict[str, float] = {}
+        if isinstance(raw_consts, dict):
+            for ck, cv in list(raw_consts.items())[:12]:
+                csym = str(ck or "").strip()
+                if not re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,15}$", csym) or csym == var_name:
+                    continue
+                val_raw = cv.get("value") if isinstance(cv, dict) else cv
+                try:
+                    fval = float(val_raw)
+                    if math.isfinite(fval):
+                        const_map[csym] = fval
+                except Exception:
+                    return False, {}, f"math_graph constant '{csym}' must be numeric."
 
         if isinstance(exprs, list) and exprs:
             samples = int(data.get("samples", 320))
-            sampled = sample_math_graph(exprs, x_min=x_min, x_max=x_max, samples=samples, discrete=discrete)
+            try:
+                sampled = sample_math_graph(
+                    exprs,
+                    x_min=x_min,
+                    x_max=x_max,
+                    samples=samples,
+                    discrete=discrete,
+                    variable=var_name,
+                    constants=const_map,
+                )
+            except Exception as e:
+                return False, {}, f"Unsafe or invalid math_graph expression: {e}"
+            for s in sampled.get("series") or []:
+                fin_count = sum(1 for pt in (s.get("points") or []) if pt.get("y") is not None)
+                if fin_count < 2:
+                    return False, {}, f"math_graph series '{s.get('label', '')}' produced fewer than 2 finite coordinates."
         elif isinstance(pre_series, list) and pre_series:
             clean_s: list[dict[str, Any]] = []
             for s in pre_series[:MAX_CHART_SERIES]:
@@ -905,10 +1087,12 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
 
         clean_data = {
             "title": title or sanitize_plain_text(data.get("title") or "Mathematical Plot", 120),
+            "variable": var_name,
             "x_label": sanitize_plain_text(data.get("x_label") or ("n" if discrete else "x"), 40),
             "y_label": sanitize_plain_text(data.get("y_label") or "y", 40),
             "x_unit": sanitize_plain_text(data.get("x_unit") or "", 20),
             "y_unit": sanitize_plain_text(data.get("y_unit") or "", 20),
+            **({"constants": const_map} if const_map else {}),
             **sampled,
         }
         return True, {"version": COMPONENT_SCHEMA_VERSION, "type": "math_graph", "title": clean_data["title"], "data": clean_data}, ""

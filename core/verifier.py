@@ -13,12 +13,12 @@ from typing import Any
 
 from core.canvas_schema import (
     ALLOWED_WIDGET_TEMPLATES,
-    SafeMathExpression,
     get_component_capabilities,
     normalize_component_type,
+    validate_visual_component,
 )
 from core.content_validator import ContentValidator, sanitize_model_output
-from core.contracts import DeliverableType, IntentCategory, OutcomeStatus, TaskContract, VISUAL_DELIVERABLE_TYPES
+from core.contracts import DeliverableType, OutcomeStatus, TaskContract
 from memory.database import db
 from tools.window_patterns import find_window_by_pattern
 
@@ -46,47 +46,24 @@ def _component_has_valid_payload(comp: dict[str, Any]) -> bool:
     """Confirm a Canvas visual component actually holds valid, safe, renderable data."""
     if not isinstance(comp, dict):
         return False
-    ctype = normalize_component_type(comp.get("type"))
-    data = comp.get("data") or {}
-    if not isinstance(data, dict):
+    ok, clean, _ = validate_visual_component(comp)
+    if not ok or not isinstance(clean, dict):
         return False
+    ctype = normalize_component_type(clean.get("type"))
+    data = clean.get("data") or {}
     if ctype == "math_graph":
         series = data.get("series") or []
-        return any(isinstance(s, dict) and len(s.get("points") or []) >= 2 for s in series)
+        return bool(series) and all(isinstance(s, dict) and sum(1 for pt in (s.get("points") or []) if pt.get("y") is not None) >= 2 for s in series)
     if ctype in ("line_chart", "bar_chart", "pie_chart", "donut_chart", "scatter_plot", "histogram"):
         series = data.get("series") or []
-        return any(isinstance(s, dict) and len(s.get("values") or []) >= 1 for s in series)
+        return bool(series) and any(isinstance(s, dict) and len(s.get("values") or []) >= 1 for s in series)
     if ctype == "flowchart":
         return len(data.get("nodes") or []) >= 1
     if ctype == "educational_diagram":
         return bool(data.get("kind"))
     if ctype in ("interactive_calculator", "interactive_demo", "interactive_widget"):
         tpl = str(data.get("widget_type") or data.get("template") or "").strip().lower()
-        if tpl not in ALLOWED_WIDGET_TEMPLATES:
-            return False
-        if tpl == "function_explorer":
-            expr_str = str(data.get("expression") or "").strip()
-            exprs = data.get("expressions")
-            if not expr_str and isinstance(exprs, list) and exprs:
-                first = exprs[0]
-                expr_str = str(first.get("expr") if isinstance(first, dict) else first or "").strip()
-            if not expr_str:
-                return False
-            dom = data.get("domain") if isinstance(data.get("domain"), dict) else {}
-            try:
-                dmin = float(dom.get("min", -10.0))
-                dmax = float(dom.get("max", 10.0))
-                if dmax <= dmin:
-                    return False
-                param_ids = {
-                    str(p.get("id") or "")
-                    for p in (data.get("parameters") or [])
-                    if isinstance(p, dict) and p.get("id")
-                }
-                SafeMathExpression(expr_str, extra_vars=param_ids)
-            except Exception:
-                return False
-        return True
+        return tpl in ALLOWED_WIDGET_TEMPLATES
     if ctype == "comparison":
         return len(data.get("items") or []) >= 2
     if ctype == "metric_summary":
@@ -110,6 +87,7 @@ class VerificationReport:
     artifacts: list[dict[str, Any]] = field(default_factory=list)
     outcomes: list[dict[str, Any]] = field(default_factory=list)
     overall_status: str = "completed"  # completed | partially_completed | failed
+    delivery_stage: str = "text_delivered"  # delivered_validated | rendered_confirmed | render_failed | text_delivered
 
     @property
     def summary(self) -> str:
@@ -255,6 +233,15 @@ class VerificationEngine:
             report.overall_status = "partially_completed" if any_ok else "failed"
         else:
             report.overall_status = "completed"
+
+        if frontend_render_ok is False:
+            report.delivery_stage = "render_failed"
+        elif comps and frontend_render_ok is True:
+            report.delivery_stage = "rendered_confirmed"
+        elif comps:
+            report.delivery_stage = "delivered_validated"
+        else:
+            report.delivery_stage = "text_delivered"
 
         return report
 

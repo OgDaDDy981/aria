@@ -47,6 +47,7 @@ class InferenceManager:
 
         self._last_inference_ts: float = 0.0
         self._active_model_in_session: str = ""
+        self._session_ctx: Optional[int] = None
         self._is_inferring: bool = False
         self._stats = {
             "total_calls": 0,
@@ -79,6 +80,14 @@ class InferenceManager:
             gpu = metrics.get("gpu", {})
             free_vram = gpu.get("vram_free_mb", 6000) if gpu.get("available") else 6000
             on_battery = metrics.get("on_battery", False)
+            already_loaded = False
+            if not self._active_model_in_session and gpu.get("available") and free_vram < 2500 and self.is_online():
+                loaded = OllamaClient.get_loaded_models(self._base_url)
+                already_loaded = any(m.get("name") == self._primary_model for m in loaded)
+                if already_loaded:
+                    loaded_ctx = int(next((m.get("context_length", 0) for m in loaded if m.get("name") == self._primary_model), 0) or 0)
+                    if loaded_ctx in (1024, 2048, 3072, 4096):
+                        self._session_ctx = loaded_ctx
 
             if on_battery:
                 configured = "eco"
@@ -86,14 +95,28 @@ class InferenceManager:
             elif free_ram < 2.2:
                 configured = "eco"
                 reason = f"Auto-adapted to Eco (low free RAM: {free_ram:.1f} GB)"
-            elif gpu.get("available") and free_vram < 500 and not self._active_model_in_session:
+            elif gpu.get("available") and free_vram < 500 and not self._active_model_in_session and not already_loaded:
                 configured = "eco"
                 reason = f"Auto-adapted to Eco (tight free VRAM: {free_vram} MB)"
             elif configured == "performance" and free_ram < 3.2:
                 configured = "balanced"
                 reason = f"Auto-stepped down to Balanced (free RAM {free_ram:.1f} GB)"
 
-        return configured, dict(PERFORMANCE_PROFILES[configured]), reason
+        cfg = dict(PERFORMANCE_PROFILES[configured])
+        if self._auto_adapt:
+            if not self._active_model_in_session and self._session_ctx is None:
+                metrics = hardware_monitor.get_live_metrics(gpu_poll_interval_s=10.0)
+                gpu = metrics.get("gpu", {})
+                free_vram = gpu.get("vram_free_mb", 6000) if gpu.get("available") else 6000
+                if gpu.get("available") and free_vram < 2500 and int(cfg.get("num_ctx", 4096)) > 2048:
+                    self._session_ctx = 2048
+                    reason = f"{reason} (num_ctx=2048 for {int(free_vram)} MB free VRAM)"
+                else:
+                    self._session_ctx = None
+            if self._session_ctx is not None:
+                cfg["num_ctx"] = min(int(cfg.get("num_ctx", 4096)), self._session_ctx)
+
+        return configured, cfg, reason
 
     def set_profile(self, profile_name: str, auto_adapt: Optional[bool] = None) -> None:
         name = profile_name.lower().strip()
@@ -101,6 +124,7 @@ class InferenceManager:
             raise ValueError(f"Unknown profile '{profile_name}'")
         with self._state_lock:
             self._profile_name = name
+            self._session_ctx = None
             db.set_pref("performance_profile", name)
             if auto_adapt is not None:
                 self._auto_adapt = bool(auto_adapt)
@@ -179,6 +203,7 @@ class InferenceManager:
                 logger.info(f"Unloaded model '{name}' from VRAM/RAM", "INFERENCE")
         with self._state_lock:
             self._active_model_in_session = ""
+            self._session_ctx = None
         return unloaded
 
     def _idle_reaper_loop(self) -> None:
@@ -221,6 +246,7 @@ class InferenceManager:
             # Enforce single-model VRAM discipline: unload different model before loading new one
             if self._active_model_in_session and self._active_model_in_session != target_model:
                 OllamaClient.unload_model(self._active_model_in_session, self._base_url)
+                self._session_ctx = None
 
             client = self._get_client(target_model)
             self._is_inferring = True
@@ -255,6 +281,40 @@ class InferenceManager:
                     self._stats["last_load_ms"] = resp.load_ms
                 if getattr(resp, "prompt_eval_ms", 0) > 0:
                     self._stats["last_prompt_eval_ms"] = resp.prompt_eval_ms
+
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        system_prompt: str = "",
+        task_type: str = "general",
+        max_tokens: Optional[int] = None,
+        on_token: Optional[Callable[[str, int], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+        think: Optional[bool] = None,
+    ) -> LLMResponse:
+        """Send structured multi-turn system/user/assistant messages via Ollama /api/chat."""
+        if cancel_event and cancel_event.is_set():
+            return LLMResponse(text="", model=self._primary_model, provider="ollama", success=False, error="Cancelled by user", user_cancelled=True)
+        def _run(client: OllamaClient, cfg: dict[str, Any]) -> LLMResponse:
+            use_think = cfg["think"] if think is None else think
+            full_msgs = list(messages or [])
+            if system_prompt:
+                if not full_msgs or full_msgs[0].get("role") != "system":
+                    full_msgs.insert(0, {"role": "system", "content": system_prompt})
+                else:
+                    full_msgs[0] = {"role": "system", "content": system_prompt}
+            return client.chat(
+                messages=full_msgs,
+                tools=None,
+                num_ctx=cfg["num_ctx"],
+                max_tokens=max_tokens or cfg["max_tokens"],
+                think=use_think,
+                keep_alive=cfg["keep_alive"],
+                on_token=on_token,
+                cancel_event=cancel_event,
+            )
+
+        return self._prepare_model_and_run(_run)
 
     def chat_with_tools(
         self,
@@ -318,9 +378,9 @@ class InferenceManager:
             return client.generate_json(
                 prompt=prompt,
                 system_prompt=system_prompt,
-                max_tokens=max_tokens or min(cfg["max_tokens"], 1500),
+                max_tokens=max_tokens or min(cfg["max_tokens"], 900),
                 cancel_event=cancel_event,
-                num_ctx=cfg["num_ctx"],
+                num_ctx=int(cfg["num_ctx"]),
                 think=False,
                 keep_alive=cfg["keep_alive"],
             )

@@ -655,7 +655,8 @@ class TestAriaRichVisual17(unittest.TestCase):
         self.assertTrue((WEB_DIR / "vendor" / "marked.min.js").exists())
         js_bundle = sum(p.stat().st_size for p in (WEB_DIR / "canvas").glob("*.js"))
         css_size = (WEB_DIR / "style.css").stat().st_size
-        self.assertLess(js_bundle, 120_000)
+        # Generalized math AST parser, units, constants, derived_values & multi-series explorer (~126 KB total)
+        self.assertLess(js_bundle, 135_000)
         self.assertLess(css_size, 90_000)
 
 

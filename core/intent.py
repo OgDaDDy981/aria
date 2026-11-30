@@ -10,10 +10,9 @@ from __future__ import annotations
 import ast
 import csv
 import datetime
-import json
 import operator
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
@@ -89,6 +88,12 @@ def normalize_informal_command(command: str) -> str:
         (r"\bcalcluate\b|\bcalclate\b|\bcalcualte\b", "calculate"),
         (r"\bwaht\b|\bwht\b", "what"),
         (r"\bpls\b|\bplz\b", "please"),
+        (r"\bexlpain\b|\bexpln\b|\bexaplin\b", "explain"),
+        (r"\bteech\b", "teach"),
+        (r"\balgoritm\b|\balgorihm\b", "algorithm"),
+        (r"\bprogam\b|\bprogrm\b", "program"),
+        (r"\bexmple\b|\bexmaple\b", "example"),
+        (r"\bimplmentation\b|\bimplementaion\b", "implementation"),
         (r"\bms\s+word\b", "microsoft word"),
         (r"\bms\s+excel\b", "microsoft excel"),
         (r"\bms\s+powerpoint\b", "microsoft powerpoint"),
@@ -181,10 +186,109 @@ _SYSINFO_RE = re.compile(
 )
 
 
+_POLITE_OPENER_RE = re.compile(
+    r"^(?:hey\s+aria[,]?\s+|hi\s+aria[,]?\s+|hello\s+aria[,]?\s+|please\s+|"
+    r"can\s+(?:you|u)\s+(?:please\s+)?|could\s+(?:you|u)\s+(?:please\s+)?|"
+    r"would\s+(?:you|u)\s+(?:please\s+)?|will\s+(?:you|u)\s+(?:please\s+)?|"
+    r"i\s+(?:just\s+)?want\s+(?:you\s+)?to\s+|help\s+me\s+(?:to\s+)?|"
+    r"tell\s+me\s+|show\s+me\s+)+",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_CODE_EXEC_STRICT_RE = re.compile(
+    r"\b(?:compile(?:\s+and\s+(?:run|execute|test))?|"
+    r"run\s+(?:the\s+|this\s+|my\s+|a\s+|an\s+)?(?:[\w.\-/\\]+\.(?:py|c|cpp|cc|java|js|ts|rs|go|sh|ps1)\b|"
+    r"(?:python|c\+\+|c|java|javascript|node|code|script|program|test(?:\s+cases?)?)\b)|"
+    r"execute\s+(?:the\s+|this\s+|my\s+|a\s+|an\s+)?(?:[\w.\-/\\]+\.(?:py|c|cpp|js|sh|ps1)\b|"
+    r"(?:python|c\+\+|c|java|code|script|program|command|it)\b)|"
+    r"gcc\b|g\+\+\b|pytest\b|unittest\b|"
+    r"check\s+(?:the\s+)?(?:program|script|code)\s+output|"
+    r"benchmark\s+(?:my|this)\s+code|"
+    r"create\s+(?:a\s+)?(?:c|c\+\+|python)\s+(?:file|script|program)\s+and\s+(?:run|compile|test))\b",
+    re.IGNORECASE,
+)
+
+_EDU_CODING_QA_RE = re.compile(
+    r"(?:\b(?:teach|explain|show|give|write|provide|implement|walk\s+through|demonstrate|learn|understand)\b"
+    r".{0,55}\b(?:code|program|script|snippet|implementation|algorithm|logic|syntax|traversal|recursion)\b"
+    r"|\b(?:written|coded|implemented)\s+in\s+(?:c\s+language|c\+\+(?=\W|$)|c\b|python|java|javascript|js|typescript|ts|sql|rust|go)"
+    r"|\b(?:in\s+(?:c\s+language|c\+\+(?=\W|$)|python\b|java\b|javascript\b|rust\b|go\b)).{0,45}\b(?:code|logic|explain|easy|ez|simple|way)\b"
+    r"|\b(?:code|program|implementation|algorithm)\s+(?:for|of|in|using)\s+.{0,45}\b(?:in\s+)?(?:c\s+language|c\+\+(?=\W|$)|python|java|javascript|sql|rust|go|\bc\b))",
+    re.IGNORECASE,
+)
+
+_CONSEQUENTIAL_FILE_OR_SYSTEM_RE = re.compile(
+    r"(?:\b(?:organize|rename|delete|remove|move|copy|zip|unzip|archive|clean\s+(?:\w+\s+)?up|list\s+files|read\s+file|"
+    r"save\s+(?:it\s+)?(?:to|as|into)|write\s+to\s+file|export\s+(?:to|as)|take\s+(?:a\s+)?screenshot)\b"
+    r"|\b(?:downloads|documents|desktop|workspace)\s+(?:folder|stuff|files?|directory)\b"
+    r"|\b(?:check|clean|sort|organize|inspect|manage|open)\s+.{0,25}\b(?:downloads|documents|desktop|files?|folder|directory)\b"
+    r"|[A-Za-z]:\\[^\s\"']+)",
+    re.IGNORECASE,
+)
+
+
+def _strip_polite_openers(text: str) -> str:
+    s = (text or "").strip()
+    while s:
+        nxt = _POLITE_OPENER_RE.sub("", s, count=1).strip()
+        if nxt == s:
+            break
+        s = nxt
+    return s
+
+
+def _has_external_action_signal(cmd: str, has_attachments: bool = False) -> bool:
+    """Return True ONLY when command plausibly requests an external tool/execution/visual workflow."""
+    if has_attachments:
+        return True
+    low = (cmd or "").lower()
+    if _EXPLICIT_CODE_EXEC_STRICT_RE.search(cmd) or _EXPLICIT_CODE_EXEC_RE.search(cmd):
+        return True
+    if _EXPLICIT_WEB_MEDIA_RE.search(cmd):
+        return True
+    if any(
+        w in low
+        for w in (
+            "search the web",
+            "search online",
+            "research online",
+            "look up online",
+            "website",
+            ".com",
+            ".org",
+            "http://",
+            "https://",
+            "open chrome",
+            "open edge",
+            "open browser",
+            "word document",
+            "powerpoint",
+            "spreadsheet",
+            ".docx",
+            ".xlsx",
+            ".pptx",
+            ".pdf",
+        )
+    ):
+        return True
+    if _CONSEQUENTIAL_FILE_OR_SYSTEM_RE.search(cmd):
+        return True
+    # Explicit visual canvas request (unless user strictly asked for code only)
+    delivs, _, _, code_only_visual = classify_deliverables(cmd)
+    if (not code_only_visual) and any(d.required and d.type in VISUAL_DELIVERABLE_TYPES for d in delivs):
+        return True
+    if re.search(r"\b(?:open|launch|start|close|kill|minimize|maximize|focus)\s+(?:the\s+|my\s+)?[a-z0-9_.-]+", low):
+        if not re.search(r"\b(?:open\s+source|open\s+ended|open\s+question|close\s+loop|start\s+with\s+the\s+basics|focus\s+on\s+the\s+logic)\b", low):
+            return True
+    return False
+
+
 def classify_intent(command: str, has_attachments: bool = False) -> IntentDecision:
-    """Classify user input deterministically before deciding whether AI planning is needed."""
+    """Classify user input cleanly without treating long unrecognized questions as agentic workflows."""
     raw = (command or "").strip()
     cmd = normalize_informal_command(raw)
+    core = _strip_polite_openers(cmd)
+    low = cmd.lower()
 
     # 1. Deterministic Time / Date (zero AI)
     if _TIME_RE.match(cmd):
@@ -213,7 +317,7 @@ def classify_intent(command: str, has_attachments: bool = False) -> IntentDecisi
         return IntentDecision(kind="deterministic_sysinfo", payload={"info_type": "all"})
 
     # 4. Deterministic Simple App Launch (zero AI)
-    if not has_attachments and not any(w in cmd.lower() for w in ("document", "notes", "blank", "file", "sheet", "deck", "presentation", "report", "inside")):
+    if not has_attachments and not any(w in low for w in ("document", "notes", "blank", "file", "sheet", "deck", "presentation", "report", "inside")):
         m_app = _SIMPLE_APP_OPEN_RE.match(cmd)
         if m_app:
             app_candidate = m_app.group(1).strip().lower()
@@ -221,22 +325,38 @@ def classify_intent(command: str, has_attachments: bool = False) -> IntentDecisi
                 canonical = app_candidate.replace("microsoft ", "").replace("google ", "")
                 return IntentDecision(kind="deterministic_app", payload={"app_name": canonical})
 
-    # 5. Pure Conversational Q&A / Explanation / Code Generation vs Agentic Execution
+    # 5. Pure Conversational Q&A / Knowledge Explanation / Educational Coding (NO external action signals)
+    has_exec = bool(_EXPLICIT_CODE_EXEC_STRICT_RE.search(cmd) or _EXPLICIT_CODE_EXEC_RE.search(cmd))
     pure_qa_signals = bool(
-        re.match(r"^(?:explain|teach\s+me|compare|how\s+does|how\s+do|why\s+does|why\s+is|what\s+is|who\s+is|define|prove|derive|solve|show\s+me\s+how\s+to)\b", cmd, re.IGNORECASE)
-        or (re.match(r"^(?:write|give\s+me|show\s+me)\s+(?:a\s+|an\s+)?(?:python|c|c\+\+|java|javascript|sql)?\s*(?:program|function|script|code|example|algorithm)\b", cmd, re.IGNORECASE)
-            and not _EXPLICIT_CODE_EXEC_RE.search(cmd)
-            and not any(w in cmd.lower() for w in ("save", "document", "file", ".py", ".c", ".cpp", "word", "pdf")))
+        re.match(
+            r"^(?:explain|teach(?:\s+me)?|compare|how\s+(?:does|do|is|to|can)|why\s+(?:does|do|is|are)|"
+            r"what\s+(?:is|are)|who\s+(?:is|are)|define|prove|derive|solve|walk\s+me\s+through|"
+            r"help\s+me\s+understand|summarize|understand|discuss)\b",
+            core,
+            re.IGNORECASE,
+        )
+        or _EDU_CODING_QA_RE.search(cmd)
+        or re.search(
+            r"\b(?:explain\s+the\s+logic|in\s+the\s+most\s+(?:easy|ez|easiest|simple|simplest)\s+way)\b",
+            low,
+        )
     )
-    if pure_qa_signals and not has_attachments and not _EXPLICIT_WEB_MEDIA_RE.search(cmd):
-        if not any(w in cmd.lower() for w in ("word", "excel", "powerpoint", ".docx", ".xlsx", ".pptx", ".pdf", "folder", "downloads", "organize", "compile")):
-            return IntentDecision(kind="chat", payload={})
+    if (
+        pure_qa_signals
+        and not has_attachments
+        and not has_exec
+        and not _EXPLICIT_WEB_MEDIA_RE.search(cmd)
+        and not _CONSEQUENTIAL_FILE_OR_SYSTEM_RE.search(cmd)
+        and not any(w in low for w in ("word", "excel", "powerpoint", ".docx", ".xlsx", ".pptx", ".pdf"))
+    ):
+        return IntentDecision(kind="chat", payload={})
 
-    if not has_attachments and not _ACTION_VERBS_RE.search(cmd):
-        if _CHAT_PREFIX_RE.search(cmd) or len(cmd.split()) <= 10:
-            return IntentDecision(kind="chat", payload={})
+    # 6. Only escalate to agentic if an explicit external action/tool/visual signal exists;
+    # NEVER classify unrecognized long conversational text as agentic based on word count!
+    if _has_external_action_signal(cmd, has_attachments=has_attachments):
+        return IntentDecision(kind="agentic", payload={})
 
-    return IntentDecision(kind="agentic", payload={})
+    return IntentDecision(kind="chat", payload={})
 
 
 # ── Ambiguity Detection & Single-Shot Document Intent Extraction ──────────────
@@ -657,48 +777,122 @@ def _extract_subject_from_turn(text: str) -> str:
     return topic[:100]
 
 
+_TOPIC_ACTION_STRIP_RE = re.compile(
+    r"\b(?:yes|yeah|ok|okay|please|pls|plz|can|could|would|will|you|u|me|us|i|want|need|to|do|show|tell|"
+    r"explain|teach|help|understand|give|make|create|build|generate|render|draw|plot|graph|chart|diagram|"
+    r"flowchart|visuali[sz]e|illustrate|sketch|interactive|dynamic|slider|sliders|widget|explorer|simulator|"
+    r"example|sample|simple|basic|easy|ez|an|a|the|of|for|on|about|with|using|via|from|in|and|or|"
+    r"another|new|previous|prior|earlier|same|above|this|that|it|stuff|thing|one|version|mode|"
+    r"change|adjust|modify|update|increase|decrease|double|halve|tune|set|make)\b",
+    re.IGNORECASE,
+)
+
+_ANAPHORIC_FOLLOWUP_TOKENS = frozenset({
+    "this", "that", "it", "stuff", "thing", "same", "previous", "prior", "earlier", "above", "one",
+    "graph", "plot", "chart", "curve", "diagram", "flowchart", "widget", "explorer", "interactive",
+    "version", "example", "frequency", "amplitude", "phase", "rate", "parameter", "parameters", "slider",
+    "sliders", "range", "domain", "color", "scale", "axes", "axis",
+})
+
+
+_NON_SUBJECT_DELIVERY_RE = re.compile(
+    r"\b(?:i\s+(?:do\s*n[o']?t|don't)\s+want\s+(?:any\s+)?(?:python|code|scripts?)\b|"
+    r"(?:no|without)\s+(?:python|code|scripts?)\b|in\s+(?:the\s+)?chat\b|right\s+here\b|inline\b|only\b)",
+    re.IGNORECASE,
+)
+
+
+def _has_explicit_new_subject(cmd: str) -> bool:
+    """
+    Determine generically whether `cmd` contains an explicit new subject, concept, or math formula,
+    WITHOUT relying on a fixed allowlist of known scientific/mathematical topics.
+    """
+    s = (cmd or "").strip()
+    if not s:
+        return False
+    # Explicit mathematical expression or equation in the turn (e.g. y = x^2, PV = nRT, sin(x))
+    if "=" in s or re.search(r"\b(?:sin|cos|tan|exp|log|sqrt)\s*\(|[a-zA-Z]\s*\^\s*[-+]?\d", s):
+        return True
+
+    stripped = _NON_SUBJECT_DELIVERY_RE.sub(" ", s)
+    stripped = _TOPIC_ACTION_STRIP_RE.sub(" ", stripped)
+    rem_tokens = [
+        t.lower()
+        for t in re.findall(r"[a-zA-Z0-9][a-zA-Z0-9_'-]*", stripped)
+        if t.lower() not in _ANAPHORIC_FOLLOWUP_TOKENS and len(t) >= 2
+    ]
+    return bool(rem_tokens)
+
+
 def resolve_contextual_topic(command: str, context_text: str = "") -> str:
-    """Resolve anaphoric follow-ups ('this stuff', 'same graph', 'plot an example') from thread context."""
+    """
+    Resolve anaphoric follow-ups ('Plot that', 'Make the previous graph interactive',
+    'Change the frequency', 'plot an example graph for this stuff') from valid prior context.
+
+    Precedence:
+    1. Explicit subject or mathematical expression in current request -> DO NOT overwrite (return '').
+    2. Referenced artifact / prior topic tag in clean thread context.
+    3. Clean prior user turn subject / clean assistant heading.
+    """
     cmd = (command or "").strip()
     if not cmd or not (context_text or "").strip():
+        return ""
+
+    # 1. Explicit subject or formula in current request NEVER gets replaced by old context
+    if _has_explicit_new_subject(cmd):
         return ""
 
     needs_context = bool(
         _ANAPHORIC_REF_RE.search(cmd)
         or _UNDERSPECIFIED_VISUAL_RE.match(cmd)
-        or (
-            re.search(r"\b(?:plot|graph|draw|visuali[sz]e|interactive|render|slider)\b", cmd, re.IGNORECASE)
-            and not _EXPLICIT_SUBJECT_HINT_RE.search(cmd)
-            and "=" not in cmd
+        or re.search(
+            r"\b(?:plot|graph|draw|visuali[sz]e|interactive|render|slider|frequency|amplitude|phase|adjust|change)\b",
+            cmd,
+            re.IGNORECASE,
         )
     )
     if not needs_context:
         return ""
 
     lines = [ln.strip() for ln in context_text.splitlines() if ln.strip()]
-    # 1. Highest priority: explicit [Topic: ...] tag injected by get_selective_prompt_context
-    for ln in reversed(lines):
+    # Ignore any residual failed/error lines
+    clean_lines = [
+        ln
+        for ln in lines
+        if not re.search(r"(?:An unexpected error occurred|Task failed|Response stopped by user)", ln, re.IGNORECASE)
+    ]
+
+    # 2. Explicit [Topic: ...] or artifact tag (newest first)
+    for ln in reversed(clean_lines):
         m_tag = re.search(r"\[Topic:\s*([^\]]+)\]", ln, re.IGNORECASE)
         if m_tag:
             cand = m_tag.group(1).strip(" .,!?;:")
-            if cand and cand.lower() not in ("this stuff", "this", "it"):
+            if cand and cand.lower() not in ("this stuff", "this", "it", "that", "new chat"):
+                return cand
+        m_art = re.match(r"^-\s*\[(?:component|artifact)\]\s*(.+?)(?:\s*\([^)]+\))?$", ln, re.IGNORECASE)
+        if m_art:
+            cand = m_art.group(1).strip(" .,!?;:")
+            if cand and cand.lower() not in ("visualization", "interactive graph"):
                 return cand
 
-    # 2. Prior user turns (newest first, skipping greetings and other anaphoric follow-ups)
-    for ln in reversed(lines):
+    # 3. Prior user turns (newest first, skipping greetings and other anaphoric follow-ups)
+    for ln in reversed(clean_lines):
         m_usr = re.match(r"^(?:-\s*)?(?:user|you)\s*:\s*(.+)$", ln, re.IGNORECASE)
         if m_usr:
-            cand = _extract_subject_from_turn(m_usr.group(1))
+            raw_prev = m_usr.group(1)
+            if not _has_explicit_new_subject(raw_prev):
+                continue
+            cand = _extract_subject_from_turn(raw_prev)
             if cand and len(cand.split()) <= 10:
                 return cand
 
-    # 3. Prior assistant lines mentioning concrete subjects
-    for ln in reversed(lines):
-        m_hit = _EXPLICIT_SUBJECT_HINT_RE.search(ln)
-        if m_hit:
-            if "fourier" in ln.lower():
-                return "Fourier Series"
-            return m_hit.group(0).strip()
+    # 4. Prior clean assistant lines mentioning concrete subjects
+    for ln in reversed(clean_lines):
+        if re.match(r"^(?:-\s*)?assistant\b", ln, re.IGNORECASE):
+            cleaned_asst = re.sub(r"^(?:-\s*)?assistant(?:\s*\[[^\]]+\])?\s*:\s*", "", ln, flags=re.IGNORECASE)
+            cand = _extract_subject_from_turn(cleaned_asst)
+            if cand and _has_explicit_new_subject(cand):
+                return cand[:80]
 
     return ""
 
@@ -712,7 +906,7 @@ def classify_deliverables(
     Classify exact user-expected deliverables rather than relying on subject keywords alone.
     Returns (deliverables, code_requested, clean_topic, code_only_visual).
     """
-    cmd = (command or "").strip()
+    cmd = normalize_informal_command((command or "").strip())
     low = cmd.lower()
     eff_low = f"{low} {(resolved_topic or '').lower()}".strip()
     att_exts = {
@@ -721,23 +915,64 @@ def classify_deliverables(
     }
 
     explicit_no_code = bool(_NO_CODE_RE.search(low))
-    code_requested = (not explicit_no_code) and bool(_CODE_REQ_RE.search(low))
+    code_requested = (not explicit_no_code) and bool(
+        _CODE_REQ_RE.search(low)
+        or (
+            _EDU_CODING_QA_RE.search(low)
+            and re.search(
+                r"(?:\b(?:code|program|script|snippet|implementation|written\s+in|coded\s+in|in\s+c\s+language|in\s+python|in\s+java|in\s+javascript|in\s+rust|in\s+go|in\s+sql)\b|\bin\s+c\+\+(?=\W|$))",
+                low,
+            )
+        )
+        or re.search(
+            r"\b(?:python|java|javascript|typescript|rust|go|sql|c\s+language)\s+(?:example|snippet|implementation|program|code|script)\b|\bc\+\+(?=\W)\s*(?:example|snippet|implementation|program|code)\b",
+            low,
+        )
+    )
 
     wants_inline_too = bool(
         re.search(r"\b(?:and\s+(?:also\s+)?(?:plot|render|show|display|draw)|in\s+(?:the\s+)?chat|visual\s+graph|using\s+equations\s+and\s+graphs)\b", low)
     )
-    code_only_visual = bool(code_requested and _CODE_ONLY_LEAD_RE.search(low) and not wants_inline_too)
+    code_only_visual = bool(
+        code_requested
+        and _CODE_ONLY_LEAD_RE.search(_strip_polite_openers(cmd))
+        and not wants_inline_too
+    )
 
+    explicit_widget_cues = bool(
+        re.search(
+            r"\b(?:interactive(?:ly)?|sliders?|adjust\w*|explorer|simulator|stepper|live\s+demo|manipulate|dynamic\s+(?:plot|graph|chart|widget|explorer|visuali[sz]ation))\b",
+            eff_low,
+        )
+    )
     is_interactive = bool(
-        re.search(r"\b(?:interactive|slider|sliders|adjust\w*|explorer|calculator|simulator|stepper|live\s+demo|tune|dynamic|manipulate)\b", eff_low)
+        (
+            explicit_widget_cues
+            or (re.search(r"\bcalculator\b", eff_low) and not code_requested)
+        )
         and (
-            re.search(r"\b(?:interactive|slider|sliders|adjust\w*|explorer|calculator|simulator|stepper|live\s+demo|tune|dynamic|manipulate)\b", low)
+            re.search(r"\b(?:interactive(?:ly)?|sliders?|adjust\w*|explorer|simulator|stepper|live\s+demo|manipulate)\b", low)
+            or (re.search(r"\bcalculator\b", low) and not code_requested)
             or bool(resolved_topic)
+        )
+        and not (code_requested and not re.search(r"\b(?:interactive(?:ly)?|sliders?|widget|explorer)\b", low))
+    )
+    has_explicit_compare = bool(
+        re.search(
+            r"\b(?:compare|comparison\s+of|difference\s+between|pros?\s+(?:and|&)\s+cons?|trade[\s\-]?offs?\s+between)\b",
+            low,
+        )
+    )
+    has_plot_or_func_cue = bool(
+        re.search(
+            r"\b(?:plot|graph|sine|cosine|fourier|waveform|curve|visuali[sz]e|visuali[sz]ation|"
+            r"explorer|interactive(?:ly)?|sliders?|function|x\^|sin\(|cos\()\b",
+            low,
         )
     )
     is_comparison = (
         (not code_only_visual)
-        and bool(re.search(r"\b(?:compare|versus|\bvs\.?\b|difference\s+between|comparison\s+of|trade[\s\-]?offs?\s+between)\b", low))
+        and (has_explicit_compare or (bool(re.search(r"\b(?:versus|vs\.?)\b", low)) and not has_plot_or_func_cue))
         and not any(w in low for w in ("word", ".docx", ".pptx", ".pdf"))
         and not re.search(r"\b(?:plot|graph|sine|cosine|fourier|waveform|curve|x\^|sin\(|cos\()\b", low)
     )
@@ -747,16 +982,29 @@ def classify_deliverables(
     is_flashcards = (not code_only_visual) and bool(
         re.search(r"\b(?:flash\s*cards?|study\s+cards?|revision\s+cards?|revise\s+with\s+cards)\b", low)
     )
-    is_flowchart = bool(re.search(r"\b(?:flowchart|flow\s+chart|decision\s+tree|process\s+flow|workflow\s+diagram)\b", eff_low))
-    is_diagram = (not is_flowchart) and bool(
+    is_flowchart = (not code_only_visual) and bool(
+        re.search(r"\b(?:flowchart|flow\s+chart|decision\s+tree|process\s+flow|workflow\s+diagram)\b", eff_low)
+    )
+    # Require explicit visual/structural diagram phrasing rather than firing on plain DSA topic names in coding Q&A
+    has_diagram_cue = bool(
         re.search(
-            r"\b(?:diagrams?|architecture\s+diagram|tree\s+structure|binary\s+search\s+tree|\bbst\b|avl\s+tree|"
-            r"linked\s+list|hash\s+table|memory\s+hierarchy|cache\s+mapping|cpu\s+pipeline|datapath)\b",
+            r"\b(?:diagrams?|illustrate|visuali[sz]e|draw|sketch|schematic|architecture\s+diagram|"
+            r"show\s+(?:me\s+)?(?:the\s+|a\s+)?(?:structure|diagram|layout|hierarchy))\b",
             eff_low,
         )
+    )
+    is_diagram = (not is_flowchart) and (not code_only_visual) and bool(
+        re.search(r"\b(?:architecture\s+diagram|\b\w+\s+diagram|diagrams?)\b", eff_low)
         or (
-            re.search(r"\b(?:illustrate|show\s+(?:the\s+)?structure|draw\s+(?:a\s+)?diagram)\b", low)
-            and bool(re.search(r"\b(?:stack|queue|heap|tree|list|pipeline|cache|memory|network)\b", eff_low))
+            has_diagram_cue
+            and bool(
+                re.search(
+                    r"\b(?:tree\s+structure|binary\s+search\s+tree|\bbst\b|avl\s+tree|"
+                    r"linked\s+list|hash\s+table|memory\s+hierarchy|cache\s+mapping|cpu\s+pipeline|datapath|"
+                    r"stack|queue|heap|tree|list|pipeline|cache|memory|network)\b",
+                    eff_low,
+                )
+            )
         )
     )
     has_spreadsheet_att = bool(att_exts & {".xlsx", ".csv"})
@@ -771,15 +1019,16 @@ def classify_deliverables(
         and not any(w in low for w in ("word", ".docx", ".pptx", ".pdf"))
         and re.search(r"\b(?:show|display|preview|view|open|inspect|gallery|zoom|image|photo|picture|diagram|screenshot)\b", low)
     )
-    is_math_graph = (not code_only_visual) and (not is_flowchart) and (not is_data_chart) and bool(
-        re.search(r"\b(?:plots?|plotting|graphs?|curves?|waveforms?|harmonics|spectrum|visuali[sz]e)\b", low)
+    is_math_graph = (not code_only_visual) and (not is_flowchart) and (not is_data_chart) and (not is_comparison) and bool(
+        re.search(r"\b(?:plots?|plotting|graphs?|curves?|waveforms?|harmonics|spectrum)\b", low)
+        or (re.search(r"\bvisuali[sz](?:e|ation)\b", low) and not is_diagram)
         or re.search(r"\b(?:draw|render)\s+(?:a\s+|an\s+|the\s+)?(?:example\s+)?(?:graph|plot|curve|wave|function|distribution|signal)\b", low)
-        or (is_interactive and bool(re.search(r"\b(?:fourier|sine|cosine|wave|parabola|quadratic|cubic|polynomial|exponential|gaussian|normal|function|curve|equation)\b", eff_low)))
+        or (is_interactive and bool(re.search(r"\b(?:fourier|sine|cosine|wave|parabola|quadratic|cubic|polynomial|exponential|gaussian|normal|function|curve|equation|law|cooling|decay|oscillation|entropy)\b", eff_low)))
     )
 
     has_math = bool(re.search(r"\b(?:equations?|formulas?|fourier|integrals?|derivatives?|theorems?|proof|series|solve\s+for)\b", eff_low))
     has_explanation = bool(
-        re.search(r"\b(?:explain|understand|why\s+(?:do|to)\s+we\s+use|what\s+is|what\s+are|concept|teach|compare|tutorial|simple\s+way|summary|how\s+does)\b", low)
+        re.search(r"\b(?:explain|understand|why\s+(?:do|to)\s+we\s+use|what\s+is|what\s+are|concept|teach|compare|tutorial|simple\s+way|easy\s+way|\bez\b|logic|summary|how\s+does|how\s+is)\b", low)
     )
 
     deliverables: list[DeliverableSpec] = []
@@ -823,24 +1072,6 @@ def classify_deliverables(
 
 
 # ── ARIA Canvas Deterministic Request Detection ───────────────────────────────
-
-
-def _parse_compound_interest_params(cmd: str) -> dict[str, float]:
-    """Extract numeric principal, annual rate %, and years when explicitly provided in prompt."""
-    low = (cmd or "").lower()
-    params: dict[str, float] = {"principal": 10000.0, "rate": 7.5, "years": 10.0, "compounds_per_year": 12.0}
-    m_rate = re.search(r"(\d+(?:\.\d+)?)\s*(?:%|percent\b)", low)
-    if m_rate:
-        params["rate"] = max(0.01, min(100.0, float(m_rate.group(1))))
-    m_yr = re.search(r"(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b", low)
-    if m_yr:
-        params["years"] = max(1.0, min(100.0, float(m_yr.group(1))))
-    m_prin = re.search(r"(?:on|of|principal\s*(?:of|=)?|\$|₹|inr|usd)\s*(\d[\d,]*(?:\.\d+)?)\b", low)
-    if m_prin:
-        val = float(m_prin.group(1).replace(",", ""))
-        if val > 0:
-            params["principal"] = val
-    return params
 
 
 def _extract_local_image_gallery(attachments: list[dict[str, Any]] | None, low: str) -> dict[str, Any] | None:
@@ -995,261 +1226,185 @@ def _build_chart_from_spreadsheet_attachment(attachments: list[dict[str, Any]] |
 
 
 def _detect_structured_comparison(low: str) -> dict[str, Any] | None:
-    """Build deterministic visual side-by-side comparison + diagrams for canonical technical comparisons."""
-    if not re.search(r"\b(?:compare|versus|\bvs\.?\b|difference\s+between|comparison\s+of|trade[\s\-]?offs?\s+between)\b", low):
-        return None
-    if re.search(r"\b(?:plot|graph|sine|cosine|fourier|waveform|curve)\b", low):
-        return None
-
-    if "stack" in low and "queue" in low:
-        return {
-            "component": {
-                "version": 1,
-                "type": "comparison",
-                "title": "Stack vs Queue Comparison",
-                "data": {
-                    "title": "Stack (LIFO) vs Queue (FIFO)",
-                    "summary": "Core linear abstract data types differing strictly by insertion/removal order and pointer geometry.",
-                    "items": [
-                        {
-                            "title": "Stack (LIFO)",
-                            "badge": "Last-In, First-Out",
-                            "summary": "Elements enter and exit from a single Top end.",
-                            "attributes": {
-                                "Ordering": "LIFO (Last-In, First-Out)",
-                                "Insert / Remove": "push(x) O(1) / pop() O(1)",
-                                "Access Point": "Single pointer (Top)",
-                                "Primary Uses": "Call stack, undo/redo, DFS traversal",
-                            },
-                            "pros": ["Cache-friendly contiguous push/pop", "Minimal 1-pointer bookkeeping"],
-                            "cons": ["No random middle access without popping"],
-                            "diagram": {"kind": "stack", "title": "Stack (LIFO)", "items": ["10", "20", "30 (Top)"]},
-                        },
-                        {
-                            "title": "Queue (FIFO)",
-                            "badge": "First-In, First-Out",
-                            "summary": "Elements enter at Rear and leave strictly from Front.",
-                            "attributes": {
-                                "Ordering": "FIFO (First-In, First-Out)",
-                                "Insert / Remove": "enqueue(x) O(1) / dequeue() O(1)",
-                                "Access Point": "Two pointers (Front & Rear)",
-                                "Primary Uses": "CPU scheduling, BFS, I/O buffers",
-                            },
-                            "pros": ["Preserves fair arrival order", "Lock-free single-producer/consumer queues"],
-                            "cons": ["Array-backed FIFO requires ring-buffer wrap-around"],
-                            "diagram": {"kind": "queue", "title": "Queue (FIFO)", "items": ["Front: A", "B", "C", "Rear: D"]},
-                        },
-                    ],
-                },
-            },
-            "response_mode": ResponseMode.COMPARISON,
-        }
-
-    if "array" in low and "linked list" in low:
-        return {
-            "component": {
-                "version": 1,
-                "type": "comparison",
-                "title": "Array vs Linked List Comparison",
-                "data": {
-                    "title": "Contiguous Array vs Linked List",
-                    "summary": "Trade-off between O(1) indexed cache-local lookups and O(1) node insertion without reallocation.",
-                    "items": [
-                        {
-                            "title": "Contiguous Array",
-                            "badge": "Fixed / Contiguous Memory",
-                            "attributes": {"Indexing": "O(1) random access", "Middle Insert": "O(n) shift", "Cache Locality": "High (spatial locality)"},
-                            "diagram": {"kind": "array", "title": "Contiguous Array Memory", "values": [12, 24, 38, 51, 64]},
-                        },
-                        {
-                            "title": "Linked List",
-                            "badge": "Pointer-Linked Nodes",
-                            "attributes": {"Indexing": "O(n) sequential traversal", "Known-Node Insert": "O(1) pointer update", "Cache Locality": "Low (heap pointers)"},
-                            "diagram": {"kind": "linked_list", "title": "Singly Linked List", "items": ["Head: 12", "24", "38", "NULL"]},
-                        },
-                    ],
-                },
-            },
-            "response_mode": ResponseMode.COMPARISON,
-        }
+    """Comparison cards are generated at runtime by the AI + visualizer validator (zero canned presets)."""
     return None
 
 def _extract_inline_math_expr(cmd: str) -> str:
-    """Extract an explicit algebraic expression like 'y = x^3 - 2*x' or 'f(x) = exp(-x)*sin(5*x)'."""
-    m = re.search(r"(?:y|f\s*\(\s*[xt]\s*\)|g\s*\(\s*[xt]\s*\))\s*=\s*([A-Za-z0-9_.\s\+\-\*/\^\(\),]{2,90})", cmd, re.IGNORECASE)
-    if not m:
-        return ""
-    expr = m.group(1).strip(" .,;!?")
-    # Stop at trailing prose like "from -5 to 5" or "with sliders"
-    expr = re.split(r"\s+(?:from|over|for|between|on|with|and\s+(?:explain|show))\b", expr, maxsplit=1, flags=re.IGNORECASE)[0].strip()
-    if re.search(r"[a-zA-Z0-9]", expr):
-        return expr
+    """Extract an explicit algebraic formula typed by the user (e.g. 'y = x^3 - 3*x', 'P(V) = n*R*T/V', 'a*cos(b*x) + c')."""
+    m = re.search(
+        r"(?:[A-Za-z_][A-Za-z0-9_]{0,15}(?:\s*\(\s*[A-Za-z_][A-Za-z0-9_]{0,15}\s*\))?)\s*=\s*([A-Za-z0-9_.\s\+\-\*/\^\(\),]{2,100})",
+        cmd,
+        re.IGNORECASE,
+    )
+    if m:
+        expr = m.group(1).strip(" .,;!?")
+        expr = re.split(
+            r"\s+(?:from|over|between|where|with\s+(?:sliders?|parameters?)|and\s+(?:explain|show|plot))\b",
+            expr,
+            maxsplit=1,
+            flags=re.IGNORECASE,
+        )[0].strip()
+        if re.search(r"[A-Za-z0-9]", expr):
+            return expr
+
+    m_op = re.search(
+        r"\b(?:for|of|plot|graph)\s+([A-Za-z0-9_.\(\)]+(?:\s*[\+\-\*/\^]\s*[A-Za-z0-9_.\(\)\s\+\-\*/\^]+)+)",
+        cmd,
+        re.IGNORECASE,
+    )
+    if m_op:
+        cand = re.split(
+            r"\s+(?:from|over|between|with\s+(?:sliders?|parameters?)|and\s+(?:explain|show|cos\(|sin\())\b",
+            m_op.group(1).strip(" .,;!?"),
+            maxsplit=1,
+            flags=re.IGNORECASE,
+        )[0].strip()
+        if any(op in cand for op in ("+", "-", "*", "/", "^")):
+            return cand
+
+    m_fn = re.search(
+        r"(?<![A-Za-z0-9_*/\^+\-])((?:\d+(?:\.\d+)?\s*\*\s*)?(?:sin|cos|tan|asin|acos|atan|sinh|cosh|tanh|exp|log|ln|sqrt|abs|sinc|normpdf)\s*\([^()]{1,60}\))",
+        cmd,
+        re.IGNORECASE,
+    )
+    if m_fn:
+        return m_fn.group(1).strip()
     return ""
 
 
+def _extract_explicit_domain(cmd: str) -> tuple[float, float] | None:
+    """Parse explicit numeric range 'from A to B' when user supplied bounds."""
+    m = re.search(
+        r"(?:from|between|on|over)\s+(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s+(?:to|and)\s+(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)",
+        cmd,
+        re.IGNORECASE,
+    )
+    if m:
+        lo, hi = float(m.group(1)), float(m.group(2))
+        if hi > lo:
+            return lo, hi
+    return None
+
+
+def _extract_explicit_multi_exprs(cmd: str) -> list[str]:
+    """Extract multiple explicit formulas like 'Plot sin(x) and cos(x)' or 'f(x)=x^2, g(x)=x^3'."""
+    parts = re.split(r"\s*(?:\band\b|,|;)\s*", cmd)
+    found: list[str] = []
+    fn_re = re.compile(
+        r"\b((?:\d+(?:\.\d+)?\s*\*\s*)?(?:sin|cos|tan|asin|acos|atan|sinh|cosh|tanh|exp|log|ln|sqrt|abs|sinc|normpdf)\s*\([^()]+\)(?:\s*[\+\-\*/\^]\s*[A-Za-z0-9_.\(\)\s\+\-\*/\^]+)?)",
+        re.IGNORECASE,
+    )
+    for part in parts:
+        cleaned_p = re.sub(r"\s+(?:from|over|between)\s+-?\d+(?:\.\d+)?\s+(?:to|and)\s+-?\d+(?:\.\d+)?.*$", "", part, flags=re.IGNORECASE).strip()
+        rhs = _extract_inline_math_expr(cleaned_p)
+        if rhs and rhs not in found:
+            found.append(rhs)
+            continue
+        for m in fn_re.finditer(cleaned_p):
+            cand = m.group(1).strip(" .,;!?")
+            if cand and cand not in found:
+                found.append(cand)
+    return found
+
+
 def _build_interactive_math_widget(cmd: str, low: str, eff_low: str) -> dict[str, Any] | None:
-    """Build deterministic generalized `function_explorer` interactive_widget specs for math prompts."""
+    """
+    Deterministic extractor ONLY when the user explicitly supplies an algebraic expression/formula.
+    Conceptual requests ('parabola', 'exponential', 'ideal gas law', 'normal distribution') return None
+    so genuine AI-directed runtime generation designs the model from first principles.
+    """
     from core.canvas_schema import _SAFE_CONSTS, _SAFE_FUNCS, SafeMathExpression
 
-    def _make_explorer(
-        title: str,
-        expr: str,
-        label: str,
-        params_spec: list[dict[str, Any]],
-        domain: tuple[float, float] = (-10.0, 10.0),
-        analysis: str = "general",
-        x_label: str = "x",
-        y_label: str = "y",
-    ) -> dict[str, Any]:
+    inline_expr = _extract_inline_math_expr(cmd)
+    if not inline_expr:
+        return None
+
+    m_lhs = re.search(
+        r"([A-Za-z_][A-Za-z0-9_]{0,15})\s*\(\s*([A-Za-z_][A-Za-z0-9_]{0,15})\s*\)\s*=",
+        cmd,
+    )
+    indep_var = m_lhs.group(2) if m_lhs else "x"
+    dep_label = m_lhs.group(1) if m_lhs else "y"
+    norm_expr = inline_expr.replace("ln(", "log(").replace("e^x", "exp(x)")
+    tokens = re.findall(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\b", norm_expr)
+    known = _SAFE_FUNCS.keys() | _SAFE_CONSTS.keys() | {indep_var}
+    free_syms = [t for idx, t in enumerate(tokens) if t not in known and t not in tokens[:idx] and len(t) <= 6][:6]
+
+    dom = _extract_explicit_domain(cmd) or (
+        (0.1, 10.0) if ("log(" in norm_expr or "sqrt(" in norm_expr) else (-6.283185, 6.283185)
+    )
+
+    if free_syms:
+        try:
+            SafeMathExpression(norm_expr, extra_vars=set(free_syms), variable=indep_var)
+            ps = [
+                {"id": s, "label": f"Parameter {s}", "default": 1.0 if s != "c" else 0.0, "min": -5.0, "max": 5.0, "step": 0.1}
+                for s in free_syms
+            ]
+            is_q = indep_var == "x" and {"a", "b", "c"}.issubset(set(free_syms)) and ("x^2" in norm_expr.replace(" ", "") or "x**2" in norm_expr.replace(" ", ""))
+            return {
+                "component": {
+                    "version": 1,
+                    "type": "interactive_widget",
+                    "title": f"Interactive Explorer: {inline_expr}",
+                    "data": {
+                        "widget_type": "function_explorer",
+                        "template": "function_explorer",
+                        "title": f"Interactive Explorer: {inline_expr}",
+                        "variable": indep_var,
+                        "expression": norm_expr,
+                        "expressions": [{"expr": norm_expr, "label": f"{dep_label} = {inline_expr}"}],
+                        "domain": {"min": dom[0], "max": dom[1]},
+                        "x_label": indep_var,
+                        "y_label": dep_label,
+                        "sample_count": 240,
+                        "analysis": "quadratic" if is_q else "general",
+                        "parameters": ps,
+                        "params": {p["id"]: p["default"] for p in ps},
+                        "source_mode": "deterministic_expression",
+                    },
+                },
+                "response_mode": ResponseMode.INTERACTIVE_EXPLANATION,
+            }
+        except Exception:
+            return None
+
+    try:
+        SafeMathExpression(norm_expr, variable=indep_var)
+        wrapped = f"A * ({norm_expr}) + c"
+        ps = [
+            {"id": "A", "label": "Scale Factor (A)", "default": 1.0, "min": -4.0, "max": 4.0, "step": 0.1},
+            {"id": "c", "label": "Vertical Offset (c)", "default": 0.0, "min": -8.0, "max": 8.0, "step": 0.2},
+        ]
+        if "^3" in norm_expr or "^2" in norm_expr or "exp(" in norm_expr:
+            if _extract_explicit_domain(cmd) is None:
+                dom = (-6.0, 6.0)
         return {
             "component": {
                 "version": 1,
                 "type": "interactive_widget",
-                "title": title,
+                "title": f"Interactive Graph: {inline_expr}",
                 "data": {
                     "widget_type": "function_explorer",
                     "template": "function_explorer",
-                    "title": title,
-                    "variable": "x",
-                    "expression": expr,
-                    "expressions": [{"expr": expr, "label": label}],
-                    "domain": {"min": domain[0], "max": domain[1]},
-                    "x_label": x_label,
-                    "y_label": y_label,
+                    "title": f"Interactive Graph: {inline_expr}",
+                    "variable": indep_var,
+                    "expression": wrapped,
+                    "expressions": [{"expr": wrapped, "label": f"{dep_label} = A·({inline_expr}) + c"}],
+                    "domain": {"min": dom[0], "max": dom[1]},
+                    "x_label": indep_var,
+                    "y_label": dep_label,
                     "sample_count": 240,
-                    "analysis": analysis,
-                    "parameters": params_spec,
-                    "params": {p["id"]: p["default"] for p in params_spec},
+                    "analysis": "general",
+                    "parameters": ps,
+                    "params": {p["id"]: p["default"] for p in ps},
+                    "source_mode": "deterministic_expression",
                 },
             },
             "response_mode": ResponseMode.INTERACTIVE_EXPLANATION,
         }
-
-    # Explicit parabola / quadratic explorer (y = ax^2 + bx + c)
-    if (
-        "parabola" in eff_low
-        or "quadratic" in eff_low
-        or re.search(r"\ba\s*\*?\s*x\s*(?:\^|\*\*)\s*2", low)
-    ):
-        return _make_explorer(
-            title="Interactive Parabola Explorer",
-            expr="a * x^2 + b * x + c",
-            label="y = ax² + bx + c",
-            params_spec=[
-                {"id": "a", "label": "Quadratic Coefficient (a)", "default": 1.0, "min": -5.0, "max": 5.0, "step": 0.1},
-                {"id": "b", "label": "Linear Coefficient (b)", "default": 0.0, "min": -10.0, "max": 10.0, "step": 0.5},
-                {"id": "c", "label": "Constant / Y-Intercept (c)", "default": 0.0, "min": -10.0, "max": 10.0, "step": 0.5},
-            ],
-            domain=(-10.0, 10.0),
-            analysis="quadratic",
-        )
-
-    # Inline explicit equation / formula (supports free parameters e.g. y = a*cos(b*x) + c)
-    inline_expr = _extract_inline_math_expr(cmd)
-    if inline_expr:
-        norm_expr = inline_expr.replace("ln(", "log(").replace("e^x", "exp(x)")
-        tokens = re.findall(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\b", norm_expr)
-        known = _SAFE_FUNCS.keys() | _SAFE_CONSTS.keys() | {"x", "t", "n"}
-        free_syms = [t for idx, t in enumerate(tokens) if t not in known and t not in tokens[:idx] and len(t) <= 6][:6]
-        if free_syms:
-            try:
-                SafeMathExpression(norm_expr, extra_vars=set(free_syms))
-                ps = [{"id": s, "label": f"Parameter {s}", "default": 1.0 if s != "c" else 0.0, "min": -5.0, "max": 5.0, "step": 0.1} for s in free_syms]
-                is_q = {"a", "b", "c"}.issubset(set(free_syms)) and ("x^2" in norm_expr.replace(" ", "") or "x**2" in norm_expr.replace(" ", ""))
-                return _make_explorer(
-                    title=f"Interactive Explorer: {inline_expr}",
-                    expr=norm_expr,
-                    label=f"y = {inline_expr}",
-                    params_spec=ps,
-                    domain=(0.1, 10.0) if ("log(" in norm_expr or "sqrt(" in norm_expr) else (-6.283185, 6.283185),
-                    analysis="quadratic" if is_q else "general",
-                )
-            except Exception:
-                pass
-        else:
-            try:
-                SafeMathExpression(norm_expr)
-                wrapped = f"A * ({norm_expr}) + c"
-                dom = (0.1, 10.0) if ("log(" in norm_expr or "sqrt(" in norm_expr) else (-6.283185, 6.283185)
-                if "^3" in norm_expr or "^2" in norm_expr or "exp(" in norm_expr:
-                    dom = (-6.0, 6.0)
-                return _make_explorer(
-                    title=f"Interactive Graph: {inline_expr}",
-                    expr=wrapped,
-                    label=f"y = A·({inline_expr}) + c",
-                    params_spec=[
-                        {"id": "A", "label": "Scale Factor (A)", "default": 1.0, "min": -4.0, "max": 4.0, "step": 0.1},
-                        {"id": "c", "label": "Vertical Offset (c)", "default": 0.0, "min": -8.0, "max": 8.0, "step": 0.2},
-                    ],
-                    domain=dom,
-                )
-            except Exception:
-                pass
-
-    if re.search(r"\b(?:cosine|cos\b)", eff_low):
-        return _make_explorer(
-            title="Interactive Cosine Function Explorer",
-            expr="A * cos(w * x + phi) + c",
-            label="y = A·cos(ωx + φ) + c",
-            params_spec=[
-                {"id": "A", "label": "Amplitude (A)", "default": 1.0, "min": -4.0, "max": 4.0, "step": 0.1},
-                {"id": "w", "label": "Frequency (ω)", "default": 1.0, "min": 0.2, "max": 5.0, "step": 0.1},
-                {"id": "phi", "label": "Phase (φ)", "default": 0.0, "min": -3.14, "max": 3.14, "step": 0.1},
-                {"id": "c", "label": "Vertical Shift (c)", "default": 0.0, "min": -4.0, "max": 4.0, "step": 0.2},
-            ],
-            domain=(-6.283185, 6.283185),
-        )
-    if any(k in eff_low for k in ("sine wave", "frequency and phase", "amplitude", "sine", "sin wave", "wave")):
-        return _make_explorer(
-            title="Interactive Wave Explorer",
-            expr="A * sin(f * x + phi) + c",
-            label="y = A·sin(fx + φ) + c",
-            params_spec=[
-                {"id": "A", "label": "Amplitude (A)", "default": 1.0, "min": 0.1, "max": 4.0, "step": 0.1},
-                {"id": "f", "label": "Frequency (f)", "default": 1.0, "min": 0.2, "max": 5.0, "step": 0.1},
-                {"id": "phi", "label": "Phase (φ)", "default": 0.0, "min": -3.14, "max": 3.14, "step": 0.1},
-                {"id": "c", "label": "Offset (c)", "default": 0.0, "min": -3.0, "max": 3.0, "step": 0.2},
-            ],
-            domain=(-6.283185, 6.283185),
-        )
-    if any(k in eff_low for k in ("normal distribution", "gaussian", "bell curve")):
-        return _make_explorer(
-            title="Interactive Normal Distribution Explorer",
-            expr="normpdf(x, mu, sigma)",
-            label="N(μ, σ²)",
-            params_spec=[
-                {"id": "mu", "label": "Mean (μ)", "default": 0.0, "min": -3.0, "max": 3.0, "step": 0.1},
-                {"id": "sigma", "label": "Std Dev (σ)", "default": 1.0, "min": 0.3, "max": 2.5, "step": 0.1},
-            ],
-            domain=(-5.0, 5.0),
-            y_label="p(x)",
-        )
-    if "exponential" in eff_low or "exp(" in low:
-        return _make_explorer(
-            title="Interactive Exponential Function Explorer",
-            expr="a * exp(k * x) + c",
-            label="y = a·exp(kx) + c",
-            params_spec=[
-                {"id": "a", "label": "Initial Scale (a)", "default": 1.0, "min": -3.0, "max": 3.0, "step": 0.1},
-                {"id": "k", "label": "Growth / Decay Rate (k)", "default": 0.5, "min": -2.0, "max": 2.0, "step": 0.1},
-                {"id": "c", "label": "Asymptote Shift (c)", "default": 0.0, "min": -4.0, "max": 4.0, "step": 0.2},
-            ],
-            domain=(-4.0, 4.0),
-        )
-    if "cubic" in eff_low or "polynomial" in eff_low:
-        return _make_explorer(
-            title="Interactive Polynomial Function Explorer",
-            expr="a * x^3 + b * x^2 + c * x + d",
-            label="y = ax³ + bx² + cx + d",
-            params_spec=[
-                {"id": "a", "label": "Cubic (a)", "default": 1.0, "min": -3.0, "max": 3.0, "step": 0.1},
-                {"id": "b", "label": "Quadratic (b)", "default": 0.0, "min": -5.0, "max": 5.0, "step": 0.25},
-                {"id": "c", "label": "Linear (c)", "default": -2.0, "min": -6.0, "max": 6.0, "step": 0.25},
-                {"id": "d", "label": "Constant (d)", "default": 0.0, "min": -6.0, "max": 6.0, "step": 0.25},
-            ],
-            domain=(-4.0, 4.0),
-        )
-    return None
+    except Exception:
+        return None
 
 
 def detect_canvas_request(
@@ -1258,10 +1413,14 @@ def detect_canvas_request(
     attachments: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """
-    Detect mathematical plotting, data visualization, educational SVG diagram,
-    flowchart, structured comparison, local attachments, or interactive widget
-    intent cleanly so numerical curves and adaptive modules are synthesized
-    deterministically rather than hallucinated.
+    Detect strictly deterministic offline visual utilities:
+    - Local attached images & CSV/XLSX spreadsheet charts
+    - Fourier series harmonic convergence mathematical utility
+    - Explicit mathematical formula(s) / inline numeric pairs supplied verbatim in prompt
+
+    Conceptual visualizations (parabola, normal distribution, exponential, ideal gas law,
+    BST/heap/pipeline diagrams, sorting flowcharts, comparison cards, calculators) return None
+    so Orchestrator delegates them to genuine AI-directed runtime generation.
     """
     from core.canvas_schema import SafeMathExpression, compute_fourier_series
 
@@ -1270,9 +1429,17 @@ def detect_canvas_request(
     topic_low = (resolved_topic or "").lower()
     eff_low = f"{low} {topic_low}".strip()
 
-    # Negative guard: pure "Write Python code to plot X" without inline visual request
-    if _CODE_REQ_RE.search(low) and _CODE_ONLY_LEAD_RE.search(low) and not _NO_CODE_RE.search(low):
-        if not re.search(r"\b(?:and\s+(?:also\s+)?(?:plot|render|show\s+(?:the\s+)?graph)|in\s+(?:the\s+)?chat|using\s+equations\s+and\s+graphs)\b", low):
+    # Negative guard: educational coding questions must NOT hijack into visual canvas unless explicitly requested
+    _explicit_canvas_word = re.search(
+        r"\b(?:plot|graph|chart|diagram|flowchart|interactive(?:ly)?|sliders?|widget|explorer|visuali[sz](?:e|ation)|illustrate|draw)\b",
+        low,
+    )
+    if (
+        (_CODE_REQ_RE.search(low) or _EDU_CODING_QA_RE.search(low))
+        and (_CODE_ONLY_LEAD_RE.search(_strip_polite_openers(cmd)) or not _explicit_canvas_word)
+        and not _NO_CODE_RE.search(low)
+    ):
+        if not re.search(r"\b(?:and\s+(?:also\s+)?(?:plot|render|show\s+(?:the\s+)?graph)|in\s+(?:the\s+)?chat|visual\s+graph|using\s+equations\s+and\s+graphs)\b", low):
             return None
 
     # 0. Attached Local Images & Spreadsheets (strictly offline, exact values)
@@ -1283,18 +1450,13 @@ def detect_canvas_request(
     if sheet_req is not None:
         return sheet_req
 
-    # Keep adaptive study/quiz/flashcard/timeline generation routed to tool/JSON synthesis
+    # Keep adaptive study/quiz/flashcard/comparison/diagram/flowchart generation routed to runtime AI synthesis
     if re.search(r"\b(?:quiz|mcq|test\s+me|practice\s+questions?|multiple\s+choice|flash\s*cards?|study\s+cards?|revision\s+cards?)\b", low):
         return None
 
-    # Canonical visual side-by-side comparisons (e.g. Stack vs Queue with inline SVG diagrams)
-    cmp_req = _detect_structured_comparison(low)
-    if cmp_req is not None:
-        return cmp_req
-
-    # 1. Interactive Calculators, Fourier Explorer & Educational Demos
+    # 1. Explicit Interactive Inline Formula OR Explicit Fourier Harmonic Utility
     is_interactive_req = any(
-        w in low for w in ("interactive", "slider", "sliders", "adjust", "explorer", "live", "tune", "demo", "widget", "dynamic", "manipulate")
+        w in low for w in ("interactive", "slider", "sliders", "adjust", "explorer", "live", "tune", "widget", "manipulate")
     )
     if "fourier" in eff_low and is_interactive_req:
         wf = "sawtooth" if "sawtooth" in eff_low else ("triangle" if "triangle" in eff_low else ("pulse" if "pulse" in eff_low else "square"))
@@ -1314,49 +1476,8 @@ def detect_canvas_request(
         math_widget = _build_interactive_math_widget(cmd, low, eff_low)
         if math_widget is not None:
             return math_widget
-    if "compound interest" in eff_low and ("calculator" in low or "interactive" in low or "widget" in low or "calculate" in low):
-        return {
-            "component": {
-                "version": 1,
-                "type": "interactive_calculator",
-                "title": "Compound Interest Calculator",
-                "data": {
-                    "template": "compound_interest",
-                    "params": _parse_compound_interest_params(cmd),
-                },
-            },
-            "response_mode": ResponseMode.INTERACTIVE_EXPLANATION,
-        }
-    if any(k in eff_low for k in ("unit converter", "unit conversion calculator")):
-        return {
-            "component": {"version": 1, "type": "interactive_calculator", "title": "Unit Converter", "data": {"template": "unit_converter", "params": {"category": "length", "value": 10}}},
-            "response_mode": ResponseMode.INTERACTIVE_EXPLANATION,
-        }
-    if "percentage calculator" in eff_low:
-        return {
-            "component": {"version": 1, "type": "interactive_calculator", "title": "Percentage Calculator", "data": {"template": "percentage_calculator", "params": {"value": 250, "percent": 15}}},
-            "response_mode": ResponseMode.INTERACTIVE_EXPLANATION,
-        }
-    if any(w in low for w in ("interactive", "visualization", "demonstration", "simulator", "stepper")):
-        if "binary search" in eff_low:
-            return {
-                "component": {"version": 1, "type": "interactive_demo", "title": "Interactive Binary Search", "data": {"template": "binary_search_demo", "params": {"array": [10, 20, 30, 40, 50, 60, 70, 80, 90], "target": 40}}},
-                "response_mode": ResponseMode.INTERACTIVE_EXPLANATION,
-            }
-        if any(s in eff_low for s in ("insertion sort", "bubble sort", "sorting algorithm", "sorting demo")):
-            algo = "bubble" if "bubble" in eff_low else "insertion"
-            return {
-                "component": {"version": 1, "type": "interactive_demo", "title": f"Interactive {algo.title()} Sort", "data": {"template": "sorting_demo", "params": {"algorithm": algo, "array": [42, 17, 65, 23, 8, 51, 30]}}},
-                "response_mode": ResponseMode.INTERACTIVE_EXPLANATION,
-            }
-        if "stack" in eff_low or "queue" in eff_low:
-            mode = "queue" if "queue" in eff_low else "stack"
-            return {
-                "component": {"version": 1, "type": "interactive_demo", "title": f"Interactive {mode.title()} Demo", "data": {"template": "stack_queue_demo", "params": {"mode": mode, "items": [10, 25, 40]}}},
-                "response_mode": ResponseMode.INTERACTIVE_EXPLANATION,
-            }
 
-    # 1b. Deterministic Fourier Series & Periodic Waveform Convergence Graph
+    # 1b. Reusable Mathematical Fourier Series Convergence Utility
     has_visual_cue = bool(
         re.search(r"\b(?:plots?|plotting|graphs?|curves?|waveforms?|harmonics|visuali[sz]e|draw|render|show\s+it|example\s+graph)\b", low)
     )
@@ -1381,131 +1502,59 @@ def detect_canvas_request(
             "response_mode": ResponseMode.MIXED_RICH if re.search(r"\b(?:explain|understand|equation|concept)\b", low) else ResponseMode.CHART_EXPLANATION,
         }
 
-    # 2. Mathematical Graphs (Explicit equations, trig, Gaussian, exponential, logarithmic, polynomials, damped waves, signals)
+    # 2. Explicit Mathematical Expression Plotting Utility (ONLY when verbatim formula(s) are supplied)
     is_plot_req = bool(
-        re.search(r"\b(?:plots?|plotting|graphs?|curves?|continuous-time|discrete-time|visuali[sz]e|draw)\b", low)
-        or ("normal distribution" in eff_low and any(w in low for w in ("explain", "curve", "show", "draw", "plot")))
+        re.search(r"\b(?:plots?|plotting|graphs?|curves?|visuali[sz]e|draw)\b", low)
     )
-    if is_plot_req:
+    if is_plot_req and not is_interactive_req:
+        m_lhs = re.search(
+            r"([A-Za-z_][A-Za-z0-9_]{0,15})\s*\(\s*([A-Za-z_][A-Za-z0-9_]{0,15})\s*\)\s*=",
+            cmd,
+        )
+        indep_var = m_lhs.group(2) if m_lhs else "x"
+        dep_lbl = m_lhs.group(1) if m_lhs else "y"
+        dom = _extract_explicit_domain(cmd)
+        expr_candidates = _extract_explicit_multi_exprs(cmd)
         exprs: list[dict[str, str]] = []
-        x_min, x_max, discrete, title, y_lbl = -6.283185, 6.283185, False, "Mathematical Graph", "y"
-
-        inline_expr = _extract_inline_math_expr(cmd)
-        if inline_expr:
-            norm_expr = inline_expr.replace("ln(", "log(").replace("e^x", "exp(x)")
+        for raw_e in expr_candidates[:4]:
+            norm_e = raw_e.replace("ln(", "log(").replace("e^x", "exp(x)")
             try:
-                SafeMathExpression(norm_expr)
-                exprs.append({"expr": norm_expr, "label": inline_expr})
-                title = f"Plot of {inline_expr}"
-                if "log(" in norm_expr or "sqrt(" in norm_expr:
-                    x_min, x_max = 0.05, 10.0
-                elif "^3" in norm_expr or "^2" in norm_expr or "exp(" in norm_expr:
-                    x_min, x_max = -4.0, 4.0
-            except ValueError:
-                pass
+                SafeMathExpression(norm_e, variable=indep_var)
+                exprs.append({"expr": norm_e, "label": raw_e})
+            except Exception:
+                continue
 
-        if not exprs:
-            if "damped" in eff_low and ("sin" in eff_low or "cos" in eff_low or "oscill" in eff_low):
-                fn = "cos" if "cos" in eff_low else "sin"
-                exprs.append({"expr": f"exp(-0.25*x)*{fn}(3*x)", "label": f"e^(-0.25x) {fn}(3x)"})
-                exprs.append({"expr": "exp(-0.25*x)", "label": "+Envelope e^(-0.25x)"})
-                x_min, x_max, title = 0.0, 10.0, "Damped Harmonic Oscillation"
-            if "sawtooth" in eff_low:
-                fourier_data = compute_fourier_series("sawtooth", harmonics=7, samples=360)
-                return {"component": {"version": 1, "type": "math_graph", "title": fourier_data["title"], "data": fourier_data}, "response_mode": ResponseMode.CHART_EXPLANATION}
-            if "square wave" in eff_low:
-                fourier_data = compute_fourier_series("square", harmonics=7, samples=360)
-                return {"component": {"version": 1, "type": "math_graph", "title": fourier_data["title"], "data": fourier_data}, "response_mode": ResponseMode.CHART_EXPLANATION}
-            if "triangle wave" in eff_low:
-                fourier_data = compute_fourier_series("triangle", harmonics=7, samples=360)
-                return {"component": {"version": 1, "type": "math_graph", "title": fourier_data["title"], "data": fourier_data}, "response_mode": ResponseMode.CHART_EXPLANATION}
-            if "sin" in eff_low and "damped" not in eff_low:
-                exprs.append({"expr": "sin(x)", "label": "sin(x)"})
-            if "cos" in eff_low and "damped" not in eff_low:
-                exprs.append({"expr": "cos(x)", "label": "cos(x)"})
-            if "tan(" in eff_low or "tangent" in eff_low:
-                exprs.append({"expr": "tan(x)", "label": "tan(x)"})
-            if "sigmoid" in eff_low or "logistic" in eff_low:
-                exprs.append({"expr": "1 / (1 + exp(-x))", "label": "sigma(x) = 1/(1+e^-x)"})
-                x_min, x_max, title = -6.0, 6.0, "Logistic Sigmoid Function"
-            if "normal distribution" in eff_low or "gaussian" in eff_low or "bell curve" in eff_low:
-                exprs.append({"expr": "normpdf(x, 0, 1)", "label": "N(0, 1)"})
-                x_min, x_max, title, y_lbl = -4.0, 4.0, "Standard Normal Distribution", "f(x)"
-            if "exponential decay" in eff_low:
-                exprs.append({"expr": "exp(-x)", "label": "e^(-x)"})
-                x_min, x_max, title = 0.0, 5.0, "Exponential Decay y = e^(-x)"
-            elif "exponential" in eff_low or "e^x" in eff_low or "exp(" in eff_low:
-                if not exprs:
-                    exprs.append({"expr": "exp(x)", "label": "e^x"})
-                    x_min, x_max, title = -2.0, 3.0, "Exponential Curve y = e^x"
-            if "logarithm" in eff_low or "log(" in eff_low or "ln(" in eff_low:
-                exprs.append({"expr": "log(x)", "label": "ln(x)"})
-                x_min, x_max, title = 0.1, 10.0, "Natural Logarithm y = ln(x)"
-            if "parabola" in eff_low or "x^2" in eff_low or "x**2" in eff_low or "quadratic" in eff_low:
-                exprs.append({"expr": "x^2", "label": "y = x^2"})
-                x_min, x_max, title = -5.0, 5.0, "Parabolic Curve y = x^2"
-            if "cubic" in eff_low or "x^3" in eff_low:
-                exprs.append({"expr": "x^3 - 3*x", "label": "y = x^3 - 3x"})
-                x_min, x_max, title = -3.0, 3.0, "Cubic Curve y = x^3 - 3x"
-            if "discrete" in eff_low or "sequence" in eff_low:
-                discrete = True
-                if not exprs:
-                    exprs.append({"expr": "0.8^x * step(x)", "label": "x[n] = (0.8)^n u[n]"})
-                x_min, x_max, title = -2.0, 14.0, "Discrete-Time Sequence"
         if exprs:
+            x_min, x_max = dom if dom else (-6.283185, 6.283185)
+            if not dom:
+                joined_e = " ".join(it["expr"] for it in exprs)
+                if "log(" in joined_e or "sqrt(" in joined_e:
+                    x_min, x_max = 0.05, 10.0
+                elif "^3" in joined_e or "^2" in joined_e or "exp(" in joined_e:
+                    x_min, x_max = -4.0, 4.0
+            title = f"Plot of {', '.join(it['label'] for it in exprs)}"
             return {
                 "component": {
                     "version": 1,
                     "type": "math_graph",
                     "title": title,
-                    "data": {"title": title, "expressions": exprs, "x_min": x_min, "x_max": x_max, "samples": 360, "discrete": discrete, "x_label": "n" if discrete else "x", "y_label": y_lbl},
+                    "data": {
+                        "title": title,
+                        "variable": indep_var,
+                        "expressions": exprs,
+                        "x_min": x_min,
+                        "x_max": x_max,
+                        "samples": 360,
+                        "discrete": False,
+                        "x_label": indep_var,
+                        "y_label": dep_lbl,
+                        "source_mode": "deterministic_expression",
+                    },
                 },
                 "response_mode": ResponseMode.CHART_EXPLANATION,
             }
 
-    # 3. Educational SVG Diagrams
-    diag_map: list[tuple[tuple[str, ...], str, dict[str, Any]]] = [
-        (("binary search tree", "bst "), "bst", {"title": "Binary Search Tree (BST)", "values": [50, 30, 70, 20, 40, 60, 80]}),
-        (("avl tree",), "avl_tree", {"title": "Balanced AVL Tree", "values": [30, 20, 40, 10, 25, 35, 50]}),
-        (("binary tree",), "binary_tree", {"title": "Binary Tree Structure", "values": [1, 2, 3, 4, 5, 6, 7]}),
-        (("doubly linked list",), "doubly_linked_list", {"title": "Doubly Linked List", "items": ["10", "24", "37", "55"]}),
-        (("linked list",), "linked_list", {"title": "Singly Linked List", "items": ["Head: 12", "25", "48", "NULL"]}),
-        (("hash table",), "hash_table", {"title": "Hash Table Buckets", "items": ["k1→B0", "k2→B2", "k3→B2 (chaining)", "k4→B4"]}),
-        (("memory hierarchy",), "memory_hierarchy", {"title": "Computer Memory Hierarchy", "levels": [
-            {"label": "Registers", "detail": "~1 KB • < 1 ns"},
-            {"label": "L1 / L2 / L3 Cache", "detail": "64 KB – 16 MB • 1–12 ns"},
-            {"label": "Main RAM (DDR5)", "detail": "16 GB • ~60 ns"},
-            {"label": "NVMe SSD Storage", "detail": "512 GB • ~50 µs"},
-        ]}),
-        (("cache mapping",), "cache_mapping", {"title": "Direct & Set-Associative Cache Mapping"}),
-        (("cpu pipeline", "instruction pipeline", "pipeline"), "pipeline", {"title": "5-Stage CPU Instruction Pipeline", "items": ["IF (Fetch)", "ID (Decode)", "EX (Execute)", "MEM (Memory)", "WB (Writeback)"]}),
-        (("cpu block", "data path", "datapath"), "cpu_datapath", {"title": "CPU Datapath & Control Unit"}),
-        (("stack",), "stack", {"title": "Stack (LIFO)", "items": ["10", "20", "30 (Top)"]}),
-        (("queue",), "queue", {"title": "Queue (FIFO)", "items": ["Front: A", "B", "C", "Rear: D"]}),
-        (("heap",), "heap", {"title": "Max-Heap Structure", "values": [95, 78, 82, 40, 61, 55, 70]}),
-        (("time-shifting", "convolution"), "convolution", {"title": "Signal Transformation & Convolution Flow", "items": ["x[n]", "Flip h[-k]", "Shift h[n-k]", "Multiply", "Sum y[n]"]}),
-    ]
-    if any(w in low for w in ("diagram", "illustrate", "figure", "teach me", "explain", "show ", "draw ", "visuali", "structure of")):
-        for keys, kind, extra_data in diag_map:
-            if any(k in eff_low for k in keys):
-                return {
-                    "component": {"version": 1, "type": "educational_diagram", "title": extra_data["title"], "data": {"kind": kind, **extra_data}},
-                    "response_mode": ResponseMode.DIAGRAM_EXPLANATION,
-                }
-
-    # 4. Algorithm Flowcharts / Decision Trees
-    if "flowchart" in eff_low or "decision tree" in eff_low:
-        return {
-            "component": {
-                "version": 1,
-                "type": "flowchart",
-                "title": "Algorithm Flowchart" if "sort" in eff_low or "search" in eff_low else "Process Flowchart",
-                "data": {"auto_from_topic": (resolved_topic or cmd)[:120]},
-            },
-            "response_mode": ResponseMode.DIAGRAM_EXPLANATION,
-        }
-
-    # 5. Explicit Numeric Data Charts
+    # 3. Explicit Numeric Data Charts (only when exact label:value pairs appear verbatim)
     if any(k in low for k in ("bar chart", "pie chart", "donut chart", "line chart", "scatter plot", "histogram")) and re.search(r"\d", cmd):
         ctype = "bar_chart"
         if "donut" in low:
@@ -1518,7 +1567,6 @@ def detect_canvas_request(
             ctype = "scatter_plot"
         elif "histogram" in low:
             ctype = "histogram"
-        # Extract label:number pairs if given directly in prompt
         pairs = re.findall(r"([A-Za-z][A-Za-z0-9 _\-]{0,22}?)\s*[:=]\s*(-?\d+(?:\.\d+)?)", cmd)
         if pairs:
             return {
@@ -1714,6 +1762,8 @@ def build_task_contract(
             rmode = ResponseMode.INTERACTIVE_EXPLANATION
         elif any(d.type in (DeliverableType.FLOWCHART, DeliverableType.DIAGRAM) for d in deliverables):
             rmode = ResponseMode.DIAGRAM_EXPLANATION
+        elif any(d.type == DeliverableType.COMPARISON for d in deliverables):
+            rmode = ResponseMode.COMPARISON
         elif any(d.type == DeliverableType.MARKDOWN and d.required for d in deliverables) or len(deliverables) > 1:
             rmode = ResponseMode.MIXED_RICH
         else:
@@ -1752,11 +1802,12 @@ def build_task_contract(
             canvas_hint=canvas_req or {},
         )
 
-    # 5. Pure Knowledge Explanation / Comparison / Tutorial / Pure Write-Code (Direct Streaming Chat)
-    if decision.kind == "chat" or (code_only_visual and not _EXPLICIT_CODE_EXEC_RE.search(cmd)):
+    # 5. Pure Knowledge Explanation / Comparison / Tutorial / Educational Coding (Direct Streaming Chat, 0 external tools)
+    has_exec = bool(_EXPLICIT_CODE_EXEC_STRICT_RE.search(cmd) or _EXPLICIT_CODE_EXEC_RE.search(cmd))
+    if (decision.kind == "chat" or (code_only_visual and not has_exec)) and not has_exec:
         rmode = ResponseMode.DETAILED_EXPLANATION
         intent_cat = IntentCategory.KNOWLEDGE_EXPLANATION
-        if code_only_visual or code_requested or any(w in cmd_l for w in ("write a python", "write a c", "write a java", "algorithm", "function in", "code example", "python code")):
+        if code_only_visual or code_requested or _EDU_CODING_QA_RE.search(cmd) or any(w in cmd_l for w in ("write a python", "write a c", "write a java", "algorithm", "function in", "code example", "python code")):
             rmode = ResponseMode.PROGRAMMING
             intent_cat = IntentCategory.CODE_GENERATION
         elif any(w in cmd_l for w in ("compare", "versus", " vs ", "difference between")):
@@ -1781,11 +1832,27 @@ def build_task_contract(
             code_requested=code_requested,
             resolved_context_topic=resolved_topic,
             allowed_tools=[],
-            required_outcomes=[OutcomeRequirement("answer_streamed", "Relevant formatted answer delivered")],
+            forbidden_tools=[
+                "code_runner",
+                "browser_control",
+                "desktop_automation",
+                "file_manager",
+                "office_suite",
+                "content_generator",
+                "visualizer",
+            ],
+            required_outcomes=[
+                OutcomeRequirement("answer_streamed", "Relevant formatted answer delivered"),
+                *(
+                    [OutcomeRequirement("source_code_included", "Requested source code block included cleanly")]
+                    if code_requested
+                    else []
+                ),
+            ],
         )
 
     # 6. Code Execution & Compilation Tasks
-    if _EXPLICIT_CODE_EXEC_RE.search(cmd) and not any(w in cmd_l for w in ("word", ".docx", ".pptx", ".xlsx")):
+    if has_exec and not any(w in cmd_l for w in ("word", ".docx", ".pptx", ".xlsx")):
         return TaskContract(
             raw_command=raw,
             normalized_command=cmd,
@@ -1793,6 +1860,8 @@ def build_task_contract(
             response_mode=ResponseMode.PROGRAMMING,
             objective=f"Write, compile/execute, and verify code with tests: {raw[:100]}",
             entities=entities,
+            deliverables=[DeliverableSpec(type=DeliverableType.ACTION, required=True, detail="Verified compilation/execution output")] + deliverables,
+            code_requested=True,
             allowed_tools=["code_runner", "file_manager"],
             forbidden_tools=["browser_control", "content_generator", "office_suite"],
             required_outcomes=[
@@ -1802,7 +1871,7 @@ def build_task_contract(
         )
 
     # 7. File Management Tasks
-    if any(w in cmd_l for w in ("organize", "duplicate", "zip ", "unzip ", "rename file", "downloads folder")) and not any(w in cmd_l for w in ("search web", "youtube", "chrome")):
+    if any(w in cmd_l for w in ("organize", "duplicate", "zip ", "unzip ", "rename file", "downloads folder", "list files", "clean up")) and not any(w in cmd_l for w in ("search web", "youtube", "chrome")):
         return TaskContract(
             raw_command=raw,
             normalized_command=cmd,
@@ -1810,8 +1879,9 @@ def build_task_contract(
             response_mode=ResponseMode.ACTION_RESULT,
             objective=f"Safely inspect/organize files as requested: {raw[:100]}",
             entities=entities,
+            deliverables=deliverables,
             allowed_tools=["file_manager"],
-            forbidden_tools=["browser_control", "content_generator"],
+            forbidden_tools=["browser_control", "content_generator", "code_runner"],
             required_outcomes=[OutcomeRequirement("file_op", "File operation completed safely with approval where required")],
         )
 
@@ -1829,15 +1899,16 @@ def build_task_contract(
             application=app,
             service=svc,
             entities=entities,
+            deliverables=deliverables,
             allowed_tools=["desktop_automation", "browser_control"] + (["content_generator", "office_suite"] if is_research and any(w in cmd_l for w in ("report", "save", "word", "pdf")) else []),
-            forbidden_tools=[] if is_research else ["content_generator", "office_suite", "code_runner"],
+            forbidden_tools=["code_runner"] if is_research else ["content_generator", "office_suite", "code_runner"],
             required_outcomes=[
                 *([] if not app else [OutcomeRequirement("app_open", f"{app} opened")]),
                 OutcomeRequirement("browser_verified", "Target page loaded or research retrieved"),
             ],
         )
 
-    # 9. PowerPoint / Excel / Combined Workflow (including compact LLM contract fallback when unknown)
+    # 9. PowerPoint / Excel / Document Creation
     if any(w in cmd_l for w in ("powerpoint", "presentation", ".pptx", "slides", "excel", "spreadsheet", ".xlsx", "expense tracker", "word", ".docx", ".pdf")):
         return TaskContract(
             raw_command=raw,
@@ -1846,41 +1917,174 @@ def build_task_contract(
             response_mode=ResponseMode.ARTIFACT_RESULT,
             objective=f"Create and verify requested deliverable: {raw[:110]}",
             entities=entities,
+            deliverables=deliverables,
             allowed_tools=["content_generator", "office_suite", "file_manager", "desktop_automation"],
             forbidden_tools=["code_runner"],
             required_outcomes=[OutcomeRequirement("file_verified", "Requested deliverable saved & verified on disk")],
         )
 
-    # 10. General Combined Workflow (optionally refined cleanly via compact JSON if inference is passed & offline available)
-    contract = TaskContract(
+    # 10. Least-Privilege Fallback + Bounded Classifier for Genuinely Ambiguous Actionable Requests
+    has_ambiguous_action = bool(
+        has_att
+        or _CONSEQUENTIAL_FILE_OR_SYSTEM_RE.search(cmd)
+        or re.search(r"\b(?:downloads|documents|desktop|files?|folder|directory|app|window|web|online|system)\b", cmd_l)
+    )
+    if not has_ambiguous_action:
+        return TaskContract(
+            raw_command=raw,
+            normalized_command=cmd,
+            intent=IntentCategory.CODE_GENERATION if code_requested else IntentCategory.KNOWLEDGE_EXPLANATION,
+            response_mode=ResponseMode.PROGRAMMING if code_requested else ResponseMode.DETAILED_EXPLANATION,
+            objective=f"Answer concisely and clearly without external tools: {raw[:120]}",
+            topic=clean_topic,
+            entities=entities,
+            deliverables=deliverables,
+            code_requested=code_requested,
+            resolved_context_topic=resolved_topic,
+            allowed_tools=[],
+            forbidden_tools=["code_runner", "browser_control", "desktop_automation", "file_manager", "office_suite", "content_generator", "visualizer"],
+            required_outcomes=[OutcomeRequirement("answer_streamed", "Relevant direct explanation delivered")],
+        )
+
+    _VALID_INTENT_TOOLS: dict[str, tuple[list[str], str]] = {
+        IntentCategory.GENERAL_CONVERSATION: ([], ResponseMode.SHORT_ANSWER),
+        IntentCategory.KNOWLEDGE_EXPLANATION: ([], ResponseMode.DETAILED_EXPLANATION),
+        IntentCategory.CODE_GENERATION: ([], ResponseMode.PROGRAMMING),
+        IntentCategory.VISUALIZATION: (["visualizer"], ResponseMode.MIXED_RICH),
+        IntentCategory.INTERACTIVE_EXPLANATION: (["visualizer"], ResponseMode.INTERACTIVE_EXPLANATION),
+        IntentCategory.FILE_MANAGEMENT: (["file_manager"], ResponseMode.ACTION_RESULT),
+        IntentCategory.DOCUMENT_CREATION: (["content_generator", "office_suite", "file_manager"], ResponseMode.ARTIFACT_RESULT),
+        IntentCategory.CODE_EXECUTION: (["code_runner", "file_manager"], ResponseMode.PROGRAMMING),
+        IntentCategory.BROWSER_OPERATION: (["browser_control", "desktop_automation"], ResponseMode.ACTION_RESULT),
+        IntentCategory.WEB_RESEARCH: (["browser_control", "desktop_automation"], ResponseMode.RESEARCH_REPORT),
+        IntentCategory.MEDIA_PLAYBACK: (["desktop_automation", "browser_control"], ResponseMode.ACTION_RESULT),
+        IntentCategory.DESKTOP_OPERATION: (["desktop_automation", "system_info"], ResponseMode.ACTION_RESULT),
+    }
+    known_tools = {
+        "visualizer",
+        "file_manager",
+        "office_suite",
+        "content_generator",
+        "code_runner",
+        "browser_control",
+        "desktop_automation",
+        "system_info",
+    }
+
+    if inference_manager is not None:
+        try:
+            from models.base_client import parse_llm_json_response
+
+            prompt = (
+                f"Classify this ambiguous request into ONE intent and minimal allowed tools without inventing facts.\n"
+                f"Request: {raw}\n"
+                f"Entities: {[e.raw_text for e in entities]}\n"
+                'JSON schema: {"intent":"general_conversation|knowledge_explanation|code_generation|file_management|document_creation|code_execution|browser_operation|web_research|desktop_operation|visualization","objective":"...","allowed_tools":["tool1"],"deliverables":["markdown|file|source_code|mathematical_graph"]}'
+            )
+            jr_raw = inference_manager.generate_json(
+                prompt=prompt,
+                system_prompt="Classify user intent accurately with least-privilege tools. Never rewrite proper nouns.",
+                max_tokens=180,
+            )
+            jr = parse_llm_json_response(jr_raw)
+            parsed = jr.parsed if (jr.success and isinstance(jr.parsed, dict)) else None
+            if parsed:
+                c_intent = str(parsed.get("intent") or "").strip().lower()
+                if c_intent in _VALID_INTENT_TOOLS:
+                    default_tools, c_mode = _VALID_INTENT_TOOLS[c_intent]
+                    raw_tools = parsed.get("allowed_tools")
+                    if c_intent in (
+                        IntentCategory.GENERAL_CONVERSATION,
+                        IntentCategory.KNOWLEDGE_EXPLANATION,
+                        IntentCategory.CODE_GENERATION,
+                    ):
+                        c_allowed: list[str] = []
+                    elif isinstance(raw_tools, list) and raw_tools:
+                        req_t = [str(t).strip() for t in raw_tools if str(t).strip() in known_tools]
+                        scoped_pool = set(default_tools) or known_tools
+                        c_allowed = [t for t in req_t if t in scoped_pool] or list(default_tools)
+                    else:
+                        c_allowed = list(default_tools)
+
+                    c_delivs = list(deliverables)
+                    raw_delivs = parsed.get("deliverables")
+                    if isinstance(raw_delivs, list) and raw_delivs:
+                        deliv_alias = {"file": DeliverableType.DOCUMENT, "code_execution": DeliverableType.ACTION}
+                        valid_deliv_types = {
+                            DeliverableType.MARKDOWN,
+                            DeliverableType.SOURCE_CODE,
+                            DeliverableType.ACTION,
+                            DeliverableType.DOCUMENT,
+                            DeliverableType.MATHEMATICAL_GRAPH,
+                            DeliverableType.INTERACTIVE_WIDGET,
+                            DeliverableType.DATA_CHART,
+                            DeliverableType.DIAGRAM,
+                            DeliverableType.FLOWCHART,
+                        }
+                        mapped_delivs = []
+                        for dt in raw_delivs:
+                            canon_dt = deliv_alias.get(str(dt).strip().lower(), str(dt).strip())
+                            if canon_dt in valid_deliv_types:
+                                mapped_delivs.append(DeliverableSpec(type=canon_dt, required=True, detail="Classified deliverable"))
+                        if mapped_delivs:
+                            c_delivs = mapped_delivs
+
+                    c_forbidden = sorted(t for t in known_tools if t not in set(c_allowed))
+                    c_obj = str(parsed.get("objective") or raw[:160])[:180]
+                    c_outcomes = (
+                        [OutcomeRequirement("answer_streamed", "Relevant direct response delivered")]
+                        if not c_allowed
+                        else [OutcomeRequirement("objective_done", f"Accomplish cleanly: {c_obj[:90]}")]
+                    )
+                    return TaskContract(
+                        raw_command=raw,
+                        normalized_command=cmd,
+                        intent=c_intent,
+                        response_mode=c_mode,
+                        objective=c_obj,
+                        topic=clean_topic,
+                        entities=entities,
+                        deliverables=c_delivs,
+                        code_requested=code_requested or (c_intent == IntentCategory.CODE_GENERATION),
+                        resolved_context_topic=resolved_topic,
+                        allowed_tools=c_allowed,
+                        forbidden_tools=c_forbidden,
+                        required_outcomes=c_outcomes,
+                    )
+        except Exception:
+            pass
+
+    # Deterministic least-privilege minimal subset when offline/unclassified (NEVER all 8 tools!)
+    minimal_tools: list[str] = []
+    if re.search(r"\b(?:downloads|documents|files?|folder|directory)\b", cmd_l):
+        minimal_tools = ["file_manager"]
+        fallback_intent = IntentCategory.FILE_MANAGEMENT
+        fallback_mode = ResponseMode.ACTION_RESULT
+    elif has_att:
+        minimal_tools = ["file_manager"]
+        fallback_intent = IntentCategory.FILE_MANAGEMENT
+        fallback_mode = ResponseMode.ACTION_RESULT
+    else:
+        fallback_intent = IntentCategory.GENERAL_CONVERSATION
+        fallback_mode = ResponseMode.CLARIFICATION
+
+    return TaskContract(
         raw_command=raw,
         normalized_command=cmd,
-        intent=IntentCategory.COMBINED_WORKFLOW,
-        response_mode=ResponseMode.MIXED_RICH if canvas_req else ResponseMode.ACTION_RESULT,
+        intent=fallback_intent,
+        response_mode=fallback_mode,
         objective=raw[:160],
         topic=clean_topic,
         entities=entities,
         deliverables=deliverables,
         code_requested=code_requested,
         resolved_context_topic=resolved_topic,
-        allowed_tools=["visualizer", "file_manager", "office_suite", "content_generator", "code_runner", "browser_control", "desktop_automation", "system_info"],
-        required_outcomes=[OutcomeRequirement("objective_done", f"Accomplish: {raw[:90]}")],
-    )
-    if inference_manager is not None:
-        try:
-            prompt = (
-                f"Classify user command into ONE intent and concise objective without renaming entities.\n"
-                f"Command: {raw}\n"
-                f"Extracted exact entities: {[e.raw_text for e in entities]}\n"
-                'JSON schema: {"intent":"general_conversation|knowledge_explanation|web_research|desktop_operation|browser_operation|media_playback|file_management|document_creation|code_execution|visualization|combined_workflow","objective":"...","allowed_tools":["tool1"]}'
+        allowed_tools=minimal_tools,
+        forbidden_tools=sorted(t for t in known_tools if t not in set(minimal_tools)),
+        required_outcomes=[
+            OutcomeRequirement(
+                "objective_done" if minimal_tools else "clarification_or_direct",
+                f"Accomplish safely or clarify: {raw[:90]}",
             )
-            jr = inference_manager.generate_json(prompt=prompt, system_prompt="Classify user intent accurately. Never rewrite proper nouns.", max_tokens=180)
-            if jr.success and jr.text:
-                parsed = json.loads(jr.text)
-                if isinstance(parsed, dict) and parsed.get("objective"):
-                    contract.objective = str(parsed["objective"])[:180]
-                    if parsed.get("intent"):
-                        contract.intent = str(parsed["intent"])
-        except Exception:
-            pass
-    return contract
+        ],
+    )

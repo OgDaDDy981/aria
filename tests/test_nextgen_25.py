@@ -618,8 +618,13 @@ class TestAriaNextGen25(unittest.TestCase):
 
     def test_22_ui_educational_diagram_bst(self) -> None:
         from playwright.sync_api import sync_playwright
-        hint = detect_canvas_request("Illustrate a binary search tree diagram")["component"]
-        _, clean_comp, _ = validate_visual_component(hint)
+        self.assertIsNone(detect_canvas_request("Illustrate a binary search tree diagram"))
+        _, clean_comp, _ = validate_visual_component({
+            "version": 1,
+            "type": "educational_diagram",
+            "title": "Binary Search Tree",
+            "data": {"kind": "bst", "title": "Binary Search Tree", "values": [50, 30, 70, 20, 40, 60, 80]},
+        })
         with sync_playwright() as pw:
             browser, page, errs, _ = self._open_ui(pw)
             try:
@@ -660,8 +665,16 @@ class TestAriaNextGen25(unittest.TestCase):
 
     def test_24_ui_interactive_widgets_zero_llm(self) -> None:
         from playwright.sync_api import sync_playwright
-        ci_comp = detect_canvas_request("Create an interactive compound interest calculator")["component"]
-        bs_comp = detect_canvas_request("Interactive binary search visualization")["component"]
+        self.assertIsNone(detect_canvas_request("Create an interactive compound interest calculator"))
+        self.assertIsNone(detect_canvas_request("Interactive binary search visualization"))
+        _, ci_comp, _ = validate_visual_component({
+            "version": 1, "type": "interactive_calculator", "title": "Compound Interest Calculator",
+            "data": {"template": "compound_interest", "params": {"principal": 10000, "rate": 7.5, "years": 10, "compounds_per_year": 12}},
+        })
+        _, bs_comp, _ = validate_visual_component({
+            "version": 1, "type": "interactive_demo", "title": "Interactive Binary Search",
+            "data": {"template": "binary_search_demo", "params": {"array": [10, 20, 30, 40, 50, 60, 70, 80, 90], "target": 40}},
+        })
         with sync_playwright() as pw:
             browser, page, errs, _ = self._open_ui(pw)
             chat_calls = []
@@ -697,7 +710,10 @@ class TestAriaNextGen25(unittest.TestCase):
         conv = db.create_conversation("[NEXTGEN_TEST] UI Persist")
         cid = conv["id"]
         self.created_convs.append(cid)
-        ci_comp = detect_canvas_request("Create an interactive compound interest calculator")["component"]
+        _, ci_comp, _ = validate_visual_component({
+            "version": 1, "type": "interactive_calculator", "title": "Compound Interest Calculator",
+            "data": {"template": "compound_interest", "params": {"principal": 10000, "rate": 7.5, "years": 10, "compounds_per_year": 12}},
+        })
         mid = db.add_message(
             "assistant",
             "Use the interactive calculator below.",
