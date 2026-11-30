@@ -31,6 +31,8 @@ class LLMResponse:
     success: bool = True
     error: str | None = None
     user_cancelled: bool = False
+    done_reason: str = ""
+    truncated: bool = False
 
 
 class BaseLLMClient(ABC):

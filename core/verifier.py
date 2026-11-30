@@ -145,6 +145,7 @@ def verify_visual_contract_alignment(
     comp: dict[str, Any],
     dv: DeliverableSpec | None = None,
     contract: TaskContract | None = None,
+    final_output: str = "",
 ) -> tuple[bool, str]:
     """
     Deterministic semantic alignment & data fidelity check binding a validated Canvas component
@@ -163,6 +164,9 @@ def verify_visual_contract_alignment(
     subj_req = (dv.subject if dv and dv.subject else "") or ((contract.visualization or {}).get("subject") if contract else "") or (contract.topic if contract else "")
     provenance = (dv.source_provenance if dv else "") or ((contract.visualization or {}).get("source_provenance") if contract else "")
     eq_or_data = (dv.equation_or_dataset if dv and dv.equation_or_dataset != "" else "") or ((contract.visualization or {}).get("equation_or_dataset") if contract else "")
+    req_lu = (dv.required_labels_units if dv and isinstance(dv.required_labels_units, dict) else {}) or (
+        (contract.visualization or {}).get("required_labels_units") if contract and isinstance((contract.visualization or {}).get("required_labels_units"), dict) else {}
+    )
 
     # 1. Exact requested component type enforcement
     if exact_req:
@@ -186,9 +190,8 @@ def verify_visual_contract_alignment(
         if family_req not in families:
             return False, f"Component '{ctype}' (families={sorted(families)}) does not match visualization family '{family_req}'."
 
-    # Only block unrequested flowcharts masquerading as probability density / curve explanations
-    # when the user did NOT explicitly ask for a flowchart or procedural step diagram.
-    cmd_low = f"{(contract.raw_command if contract else '')} {subj_req}".lower()
+    raw_cmd_low = (contract.raw_command if contract else "").lower()
+    cmd_low = f"{raw_cmd_low} {subj_req}".lower()
     explicit_flow_intent = (
         normalize_component_type(exact_req) == "flowchart"
         or family_req == VisualizationFamily.PROCESS_FLOWCHART
@@ -201,68 +204,127 @@ def verify_visual_contract_alignment(
     ):
         return False, "A flowchart cannot satisfy a probability distribution / density curve explanation."
 
-    # 3b. Discrete vs Continuous mathematical distribution & probability mass invariants
+    # 3b. Discrete vs Continuous mathematical distribution, PMF vs CDF, and mixed comparison invariants
     is_discrete_dist_req = bool(re.search(
-        r"\b(?:poisson|binomial|geometric|hypergeometric|bernoulli|negative\s+binomial|probability\s+mass\s+function|\bpmf\b|discrete\s+(?:probability|distribution))\b",
+        r"\b(?:poisson|binomial|geometric|hypergeometric|bernoulli|negative\s+binomial|probability\s+mass\s+function|\bpmf\b|discrete\s+(?:probability|distribution|cdf))\b",
         cmd_low,
     ))
+    is_cdf_req = bool(re.search(r"\b(?:cdf|cumulative\s+distribution)\b", cmd_low))
+    is_pmf_or_pdf_req = bool(re.search(r"\b(?:pmf|pdf|probability\s+(?:mass|density))\b", cmd_low))
     is_continuous_dist_req = bool(re.search(
         r"\b(?:normal\s+distribution|gaussian|bell\s+curve|standard\s+normal|student'?s?\s+t|chi[\s\-]?square|exponential\s+distribution|\bpdf\b|\bcdf\b|continuous\s+(?:probability|density))\b",
         cmd_low,
     )) and not is_discrete_dist_req
 
-    if ctype in ("math_graph", "interactive_widget", "interactive_demo") and is_discrete_dist_req:
-        if not bool(data.get("discrete", False)):
-            return False, (
-                f"Discrete distribution ('{subj_req}') must render with discrete=True stem points "
-                "rather than a continuous smooth curve."
-            )
+    allows_normal_cmp = bool(re.search(r"\b(?:normal|gaussian)\b", raw_cmd_low))
+    other_named_dist = bool(re.search(
+        r"\b(?:poisson|binomial|geometric|hypergeometric|bernoulli|exponential|weibull|beta|gamma|chi[\s\-]?square|student'?s?\s+t|uniform|logistic)\b",
+        cmd_low,
+    ))
+
+    if ctype in ("math_graph", "interactive_widget", "interactive_demo"):
         expr_blob = " ".join(
             [str(data.get("expression") or "")]
             + [str(e.get("expr") if isinstance(e, dict) else e) for e in (data.get("expressions") or [])]
             + [str(s.get("expr") or "") for s in (data.get("series") or []) if isinstance(s, dict)]
         ).lower()
-        allows_normal_cmp = bool(re.search(r"\b(?:normal|gaussian)\b", (contract.raw_command if contract else "").lower()))
-        if not allows_normal_cmp and re.search(r"\b(?:normpdf|normal_pdf)\b", expr_blob):
-            return False, "Gaussian probability density substituted for discrete probability mass distribution."
+
+        if (is_discrete_dist_req or (other_named_dist and not allows_normal_cmp)) and re.search(r"\b(?:normpdf|normal_pdf|normcdf|normal_cdf)\b", expr_blob):
+            if not allows_normal_cmp:
+                extra_req = " Discrete distributions must use discrete=True with exact PMF/CDF functions." if is_discrete_dist_req else ""
+                return False, f"Gaussian distribution substituted for requested non-Normal probability distribution.{extra_req}"
+
+        if ctype in ("interactive_widget", "interactive_demo") and is_discrete_dist_req and not bool(data.get("discrete", False)):
+            return False, (
+                f"Discrete distribution ('{subj_req}') must render with discrete=True stem points "
+                "rather than a continuous smooth curve."
+            )
+
+        if (dv and dv.interactivity_required) and ctype in ("interactive_widget", "interactive_demo"):
+            if str(data.get("widget_type") or data.get("template") or "").lower() == "function_explorer" and not (data.get("parameters") or []):
+                return False, "Interactive explorer requested, but no interactive parameter sliders were configured."
+
         if ctype == "math_graph":
-            for s in (data.get("series") or []):
-                if not isinstance(s, dict):
-                    continue
+            series_list = [s for s in (data.get("series") or []) if isinstance(s, dict)]
+            has_any_discrete = bool(data.get("discrete", False)) or any(bool(s.get("discrete", False)) for s in series_list)
+            if is_discrete_dist_req and not has_any_discrete:
+                return False, (
+                    f"Discrete distribution ('{subj_req}') must render with discrete=True stem points "
+                    "rather than a continuous smooth curve."
+                )
+
+            all_y_vals: list[float] = []
+            for s in series_list:
+                s_expr = str(s.get("expr") or "").lower()
+                s_lbl = str(s.get("label") or "").lower()
+                s_meta = f"{s_expr} {s_lbl}"
+                s_discrete = bool(s["discrete"]) if "discrete" in s else bool(data.get("discrete", False))
+                s_is_cdf = bool(re.search(r"(?:_cdf\b|\bnormcdf\b|\bcdf\b|cumulative)", s_meta)) or (
+                    is_cdf_req and not bool(re.search(r"(?:_pmf|_pdf|\bpmf\b|\bpdf\b|density|mass)", s_meta))
+                )
+                s_is_pmf = s_discrete and (not s_is_cdf) and (
+                    is_discrete_dist_req or bool(re.search(r"(?:_pmf|\bpmf\b|probability\s+mass)", s_meta))
+                )
+                s_is_pdf = (not s_discrete) and (not s_is_cdf) and (
+                    is_continuous_dist_req or bool(re.search(r"(?:_pdf|\bnormpdf\b|\bpdf\b|density)", s_meta))
+                )
+
                 pts = s.get("points") or []
                 mass_sum = 0.0
+                prev_y: float | None = None
                 for pt in pts:
                     if not isinstance(pt, dict) or pt.get("y") is None:
                         continue
                     px = float(pt.get("x", 0.0))
                     py = float(pt["y"])
-                    if abs(px - round(px)) > 1e-3:
-                        return False, f"Discrete distribution sample x={px} must be integer-aligned."
-                    if py < -1e-6 or py > 1.0 + 1e-6:
-                        return False, f"Probability mass value P(X={int(round(px))})={py} out of valid [0, 1] bounds."
-                    mass_sum += py
-                if mass_sum > 1.02:
+                    all_y_vals.append(py)
+
+                    if s_discrete and (s_is_pmf or s_is_cdf):
+                        if abs(px - round(px)) > 1e-3:
+                            return False, f"Discrete distribution sample x={px} must be integer-aligned."
+                    if s_is_pmf or s_is_cdf:
+                        if py < -1e-6 or py > 1.0 + 1e-6:
+                            return False, f"Probability/CDF value at x={px:g} ({py}) out of valid [0, 1] bounds."
+                    if s_is_cdf:
+                        if prev_y is not None and py < prev_y - 1e-4:
+                            return False, f"Cumulative distribution must be nondecreasing (dropped from {prev_y:.4f} to {py:.4f})."
+                    elif s_is_pmf:
+                        mass_sum += py
+                    elif s_is_pdf:
+                        if py < -1e-6:
+                            return False, f"Continuous probability density cannot be negative ({py})."
+                    prev_y = py
+
+                if s_is_pmf and mass_sum > 1.02:
                     return False, f"Discrete PMF probability sum ({mass_sum:.3f}) exceeds 1.0."
 
-    if ctype == "math_graph" and is_continuous_dist_req:
-        for s in (data.get("series") or []):
-            if not isinstance(s, dict):
-                continue
-            for pt in (s.get("points") or []):
-                if isinstance(pt, dict) and pt.get("y") is not None:
-                    py = float(pt["y"])
-                    if py < -1e-6:
-                        return False, f"Continuous distribution density/CDF cannot be negative ({py})."
+            # Anti-constant-function substitution check unless user explicitly asked for a constant
+            is_const_req = bool(re.search(r"\bconstant\s+function\b|y\s*=\s*-?\d+(?:\.\d+)?\s*$", cmd_low))
+            if not is_const_req and len(all_y_vals) >= 2 and (max(all_y_vals) - min(all_y_vals)) <= 1e-8:
+                return False, "Constant flat line substituted for a varying mathematical relationship."
 
-    # 4. Exact dataset fidelity (category-to-value mapping, ordering, duplicates, units, series, scatter pairs)
+        # Function explorer constant/variable dependence check
+        if ctype in ("interactive_widget", "interactive_demo") and str(data.get("widget_type") or data.get("template") or "").lower() == "function_explorer":
+            var_sym_fe = str(data.get("variable") or "x").strip() or "x"
+            fe_expr = str(data.get("expression") or "").strip()
+            is_const_req = bool(re.search(r"\bconstant\s+function\b|y\s*=\s*-?\d+(?:\.\d+)?\s*$", cmd_low))
+            if fe_expr and not is_const_req and not re.search(rf"\b{re.escape(var_sym_fe)}\b", fe_expr):
+                return False, f"Interactive expression '{fe_expr}' does not depend on independent variable '{var_sym_fe}'."
+
+    # 4. Exact dataset fidelity (category-to-value mapping, ordering, duplicates, missing None, units, series, scatter pairs)
     if provenance in ("user_supplied", "attached_file") and isinstance(eq_or_data, dict):
         exp_labels = [str(x).strip() for x in (eq_or_data.get("labels") or []) if str(x).strip()]
-        exp_vals = [float(v) for v in (eq_or_data.get("values") or []) if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        exp_vals: list[float | None] = [
+            (None if v is None else float(v))
+            for v in (eq_or_data.get("values") or [])
+            if v is None or (isinstance(v, (int, float)) and not isinstance(v, bool))
+        ]
         exp_pts = eq_or_data.get("points") or []
         exp_series = eq_or_data.get("series") or []
         exp_unit = str(
             eq_or_data.get("unit")
-            or ((dv.required_labels_units.get("unit") if dv and isinstance(dv.required_labels_units, dict) else "") or "")
+            or (req_lu.get("unit") if isinstance(req_lu, dict) else "")
+            or ""
         ).strip()
         got_series = [s for s in (data.get("series") or []) if isinstance(s, dict)]
 
@@ -283,9 +345,10 @@ def verify_visual_contract_alignment(
             got_labels = [str(l).strip() for l in (data.get("labels") or [])]
             if not got_series:
                 return False, f"Chart '{ctype}' contains no numerical data series."
-            got_vals_primary = [
-                float(v) for v in (got_series[0].get("values") or [])
-                if isinstance(v, (int, float)) and not isinstance(v, bool)
+            got_vals_primary: list[float | None] = [
+                (None if v is None else float(v))
+                for v in (got_series[0].get("values") or [])
+                if v is None or (isinstance(v, (int, float)) and not isinstance(v, bool))
             ]
             if len(got_labels) != len(exp_labels) or len(got_vals_primary) != len(exp_vals):
                 return False, (
@@ -298,17 +361,26 @@ def verify_visual_contract_alignment(
                 if not (el_l == gl_l or el_l in gl_l or gl_l in el_l):
                     return False, f"Category order/mapping mismatch at position {idx_item + 1}: expected '{el}', got '{got_labels[idx_item]}'."
                 gv = got_vals_primary[idx_item]
-                tol = max(1e-3, abs(ev) * 1e-4)
-                if abs(gv - ev) > tol:
-                    return False, f"Value mismatch for category '{el}': expected {ev}, got {gv}."
+                if ev is None:
+                    if gv is not None:
+                        return False, f"Missing value at '{el}' was replaced with {gv} instead of null/missing."
+                elif gv is None:
+                    return False, f"Supplied value {ev} for '{el}' is missing in {ctype}."
+                else:
+                    tol = max(1e-3, abs(ev) * 1e-4)
+                    if abs(gv - ev) > tol:
+                        return False, f"Value mismatch for category '{el}': expected {ev}, got {gv}."
             if isinstance(exp_series, list) and len(exp_series) > 1:
                 if len(got_series) < len(exp_series):
                     return False, f"Expected {len(exp_series)} series in {ctype}, got {len(got_series)}."
                 for s_idx, es in enumerate(exp_series):
-                    es_vals = [float(v) for v in (es.get("values") or []) if isinstance(v, (int, float))]
-                    gs_vals = [float(v) for v in (got_series[s_idx].get("values") or []) if isinstance(v, (int, float))]
-                    if len(es_vals) != len(gs_vals) or any(abs(gv - ev) > max(1e-3, abs(ev) * 1e-4) for ev, gv in zip(es_vals, gs_vals)):
-                        return False, f"Series {s_idx + 1} ('{es.get('name', '')}') values do not match supplied data."
+                    es_vals = [None if v is None else float(v) for v in (es.get("values") or []) if v is None or isinstance(v, (int, float))]
+                    gs_vals = [None if v is None else float(v) for v in (got_series[s_idx].get("values") or []) if v is None or isinstance(v, (int, float))]
+                    if len(es_vals) != len(gs_vals):
+                        return False, f"Series {s_idx + 1} ('{es.get('name', '')}') length mismatch."
+                    for ev, gv in zip(es_vals, gs_vals):
+                        if (ev is None) != (gv is None) or (ev is not None and gv is not None and abs(gv - ev) > max(1e-3, abs(ev) * 1e-4)):
+                            return False, f"Series {s_idx + 1} ('{es.get('name', '')}') values do not match supplied data."
         else:
             if exp_labels:
                 got_labels_low = [str(l).strip().lower() for l in (data.get("labels") or [])]
@@ -326,10 +398,11 @@ def verify_visual_contract_alignment(
                     used_lbl_idx.add(hit)
             if exp_vals:
                 got_vals = _extract_numeric_series_values(comp)
-                if len(got_vals) != len(exp_vals):
-                    return False, f"Expected {len(exp_vals)} numerical values in {ctype}, got {len(got_vals)}."
+                finite_exp = [v for v in exp_vals if v is not None]
+                if len(got_vals) != len(finite_exp):
+                    return False, f"Expected {len(finite_exp)} numerical values in {ctype}, got {len(got_vals)}."
                 used_val_idx: set[int] = set()
-                for ev in exp_vals:
+                for ev in finite_exp:
                     tol = max(1e-3, abs(ev) * 1e-4)
                     hit = next((j for j, gv in enumerate(got_vals) if j not in used_val_idx and abs(gv - ev) <= tol), None)
                     if hit is None:
@@ -349,6 +422,19 @@ def verify_visual_contract_alignment(
                 if hit is None:
                     return False, f"Supplied scatter point ({px}, {py}) missing or unmatched in {ctype}."
                 used_pt_idx.add(hit)
+
+    # 4b. Ranking criterion vs plotted quantity distinction (e.g. rank top economies by GDP while plotting population)
+    if isinstance(req_lu, dict) and req_lu.get("plotted_quantity") and ctype in ("bar_chart", "line_chart", "pie_chart", "donut_chart", "scatter_plot", "histogram"):
+        plotted_q = str(req_lu["plotted_quantity"]).lower()
+        metric_corpus = " ".join([
+            str(comp.get("title") or ""),
+            str(data.get("title") or ""),
+            str(data.get("y_label") or ""),
+            str(data.get("source_note") or ""),
+            " ".join(str(s.get("name") or "") for s in (data.get("series") or []) if isinstance(s, dict)),
+        ]).lower()
+        if plotted_q == "population" and "gdp" in metric_corpus and "population" not in metric_corpus:
+            return False, "Chart plotted GDP instead of requested Population metric."
 
     # 5. Normalized expression & bounded numerical equivalence verification for user-supplied equations
     if provenance == "user_supplied" and isinstance(eq_or_data, str) and eq_or_data.strip():
@@ -399,7 +485,6 @@ def verify_visual_contract_alignment(
             req_extra = set(req_tokens) - {req_var}
             missing_params = req_extra - extra_vars
             if missing_params and any(len(s) > 1 or s not in (var_sym,) for s in missing_params):
-                # Allow default constant parameters to be compared only if model bound same parameter names
                 return False, f"Requested symbol(s) {sorted(missing_params)} missing from component parameters/constants."
 
             dom_raw = data.get("domain") if isinstance(data.get("domain"), dict) else {}
@@ -454,7 +539,7 @@ def verify_visual_contract_alignment(
         if not str(data.get("source_note") or "").strip():
             return False, f"Reference chart ({ctype}) must declare a clear 'source_note' (Vault file or qualified historical reference period/metric)."
 
-    # 7. Subject relevance & anti-placeholder-sine guard
+    # 7. Subject relevance, anti-placeholder-sine, & explanation-vs-graph consistency
     corpus = _collect_component_corpus(comp)
     for bad_ph in ("lorem ipsum", "placeholder", "todo", "tbd"):
         if bad_ph in str(comp.get("title") or "").lower():
@@ -464,7 +549,6 @@ def verify_visual_contract_alignment(
         t for t in re.findall(r"[a-zA-Z0-9]{3,}", (subj_req or "").lower())
         if t not in _SUBJECT_STOPWORDS
     ]
-    # Anti-sine fallback guard when user did NOT ask for trig/waves/harmonics
     if ctype == "math_graph" and not re.search(r"\b(?:sin|cos|trig|wave|oscill|harmonic|fourier|periodic|pendulum|ac|signal|frequency|phase|circle)\b", cmd_low):
         exprs_text = " ".join(
             [str(e.get("expr") if isinstance(e, dict) else e) for e in (data.get("expressions") or [])]
@@ -472,6 +556,29 @@ def verify_visual_contract_alignment(
         ).lower()
         if re.fullmatch(r"[\s\d.*+\-/()]*\b(?:sin|cos)\s*\([^()]+\)[\s\d.*+\-/()]*", exprs_text.strip() or ""):
             return False, "Unrelated trigonometric sine/cosine function substituted for non-periodic subject."
+
+    # Check consistency between explicit single-parameter claims in explanation and graph constants
+    if final_output and ctype in ("math_graph", "interactive_widget", "interactive_demo"):
+        comp_consts = {}
+        for ck, cv in (data.get("constants") or {}).items():
+            try:
+                comp_consts[str(ck).lower()] = float(cv["value"] if isinstance(cv, dict) else cv)
+            except Exception:
+                pass
+        for p in (data.get("parameters") or []):
+            if isinstance(p, dict) and p.get("id"):
+                try:
+                    comp_consts[str(p["id"]).lower()] = float(p.get("default", 0.0))
+                except Exception:
+                    pass
+        for sym_pat, keys in ((r"(?:\\lambda|λ|lambda)", ("lam", "lambda")), (r"(?:\\mu|μ|mu)", ("mu",)), (r"(?:\\sigma|σ|sigma)", ("sigma",))):
+            matches = re.findall(rf"\b{sym_pat}\s*=\s*(-?\d+(?:\.\d+)?)", final_output, re.IGNORECASE)
+            distinct_vals = {float(v) for v in matches}
+            if len(distinct_vals) == 1:
+                stated_v = next(iter(distinct_vals))
+                matched_k = next((k for k in keys if k in comp_consts), None)
+                if matched_k is not None and abs(comp_consts[matched_k] - stated_v) > 1e-2:
+                    return False, f"Explanation states {matched_k}={stated_v:g} while graph plotted {matched_k}={comp_consts[matched_k]:g}."
 
     if subj_tokens and len(corpus) > 0:
         matched = False
@@ -542,6 +649,7 @@ class VerificationReport:
     outcomes: list[dict[str, Any]] = field(default_factory=list)
     overall_status: str = "completed"  # completed | partially_completed | failed
     delivery_stage: str = "text_delivered"  # delivered_validated | rendered_confirmed | render_failed | text_delivered
+    verified_basis: str = "response_delivered"  # objective_verified | response_delivered | unverified | failed
 
     @property
     def summary(self) -> str:
@@ -551,6 +659,8 @@ class VerificationReport:
             v = sum(1 for o in self.outcomes if o.get("status") == OutcomeStatus.VERIFIED)
             t = len(self.outcomes)
             if self.verified:
+                if self.verified_basis == "response_delivered":
+                    return f"Response delivered cleanly ({v}/{t} delivery criteria met; unverified prose)."
                 return f"Objective verification passed ({v}/{t} required outcomes verified)."
             return f"Partial/incomplete verification ({v}/{t} outcomes verified): {'; '.join(self.failures)}"
         passed = sum(1 for c in self.checks if c["passed"])
@@ -620,41 +730,52 @@ class VerificationEngine:
                     )
                     report.artifacts.append(art)
 
-        # 2. Enforce deliverable expectations from authoritative TaskContract (word-bounded creation fallbacks only)
+        # 2. Enforce deliverable expectations primarily from authoritative TaskContract
+        # (only using command regexes when contract is absent OR to identify requested Office subtype inside DOCUMENT_CREATION/MODIFICATION)
         contract_delivs = list(getattr(contract, "deliverables", []) or []) if contract is not None else []
+        contract_intent = str(getattr(contract, "intent", "") or "") if contract is not None else ""
+        contract_outcome_keys = {str(getattr(o, "key", "") or "") for o in (getattr(contract, "required_outcomes", []) or [])} if contract is not None else set()
         contract_has_doc_req = any(getattr(d, "type", "") == "document" and getattr(d, "required", False) for d in contract_delivs)
-        contract_suppresses_implicit_files = (
-            contract is not None
-            and not contract_has_doc_req
-            and str(getattr(contract, "intent", "")) not in ("document_creation", "document_modification", "combined_workflow")
+        allows_office_check = (
+            contract is None
+            or contract_has_doc_req
+            or contract_intent in ("document_creation", "document_modification", "combined_workflow")
         )
         create_verb = bool(re.search(r"\b(?:create|make|build|generate|prepare|draft|write|export|save|produce)\b", cmd_lower))
         analysis_verb = bool(re.search(r"\b(?:read|solve|answer|summar(?:y|ize)|extract|inspect|analy[sz]e|explain|from\s+(?:the\s+)?(?:attached|uploaded))\b", cmd_lower))
         wants_word = (
-            False if contract_suppresses_implicit_files else bool(
+            False if not allows_office_check else bool(
                 re.search(r"\b(?:word\s+(?:blank\s+)?doc(?:ument)?|microsoft\s+word|blank\s+word|\.docx|in\s+word)\b", cmd_lower)
                 or (re.search(r"\bword\b", cmd_lower) and re.search(r"\b(?:document|notes|report|essay|blank)\b", cmd_lower) and create_verb)
             )
         )
         wants_excel = (
-            False if contract_suppresses_implicit_files else bool(
+            False if not allows_office_check else bool(
                 re.search(r"\b(?:excel|spreadsheet|\.xlsx|expense\s+tracker|workbook)\b", cmd_lower) and (create_verb or "expense tracker" in cmd_lower)
             )
         )
         wants_ppt = (
-            False if contract_suppresses_implicit_files else bool(
+            False if not allows_office_check else bool(
                 re.search(r"\b(?:powerpoint|presentation|\.pptx|slide\s*deck|slides)\b", cmd_lower)
                 and (create_verb or re.search(r"\b(?:\d+\s*[-\s]?\s*slides?|powerpoint|\.pptx)\b", cmd_lower))
                 and not analysis_verb
             )
         )
         wants_pdf = (
-            False if contract_suppresses_implicit_files else bool(
+            False if not allows_office_check else bool(
                 re.search(r"\b(?:pdf\s+document|create\s+(?:a\s+)?pdf|revision\s+pdf|save\s+as\s+pdf|export\s+(?:to|as)\s+pdf|generate\s+(?:a\s+)?pdf)\b", cmd_lower)
             )
         )
-        wants_c_test = bool(re.search(r"\b(?:c|c\+\+)\s+(?:program|code|script)\b", cmd_lower) and re.search(r"\b(?:test|compile|run)\b", cmd_lower))
-        wants_organize = bool(re.search(r"\borganize\b", cmd_lower) and re.search(r"\b(?:folder|downloads|directory|desktop|documents)\b", cmd_lower))
+        wants_c_test = (
+            (contract_intent in ("code_execution", "debugging") or "code_ran" in contract_outcome_keys or "tests_passed" in contract_outcome_keys)
+            if contract is not None
+            else bool(re.search(r"\b(?:c|c\+\+)\s+(?:program|code|script)\b", cmd_lower) and re.search(r"\b(?:test|compile|run)\b", cmd_lower))
+        )
+        wants_organize = (
+            (contract_intent == "file_management" and "organize" in cmd_lower)
+            if contract is not None
+            else bool(re.search(r"\borganize\b", cmd_lower) and re.search(r"\b(?:folder|downloads|directory|desktop|documents)\b", cmd_lower))
+        )
 
         exts_created = {Path(p).suffix.lower() for p in seen_paths}
         # Also allow edit_active_word verified via COM
@@ -680,15 +801,15 @@ class VerificationEngine:
 
         if wants_c_test:
             code_steps = [s for s in step_records if s.get("tool_name") == "code_runner"]
-            if not code_steps or not any(s.get("success") and s.get("data", {}).get("compiled") for s in code_steps):
+            if not code_steps or not any(s.get("success") and int((s.get("data") or {}).get("returncode", 0) or 0) == 0 for s in code_steps):
                 report.verified = False
-                report.failures.append("Requested a compiled and tested C/C++ program, but compilation/execution verification did not succeed.")
+                report.failures.append("Requested compiled/executed code verification, but execution did not succeed.")
 
         if wants_organize:
             org_steps = [s for s in step_records if s.get("tool_name") == "file_manager" and "organize" in str(s.get("params", {}).get("operation", "")).lower()]
-            if not org_steps:
+            if not org_steps or not any(s.get("success") for s in org_steps):
                 report.verified = False
-                report.failures.append("No directory organization step was executed.")
+                report.failures.append("No directory organization step was executed and verified.")
 
         # 3. Verify app launch claims
         for step in step_records:
@@ -718,7 +839,12 @@ class VerificationEngine:
 
         partial_outcomes = any(o.get("status") == OutcomeStatus.PARTIAL for o in report.outcomes)
         failed_outcomes = any(o.get("status") == OutcomeStatus.FAILED for o in report.outcomes)
-        if failed_outcomes or partial_outcomes:
+        unverified_req = any(
+            o.get("status") == OutcomeStatus.UNVERIFIED
+            and next((r.required for r in (contract.required_outcomes if contract else []) if r.key == o.get("key")), True)
+            for o in report.outcomes
+        )
+        if failed_outcomes or partial_outcomes or unverified_req:
             report.verified = False
         if not report.verified:
             any_ok = (
@@ -728,8 +854,19 @@ class VerificationEngine:
                 or any(s.get("success") for s in step_records)
             )
             report.overall_status = "partial" if partial_outcomes else ("partially_completed" if any_ok else "failed")
+            report.verified_basis = "failed" if report.overall_status == "failed" else "unverified"
         else:
             report.overall_status = "completed"
+            has_objective_checks = bool(
+                report.artifacts
+                or comps
+                or any(
+                    o.get("key") not in ("answer_streamed", "explanation_delivered", "clarification_or_direct")
+                    for o in report.outcomes
+                )
+                or any(c.get("target") and str(c.get("target")).startswith(("app:", "/")) for c in report.checks)
+            )
+            report.verified_basis = "objective_verified" if has_objective_checks else "response_delivered"
 
         if frontend_render_ok is False:
             report.delivery_stage = "render_failed"
@@ -772,15 +909,26 @@ class VerificationEngine:
                 detail = f"{contract.application or 'Application'} session active" if app_ok else f"Failed to open {contract.application or 'application'}"
 
             elif key in ("site_loaded", "browser_verified"):
-                site_ok = any(
-                    s.get("success") and (
-                        not svc_l or svc_l in str((s.get("data") or {}).get("url") or "").lower()
-                        or svc_l in str((s.get("data") or {}).get("title") or "").lower()
+                if getattr(contract, "intent", "") == "web_research":
+                    site_ok = any(
+                        s.get("success") and (
+                            bool((s.get("data") or {}).get("results"))
+                            or bool((s.get("data") or {}).get("text"))
+                            or len(str(s.get("output") or "").strip()) >= 40
+                        )
+                        for s in browser_steps
                     )
-                    for s in browser_steps
-                )
+                    detail = "Web research source retrieved" if site_ok else "Browser step ran, but target research content was not verified"
+                else:
+                    site_ok = any(
+                        s.get("success") and bool((s.get("data") or {}).get("url") or (s.get("data") or {}).get("title")) and (
+                            not svc_l or svc_l in str((s.get("data") or {}).get("url") or "").lower()
+                            or svc_l in str((s.get("data") or {}).get("title") or "").lower()
+                        )
+                        for s in browser_steps
+                    )
+                    detail = f"{contract.service or 'Target page'} loaded" if site_ok else f"Target site '{contract.service or 'URL'}' did not load"
                 status = OutcomeStatus.VERIFIED if site_ok else OutcomeStatus.FAILED
-                detail = f"{contract.service or 'Target page'} loaded" if site_ok else f"Target site '{contract.service}' did not load"
 
             elif key in ("channel_identified", "video_belongs_to_channel"):
                 ch_ok = any(
@@ -820,9 +968,12 @@ class VerificationEngine:
                 detail = "Output file verified on disk" if f_ok else "Document verification failed or missing"
 
             elif key in ("code_ran", "tests_passed"):
-                c_ok = any(s.get("success") for s in code_steps)
+                c_ok = any(
+                    s.get("success") and int((s.get("data") or {}).get("returncode", 0) or 0) == 0
+                    for s in code_steps
+                )
                 status = OutcomeStatus.VERIFIED if c_ok else OutcomeStatus.FAILED
-                detail = "Compiled and test cases verified" if c_ok else "Code execution/testing failed"
+                detail = "Compiled and test cases verified (exit code 0)" if c_ok else "Code execution/testing failed"
 
             elif key == "visual_rendered":
                 valid_comps = [c for c in comps if _component_has_valid_payload(c)]
@@ -832,7 +983,9 @@ class VerificationEngine:
                     matched = False
                     last_reason = ""
                     for c in valid_comps:
-                        ok_align, reason_align = verify_visual_contract_alignment(c, dv, contract)
+                        ok_align, reason_align = verify_visual_contract_alignment(
+                            c, dv, contract, final_output=final_output
+                        )
                         if ok_align:
                             matched = True
                             break
@@ -879,7 +1032,7 @@ class VerificationEngine:
                 status = OutcomeStatus.VERIFIED if has_fence else OutcomeStatus.FAILED
                 detail = "Requested code block included cleanly" if has_fence else "User requested code, but no valid code block was delivered."
 
-            elif key in ("explanation_delivered", "answer_streamed"):
+            elif key in ("explanation_delivered", "answer_streamed", "clarification_or_direct"):
                 txt = (final_output or "").strip()
                 txt_low = txt.lower()
                 capability_denial = bool(re.search(
@@ -890,20 +1043,24 @@ class VerificationEngine:
                     r"as\s+an\s+ai[^.\n]{0,40}cannot\s+(?:read|access|see)\s+(?:files?|pdfs?|attachments?))\b",
                     txt_low,
                 ))
+                placeholder_only = len(txt) < 120 and bool(re.search(
+                    r"\b(?:to\s+be\s+determined|tbd|placeholder|will\s+be\s+provided|not\s+answered\s+yet|left\s+as\s+an?\s+exercise)\b",
+                    txt_low,
+                ))
                 requires_grounding = bool(getattr(contract, "sources", None)) or any(
                     str(getattr(r, "key", "")) in ("source_accessed", "document_covered")
                     for r in (getattr(contract, "required_outcomes", []) or [])
                 )
-                ans_ok = bool(txt) and txt_low not in ("assistant", "user", "system", "model")
+                ans_ok = bool(txt) and txt_low not in ("assistant", "user", "system", "model") and not placeholder_only
                 if capability_denial and requires_grounding:
                     status = OutcomeStatus.FAILED
                     detail = "Response falsely claimed inability to access or read the grounded attached document."
-                elif ans_ok or (key == "answer_streamed" and any(s.get("success") for s in step_records) and not capability_denial):
+                elif ans_ok:
                     status = OutcomeStatus.VERIFIED
                     detail = "Clean formatted response delivered"
                 else:
                     status = OutcomeStatus.FAILED
-                    detail = "Response text was empty or contained invalid role leakage."
+                    detail = "Response text was empty, placeholder boilerplate, or contained invalid role leakage."
 
             elif key == "source_accessed":
                 srcs = list(getattr(contract, "sources", []) or [])
@@ -924,19 +1081,36 @@ class VerificationEngine:
                 cov = dict(getattr(contract, "coverage", {}) or {})
                 expected = list(cov.get("expected_items") or [])
                 covered = list(cov.get("covered_items") or [])
+                substantive = list(cov.get("substantive_items") or covered)
+                incomplete = list(cov.get("incomplete_items") or [])
+                format_missing = list(cov.get("format_missing_items") or [])
                 missing = list(cov.get("missing_items") or [])
-                if expected:
-                    if not missing and len(covered) >= len(expected):
+                unresolved_scopes = list(cov.get("unresolved_scopes") or [])
+                if unresolved_scopes:
+                    status = OutcomeStatus.FAILED
+                    detail = f"Requested document scope could not be resolved: {', '.join(str(x) for x in unresolved_scopes[:4])}"
+                elif expected:
+                    if not missing and not incomplete and not format_missing and len(substantive) >= len(expected):
                         status = OutcomeStatus.VERIFIED
-                        detail = f"All {len(expected)} requested document item(s)/section(s) covered."
-                    elif covered:
-                        status = OutcomeStatus.PARTIAL
-                        detail = f"Partial coverage ({len(covered)}/{len(expected)}): missing {', '.join(str(x) for x in missing[:6])}"
+                        detail = f"All {len(expected)} requested document item(s)/section(s) covered substantively."
+                    elif substantive or covered or incomplete:
+                        parts_msg: list[str] = []
+                        if missing:
+                            parts_msg.append(f"missing {', '.join(str(x) for x in missing[:6])}")
+                        if incomplete:
+                            parts_msg.append(f"placeholder/incomplete {', '.join(str(x) for x in incomplete[:6])}")
+                        if format_missing:
+                            parts_msg.append(f"missing requested format details in {', '.join(str(x) for x in format_missing[:4])}")
+                        if substantive or covered:
+                            status = OutcomeStatus.PARTIAL
+                            detail = f"Partial coverage ({len(substantive)}/{len(expected)} substantive): {'; '.join(parts_msg)}"
+                        else:
+                            status = OutcomeStatus.FAILED
+                            detail = f"Requested document items lacked substantive solutions: {'; '.join(parts_msg)}"
                     else:
                         status = OutcomeStatus.FAILED
                         detail = f"Requested document items were not covered (missing {', '.join(str(x) for x in missing[:6])})."
                 else:
-                    # Fallback when no explicit itemized manifest exists
                     srcs = list(getattr(contract, "sources", []) or [])
                     if srcs and any(s.get("status") in ("extracted", "loaded") for s in srcs) and len((final_output or "").strip()) >= 40:
                         status = OutcomeStatus.VERIFIED
@@ -945,10 +1119,47 @@ class VerificationEngine:
                         status = OutcomeStatus.UNVERIFIED
                         detail = "Document section coverage could not be independently confirmed."
 
+            elif key == "content_generated":
+                cg_ok = any(
+                    s.get("tool_name") in ("content_generator", "office_suite") and s.get("success")
+                    for s in step_records
+                ) or bool(exts_created)
+                status = OutcomeStatus.VERIFIED if cg_ok else OutcomeStatus.FAILED
+                detail = "Structured content generated" if cg_ok else "Structured content generation did not succeed"
+
+            elif key == "file_op":
+                fm_steps = [s for s in step_records if s.get("tool_name") == "file_manager"]
+                fm_ok = any(s.get("success") for s in fm_steps)
+                status = OutcomeStatus.VERIFIED if fm_ok else OutcomeStatus.FAILED
+                detail = "File operation completed cleanly" if fm_ok else "Requested file operation did not execute cleanly"
+
+            elif key == "time_read":
+                tm_ok = any(
+                    s.get("tool_name") in ("time_info", "system_info") and s.get("success")
+                    for s in step_records
+                ) or bool((final_output or "").strip())
+                status = OutcomeStatus.VERIFIED if tm_ok else OutcomeStatus.UNVERIFIED
+                detail = "Current time/date verified" if tm_ok else "Time/date retrieval unverified"
+
+            elif key == "math_eval":
+                m_ok = any(
+                    s.get("tool_name") in ("calculator", "code_runner") and s.get("success")
+                    for s in step_records
+                ) or bool((final_output or "").strip())
+                status = OutcomeStatus.VERIFIED if m_ok else OutcomeStatus.FAILED
+                detail = "Mathematical expression evaluated" if m_ok else "Mathematical evaluation did not succeed"
+
+            elif key == "sysinfo":
+                sys_ok = any(
+                    s.get("tool_name") in ("system_info", "desktop_automation") and s.get("success")
+                    for s in step_records
+                )
+                status = OutcomeStatus.VERIFIED if sys_ok else OutcomeStatus.UNVERIFIED
+                detail = "Local system information retrieved" if sys_ok else "System information query unverified"
+
             else:
-                any_ok = any(s.get("success") for s in step_records)
-                status = OutcomeStatus.VERIFIED if any_ok else OutcomeStatus.UNVERIFIED
-                detail = "Step executed cleanly" if any_ok else "Outcome unverified"
+                status = OutcomeStatus.UNVERIFIED
+                detail = f"Unrecognized verification outcome '{key}'; cannot claim verification from generic step execution."
 
             report.outcomes.append({"key": req.key, "name": req.name, "status": status, "detail": detail})
             report.checks.append({"target": req.name, "passed": status == OutcomeStatus.VERIFIED, "detail": detail})

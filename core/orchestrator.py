@@ -297,7 +297,10 @@ class Orchestrator:
                     reply_clean = effective_command
                     if reply_clean.isdigit() and 1 <= int(reply_clean) <= len(choices):
                         reply_clean = choices[int(reply_clean) - 1]
+                    orig_fmt = str(pending_clarification.get("formatting") or "").strip()
                     effective_command = f"{orig} (Focus specifically on: {reply_clean})"
+                    if orig_fmt and orig_fmt.lower() not in effective_command.lower():
+                        effective_command = f"{effective_command}\nFormatting requirement: {orig_fmt}"
                     if not attachments and pending_clarification.get("attachments"):
                         attachments = list(pending_clarification.get("attachments") or [])
                 elif conversation_id:
@@ -354,10 +357,14 @@ class Orchestrator:
             contract = build_task_contract(
                 effective_command,
                 context_text=combined_context,
+                context_bundle=context_bundle,
                 attachments=effective_attachments,
                 inference_manager=self.inference,
                 requested_mode=requested_mode,
             )
+            if isinstance(pending_clarification, dict) and pending_clarification.get("constraints"):
+                for ck, cv in (pending_clarification.get("constraints") or {}).items():
+                    contract.constraints.setdefault(ck, cv)
             if att_bundle.get("sources"):
                 contract.sources = list(att_bundle["sources"]) + [
                     s for s in (contract.sources or [])
@@ -433,7 +440,7 @@ class Orchestrator:
                 self._push_activity(ctx, emit, f"Opened {app_name}" if res.success else f"Could not open {app_name}", "completed" if res.success else "failed")
                 step_rec = [{"step_number": 1, "tool_name": "desktop_automation", "params": {"action": "open_app", "app_name": app_name}, "success": res.success, "output": res.output, "error": res.error, "data": res.data, "verified": res.verified}]
                 vrep = self.verifier.verify_task(effective_command, step_rec, task_id=task_id, conversation_id=conversation_id, contract=contract)
-                emit({"type": "verification_result", "verified": vrep.verified, "summary": vrep.summary, "checks": vrep.checks, "outcomes": vrep.outcomes, "overall_status": vrep.overall_status})
+                emit({"type": "verification_result", "verified": vrep.verified, "summary": vrep.summary, "checks": vrep.checks, "outcomes": vrep.outcomes, "overall_status": vrep.overall_status, "verified_basis": vrep.verified_basis, "delivery_stage": vrep.delivery_stage})
                 ans = res.output if res.success else f"Could not launch {app_name}: {res.error}"
                 emit({"type": "final_answer", "content": ans})
                 dur = int((time.perf_counter() - t0) * 1000)
@@ -477,19 +484,12 @@ class Orchestrator:
                     emit=emit,
                 )
 
-            # ── Pure Streaming Chat / Explanation / Code-Gen ──────────────────
-            if not contract.allowed_tools and contract.fast_path.get("kind") != "direct_document":
-                return self._execute_streaming_chat_or_canvas(
-                    command=effective_command,
-                    contract=contract,
-                    ctx=ctx,
-                    combined_context=reference_context,
-                    history_messages=history_messages,
-                    emit=emit,
-                )
-
-            # ── Direct Single-Call Document Creation Pipeline ─────────────────
-            doc_spec = detect_document_request(effective_command, has_attachments=bool(attachments))
+            # ── Direct Single-Call Document Creation Pipeline (contract-driven) ─
+            doc_spec = (
+                contract.fast_path.get("spec")
+                if contract.fast_path.get("kind") == "direct_document"
+                else None
+            )
             if doc_spec is not None:
                 is_ambig, resolved_domain, clar_q = detect_domain_ambiguity(effective_command, combined_context)
                 if is_ambig:
@@ -510,7 +510,9 @@ class Orchestrator:
                         pending_clarification={
                             "original_command": effective_command,
                             "choices": choices,
-                            "attachments": attachments,
+                            "attachments": effective_attachments,
+                            "formatting": contract.formatting,
+                            "constraints": dict(contract.constraints or {}),
                         },
                         total_duration_ms=int((time.perf_counter() - t0) * 1000),
                         timings={"total_ms": int((time.perf_counter() - t0) * 1000), "inference_calls": 0},
@@ -529,11 +531,16 @@ class Orchestrator:
                     emit=emit,
                 )
 
-            # ── Grounded Attached Document Pipeline (structured extraction + coverage tracking) ──
+            # ── Grounded Attached Document Pipeline (runs BEFORE generic chat) ─
             if (
                 effective_attachments
                 and contract.fast_path.get("kind") != "direct_document"
-                and contract.intent not in (IntentCategory.VISUALIZATION, IntentCategory.INTERACTIVE_EXPLANATION, IntentCategory.DOCUMENT_CREATION, IntentCategory.COMBINED_WORKFLOW)
+                and contract.intent not in (
+                    IntentCategory.VISUALIZATION,
+                    IntentCategory.INTERACTIVE_EXPLANATION,
+                    IntentCategory.DOCUMENT_CREATION,
+                    IntentCategory.COMBINED_WORKFLOW,
+                )
             ):
                 return self._execute_grounded_document_pipeline(
                     command=effective_command,
@@ -541,6 +548,17 @@ class Orchestrator:
                     ctx=ctx,
                     att_bundle=att_bundle,
                     reference_context=reference_context,
+                    history_messages=history_messages,
+                    emit=emit,
+                )
+
+            # ── Pure Streaming Chat / Explanation / Code-Gen ──────────────────
+            if not contract.allowed_tools and contract.fast_path.get("kind") != "direct_document":
+                return self._execute_streaming_chat_or_canvas(
+                    command=effective_command,
+                    contract=contract,
+                    ctx=ctx,
+                    combined_context=reference_context,
                     history_messages=history_messages,
                     emit=emit,
                 )
@@ -585,6 +603,7 @@ class Orchestrator:
         sources = list(att_bundle.get("sources") or contract.sources or [])
         manifest = dict(att_bundle.get("manifest") or contract.coverage or {})
         doc_names = ", ".join(str(s.get("name") or "file") for s in sources) or "attached document"
+        unresolved_scopes = list(manifest.get("unresolved_scopes") or [])
 
         self._push_activity(ctx, emit, f"Extracting structure from {doc_names}", "completed" if not all_unreadable else "failed")
 
@@ -609,6 +628,8 @@ class Orchestrator:
                 "checks": vrep.checks,
                 "outcomes": vrep.outcomes,
                 "overall_status": "failed",
+                "verified_basis": vrep.verified_basis,
+                "delivery_stage": vrep.delivery_stage,
                 "sources": sources,
                 "coverage": manifest,
                 "failure_category": "extraction",
@@ -630,24 +651,90 @@ class Orchestrator:
                 response_mode=contract.response_mode,
             )
 
+        expected_items = list(manifest.get("expected_items") or [])
+        if unresolved_scopes and not expected_items:
+            avail_secs = [
+                str(sc.get("title") or "")
+                for s in sources
+                for sc in (s.get("sections") or [])
+                if isinstance(sc, dict) and sc.get("title")
+            ][:12]
+            fail_scope_msg = (
+                f"I could not locate the requested scope in **{doc_names}**: {', '.join(unresolved_scopes)}.\n\n"
+                + (f"Available sections/sheets found: {', '.join(avail_secs)}" if avail_secs else "No matching section, sheet, or page range was found.")
+            )
+            emit({"type": "final_answer", "content": fail_scope_msg})
+            contract.coverage = manifest
+            contract.sources = sources
+            vrep = self.verifier.verify_task(
+                command, [], task_id=ctx.task_id, conversation_id=ctx.conversation_id,
+                contract=contract, final_output=fail_scope_msg,
+            )
+            v_dict = {
+                "verified": False,
+                "summary": vrep.summary,
+                "checks": vrep.checks,
+                "outcomes": vrep.outcomes,
+                "overall_status": "failed",
+                "verified_basis": vrep.verified_basis,
+                "delivery_stage": vrep.delivery_stage,
+                "sources": sources,
+                "coverage": manifest,
+                "failure_category": "scope_unresolved",
+                "trace_id": ctx.task_id,
+            }
+            emit({"type": "verification_result", **v_dict})
+            dur = int((time.perf_counter() - t0) * 1000)
+            return ExecutionResult(
+                command=command,
+                success=False,
+                summary=vrep.summary,
+                final_output=fail_scope_msg,
+                error=f"Unresolved document scope: {', '.join(unresolved_scopes)}",
+                verification=v_dict,
+                total_duration_ms=dur,
+                timings={"total_ms": dur, "inference_calls": 0},
+                activity=list(ctx.activity),
+                contract=contract.to_dict(),
+                response_mode=contract.response_mode,
+            )
+
         sys_prompt = build_chat_system_prompt(
             contract.response_mode,
             contract=contract,
         )
-        fmt_rule = f"\nREQUIRED OUTPUT FORMAT PER ITEM: {contract.formatting}" if getattr(contract, "formatting", "") else ""
-        expected_items = list(manifest.get("expected_items") or [])
+        req_fmt = str(getattr(contract, "formatting", "") or "").strip()
+        fmt_rule = f"\nREQUIRED OUTPUT FORMAT PER ITEM: {req_fmt}" if req_fmt else ""
         item_texts = dict(manifest.get("item_texts") or {})
+        short_labels = dict(manifest.get("short_labels") or {})
         doc_ctx_block = str(att_bundle.get("context_text") or "").strip()
-
         msg_id = f"msg-{ctx.task_id}"
-        def _stream_doc_prompt(prompt_body: str, max_tok: int = 2600, started: bool = False) -> str:
-            msgs: list[dict[str, str]] = [{
+
+        def _human_lbl(iid: str) -> str:
+            return str(short_labels.get(iid) or iid)
+
+        prof_cfg = self._inference_profile_dict()
+        prof_ctx = int(prof_cfg.get("num_ctx") or 4096)
+        prof_predict = min(4096, max(1200, int(prof_cfg.get("num_predict") or prof_cfg.get("max_tokens") or 2048)))
+        detailed_fmt = bool(req_fmt and re.search(r"\b(?:step[\s\-]?by[\s\-]?step|proof|derive|full\s+working|explain|verify)\b", req_fmt, re.I))
+
+        def _stream_doc_prompt(prompt_body: str, max_tok: int = 2600, started: bool = False) -> tuple[str, bool]:
+            trim_budget = max(768, prof_ctx - max_tok - (len(sys_prompt) // 4) - 180)
+            hist_clean = [
+                {"role": m["role"], "content": m["content"]}
+                for m in (history_messages or [])
+                if m.get("role") in ("user", "assistant") and m.get("content")
+            ]
+            max_doc_chars = max(1800, (trim_budget - 450) * 3)
+            bounded_doc = doc_ctx_block[:max_doc_chars]
+            raw_msgs = hist_clean + [{
                 "role": "user",
                 "content": (
-                    f"{doc_ctx_block}{fmt_rule}\n\n"
+                    f"{bounded_doc}{fmt_rule}\n\n"
                     f"USER REQUEST: {prompt_body}"
                 ),
             }]
+            msgs = self._trim_messages(raw_msgs, token_budget=trim_budget)
             if started:
                 emit({"type": "answer_started", "message_id": msg_id, "response_mode": contract.response_mode})
             ctx.inference_calls += 1
@@ -676,56 +763,87 @@ class Orchestrator:
                 emit({"type": "answer_delta", "message_id": msg_id, "delta": "".join(buf)})
                 buf.clear()
             ctx.total_tokens += getattr(resp, "tokens_used", 0) or 0
-            return sanitize_model_output(getattr(resp, "text", "") or "")
+            truncated_hit = bool(getattr(resp, "truncated", False) or getattr(resp, "done_reason", "") == "length")
+            return sanitize_model_output(getattr(resp, "text", "") or ""), truncated_hit
 
         emit({"type": "task_stage", "stage": "generating", "message": f"Analyzing {doc_names}..."})
         collected_parts: list[str] = []
+        last_truncated = False
 
-        # Batch strategy when many distinct numbered items (e.g. 10 tutorial problems) are requested
-        if len(expected_items) > 5:
-            first_batch = expected_items[:5]
+        batch_cap = 4 if detailed_fmt else 5
+        tok_per_item = 440 if detailed_fmt else 320
+        if len(expected_items) > batch_cap:
+            first_batch = expected_items[:batch_cap]
+            first_lbls = [_human_lbl(iid) for iid in first_batch]
             first_prompts = "\n\n".join(item_texts[iid] for iid in first_batch if iid in item_texts)
-            b1_tok = max(700, min(1550, 290 * len(first_batch)))
+            b1_tok = min(prof_predict, max(950, tok_per_item * len(first_batch)))
             p1 = (
                 f"{command}\n\n"
-                f"Solve items {', '.join(first_batch)} cleanly and concisely (use headings '### Question X'; "
-                f"a continuation pass will solve any remaining items):\n{first_prompts}"
+                f"Solve items {', '.join(first_lbls)} cleanly and substantively (use exact headings like "
+                f"'### {first_lbls[0]}'; a continuation pass will handle remaining items):\n{first_prompts}"
             )
-            collected_parts.append(_stream_doc_prompt(p1, max_tok=b1_tok, started=True))
+            part1, last_truncated = _stream_doc_prompt(p1, max_tok=b1_tok, started=True)
+            collected_parts.append(part1)
         else:
-            b1_tok = max(900, min(1800, 340 * max(3, len(expected_items))))
-            collected_parts.append(_stream_doc_prompt(command, max_tok=b1_tok, started=True))
+            b1_tok = min(prof_predict, max(1050, tok_per_item * max(3, len(expected_items))))
+            lbl_hint = f" (use headings for {', '.join(_human_lbl(i) for i in expected_items)})" if expected_items else ""
+            part1, last_truncated = _stream_doc_prompt(f"{command}{lbl_hint}", max_tok=b1_tok, started=True)
+            collected_parts.append(part1)
 
         full_text = "\n\n".join(p for p in collected_parts if p).strip()
-        cov = evaluate_document_coverage(manifest, full_text) if expected_items else manifest
+        cov = evaluate_document_coverage(manifest, full_text, required_formatting=req_fmt) if expected_items else manifest
 
-        # Up to 2 bounded targeted continuations for any unresolved items within wall-time budget
+        # Up to 2 bounded targeted continuations for missing, placeholder/incomplete, or truncated items
         cont_round = 0
         while (
             expected_items
-            and cov.get("missing_items")
+            and (
+                cov.get("missing_items")
+                or cov.get("incomplete_items")
+                or cov.get("format_missing_items")
+                or last_truncated
+            )
             and cont_round < 2
             and not ctx.cancel_event.is_set()
             and (time.perf_counter() - t0) < min(120.0, ctx.max_wall_seconds - 20.0)
         ):
-            cont_round += 1
-            rem_ids = list(cov["missing_items"])[:5]
+            rem_ids = list(dict.fromkeys(
+                list(cov.get("missing_items") or [])
+                + list(cov.get("incomplete_items") or [])
+                + list(cov.get("format_missing_items") or [])
+            ))[:batch_cap]
+            if not rem_ids:
+                break
             rem_prompts = "\n\n".join(item_texts[iid] for iid in rem_ids if iid in item_texts)
             if not rem_prompts:
                 break
-            rem_tok = max(650, min(1550, 290 * len(rem_ids)))
-            self._push_activity(ctx, emit, f"Completing remaining items ({', '.join(rem_ids)})", "running")
+            cont_round += 1
+            rem_lbls = [_human_lbl(iid) for iid in rem_ids]
+            rem_tok = min(prof_predict, max(800, tok_per_item * len(rem_ids)))
+            self._push_activity(ctx, emit, f"Completing remaining items ({', '.join(rem_lbls)})", "running")
             emit({"type": "answer_delta", "message_id": msg_id, "delta": "\n\n"})
             p_cont = (
-                f"Continue solving ONLY the remaining items below ({', '.join(rem_ids)}) concisely using headings "
-                f"'### Question X' for: {command}\nDo NOT repeat already solved items.\n\n{rem_prompts}"
+                f"Continue and write complete, substantive solutions ONLY for: {', '.join(rem_lbls)} "
+                f"(use headings matching '{rem_lbls[0]}') for: {command}\n"
+                f"Do NOT repeat items already solved completely, and NEVER write placeholders.\n\n{rem_prompts}"
             )
-            part = _stream_doc_prompt(p_cont, max_tok=rem_tok, started=False)
+            part, last_truncated = _stream_doc_prompt(p_cont, max_tok=rem_tok, started=False)
             if part:
                 collected_parts.append(part)
                 full_text = "\n\n".join(p for p in collected_parts if p).strip()
-            cov = evaluate_document_coverage(manifest, full_text)
+            cov = evaluate_document_coverage(manifest, full_text, required_formatting=req_fmt)
             self._push_activity(ctx, emit, f"Completed batch {cont_round}", "completed")
+
+        unread_notes: list[str] = []
+        for s in sources:
+            if s.get("truncated") and s.get("truncation_note"):
+                unread_notes.append(f"{s.get('name', 'Document')}: {s['truncation_note']}")
+            elif s.get("unread_pages_count"):
+                unread_notes.append(
+                    f"{s.get('name', 'Document')}: {s['unread_pages_count']} page(s) contained no extractable text (possibly scanned images without OCR)."
+                )
+        if unread_notes and "truncat" not in full_text.lower() and "unreadable" not in full_text.lower():
+            full_text = (full_text + "\n\n> **Source Coverage Notice:** " + " ".join(unread_notes)).strip()
 
         emit({"type": "answer_completed", "message_id": msg_id, "content": full_text})
 
@@ -759,6 +877,8 @@ class Orchestrator:
             "checks": vrep.checks,
             "outcomes": vrep.outcomes,
             "overall_status": "partial" if is_partial else vrep.overall_status,
+            "verified_basis": vrep.verified_basis,
+            "delivery_stage": vrep.delivery_stage,
             "sources": sources,
             "coverage": cov,
             "failure_category": "" if overall_ok else ("extraction" if all_unreadable else "verify"),
@@ -781,6 +901,19 @@ class Orchestrator:
             contract=contract.to_dict(),
             response_mode=contract.response_mode,
         )
+
+    def _inference_profile_dict(self) -> dict[str, Any]:
+        """Extract the profile dict from `inference.get_profile_config()` (handles `(name, cfg, reason)` tuple or `cfg` dict)."""
+        try:
+            res = self.inference.get_profile_config() if hasattr(self.inference, "get_profile_config") else {}
+            if isinstance(res, tuple):
+                for item in res:
+                    if isinstance(item, dict):
+                        return dict(item)
+                return {}
+            return dict(res) if isinstance(res, dict) else {}
+        except Exception:
+            return {}
 
     @staticmethod
     def _push_activity(ctx: _ExecutionContext, emit: Callable[[dict[str, Any]], None], label: str, status: str = "completed", detail: str = "") -> None:
@@ -1002,11 +1135,11 @@ class Orchestrator:
                 "function_explorer": (
                 'Schema (interactive function explorer): {"type":"interactive_widget","title":"...","data":{"widget_type":"function_explorer","variable":"<X_AXIS_SYM>","discrete":false,"x_label":"<X name>","y_label":"<Y name>","expression":"<RHS_formula_of_variable>","domain":{"min":<num>,"max":<num>},"parameters":[{"id":"<sym>","label":"<name>","default":<num>,"min":<num>,"max":<num>,"step":<num>}]}}\n'
                 'Optional fields ONLY when needed: "x_unit","y_unit","constants":{"<sym>":{"value":<num>,"unit":"..."}},"derived_values":[{"label":"...","expr":"<RHS_formula>","unit":"..."}],"selected_points":[{"label":"...","x":<num>}],"assumptions":["..."]\n'
-                'Rules: RHS formula only (no "="). Built-in functions: sin, cos, tan, exp, log, sqrt, normpdf(x,mu,sigma), normal_cdf(x,mu,sigma), exponential_pdf(x,lam), poisson_pmf(k,lam), binomial_pmf(k,n,p), geometric_pmf(k,p), factorial(n), comb(n,k). Set "discrete":true ONLY for discrete integer-k PMFs/signals. NEVER list `variable` in `parameters` or built-ins (e,pi) in `constants`.'
+                'Rules: RHS formula only (no "="). Built-in functions: sin, cos, tan, exp, log, sqrt, normpdf(x,mu,sigma), normal_cdf(x,mu,sigma), exponential_pdf(x,lam), exponential_cdf(x,lam), poisson_pmf(k,lam), poisson_cdf(k,lam), binomial_pmf(k,n,p), binomial_cdf(k,n,p), geometric_pmf(k,p), geometric_cdf(k,p), factorial(n), comb(n,k). Set "discrete":true for discrete integer-k PMFs/CDFs/sequences, choosing domain bounds matching mathematical support, parameters, and tail coverage. NEVER list `variable` in `parameters` or built-ins (e,pi) in `constants`.'
             ),
             "math_graph": (
-                'Schema (mathematical curve or discrete stem plot): {"type":"math_graph","title":"...","data":{"variable":"<sym>","discrete":false,"x_label":"<name>","y_label":"<name>","x_min":<num>,"x_max":<num>,"constants":{"<sym>":<num>},"source_note":"...","expressions":[{"expr":"<RHS_formula>","label":"<name>"}]}}\n'
-                'Rules for math_graph: `variable` MUST be ONE plain symbol ("x" for continuous, "k" for discrete PMF). Available distributions: poisson_pmf(k, lam), binomial_pmf(k, n, p), geometric_pmf(k, p), normpdf(x, mu, sigma), exponential_pdf(x, lam), factorial(n), comb(n, k). For DISCRETE probability distributions (Poisson, Binomial, Geometric, PMF), you MUST set "discrete":true with integer bounds (e.g. x_min:0, x_max:15) and NEVER substitute normpdf! Declare every non-variable symbol in "constants".'
+                'Schema (mathematical curve or discrete stem/comparison plot): {"type":"math_graph","title":"...","data":{"variable":"<sym>","discrete":false,"x_label":"<name>","y_label":"<name>","x_min":<num>,"x_max":<num>,"constants":{"<sym>":<num>},"source_note":"...","expressions":[{"expr":"<RHS_formula>","label":"<name>","discrete":false}]}}\n'
+                'Rules for math_graph: `variable` MUST be ONE plain symbol ("x" for continuous, "k" or "n" for discrete). Built-in functions: poisson_pmf(k, lam), poisson_cdf(k, lam), binomial_pmf(k, n, p), binomial_cdf(k, n, p), geometric_pmf(k, p), geometric_cdf(k, p), normpdf(x, mu, sigma), normal_cdf(x, mu, sigma), exponential_pdf(x, lam), exponential_cdf(x, lam), factorial(n), comb(n, k). Choose domain [x_min, x_max] from the actual mathematical support, user limits, and parameter values (NEVER arbitrary hardcoded [0..15]). For discrete series/PMFs/CDFs/sequences set `"discrete": true` (per-series or top-level; mixed discrete+continuous comparisons allowed). Declare every non-variable symbol in "constants".'
             ),
             "bar_chart": (
                 'Schema (bar chart): {"type":"bar_chart","title":"...","data":{"labels":["Cat A","Cat B"],"unit":"...","source_note":"...","illustrative":false,"series":[{"name":"Series 1","values":[10,20]}]}}'
@@ -1049,7 +1182,11 @@ class Orchestrator:
             if key in SCHEMA_BANK:
                 specs.append(SCHEMA_BANK[key])
         elif family_req:
-            if family_req in (VisualizationFamily.PROBABILITY_DISTRIBUTION, VisualizationFamily.CONTINUOUS_FUNCTION):
+            if family_req in (
+                VisualizationFamily.PROBABILITY_DISTRIBUTION,
+                VisualizationFamily.CONTINUOUS_FUNCTION,
+                VisualizationFamily.DISCRETE_SEQUENCE,
+            ):
                 specs.append(SCHEMA_BANK["function_explorer" if wants_interactive else "math_graph"])
             elif family_req == VisualizationFamily.CATEGORICAL_COMPARISON:
                 specs.append(SCHEMA_BANK["bar_chart"])
@@ -1124,6 +1261,17 @@ class Orchestrator:
             ground_lines.append(f"SUPPLIED EQUATION / DATA TO PRESERVE EXACTLY: {eq_str[:600]}")
         if labels_units:
             ground_lines.append(f"REQUIRED LABELS / UNITS: {', '.join(str(x) for x in labels_units[:10])}")
+        req_cons = dict(getattr(contract, "constraints", {}) or {})
+        rank_crit = str(req_cons.get("ranking_criterion") or "").strip()
+        plot_qty = str(req_cons.get("plotted_quantity") or "").strip()
+        ref_period = str(req_cons.get("reference_period") or "").strip()
+        if rank_crit or plot_qty:
+            ground_lines.append(
+                "DATASET SEMANTICS: "
+                + (f"Select/rank entities by `{rank_crit}`. " if rank_crit else "")
+                + (f"Plot values strictly for `{plot_qty}` (NEVER plot `{rank_crit}` numbers as `{plot_qty}`). " if plot_qty else "")
+                + (f"Reference period: `{ref_period}`." if ref_period else "")
+            )
         if provenance == "user_supplied":
             ground_lines.append("PROVENANCE: Use ONLY the user-supplied categories, ordering, and numbers. Never invent extra series or replace missing values with demo waves.")
         elif provenance == "attached_file":
@@ -1142,7 +1290,17 @@ class Orchestrator:
             ground_lines.append("PROVENANCE: Never fabricate real-time/volatile statistics.")
         if family_req == VisualizationFamily.PROBABILITY_DISTRIBUTION:
             ground_lines.append(
-                "MATHEMATICS GUIDANCE: Discrete PMF distributions (Poisson, Binomial, Geometric) MUST set \"discrete\": true with integer bounds [0..15] and poisson_pmf(k, lam) / binomial_pmf(k, n, p) / geometric_pmf(k, p). Continuous distributions (Normal/Gaussian, Exponential) MUST set \"discrete\": false with normpdf(x, mu, sigma) / exponential_pdf(x, lam)."
+                "MATHEMATICS GUIDANCE: Match discrete vs continuous semantics accurately. "
+                "For discrete PMFs/CDFs (Poisson, Binomial, Geometric), set \"discrete\": true (or per-series \"discrete\": true when comparing discrete+continuous) "
+                "and choose integer domain bounds from the mathematical support and parameter values so meaningful probability mass (>=99%) and peaks are visible "
+                "(e.g., Binomial [0, n], Geometric [1, max(8, ceil(4/p))], Poisson [max(0, floor(lam-4*sqrt(lam))), ceil(lam+4*sqrt(lam))]). "
+                "For continuous PDFs/CDFs (Normal/Gaussian, Exponential), set \"discrete\": false and cover >=99% mass/tail support "
+                "(e.g., Normal [mu - 4*sigma, mu + 4*sigma], Exponential [0, max(1, ceil(5/lam))]). Never apply an arbitrary fixed [0..15] domain."
+            )
+        elif family_req == VisualizationFamily.DISCRETE_SEQUENCE:
+            ground_lines.append(
+                "MATHEMATICS GUIDANCE: Discrete mathematical sequences or step-valued signals MUST set \"discrete\": true "
+                "with integer domain matching the requested or informative range of n/k."
             )
 
         hist_tail = ""
@@ -1170,6 +1328,31 @@ class Orchestrator:
             + ref_tail
             + hist_tail
         )
+
+    @staticmethod
+    def _attach_and_emit_component(
+        ctx: _ExecutionContext,
+        comp: dict[str, Any],
+        msg_id: str,
+        emit: Callable[[dict[str, Any]], None],
+    ) -> bool:
+        """Assign a deterministic component_id, deduplicate by content, append to ctx, and emit."""
+        if not isinstance(comp, dict) or not comp.get("type"):
+            return False
+        def _sig(c: dict[str, Any]) -> tuple[str, str, str]:
+            return (
+                str(c.get("type") or ""),
+                str(c.get("title") or ""),
+                json.dumps(c.get("data") or {}, sort_keys=True, default=str),
+            )
+        new_sig = _sig(comp)
+        if any(_sig(existing) == new_sig for existing in ctx.components if isinstance(existing, dict)):
+            return False
+        if not comp.get("component_id"):
+            comp["component_id"] = f"cmp-{ctx.task_id}-{len(ctx.components) + 1}"
+        ctx.components.append(comp)
+        emit({"type": "visual_component", "component": comp, "message_id": msg_id})
+        return True
 
     def _validate_and_emit_visual_blocks(
         self,
@@ -1231,9 +1414,7 @@ class Orchestrator:
                         step_err = align_reason
                         errs.append(align_reason)
                         continue
-                    if comp not in ctx.components:
-                        ctx.components.append(comp)
-                        emit({"type": "visual_component", "component": comp, "message_id": msg_id})
+                    if self._attach_and_emit_component(ctx, comp, msg_id, emit):
                         emitted_here = True
             elif t_res.error:
                 errs.append(str(t_res.error))
@@ -1528,11 +1709,10 @@ class Orchestrator:
                 continue
             cand = self._normalize_visual_candidate(rc)
             ok_r, clean_r, _ = validate_visual_component(cand)
-            if ok_r and clean_r not in ctx.components:
+            if ok_r:
                 ok_a, _ = self._component_matches_contract(clean_r, contract)
                 if ok_a:
-                    ctx.components.append(clean_r)
-                    emit({"type": "visual_component", "component": clean_r, "message_id": msg_id})
+                    self._attach_and_emit_component(ctx, clean_r, msg_id, emit)
 
         missing, _ = self._inspect_visual_deliverables(contract, ctx.components)
         if ctx.components and not missing:
@@ -1614,9 +1794,7 @@ class Orchestrator:
                 if ok_r:
                     ok_a, err_a = self._component_matches_contract(clean_r, contract)
                     if ok_a:
-                        if clean_r not in ctx.components:
-                            ctx.components.append(clean_r)
-                            emit({"type": "visual_component", "component": clean_r, "message_id": msg_id})
+                        if self._attach_and_emit_component(ctx, clean_r, msg_id, emit):
                             added_rep = True
                             valid_blk.append(clean_r)
                     elif err_a:
@@ -1656,13 +1834,37 @@ class Orchestrator:
         # Ordered empirical source resolution:
         # inline dataset -> attached tabular/doc context -> local Knowledge Vault -> qualified historical reference -> unavailable_offline
         vault_snippets: list[str] = []
+        req_terms = {
+            t.lower()
+            for t in re.findall(r"[A-Za-z][A-Za-z0-9]{2,}", f"{subj} {command}")
+            if t.lower() not in {
+                "plot", "chart", "graph", "draw", "show", "create", "make", "recent",
+                "latest", "current", "data", "with", "from", "the", "and", "for", "visual",
+            }
+        }
+        needs_empirical_numbers = (
+            (primary_dv.visualization_family if primary_dv else "")
+            in (
+                VisualizationFamily.CATEGORICAL_COMPARISON,
+                VisualizationFamily.TIME_SERIES,
+                VisualizationFamily.PROPORTIONAL_BREAKDOWN,
+                VisualizationFamily.CORRELATION_SCATTER,
+                VisualizationFamily.FREQUENCY_DISTRIBUTION,
+            )
+            or (primary_dv is not None and primary_dv.type == DeliverableType.DATA_CHART)
+        )
         if provenance in ("reference_or_vault", "model_estimated_historical", "unavailable_offline") and not contract.canvas_hint:
             try:
-                vhits = db.search_vault_docs(f"{subj} {command}"[:120], limit=3)
-                if vhits:
-                    provenance = "vault_grounded"
-                    for vr in vhits:
-                        vault_snippets.append(f"[Vault Citation: {vr['file_name']} (p.{vr['page_num']}) | {vr['file_path']}]\n{str(vr['content'] or '')[:900]}")
+                fts_hits = db.search_vault_fts(f"{subj} {command}"[:120], limit=6)
+                vdocs = db.get_vault_docs_by_ids([h["id"] for h in fts_hits if h.get("id")]) if fts_hits else []
+                for vr in vdocs:
+                    vtxt = str(vr.get("content") or "")
+                    vlow = f"{vr.get('file_name', '')} {vtxt}".lower()
+                    matched_terms = sum(1 for t in req_terms if t in vlow)
+                    has_nums = len(re.findall(r"\b\d+(?:\.\d+)?%?", vtxt)) >= 2
+                    min_match = min(2, max(1, len(req_terms)))
+                    if matched_terms >= min_match and (not needs_empirical_numbers or has_nums):
+                        vault_snippets.append(f"[Vault Citation: {vr['file_name']} (p.{vr['page_num']}) | {vr['file_path']}]\n{vtxt[:900]}")
                         contract.sources.append({
                             "kind": "vault_doc",
                             "name": vr["file_name"],
@@ -1671,6 +1873,8 @@ class Orchestrator:
                             "status": "vault",
                             "role": "input_source",
                         })
+                if vault_snippets:
+                    provenance = "vault_grounded"
                     combined_context = (combined_context + "\n\n" + "\n\n".join(vault_snippets)).strip()
             except Exception:
                 pass
@@ -1689,9 +1893,15 @@ class Orchestrator:
         if isinstance(contract.visualization, dict) and provenance:
             contract.visualization["source_provenance"] = provenance
 
-        has_context_numbers = bool(primary_dv and primary_dv.equation_or_dataset) or bool(vault_snippets) or bool(
-            re.search(r"(?:^|\n)\[(?:ATTACHED\s+DOCUMENT|ATTACHED\s+FILE|Vault\s+Citation|USER-SELECTED)", combined_context or "", re.I)
-        )
+        has_context_numbers = bool(primary_dv and primary_dv.equation_or_dataset) or bool(vault_snippets)
+        if not has_context_numbers and combined_context:
+            for blk in re.split(r"\n(?=\[(?:ATTACHED\s+DOCUMENT|ATTACHED\s+FILE|USER-SELECTED|Vault\s+Citation))", combined_context, flags=re.I):
+                if re.match(r"^\[(?:ATTACHED\s+DOCUMENT|ATTACHED\s+FILE|USER-SELECTED)", blk, re.I):
+                    has_nums = len(re.findall(r"\b\d+(?:\.\d+)?", blk)) >= 2
+                    has_term = (not req_terms) or any(t in blk.lower() for t in req_terms)
+                    if has_nums and (not needs_empirical_numbers or has_term):
+                        has_context_numbers = True
+                        break
         offline_data_missing = bool(
             not contract.canvas_hint
             and provenance == "unavailable_offline"
@@ -1738,9 +1948,8 @@ class Orchestrator:
                                 step_ok = False
                                 step_err = err_a
                                 continue
-                            ctx.components.append(comp)
-                            emit({"type": "visual_component", "component": comp, "message_id": msg_id})
-                            emitted_hint = True
+                            if self._attach_and_emit_component(ctx, comp, msg_id, emit):
+                                emitted_hint = True
                     step_records.append({
                         "step_number": s_idx,
                         "tool_name": "visualizer",
@@ -1875,8 +2084,11 @@ class Orchestrator:
         ctx.inference_calls += 1
         brief_vis = bool(re.search(r"\b(brief|briefly|concise|concisely|short|quick|summary|summarize|in\s+(?:\d+|one|two|three)\s+sentences?)\b", command, re.I))
         p2_max_tokens = 260 if brief_vis else 950
+        _p_cfg = self._inference_profile_dict()
+        _p2_budget = max(768, int(_p_cfg.get("num_ctx") or 4096) - p2_max_tokens - (len(full_sys_prompt) // 4) - 180)
+        trimmed_phase2 = self._trim_messages(phase2_msgs, token_budget=_p2_budget)
         resp = self._call_structured_chat(
-            messages=phase2_msgs,
+            messages=trimmed_phase2,
             system_prompt=full_sys_prompt,
             max_tokens=p2_max_tokens,
             on_token=on_tok,
@@ -1943,7 +2155,7 @@ class Orchestrator:
             fail_banner = f"> **{status_lbl}:** {'; '.join(vrep.failures) or vrep.summary}"
             ans = f"{fail_banner}\n\n{cleaned_ans}".strip()
 
-        emit({"type": "verification_result", "verified": vrep.verified, "summary": vrep.summary, "checks": vrep.checks, "outcomes": vrep.outcomes, "overall_status": vrep.overall_status, "delivery_stage": vrep.delivery_stage})
+        emit({"type": "verification_result", "verified": vrep.verified, "summary": vrep.summary, "checks": vrep.checks, "outcomes": vrep.outcomes, "overall_status": vrep.overall_status, "verified_basis": vrep.verified_basis, "delivery_stage": vrep.delivery_stage})
         emit({"type": "answer_completed", "message_id": msg_id, "content": ans, "components": list(ctx.components)})
         emit({"type": "final_answer", "content": ans, "verified": vrep.verified, "components": list(ctx.components), "activity": list(ctx.activity)})
         return ExecutionResult(
@@ -1953,7 +2165,7 @@ class Orchestrator:
             summary=vrep.summary,
             final_output=ans,
             error="" if vrep.verified else ("; ".join(vrep.failures) or "Deliverable verification failed"),
-            verification={"verified": vrep.verified, "summary": vrep.summary, "checks": vrep.checks, "outcomes": vrep.outcomes, "overall_status": vrep.overall_status, "delivery_stage": vrep.delivery_stage},
+            verification={"verified": vrep.verified, "summary": vrep.summary, "checks": vrep.checks, "outcomes": vrep.outcomes, "overall_status": vrep.overall_status, "verified_basis": vrep.verified_basis, "delivery_stage": vrep.delivery_stage},
             total_duration_ms=dur,
             timings={
                 "total_ms": dur,
@@ -2188,9 +2400,7 @@ class Orchestrator:
                     ok_r, clean_r, _ = validate_visual_component(self._normalize_visual_candidate(rb))
                 if ok_r:
                     ok_a, _ = self._component_matches_contract(clean_r, contract)
-                    if ok_a and clean_r not in ctx.components:
-                        ctx.components.append(clean_r)
-                        emit({"type": "visual_component", "component": clean_r, "message_id": msg_id})
+                    if ok_a and self._attach_and_emit_component(ctx, clean_r, msg_id, emit):
                         repaired_ok = True
                         break
             step_records.append({
@@ -2249,8 +2459,7 @@ class Orchestrator:
             if ok_c:
                 ok_a, err_a = self._component_matches_contract(clean_comp, contract)
                 if ok_a:
-                    ctx.components.append(clean_comp)
-                    emit({"type": "visual_component", "component": clean_comp, "message_id": msg_id})
+                    self._attach_and_emit_component(ctx, clean_comp, msg_id, emit)
                 else:
                     logger.warning(f"Skipped misaligned visual component: {err_a}", "CANVAS")
             else:
@@ -2283,8 +2492,11 @@ class Orchestrator:
                 else (1600 if contract.response_mode in (ResponseMode.DETAILED_EXPLANATION, ResponseMode.TUTORIAL, ResponseMode.COMPARISON) else 1024)
             )
         )
+        _c_cfg = self._inference_profile_dict()
+        _chat_budget = max(768, int(_c_cfg.get("num_ctx") or 4096) - chat_max_tokens - (len(sys_prompt) // 4) - 180)
+        trimmed_chat_msgs = self._trim_messages(chat_msgs, token_budget=_chat_budget)
         resp = self._call_structured_chat(
-            messages=chat_msgs,
+            messages=trimmed_chat_msgs,
             system_prompt=sys_prompt,
             max_tokens=chat_max_tokens,
             on_token=on_tok,
@@ -2345,7 +2557,7 @@ class Orchestrator:
             final_output=ans,
         )
         ok_final = bool(ans) and ans.lower() not in ("assistant", "user", "system", "model") and vrep.verified
-        emit({"type": "verification_result", "verified": ok_final, "summary": vrep.summary, "checks": vrep.checks, "outcomes": vrep.outcomes, "overall_status": vrep.overall_status, "delivery_stage": vrep.delivery_stage})
+        emit({"type": "verification_result", "verified": ok_final, "summary": vrep.summary, "checks": vrep.checks, "outcomes": vrep.outcomes, "overall_status": vrep.overall_status, "verified_basis": vrep.verified_basis, "delivery_stage": vrep.delivery_stage})
         emit({"type": "answer_completed", "message_id": msg_id, "content": ans, "components": list(ctx.components)})
         emit({"type": "final_answer", "content": ans, "verified": ok_final, "components": list(ctx.components)})
         return ExecutionResult(
@@ -2361,6 +2573,7 @@ class Orchestrator:
                 "checks": vrep.checks,
                 "outcomes": vrep.outcomes,
                 "overall_status": vrep.overall_status,
+                "verified_basis": vrep.verified_basis,
                 "delivery_stage": vrep.delivery_stage,
             },
             total_duration_ms=dur,
@@ -2533,8 +2746,7 @@ class Orchestrator:
             "title": "Media Playback Verification",
             "data": {"overall_status": vrep.overall_status, "outcomes": vrep.outcomes, "url": d_last.get("url", "")},
         }
-        ctx.components.append(task_res_comp)
-        emit({"type": "visual_component", "component": task_res_comp, "message_id": f"msg-{ctx.task_id}"})
+        self._attach_and_emit_component(ctx, task_res_comp, f"msg-{ctx.task_id}", emit)
         emit({"type": "final_answer", "content": final_msg, "verified": vrep.verified, "components": list(ctx.components)})
         total_ms = int((time.perf_counter() - ctx.started_at) * 1000)
         return ExecutionResult(
@@ -2551,6 +2763,8 @@ class Orchestrator:
                 "checks": vrep.checks,
                 "outcomes": vrep.outcomes,
                 "overall_status": vrep.overall_status,
+                "verified_basis": vrep.verified_basis,
+                "delivery_stage": vrep.delivery_stage,
                 "sources": list(ctx.contract.sources or []) if ctx.contract else [],
                 "coverage": dict(ctx.contract.coverage or {}) if ctx.contract else {},
                 "failure_category": "" if vrep.verified else "verify",
@@ -2843,7 +3057,9 @@ class Orchestrator:
                 return self._finalize_result(command, ctx, step_records, "", cancelled=True, emit=emit)
 
             emit({"type": "task_stage", "stage": "executing", "message": f"Planning next action (step {iteration})..." if iteration > 1 else "Analyzing task and selecting tools..."})
-            trimmed_messages = self._trim_messages(messages)
+            _loop_cfg = self._inference_profile_dict()
+            _loop_budget = max(1024, int(_loop_cfg.get("num_ctx") or 4096) - min(2048, int(_loop_cfg.get("num_predict") or _loop_cfg.get("max_tokens") or 1200)) - 250)
+            trimmed_messages = self._trim_messages(messages, token_budget=_loop_budget)
 
             ctx.inference_calls += 1
             resp = self.inference.chat_with_tools(
@@ -3002,8 +3218,7 @@ class Orchestrator:
                 elif tool_name == "visualizer" and t_res.success:
                     comps = (t_res.data or {}).get("components") or ([t_res.data["component"]] if (t_res.data or {}).get("component") else [])
                     for comp in comps:
-                        ctx.components.append(comp)
-                        emit({"type": "visual_component", "component": comp, "message_id": f"msg-{ctx.task_id}"})
+                        self._attach_and_emit_component(ctx, comp, f"msg-{ctx.task_id}", emit)
 
                 if not t_res.success:
                     fclass = classify_failure(t_res.error)
@@ -3119,7 +3334,7 @@ class Orchestrator:
             components=list(ctx.components),
             final_output=out_text_clean,
         )
-        emit({"type": "verification_result", "verified": vrep.verified, "summary": vrep.summary, "checks": vrep.checks, "outcomes": vrep.outcomes, "overall_status": vrep.overall_status})
+        emit({"type": "verification_result", "verified": vrep.verified, "summary": vrep.summary, "checks": vrep.checks, "outcomes": vrep.outcomes, "overall_status": vrep.overall_status, "verified_basis": vrep.verified_basis, "delivery_stage": vrep.delivery_stage})
         for art in vrep.artifacts:
             emit({"type": "artifact_created", "artifact": art})
 
@@ -3182,6 +3397,8 @@ class Orchestrator:
                 "checks": vrep.checks,
                 "outcomes": vrep.outcomes,
                 "overall_status": vrep.overall_status,
+                "verified_basis": vrep.verified_basis,
+                "delivery_stage": vrep.delivery_stage,
                 "sources": list(ctx.contract.sources or []) if ctx.contract else [],
                 "coverage": dict(ctx.contract.coverage or {}) if ctx.contract else {},
                 "failure_category": "" if vrep.verified else "verify",
@@ -3240,27 +3457,53 @@ class Orchestrator:
 
     @staticmethod
     def _trim_messages(messages: list[dict[str, Any]], token_budget: int = 3400) -> list[dict[str, Any]]:
-        """Token-aware message trimmer keeping system/task anchors and pairing tool_calls with tool responses."""
-        if len(messages) <= 8:
-            return messages
+        """Token-aware message trimmer preserving system/latest-user anchors, tool pairs, and formatting blocks."""
+        if not messages:
+            return []
 
         def _toks(m: dict[str, Any]) -> int:
             return max(8, (len(str(m.get("content") or "")) + len(str(m.get("tool_calls") or "")) + 3) // 4)
 
-        head = messages[:2]
-        head_toks = sum(_toks(m) for m in head)
-        tail = messages[2:]
+        def _safe_clip_content(text: str, max_chars: int) -> str:
+            if len(text) <= max_chars:
+                return text
+            sl = text[:max_chars]
+            if sl.count("$$") % 2 == 1:
+                idx = sl.rfind("$$")
+                if idx > max_chars // 3:
+                    return sl[:idx].rstrip() + "\n[...]"
+            if sl.count("```") % 2 == 1:
+                idx = sl.rfind("```")
+                if idx > max_chars // 3:
+                    return sl[:idx].rstrip() + "\n[...]"
+            nl = sl.rfind("\n")
+            if nl > max_chars // 2:
+                return sl[:nl].rstrip() + "\n[...]"
+            return sl.rstrip() + "..."
+
+        budget = max(320, int(token_budget or 3400))
+        if sum(_toks(m) for m in messages) <= budget:
+            return list(messages)
+
+        # Keep explicit leading system prompt(s) if present; otherwise head is empty so latest turns fit cleanly
+        head_len = 0
+        while head_len < len(messages) and messages[head_len].get("role") == "system":
+            head_len += 1
+        head = [dict(m) for m in messages[:head_len]]
+        tail = messages[head_len:]
+        if not tail:
+            tail = [dict(head.pop())]
 
         # Group tool_call assistant turns with their immediate tool result messages so pairs stay intact
         groups: list[list[dict[str, Any]]] = []
         i = 0
         while i < len(tail):
-            cur = tail[i]
+            cur = dict(tail[i])
             if cur.get("role") == "assistant" and cur.get("tool_calls"):
                 grp = [cur]
                 j = i + 1
                 while j < len(tail) and tail[j].get("role") == "tool":
-                    grp.append(tail[j])
+                    grp.append(dict(tail[j]))
                     j += 1
                 groups.append(grp)
                 i = j
@@ -3268,14 +3511,32 @@ class Orchestrator:
                 groups.append([cur])
                 i += 1
 
+        head_toks = sum(_toks(m) for m in head)
+        # Guarantee the latest turn/group is always preserved (clipping safely only if it alone exceeds budget)
         kept_rev: list[dict[str, Any]] = []
         used = head_toks
-        for grp in reversed(groups):
+        for idx_g, grp in enumerate(reversed(groups)):
             g_toks = sum(_toks(m) for m in grp)
-            if kept_rev and used + g_toks > token_budget:
+            if idx_g == 0:
+                if used + g_toks > budget:
+                    avail_toks = max(180, budget - used)
+                    max_chars_last = max(600, avail_toks * 3)
+                    clipped_grp = []
+                    for m in grp:
+                        mc = dict(m)
+                        if isinstance(mc.get("content"), str) and len(mc["content"]) > max_chars_last:
+                            mc["content"] = _safe_clip_content(mc["content"], max_chars_last)
+                        clipped_grp.append(mc)
+                    grp = clipped_grp
+                    g_toks = sum(_toks(m) for m in grp)
+                kept_rev = grp + kept_rev
+                used += g_toks
+                continue
+            if used + g_toks > budget:
                 break
             kept_rev = grp + kept_rev
             used += g_toks
+
         return head + kept_rev
 
     @staticmethod

@@ -611,15 +611,51 @@ def api_chat():
             clean_final = sanitize_model_output(res.final_output or res.summary or "")
             if not clean_final:
                 clean_final = "Generated visual component." if res.components else "Task finished without output."
+            early_ack = (
+                dict(task.verification.get("early_render_ack") or {})
+                if isinstance(task.verification, dict) and isinstance(task.verification.get("early_render_ack"), dict)
+                else None
+            )
             task.final_output = clean_final
             task.completed_at = time.time()
             task.artifacts = list(res.artifacts or [])
             task.components = list(res.components or [])
-            task.verification = dict(res.verification or {})
+            merged_ver = dict(res.verification or {})
+            if "verified_basis" not in merged_ver:
+                if merged_ver.get("verified"):
+                    merged_ver["verified_basis"] = "objective_verified" if (task.artifacts or task.components) else "response_delivered"
+                elif merged_ver.get("overall_status") == "failed":
+                    merged_ver["verified_basis"] = "failed"
+                else:
+                    merged_ver["verified_basis"] = "unverified"
+            if early_ack and task.components:
+                ack_ok = bool(early_ack.get("rendered")) and not bool(early_ack.get("failed_components"))
+                ack_cnt = int(early_ack.get("rendered_count", 0) or 0)
+                ack_tot = max(len(task.components), int(early_ack.get("component_count", 0) or 0))
+                merged_ver["frontend_rendered"] = ack_ok
+                merged_ver["frontend_component_count"] = ack_tot
+                merged_ver["frontend_rendered_count"] = ack_cnt
+                if early_ack.get("failed_components"):
+                    merged_ver["failed_components"] = list(early_ack["failed_components"])
+                if early_ack.get("error"):
+                    merged_ver["frontend_render_error"] = str(early_ack["error"])
+                if not ack_ok:
+                    has_partial = ack_cnt > 0 and ack_tot > ack_cnt
+                    merged_ver["verified"] = False
+                    merged_ver["overall_status"] = "partial" if has_partial else "failed"
+                    merged_ver["verified_basis"] = "unverified" if has_partial else "failed"
+                    merged_ver["delivery_stage"] = "render_failed"
+                else:
+                    merged_ver["delivery_stage"] = "rendered_confirmed"
+            task.verification = merged_ver
             task.timings = dict(res.timings or {})
 
             if res.cancelled or task.cancel_event.is_set():
                 final_state = TaskState.CANCELLED
+            elif merged_ver.get("verified") is False and merged_ver.get("overall_status") == "failed" and early_ack:
+                final_state = TaskState.FAILED
+            elif merged_ver.get("verified") is False and merged_ver.get("overall_status") == "partial":
+                final_state = TaskState.PARTIALLY_COMPLETED
             elif res.success:
                 final_state = TaskState.COMPLETED
             elif res.partial_success:
@@ -631,22 +667,24 @@ def api_chat():
                 pass
 
             msg_meta = {
-                "success": res.success,
+                "success": final_state == TaskState.COMPLETED,
                 "cancelled": final_state == TaskState.CANCELLED,
-                "partial_success": res.partial_success,
+                "partial_success": final_state == TaskState.PARTIALLY_COMPLETED,
                 "needs_clarification": res.needs_clarification,
-                "error": res.error,
+                "error": merged_ver.get("frontend_render_error") or res.error,
                 "command": command,
                 "artifacts": res.artifacts,
                 "components": res.components,
                 "activity": res.activity,
                 "contract": res.contract,
                 "response_mode": res.response_mode,
-                "verification": res.verification,
+                "verification": merged_ver,
                 "timings": res.timings,
                 "model": active_model,
                 "duration_ms": res.total_duration_ms,
             }
+            if early_ack:
+                msg_meta["render_ack"] = early_ack
             saved_msg_id = db.add_message(
                 "assistant",
                 task.final_output,
@@ -663,12 +701,12 @@ def api_chat():
                 current_operation="Completed" if final_state == TaskState.COMPLETED else final_state.title(),
                 profile=eff_profile,
                 model=active_model,
-                plan=task.plan,
-                summary=res.summary,
+                plan=list(task.plan),
+                summary=str(merged_ver.get("summary") or res.summary),
                 final_output=task.final_output,
-                error=res.error,
-                verification=res.verification,
-                timings=res.timings,
+                error=str(msg_meta["error"] or ""),
+                verification=merged_ver,
+                timings=dict(res.timings),
                 duration_ms=res.total_duration_ms,
                 completed_at=task.completed_at,
             )
@@ -688,14 +726,14 @@ def api_chat():
                     "command": command,
                     "model": active_model,
                     "message_id": saved_msg_id,
-                    "success": res.success,
+                    "success": final_state == TaskState.COMPLETED,
                     "cancelled": final_state == TaskState.CANCELLED,
-                    "partial_success": res.partial_success,
+                    "partial_success": final_state == TaskState.PARTIALLY_COMPLETED,
                     "needs_clarification": res.needs_clarification,
                     "summary": res.summary,
                     "final_output": task.final_output,
-                    "error": res.error,
-                    "verification": res.verification,
+                    "error": msg_meta["error"],
+                    "verification": merged_ver,
                     "artifacts": res.artifacts,
                     "components": res.components,
                     "activity": res.activity,
@@ -1010,33 +1048,76 @@ def api_message_render_ack():
     data = request.json or {}
     rendered = bool(data.get("rendered", False))
     component_count = int(data.get("component_count", 0) or 0)
-    rendered_count = int(data.get("rendered_count", component_count if rendered else 0) or 0)
-    failed_components = [str(x)[:80] for x in (data.get("failed_components") or [])[:8]]
+    rendered_count = data.get("rendered_count")
+    rendered_count = int(rendered_count) if rendered_count is not None else (component_count if rendered else 0)
+    raw_comps = [c for c in (data.get("components") or [])[:16] if isinstance(c, dict)]
+    raw_failed = data.get("failed_components") or []
+    failed_components: list[dict[str, str]] = []
+    for fc in raw_failed[:8]:
+        if isinstance(fc, dict):
+            failed_components.append({"component_id": str(fc.get("component_id") or "")[:80], "error": str(fc.get("error") or "")[:240]})
+        elif str(fc or "").strip():
+            failed_components.append({"component_id": str(fc)[:80], "error": str(data.get("error") or "Component render failed")[:240]})
     expected_msg_id = data.get("message_id")
+    msg_id_int = int(expected_msg_id) if (expected_msg_id is not None and str(expected_msg_id).isdigit()) else None
     err = str(data.get("error") or "")[:300]
     task_id = str(data.get("task_id") or "").strip()
+    conversation_id = str(data.get("conversation_id") or "").strip()
+
+    if raw_comps:
+        comp_failed = [
+            {"component_id": str(c.get("component_id") or "")[:80], "error": str(c.get("error") or "Render failed")[:240]}
+            for c in raw_comps
+            if c.get("rendered") is False or bool(c.get("error"))
+        ]
+        if comp_failed and not failed_components:
+            failed_components = comp_failed
+        component_count = max(component_count, len(raw_comps))
+        rendered_count = sum(1 for c in raw_comps if c.get("rendered", True) and not c.get("error"))
+        rendered = (len(comp_failed) == 0) and rendered_count >= len(raw_comps)
+        if comp_failed and not err:
+            err = "; ".join(f.get("error") or f"Failed {f.get('component_id')}" for f in comp_failed[:3])[:300]
+
+    all_ok = bool(rendered) and not failed_components and not err
+    has_partial = (not all_ok) and rendered_count > 0 and component_count > rendered_count
 
     updated_ver: dict[str, Any] | None = None
     if task_id:
         t = task_manager.get_task(task_id)
         if t:
             with t._lock:
+                if conversation_id and t.conversation_id and str(t.conversation_id) != conversation_id:
+                    return jsonify({"success": False, "error": "Mismatched conversation_id for task render acknowledgment."}), 409
                 bound_msg_id = t.verification.get("message_id")
-                if bound_msg_id and expected_msg_id and str(bound_msg_id) != str(expected_msg_id):
+                if bound_msg_id and msg_id_int and str(bound_msg_id) != str(msg_id_int):
                     return jsonify({"success": False, "error": "Mismatched message_id for task render acknowledgment."}), 409
-                if expected_msg_id and not bound_msg_id:
-                    t.verification["message_id"] = int(expected_msg_id) if str(expected_msg_id).isdigit() else expected_msg_id
-                t.verification["frontend_rendered"] = rendered and not failed_components
+                if msg_id_int and not bound_msg_id:
+                    t.verification["message_id"] = msg_id_int
+                t.verification["early_render_ack"] = {
+                    "rendered": all_ok,
+                    "component_count": component_count,
+                    "rendered_count": rendered_count,
+                    "failed_components": failed_components,
+                    "components": {str(c.get("component_id") or i): c for i, c in enumerate(raw_comps)},
+                    "error": err,
+                    "timestamp": round(time.time(), 3),
+                }
+                t.verification["frontend_rendered"] = all_ok
                 t.verification["frontend_component_count"] = component_count
                 t.verification["frontend_rendered_count"] = rendered_count
                 if failed_components:
                     t.verification["failed_components"] = failed_components
                 if err:
                     t.verification["frontend_render_error"] = err
-                if not rendered or failed_components:
-                    has_partial = rendered_count > 0 and component_count > rendered_count
+                if all_ok and component_count > 0:
+                    t.verification["delivery_stage"] = "rendered_confirmed"
+                    t.verification["frontend_render_error"] = ""
+                    t.verification["failed_components"] = []
+                elif not all_ok and t.completed_at:
                     t.verification["verified"] = False
                     t.verification["overall_status"] = "partial" if has_partial else "failed"
+                    t.verification["verified_basis"] = "unverified" if has_partial else "failed"
+                    t.verification["delivery_stage"] = "render_failed"
                     t.verification["summary"] = (
                         f"Rendered {rendered_count}/{component_count} visual components ({err or 'partial render failure'})."
                         if has_partial
@@ -1046,32 +1127,77 @@ def api_message_render_ack():
                         if str(o.get("key") or "") == "visual_rendered":
                             o["status"] = "partial" if has_partial else "failed"
                             o["detail"] = err or "Frontend failed to render all visual components cleanly in ARIA Canvas."
-                    if not has_partial:
-                        t.state = TaskState.FAILED
-                        t.current_operation = "Failed"
-                        t.error = err or "Frontend visual rendering failed"
+                    t.state = TaskState.PARTIALLY_COMPLETED if has_partial else TaskState.FAILED
+                    t.current_operation = "Partially Completed" if has_partial else "Failed"
+                    t.error = err or "Frontend visual rendering failed"
+                    if t.conversation_id:
+                        db.update_conversation(t.conversation_id, status=t.state, bump_activity=False)
                 updated_ver = dict(t.verification)
+                if t.completed_at:
+                    db.save_task_record(
+                        task_id=t.task_id,
+                        conversation_id=t.conversation_id,
+                        command=t.command,
+                        status=t.state,
+                        current_operation=t.current_operation,
+                        profile=t.profile,
+                        model=t.model_used,
+                        plan=list(t.plan),
+                        summary=str(updated_ver.get("summary") or ""),
+                        final_output=t.final_output,
+                        error=t.error or "",
+                        verification=updated_ver,
+                        timings=dict(t.timings),
+                        duration_ms=int(t.timings.get("total_ms", 0) or 0),
+                        completed_at=t.completed_at,
+                    )
+
+    db_res = db.reconcile_render_ack(
+        message_id=msg_id_int,
+        rendered=all_ok,
+        component_count=component_count,
+        rendered_count=rendered_count,
+        failed_components=failed_components,
+        components=raw_comps,
+        error=err,
+        task_id=task_id,
+        conversation_id=conversation_id,
+    )
+    if db_res.get("reason") == "conversation_mismatch":
+        return jsonify({"success": False, "error": "Mismatched conversation_id for message render acknowledgment."}), 409
+    if not updated_ver and db_res.get("verification"):
+        updated_ver = db_res["verification"]
+        eff_tid = db_res.get("task_id") or task_id
+        eff_cid = db_res.get("conversation_id") or conversation_id
+        if eff_tid and updated_ver:
+            t_rec = db.get_task_record(eff_tid)
+            if t_rec:
+                new_status = TaskState.PARTIALLY_COMPLETED if (not all_ok and has_partial) else (TaskState.FAILED if not all_ok else t_rec["status"])
                 db.save_task_record(
-                    task_id=t.task_id,
-                    conversation_id=t.conversation_id,
-                    command=t.command,
-                    status=t.state,
-                    current_operation=t.current_operation,
-                    profile=t.profile,
-                    model=t.model_used,
-                    plan=list(t.plan),
-                    summary=str(updated_ver.get("summary") or ""),
-                    final_output=t.final_output,
-                    error=t.error or "",
+                    task_id=eff_tid,
+                    conversation_id=t_rec.get("conversation_id") or eff_cid,
+                    command=t_rec.get("command") or "",
+                    status=new_status,
+                    current_operation="Failed" if new_status == TaskState.FAILED else ("Partially Completed" if new_status == TaskState.PARTIALLY_COMPLETED else t_rec.get("current_operation", "Completed")),
+                    profile=t_rec.get("profile") or "balanced",
+                    model=t_rec.get("model") or "",
+                    summary=str(updated_ver.get("summary") or t_rec.get("summary") or ""),
+                    final_output=t_rec.get("final_output") or "",
+                    error=err or ("" if all_ok else t_rec.get("error") or ""),
                     verification=updated_ver,
-                    timings=dict(t.timings),
-                    duration_ms=int(t.timings.get("total_ms", 0) or 0),
-                    completed_at=t.completed_at,
+                    completed_at=t_rec.get("completed_at") or time.time(),
                 )
-    ok_db = True
-    if expected_msg_id is not None and str(expected_msg_id).isdigit():
-        ok_db = db.record_render_ack(int(expected_msg_id), rendered=rendered and not failed_components, component_count=component_count, error=err)
-    return jsonify({"success": ok_db, "rendered": rendered, "component_count": component_count, "verification": updated_ver})
+                if eff_cid and not all_ok:
+                    db.update_conversation(eff_cid, status=new_status, bump_activity=False)
+
+    return jsonify({
+        "success": bool(db_res.get("ok") or updated_ver is not None),
+        "rendered": all_ok,
+        "component_count": component_count,
+        "rendered_count": rendered_count,
+        "failed_components": failed_components,
+        "verification": updated_ver,
+    })
 
 
 @app.route("/api/code/save", methods=["POST"])

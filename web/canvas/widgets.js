@@ -344,14 +344,46 @@
     const legendHtml = fns.length > 1 ? `<div class="chart-legend fe-legend">${fns.map((f, si) => `<span class="legend-item"><i style="background:${cols[si % cols.length]}"></i>${esc(f.label)}</span>`).join("")}</div>` : "";
     root.innerHTML = `<div class="widget-controls fe-controls">${ctrls}</div>${constChips ? `<div class="fe-constants" style="display:flex;flex-wrap:wrap;gap:6px;margin:6px 0">${constChips}</div>` : ""}${legendHtml}<div class="fe-svg-wrap"><svg class="aria-svg-chart fe-svg${legacyMode ? " wave-svg" : ""}" viewBox="0 0 640 256"></svg><div class="fe-hover-readout"></div></div><div class="fe-foot"><div class="widget-formula fe-eq"></div><button type="button" class="tiny-btn fe-reset-btn">Reset</button></div><div class="fe-telemetry"></div>${assumpHtml}`;
 
-    const ox = 72, oyT = 16, gw = 548, gh = 190, [xMin, xMax] = [cfg.dom.min, cfg.dom.max];
+    const ox = 72, oyT = 16, gw = 548, gh = 190;
+    let [xMin, xMax] = [cfg.dom.min, cfg.dom.max];
+    let manualDomain = Boolean(state.manualDomain);
+    const computeAdaptiveDomain = (env, baseMin, baseMax) => {
+      if (manualDomain) return [baseMin, baseMax];
+      const joined = fns.map((f) => String(f.raw || "").toLowerCase()).join(" ");
+      if (joined.includes("binomial_pmf") || joined.includes("binomial_cdf")) {
+        const nVal = Math.max(1, Math.min(200, Math.round(Number(env.n ?? baseMax))));
+        return [0, nVal];
+      }
+      if (joined.includes("poisson_pmf") || joined.includes("poisson_cdf")) {
+        const lam = Math.max(0.05, Number(env.lam ?? env.lambda ?? 3));
+        const hi = Math.max(5, Math.min(120, Math.ceil(lam + 4 * Math.sqrt(lam) + 2)));
+        const lo = Math.max(0, Math.floor(Math.max(0, lam - 4 * Math.sqrt(lam) - 1)));
+        return [lam <= 16 ? 0 : lo, hi];
+      }
+      if (joined.includes("geometric_pmf") || joined.includes("geometric_cdf")) {
+        const pVal = Math.max(0.03, Math.min(1.0, Number(env.p ?? 0.3)));
+        return [1, Math.max(8, Math.min(80, Math.ceil(4.5 / pVal)))];
+      }
+      if (joined.includes("normpdf") || joined.includes("normal_cdf")) {
+        const mu = Number(env.mu ?? env.mean ?? 0);
+        const sig = Math.max(0.05, Number(env.sigma ?? env.std ?? 1));
+        if (Number.isFinite(mu) && Number.isFinite(sig)) {
+          return [mu - 4 * sig, mu + 4 * sig];
+        }
+      }
+      if (joined.includes("exponential_pdf") || joined.includes("exponential_cdf")) {
+        const lam = Math.max(0.05, Number(env.lam ?? env.lambda ?? 1));
+        return [0, Math.max(2, Math.min(80, Math.ceil(5 / lam)))];
+      }
+      return [baseMin, baseMax];
+    };
     const hasUnitIn = (lbl, u) => Boolean(u && (lbl.includes(`(${u})`) || lbl.toLowerCase().endsWith(u.toLowerCase())));
     const xAxisTitle = (cfg.xUnit && !hasUnitIn(cfg.xLabel, cfg.xUnit)) ? `${cfg.xLabel} (${cfg.xUnit})` : cfg.xLabel;
     const yAxisTitle = (cfg.yUnit && !hasUnitIn(cfg.yLabel, cfg.yUnit)) ? `${cfg.yLabel} (${cfg.yUnit})` : cfg.yLabel;
-    const midX = (xMin + xMax) / 2;
     const defVals = {}; cfg.params.forEach((p) => { defVals[p.id] = Number(p.default); });
     const defEnv = { ...cfg.constVals, ...defVals };
-    const defY = fns.flatMap((s) => Array.from({ length: 49 }, (_, i) => s.fn(xMin + (i / 48) * (xMax - xMin), defEnv))).filter(Number.isFinite);
+    const [dMin0, dMax0] = computeAdaptiveDomain(defEnv, cfg.dom.min, cfg.dom.max);
+    const defY = fns.flatMap((s) => Array.from({ length: 49 }, (_, i) => s.fn(dMin0 + (i / 48) * (dMax0 - dMin0), defEnv))).filter(Number.isFinite);
     const dLo = defY.length ? Math.min(...defY) : -1, dHi = defY.length ? Math.max(...defY) : 1;
     const hasNeg = cfg.params.some((p) => p.min < 0);
     const refSpan = Math.max(dHi - dLo, Math.abs(dHi) * 0.25, Math.abs(dLo) * 0.25, 1e-6);
@@ -360,6 +392,12 @@
     const draw = () => {
       cfg.params.forEach((p) => { const el = qEl(root, `.fe-pval[data-p="${CSS.escape(p.id)}"]`); if (el) el.textContent = fmtN(vals[p.id]); });
       const evalEnv = { ...cfg.constVals, ...vals };
+      [xMin, xMax] = computeAdaptiveDomain(evalEnv, cfg.dom.min, cfg.dom.max);
+      if (!(Number.isFinite(xMin) && Number.isFinite(xMax) && xMax > xMin)) {
+        xMin = cfg.dom.min;
+        xMax = cfg.dom.max > cfg.dom.min ? cfg.dom.max : cfg.dom.min + 10;
+      }
+      const midX = (xMin + xMax) / 2;
       const discreteXs = cfg.discrete
         ? Array.from({ length: Math.min(180, Math.max(2, Math.floor(xMax) - Math.ceil(xMin) + 1)) }, (_, i) => Math.ceil(xMin) + i)
         : null;
@@ -416,7 +454,7 @@
       qEl(root, ".fe-svg").innerHTML = bg + axisLabelsSvg + (qt ? qt.markers : "") + selMarkers + paths + `<circle class="fe-hover-dot" cx="-10" cy="-10" r="3.5" fill="var(--accent)" style="display:none"/>`;
       const baseHtml = qt ? qt.html : mBox(esc(refLabel0), "fe-t-yint", Number.isFinite(refVal0) ? `${fmtN(refVal0)}${cfg.yUnit ? " " + esc(cfg.yUnit) : ""}` : "Undef") + mBox("Range", "fe-t-range", fin.length ? `${fmtN(Math.min(...fin))} .. ${fmtN(Math.max(...fin))}${cfg.yUnit ? " " + esc(cfg.yUnit) : ""}` : "N/A") + mBox("Domain", "fe-t-dom", `[${fmtN(xMin)}, ${fmtN(xMax)}]${cfg.xUnit ? " " + esc(cfg.xUnit) : ""}`);
       qEl(root, ".fe-telemetry").innerHTML = baseHtml + dvBoxes + selBoxes;
-      root._toY = toY; saveState({ values: { ...vals }, ...vals });
+      root._toY = toY; saveState({ values: { ...vals }, manualDomain, ...vals });
     };
 
     root.querySelectorAll(".fe-rng, .fe-num").forEach((el) => {
@@ -427,7 +465,11 @@
         vals[pid] = v; root.querySelectorAll(`[data-param="${CSS.escape(pid)}"]`).forEach((pr) => { if (pr !== e.target) pr.value = v; }); draw();
       };
     });
-    qEl(root, ".fe-reset-btn").onclick = () => { cfg.params.forEach((p) => { vals[p.id] = p.default; root.querySelectorAll(`[data-param="${CSS.escape(p.id)}"]`).forEach((pr) => { pr.value = p.default; }); }); draw(); };
+    qEl(root, ".fe-reset-btn").onclick = () => {
+      manualDomain = false;
+      cfg.params.forEach((p) => { vals[p.id] = p.default; root.querySelectorAll(`[data-param="${CSS.escape(p.id)}"]`).forEach((pr) => { pr.value = p.default; }); });
+      draw();
+    };
     const svg = qEl(root, ".fe-svg"), tip = qEl(root, ".fe-hover-readout");
     svg.onmousemove = (e) => {
       const r = svg.getBoundingClientRect(), sx = Math.max(ox, Math.min(ox + gw, ((e.clientX - r.left) / r.width) * 640)), rawX = xMin + ((sx - ox) / gw) * (xMax - xMin), xv = cfg.discrete ? Math.round(rawX) : rawX, yv = fns[0].fn(xv, { ...cfg.constVals, ...vals });

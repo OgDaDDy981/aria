@@ -338,13 +338,19 @@ class ContentGeneratorTool:
         doc_title = topic.strip().rstrip(".?!").title()
         section_titles: list[str] = []
         if plan_resp.success:
-            try:
-                parsed = json.loads(plan_resp.text)
+            from models.base_client import LLMResponse as _LLMResp, parse_llm_json_response
+            if isinstance(plan_resp, _LLMResp):
+                jr = parse_llm_json_response(plan_resp)
+                parsed = jr.parsed if (jr.success and isinstance(jr.parsed, dict)) else None
+            else:
+                try:
+                    parsed = json.loads(plan_resp.text)
+                except Exception:
+                    parsed = None
+            if isinstance(parsed, dict):
                 if parsed.get("title"):
                     doc_title = str(parsed["title"]).strip()
                 section_titles = [str(s).strip() for s in (parsed.get("sections") or []) if str(s).strip()][:5]
-            except Exception:
-                pass
         if len(section_titles) < 3:
             section_titles = [
                 f"Fundamentals of {doc_title}",

@@ -1408,6 +1408,7 @@ class AriaDatabase:
         history_messages: list[dict[str, Any]] = []
         referenced_artifacts: list[dict[str, Any]] = []
         active_attachments: list[dict[str, Any]] = []
+        structured_anchors: list[dict[str, Any]] = []
         last_valid_topic = ""
         token_budget = max(300, max_history_chars // 4)
 
@@ -1533,6 +1534,7 @@ class AriaDatabase:
                 clean_rows.append(item)
 
             selected_rev: list[dict[str, Any]] = []
+            anchors_rev: list[dict[str, Any]] = []
             used_tokens = 0
             for item in reversed(clean_rows):
                 limit_per_msg = 720 if item["role"] == "user" else 1100
@@ -1543,6 +1545,35 @@ class AriaDatabase:
                 meta = item["metadata"]
                 ctr = meta.get("contract") or {}
                 topic_hint = str(ctr.get("topic") or "").strip() if isinstance(ctr, dict) else ""
+                comp_anchors: list[dict[str, str]] = []
+                equations: list[str] = []
+                for comp in (meta.get("components") or [])[:4]:
+                    if not isinstance(comp, dict) or not comp.get("type"):
+                        continue
+                    c_title = str(comp.get("title") or "")
+                    comp_anchors.append(
+                        {
+                            "component_id": str(comp.get("component_id") or ""),
+                            "type": str(comp.get("type") or ""),
+                            "title": c_title,
+                        }
+                    )
+                    if not topic_hint and c_title and item["role"] == "assistant":
+                        topic_hint = c_title[:72]
+                    cdata = comp.get("data") if isinstance(comp.get("data"), dict) else {}
+                    if cdata.get("expression"):
+                        equations.append(str(cdata["expression"])[:120])
+                    if cdata.get("template"):
+                        equations.append(f"template:{cdata['template']}")
+                    for sr in (cdata.get("series") or [])[:3]:
+                        if isinstance(sr, dict) and sr.get("expression"):
+                            equations.append(str(sr["expression"])[:120])
+
+                for m_eq in re.findall(r"(?:[A-Za-z_][A-Za-z0-9_]*\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\s*\)|[yY])\s*=\s*[^\n,;]{2,80}", snippet)[:3]:
+                    eq_clean = m_eq.strip()
+                    if eq_clean and eq_clean not in equations:
+                        equations.append(eq_clean[:120])
+
                 if topic_hint and not last_valid_topic:
                     last_valid_topic = topic_hint
                 if not active_attachments and item.get("attachments"):
@@ -1565,6 +1596,44 @@ class AriaDatabase:
                 )
                 used_tokens += est_tokens
 
+                art_anchors: list[dict[str, str]] = []
+                for art in (meta.get("artifacts") or [])[:3]:
+                    if isinstance(art, dict) and (art.get("name") or art.get("path")):
+                        art_anchors.append(
+                            {
+                                "name": str(art.get("name") or art.get("path") or ""),
+                                "path": str(art.get("path") or ""),
+                            }
+                        )
+
+                concept_tokens: list[str] = []
+                concept_src = " ".join(
+                    [topic_hint] + [ca["title"] for ca in comp_anchors] + [a.get("name", "") for a in (item.get("attachments") or [])]
+                )
+                for tok in re.findall(r"[A-Za-z][A-Za-z0-9_\-]{2,}", concept_src):
+                    tl = tok.lower()
+                    if tl not in self._SEARCH_STOPWORDS and tok not in concept_tokens:
+                        concept_tokens.append(tok)
+                    if len(concept_tokens) >= 6:
+                        break
+
+                anchors_rev.append(
+                    {
+                        "message_id": item["id"],
+                        "task_id": item["task_id"],
+                        "role": item["role"],
+                        "topic": topic_hint,
+                        "equations": list(dict.fromkeys(equations))[:4],
+                        "components": comp_anchors,
+                        "attachments": [
+                            {"name": str(a.get("name") or ""), "path": str(a.get("path") or "")}
+                            for a in (item.get("attachments") or [])[:4]
+                        ],
+                        "artifacts": art_anchors,
+                        "concepts": concept_tokens,
+                    }
+                )
+
                 if item["role"] == "assistant" and not referenced_artifacts:
                     for comp in (meta.get("components") or [])[:2]:
                         if isinstance(comp, dict) and comp.get("type"):
@@ -1586,12 +1655,14 @@ class AriaDatabase:
                             )
 
             history_messages = list(reversed(selected_rev))
+            structured_anchors = list(reversed(anchors_rev))
 
         return {
             "memories": memories,
             "history_messages": history_messages,
             "referenced_artifacts": referenced_artifacts,
             "active_attachments": active_attachments,
+            "structured_anchors": structured_anchors,
             "last_valid_topic": last_valid_topic,
             "token_budget": token_budget,
         }
@@ -1633,19 +1704,212 @@ class AriaDatabase:
 
         return "\n\n".join(parts)
 
+    def get_message_row(self, message_id: int | None = None, task_id: str = "") -> dict | None:
+        """Fetch a persisted message row by numeric id or assistant task_id."""
+        with self._lock, self._connect() as conn:
+            row = None
+            if message_id and int(message_id) > 0:
+                row = conn.execute("SELECT * FROM messages WHERE id = ?", (int(message_id),)).fetchone()
+            if not row and task_id:
+                row = conn.execute(
+                    "SELECT * FROM messages WHERE task_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1",
+                    (str(task_id),),
+                ).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            try:
+                d["metadata"] = json.loads(d.get("metadata_json") or "{}")
+            except Exception:
+                d["metadata"] = {}
+            return d
+
+    def reconcile_render_ack(
+        self,
+        message_id: int | None = None,
+        rendered: bool = True,
+        component_count: int = 0,
+        rendered_count: int | None = None,
+        failed_components: list[dict[str, Any]] | None = None,
+        components: list[dict[str, Any]] | None = None,
+        error: str = "",
+        task_id: str = "",
+        conversation_id: str = "",
+    ) -> dict[str, Any]:
+        """Persist idempotent per-component frontend DOM render acknowledgments and reconcile verification metadata."""
+        now_ts = round(time.time(), 3)
+        msg = self.get_message_row(message_id=message_id, task_id=task_id)
+        if not msg:
+            return {"ok": False, "reason": "message_not_found"}
+
+        msg_conv = str(msg.get("conversation_id") or "")
+        if conversation_id and msg_conv and msg_conv != str(conversation_id):
+            return {"ok": False, "reason": "conversation_mismatch"}
+
+        eff_msg_id = int(msg["id"])
+        eff_task_id = str(task_id or msg.get("task_id") or "")
+        meta = dict(msg.get("metadata") or {})
+        existing_ack = dict(meta.get("render_ack") or {}) if isinstance(meta.get("render_ack"), dict) else {}
+        comp_acks = dict(existing_ack.get("components") or {}) if isinstance(existing_ack.get("components"), dict) else {}
+
+        expected_comps = [c for c in (meta.get("components") or []) if isinstance(c, dict)]
+        expected_ids = [
+            str(c.get("component_id") or f"idx-{i}")
+            for i, c in enumerate(expected_comps)
+        ]
+
+        # Normalize incoming component-level acknowledgments idempotently
+        incoming_list = [c for c in (components or []) if isinstance(c, dict)]
+        for idx, entry in enumerate(incoming_list):
+            cid = str(entry.get("component_id") or (expected_ids[idx] if idx < len(expected_ids) else f"idx-{idx}"))
+            comp_acks[cid] = {
+                "component_id": cid,
+                "rendered": bool(entry.get("rendered", True)) and not bool(entry.get("error")),
+                "error": str(entry.get("error") or "")[:240],
+                "timestamp": now_ts,
+            }
+
+        failed_list: list[dict[str, str]] = [
+            {"component_id": str(fc.get("component_id") or ""), "error": str(fc.get("error") or "")[:240]}
+            for fc in (failed_components or [])
+            if isinstance(fc, dict)
+        ]
+        for fc in failed_list:
+            fc_id = fc["component_id"]
+            if fc_id:
+                comp_acks[fc_id] = {
+                    "component_id": fc_id,
+                    "rendered": False,
+                    "error": fc["error"] or str(error or "Render failed")[:240],
+                    "timestamp": now_ts,
+                }
+
+        acked_failed = [v for v in comp_acks.values() if isinstance(v, dict) and v.get("rendered") is False]
+        acked_ok = [v for v in comp_acks.values() if isinstance(v, dict) and v.get("rendered") is True]
+
+        eff_total = max(len(expected_comps), int(component_count or 0), len(comp_acks))
+        eff_rendered_cnt = (
+            len(acked_ok)
+            if comp_acks
+            else (int(rendered_count) if rendered_count is not None else (eff_total if rendered and not error else 0))
+        )
+        all_expected_acked = bool(expected_ids) and all(
+            isinstance(comp_acks.get(eid), dict) and comp_acks[eid].get("rendered") is True
+            for eid in expected_ids
+        )
+        all_rendered = (
+            (not error)
+            and (not failed_list)
+            and (not acked_failed)
+            and bool(rendered)
+            and (all_expected_acked if (comp_acks and expected_ids) else (eff_total == 0 or eff_rendered_cnt >= eff_total))
+        )
+        combined_err = str(error or "").strip()
+        if not combined_err and acked_failed:
+            combined_err = "; ".join(f.get("error") or f"Failed component {f.get('component_id')}" for f in acked_failed[:3])
+
+        ack_payload = {
+            "rendered": bool(all_rendered),
+            "component_count": eff_total,
+            "rendered_count": eff_rendered_cnt,
+            "failed_components": failed_list or [
+                {"component_id": f.get("component_id", ""), "error": f.get("error", "")}
+                for f in acked_failed
+            ],
+            "components": comp_acks,
+            "error": combined_err[:300],
+            "timestamp": now_ts,
+        }
+        meta["render_ack"] = ack_payload
+
+        # Reconcile stored verification dict on message + task row when present
+        ver = dict(meta.get("verification") or {}) if isinstance(meta.get("verification"), dict) else {}
+        if ver:
+            ver["frontend_rendered"] = bool(all_rendered)
+            ver["frontend_render_error"] = combined_err[:300]
+            ver["frontend_rendered_count"] = eff_rendered_cnt
+            ver["frontend_component_count"] = eff_total
+            if eff_total > 0:
+                if not all_rendered:
+                    has_partial = eff_rendered_cnt > 0 and eff_total > eff_rendered_cnt
+                    ver["delivery_stage"] = "partial_render" if has_partial else "render_failed"
+                    ver["verified"] = False
+                    ver["overall_status"] = "partial" if has_partial else "failed"
+                    ver["verified_basis"] = "unverified" if has_partial else "failed"
+                    ver["summary"] = (
+                        f"Rendered {eff_rendered_cnt}/{eff_total} visual components ({combined_err or 'partial render failure'})."
+                        if has_partial
+                        else f"Frontend rendering failed: {combined_err or 'visual component failed to mount in ARIA Canvas.'}"
+                    )
+                    for o in (ver.get("outcomes") or []):
+                        if isinstance(o, dict) and str(o.get("key") or "") == "visual_rendered":
+                            o["status"] = "partial" if has_partial else "failed"
+                            o["detail"] = combined_err or "Frontend failed to render all visual components cleanly in ARIA Canvas."
+                    if combined_err:
+                        f_list = [f for f in (ver.get("failures") or []) if not str(f).startswith("Frontend render failure:")]
+                        f_list.append(f"Frontend render failure: {combined_err[:200]}")
+                        ver["failures"] = f_list
+                    meta["success"] = False
+                    meta["partial_success"] = has_partial
+                else:
+                    ver["delivery_stage"] = "rendered_confirmed"
+                    f_list = [f for f in (ver.get("failures") or []) if not str(f).startswith("Frontend render failure:")]
+                    ver["failures"] = f_list
+                    for o in (ver.get("outcomes") or []):
+                        if isinstance(o, dict) and str(o.get("key") or "") == "visual_rendered" and o.get("status") in ("partial", "failed"):
+                            o["status"] = "verified"
+                            o["detail"] = f"Frontend verified rendering of {eff_rendered_cnt}/{eff_total} visual component(s)."
+                    other_unverified = any(
+                        isinstance(o, dict) and o.get("status") in ("failed", "partial", "unverified")
+                        for o in (ver.get("outcomes") or [])
+                    )
+                    if not f_list and not other_unverified:
+                        ver["verified"] = True
+                        ver["overall_status"] = "completed"
+                        ver["verified_basis"] = "objective_verified"
+                        if str(ver.get("summary") or "").startswith(("Rendered ", "Frontend rendering failed:")):
+                            ver["summary"] = f"Validated and rendered {eff_rendered_cnt}/{eff_total} visual component(s) cleanly."
+                        meta["success"] = True
+                        meta["partial_success"] = False
+            meta["verification"] = ver
+
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE messages SET metadata_json = ? WHERE id = ?",
+                (json.dumps(meta), eff_msg_id),
+            )
+            if eff_task_id and ver:
+                t_row = conn.execute("SELECT verification_json FROM tasks WHERE id = ?", (eff_task_id,)).fetchone()
+                if t_row:
+                    try:
+                        t_ver = json.loads(t_row["verification_json"] or "{}")
+                    except Exception:
+                        t_ver = {}
+                    if isinstance(t_ver, dict):
+                        t_ver.update(ver)
+                        conn.execute(
+                            "UPDATE tasks SET verification_json = ? WHERE id = ?",
+                            (json.dumps(t_ver), eff_task_id),
+                        )
+
+        return {
+            "ok": True,
+            "message_id": eff_msg_id,
+            "task_id": eff_task_id,
+            "conversation_id": msg_conv,
+            "render_ack": ack_payload,
+            "verification": ver,
+        }
+
     def record_render_ack(self, message_id: int, rendered: bool, component_count: int = 0, error: str = "") -> bool:
         """Persist independent frontend DOM render verification status on an assistant message."""
-        return self.update_message_metadata(
-            message_id,
-            {
-                "render_ack": {
-                    "rendered": bool(rendered),
-                    "component_count": int(component_count),
-                    "error": str(error or "")[:300],
-                    "timestamp": round(time.time(), 3),
-                }
-            },
+        res = self.reconcile_render_ack(
+            message_id=message_id,
+            rendered=rendered,
+            component_count=component_count,
+            error=error,
         )
+        return bool(res.get("ok"))
 
     def export_memory_bundle(self) -> dict:
         return {

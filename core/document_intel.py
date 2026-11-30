@@ -13,10 +13,12 @@ without inventing unreadable scan contents.
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import re
 import shutil
-import subprocess
+import tempfile
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -30,20 +32,19 @@ SPREADSHEET_EXTS = {".csv", ".xlsx"}
 OFFICE_OR_PDF_EXTS = {".pdf", ".docx", ".pptx"}
 SUPPORTED_DOC_EXTS = TEXT_DOC_EXTS | SPREADSHEET_EXTS | OFFICE_OR_PDF_EXTS | {".json"}
 
-_SECTION_HEADING_RE = re.compile(
-    r"^\s*(?:#{1,4}\s+|(?:tutorial|chapter|section|part|unit|module|worksheet|lab|exercise\s+set|topic)\s+"
-    r"[A-Za-z0-9IVX]+(?:[.:]\s*.*)?$|[A-Z][A-Za-z0-9\s,&:\-]{3,60}:?\s*$)",
-    re.IGNORECASE,
-)
 _EXPLICIT_SECTION_RE = re.compile(
     r"^\s*(?:#{1,4}\s*(.+)|((?:tutorial|chapter|section|part|unit|module|worksheet|lab|appendix)\s+"
     r"[A-Za-z0-9IVX]+(?:[\s:.\-]+[^\n]{0,80})?))\s*$",
     re.IGNORECASE,
 )
 _QUESTION_ITEM_RE = re.compile(
-    r"^\s*(?:(?:Question|Problem|Exercise|Task|Item|Q)\s*#?\s*(\d{1,3})[.):\s\-]+|(\d{1,3})[.)]\s+(?=\S))(.*)$",
+    r"^\s*(?:(?:Question|Problem|Exercise|Task|Item|Q)\s*#?\s*(\d{1,3})(?:\s*\(([a-z]|[ivx]{1,4})\)|([a-z]))?\s*[.):\s\-]+|(\d{1,3})(?:\s*\(([a-z]|[ivx]{1,4})\))?[.)]\s+(?=\S))(.*)$",
     re.IGNORECASE,
 )
+
+# File-stat-validated bounded extraction cache: (resolved_path, mtime_ns, size, sig) -> extracted descriptor
+_DOC_EXTRACT_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+_DOC_CACHE_LIMIT = 24
 
 
 def _normalize_text(txt: str) -> str:
@@ -57,10 +58,68 @@ def _detect_tesseract() -> str:
     return shutil.which("tesseract") or ""
 
 
-def _parse_sections_and_questions(pages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def _doc_slug(p: Path) -> str:
+    stem = re.sub(r"[^A-Za-z0-9]+", "", p.stem.lower())[:12] or "doc"
+    digest = hashlib.sha1(str(p).encode("utf-8", errors="ignore")).hexdigest()[:6]
+    return f"{stem}_{digest}"
+
+
+def _is_safe_attachment_path(p: Path) -> tuple[bool, str]:
+    """Validate attachment path against blocked system/credential directories and sandbox boundaries."""
+    try:
+        resolved = p.resolve()
+    except Exception as exc:
+        return False, f"Invalid attachment path: {exc}"
+    try:
+        from config import ALLOWED_USER_ROOTS, BLOCKED_PATHS, BLOCKED_PATH_PATTERNS
+        from memory.database import db
+    except Exception:
+        return True, "OK"
+
+    upper = str(resolved).upper()
+    for blocked in BLOCKED_PATHS:
+        if upper.startswith(blocked.upper()):
+            return False, f"Attachment path '{p.name}' is inside a protected system directory."
+    for pat in BLOCKED_PATH_PATTERNS:
+        if pat.upper() in upper:
+            return False, f"Attachment path '{p.name}' matches a protected credential path."
+
+    try:
+        sandbox_on = bool(db.get_pref("sandbox_enabled", True))
+    except Exception:
+        sandbox_on = True
+    if not sandbox_on:
+        return True, "OK"
+
+    allowed_roots = [r.resolve() for r in ALLOWED_USER_ROOTS]
+    sys_tmp = Path(tempfile.gettempdir()).resolve()
+    if sys_tmp not in allowed_roots:
+        allowed_roots.append(sys_tmp)
+    try:
+        for vf in db.list_vault_folders() or []:
+            vp = str(vf.get("folder_path") or "").strip()
+            if vp:
+                allowed_roots.append(Path(vp).resolve())
+    except Exception:
+        pass
+
+    for root in allowed_roots:
+        try:
+            resolved.relative_to(root)
+            return True, "OK"
+        except ValueError:
+            continue
+    return False, f"Attachment path '{p.name}' is outside authorized workspace/user/temp directories."
+
+
+def _parse_sections_and_questions(
+    pages: list[dict[str, Any]],
+    doc_id: str = "doc",
+    doc_name: str = "",
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """
     Parse headings/sections (e.g. Tutorial 11: Groups, Tutorial 12: Subgroups)
-    and numbered questions across extracted pages/blocks.
+    and numbered questions across extracted pages/blocks with collision-free composite IDs.
     """
     sections: list[dict[str, Any]] = []
     questions: list[dict[str, Any]] = []
@@ -77,6 +136,7 @@ def _parse_sections_and_questions(pages: list[dict[str, Any]]) -> tuple[list[dic
     sections.append(current_section)
 
     current_q: dict[str, Any] | None = None
+    seen_item_ids: dict[str, int] = {}
 
     def _flush_question() -> None:
         nonlocal current_q
@@ -103,7 +163,7 @@ def _parse_sections_and_questions(pages: list[dict[str, Any]]) -> tuple[list[dic
             is_short_upper_hdr = (
                 len(st) <= 72
                 and not _QUESTION_ITEM_RE.match(st)
-                and (st.isupper() or re.match(r"^(?:tutorial|chapter|section|part|module|worksheet)\b", st, re.I))
+                and (st.isupper() or re.match(r"^(?:tutorial|chapter|section|part|unit|module|worksheet)\b", st, re.I))
             )
             if (m_sec or is_short_upper_hdr) and len(st) <= 110:
                 sec_title = (m_sec.group(1) or m_sec.group(2) or st) if m_sec else st
@@ -129,19 +189,31 @@ def _parse_sections_and_questions(pages: list[dict[str, Any]]) -> tuple[list[dic
 
             m_q = _QUESTION_ITEM_RE.match(st)
             if m_q:
-                q_num_str = m_q.group(1) or m_q.group(2) or ""
+                q_num_str = m_q.group(1) or m_q.group(4) or ""
                 q_num = int(q_num_str) if q_num_str.isdigit() else 0
-                q_body = (m_q.group(3) or "").strip()
+                sub_q = (m_q.group(2) or m_q.group(3) or m_q.group(5) or "").strip().lower()
+                q_body = (m_q.group(6) or "").strip()
                 # Avoid treating numbered sub-bullet dates/years like "2024." or huge numbers as question items
                 if 1 <= q_num <= 200 and q_body:
                     _flush_question()
-                    q_label = f"Q{q_num}"
+                    sub_sfx = f".{sub_q}" if sub_q else ""
+                    base_id = f"{doc_id}:{current_section['id']}:p{pg_num}:Q{q_num}{sub_sfx}"
+                    occ = seen_item_ids.get(base_id, 0) + 1
+                    seen_item_ids[base_id] = occ
+                    item_id = base_id if occ == 1 else f"{base_id}#{occ}"
+                    disp_lbl = f"Question {q_num}{f'({sub_q})' if sub_q else ''}"
                     current_q = {
-                        "item_id": q_label,
+                        "item_id": item_id,
+                        "short_label": f"Q{q_num}{sub_sfx}",
+                        "display_label": disp_lbl,
                         "number": q_num,
+                        "subquestion": sub_q,
+                        "doc_id": doc_id,
+                        "doc_name": doc_name,
+                        "section_id": current_section["id"],
                         "section_title": current_section["title"],
                         "page_num": pg_num,
-                        "raw_lines": [f"{q_num}. {q_body}"],
+                        "raw_lines": [f"{q_num}{f'({sub_q})' if sub_q else ''}. {q_body}"],
                     }
                     continue
 
@@ -158,16 +230,35 @@ def _parse_sections_and_questions(pages: list[dict[str, Any]]) -> tuple[list[dic
     return sections, questions
 
 
+def _parse_requested_page_indices(command: str, total_pages: int) -> list[int]:
+    """Extract 1-based page indices explicitly requested in `command` (e.g. 'page 105', 'pages 90-100')."""
+    if not command or total_pages <= 0:
+        return []
+    low = command.lower()
+    pages_wanted: set[int] = set()
+    for m in re.finditer(r"\bpages?\s*(\d{1,4})\s*(?:to|through|-|–)\s*(\d{1,4})\b", low):
+        lo_p, hi_p = int(m.group(1)), int(m.group(2))
+        if lo_p <= hi_p:
+            for pnum in range(max(1, lo_p), min(total_pages, hi_p) + 1):
+                pages_wanted.add(pnum)
+    for m in re.finditer(r"\bpage\s*#?\s*(\d{1,4})\b", low):
+        pnum = int(m.group(1))
+        if 1 <= pnum <= total_pages:
+            pages_wanted.add(pnum)
+    return sorted(pages_wanted)
+
+
 def extract_document_structure(
     file_path: str | Path,
     *,
     max_pages: int = 80,
     max_chars: int = 120000,
+    command: str = "",
 ) -> dict[str, Any]:
     """
     Extract structured content from a local document cleanly and honestly.
-    Returns a standardized descriptor containing pages, sections, questions,
-    tables/sheets metadata, readability_status, and errors if unreadable.
+    Supports targeted retrieval on large PDFs (> max_pages), file-stat cache invalidation,
+    path safety validation, and honest disclosure of unread or scanned pages.
     """
     p = Path(str(file_path))
     if not p.exists() or not p.is_file():
@@ -184,47 +275,125 @@ def extract_document_structure(
             "questions": [],
             "sheets": [],
             "tables": [],
+            "unreadable_pages": [],
+            "examined_pages": [],
+            "truncated": False,
+            "truncation_note": "",
             "full_text": "",
         }
 
+    safe_ok, safe_err = _is_safe_attachment_path(p)
+    if not safe_ok:
+        return {
+            "name": p.name,
+            "path": str(p),
+            "ext": p.suffix.lower(),
+            "exists": True,
+            "readable": False,
+            "readability_status": "blocked",
+            "error": safe_err,
+            "pages": [],
+            "sections": [],
+            "questions": [],
+            "sheets": [],
+            "tables": [],
+            "unreadable_pages": [],
+            "examined_pages": [],
+            "truncated": False,
+            "truncation_note": "",
+            "full_text": "",
+        }
+
+    resolved_p = p.resolve()
+    st = resolved_p.stat()
+    scope_sig = re.sub(r"\s+", " ", (command or "").lower().strip())[:120]
+    cache_key = (str(resolved_p), int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))), int(st.st_size), max_pages, max_chars, scope_sig)
+    if cache_key in _DOC_EXTRACT_CACHE:
+        _DOC_EXTRACT_CACHE.move_to_end(cache_key)
+        return dict(_DOC_EXTRACT_CACHE[cache_key])
+
     ext = p.suffix.lower()
+    doc_id = _doc_slug(resolved_p)
     pages: list[dict[str, Any]] = []
     sheets: list[dict[str, Any]] = []
     tables: list[dict[str, Any]] = []
     warnings: list[str] = []
+    unreadable_pages: list[int] = []
+    examined_pages: list[int] = []
     readability_status = "readable"
     ocr_used = False
     page_count = 0
+    truncated = False
+    truncation_note = ""
 
     try:
         if ext == ".pdf":
             import pypdf
-            reader = pypdf.PdfReader(str(p))
+            reader = pypdf.PdfReader(str(resolved_p))
             page_count = len(reader.pages)
-            empty_pages = 0
-            for idx, page in enumerate(reader.pages[:max_pages], start=1):
-                txt = _normalize_text(page.extract_text() or "")
+            target_indices: list[int] = []
+            req_pages = _parse_requested_page_indices(command, page_count)
+            if req_pages:
+                target_indices = req_pages[:max_pages]
+            elif page_count > max_pages and command.strip():
+                # Targeted section search beyond page 80 so chapters/tutorials later in large PDFs are reachable
+                sec_matches = [
+                    f"{m.group(1)} {m.group(2)}".lower()
+                    for m in re.finditer(r"\b(tutorial|chapter|section|part|unit|module|worksheet|lab|appendix)\s*#?\s*([A-Za-z0-9IVX]+)\b", command, re.I)
+                ]
+                if sec_matches:
+                    scan_cap = min(page_count, 500)
+                    hit_pages: list[int] = []
+                    for idx0 in range(scan_cap):
+                        head_txt = _normalize_text(reader.pages[idx0].extract_text() or "")[:1400].lower()
+                        for needle in sec_matches:
+                            if re.search(rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", head_txt):
+                                hit_pages.append(idx0 + 1)
+                                break
+                    if hit_pages:
+                        start_p = max(1, hit_pages[0])
+                        end_p = min(page_count, max(hit_pages[-1] + 6, start_p + min(max_pages, 24) - 1))
+                        target_indices = list(range(start_p, end_p + 1))[:max_pages]
+            if not target_indices:
+                target_indices = list(range(1, min(page_count, max_pages) + 1))
+
+            for pg_num in target_indices:
+                examined_pages.append(pg_num)
+                txt = _normalize_text(reader.pages[pg_num - 1].extract_text() or "")
                 if txt:
-                    pages.append({"page_num": idx, "label": f"Page {idx}", "text": txt})
+                    pages.append({"page_num": pg_num, "label": f"Page {pg_num}", "text": txt})
                 else:
-                    empty_pages += 1
-                    pages.append({"page_num": idx, "label": f"Page {idx}", "text": ""})
+                    unreadable_pages.append(pg_num)
+                    pages.append({"page_num": pg_num, "label": f"Page {pg_num}", "text": ""})
+
+            if len(examined_pages) < page_count:
+                truncated = True
+                unread_cnt = page_count - len(examined_pages)
+                truncation_note = (
+                    f"Examined {len(examined_pages)} of {page_count} page(s) "
+                    f"(pages {examined_pages[0]}–{examined_pages[-1]}); {unread_cnt} page(s) not loaded."
+                )
+                warnings.append(truncation_note)
+
             non_empty = [pg for pg in pages if len(pg["text"].strip()) >= 12]
             if not non_empty:
                 readability_status = "unreadable_scan"
-                # Optional fallback ONLY if tesseract binary & pdf image tools exist natively
                 tess = _detect_tesseract()
                 if tess:
-                    warnings.append("PDF has no embedded text layer; OCR via local Tesseract would require rendered page images.")
-                return {
+                    warnings.append("PDF has no embedded text layer; local OCR requires rendered page images (deferred).")
+                res_scan = {
                     "name": p.name,
-                    "path": str(p.resolve()),
+                    "path": str(resolved_p),
                     "ext": ext,
                     "exists": True,
                     "readable": False,
                     "readability_status": "unreadable_scan",
                     "ocr_used": ocr_used,
                     "page_count": page_count,
+                    "examined_pages": examined_pages,
+                    "unreadable_pages": unreadable_pages,
+                    "truncated": truncated,
+                    "truncation_note": truncation_note,
                     "error": f"PDF '{p.name}' ({page_count} page(s)) appears to contain scanned images without extractable text.",
                     "pages": pages,
                     "sections": [],
@@ -234,13 +403,17 @@ def extract_document_structure(
                     "warnings": warnings,
                     "full_text": "",
                 }
-            if empty_pages > 0:
+                return res_scan
+            if unreadable_pages:
                 readability_status = "partial_text"
-                warnings.append(f"{empty_pages} of {min(page_count, max_pages)} pages had no extractable text layer.")
+                pg_list_str = ", ".join(str(n) for n in unreadable_pages[:12]) + ("..." if len(unreadable_pages) > 12 else "")
+                warnings.append(
+                    f"{len(unreadable_pages)} examined page(s) had no extractable text layer (unreadable/scanned pages: {pg_list_str})."
+                )
 
         elif ext == ".docx":
             import docx
-            doc = docx.Document(str(p))
+            doc = docx.Document(str(resolved_p))
             lines: list[str] = []
             for para in doc.paragraphs:
                 txt = (para.text or "").strip()
@@ -255,9 +428,9 @@ def extract_document_structure(
                     lines.append(f"### {txt}")
                 else:
                     lines.append(txt)
-            for t_idx, tbl in enumerate(doc.tables[:15], start=1):
+            for t_idx, tbl in enumerate(doc.tables[:20], start=1):
                 tbl_rows: list[list[str]] = []
-                for row in tbl.rows[:60]:
+                for row in tbl.rows[:80]:
                     tbl_rows.append([re.sub(r"\s+", " ", c.text or "").strip() for c in row.cells])
                 if tbl_rows:
                     tables.append({"table_index": t_idx, "rows": tbl_rows})
@@ -265,32 +438,38 @@ def extract_document_structure(
                     lines.append("")
                     lines.append("| " + " | ".join(hdr) + " |")
                     lines.append("| " + " | ".join("---" for _ in hdr) + " |")
-                    for r in tbl_rows[1:25]:
+                    for r in tbl_rows[1:40]:
                         lines.append("| " + " | ".join(r) + " |")
             full_doc = _normalize_text("\n".join(lines))
             page_count = 1
+            examined_pages = [1]
             if not full_doc:
                 readability_status = "empty"
             else:
+                if len(full_doc) > max_chars:
+                    truncated = True
+                    truncation_note = f"Document text exceeded {max_chars} char budget ({len(full_doc)} chars total)."
+                    warnings.append(truncation_note)
                 pages.append({"page_num": 1, "label": "Document", "text": full_doc[:max_chars]})
 
         elif ext == ".pptx":
             import pptx
-            prs = pptx.Presentation(str(p))
+            prs = pptx.Presentation(str(resolved_p))
             page_count = len(prs.slides)
             for idx, slide in enumerate(prs.slides[:max_pages], start=1):
+                examined_pages.append(idx)
                 s_lines: list[str] = []
                 for shape in slide.shapes:
                     if getattr(shape, "has_text_frame", False):
-                        st = _normalize_text(shape.text_frame.text or "")
-                        if st:
-                            s_lines.append(st)
+                        st_txt = _normalize_text(shape.text_frame.text or "")
+                        if st_txt:
+                            s_lines.append(st_txt)
                     if getattr(shape, "has_table", False):
                         tbl = shape.table
                         rows = [[re.sub(r"\s+", " ", c.text or "").strip() for c in r.cells] for r in tbl.rows]
                         if rows:
-                            tables.append({"slide": idx, "rows": rows[:40]})
-                            s_lines.append("\n".join(" | ".join(r) for r in rows[:20]))
+                            tables.append({"slide": idx, "rows": rows[:60]})
+                            s_lines.append("\n".join(" | ".join(r) for r in rows[:30]))
                 try:
                     notes = _normalize_text(slide.notes_slide.notes_text_frame.text or "") if slide.has_notes_slide else ""
                     if notes:
@@ -298,19 +477,30 @@ def extract_document_structure(
                 except Exception:
                     pass
                 pages.append({"page_num": idx, "label": f"Slide {idx}", "text": "\n".join(s_lines).strip()})
+            if page_count > max_pages:
+                truncated = True
+                truncation_note = f"Examined first {max_pages} of {page_count} slides."
+                warnings.append(truncation_note)
             if not any(pg["text"] for pg in pages):
                 readability_status = "empty"
 
         elif ext == ".csv":
-            with open(p, "r", encoding="utf-8-sig", errors="replace") as fh:
-                rows = [r for idx, r in enumerate(csv.reader(fh)) if idx < 120 and any(str(c).strip() for c in r)]
+            with open(resolved_p, "r", encoding="utf-8-sig", errors="replace") as fh:
+                all_rows = [r for r in csv.reader(fh) if any(str(c).strip() for c in r)]
             page_count = 1
+            examined_pages = [1]
+            total_data_rows = max(0, len(all_rows) - 1)
+            rows = all_rows[:200]
+            if len(all_rows) > 200:
+                truncated = True
+                truncation_note = f"CSV contains {total_data_rows} rows; extracted first {len(rows) - 1} rows."
+                warnings.append(truncation_note)
             if rows:
                 headers = [str(h).strip() for h in rows[0]]
-                sheets.append({"name": p.stem, "headers": headers, "row_count": len(rows) - 1, "rows": rows[:80]})
-                tables.append({"sheet": p.stem, "rows": rows[:80]})
+                sheets.append({"name": p.stem, "headers": headers, "row_count": total_data_rows, "rows": rows[:150]})
+                tables.append({"sheet": p.stem, "rows": rows[:150]})
                 md_lines = [f"# CSV Table: {p.name}", "| " + " | ".join(headers) + " |", "| " + " | ".join("---" for _ in headers) + " |"]
-                for r in rows[1:60]:
+                for r in rows[1:80]:
                     md_lines.append("| " + " | ".join(str(c).strip() for c in r) + " |")
                 pages.append({"page_num": 1, "label": "CSV Data", "text": "\n".join(md_lines)})
             else:
@@ -318,57 +508,85 @@ def extract_document_structure(
 
         elif ext == ".xlsx":
             import openpyxl
-            wb = openpyxl.load_workbook(str(p), read_only=True, data_only=True)
+            wb = openpyxl.load_workbook(str(resolved_p), read_only=True, data_only=True)
             try:
                 page_count = len(wb.sheetnames)
-                for idx, sname in enumerate(wb.sheetnames[:12], start=1):
+                cmd_l = (command or "").lower()
+                ordered_names = list(wb.sheetnames)
+                # Move explicitly requested sheets first so they are never omitted
+                prioritized = [sn for sn in ordered_names if sn.strip().lower() and re.search(rf"(?<![a-z0-9]){re.escape(sn.strip().lower())}(?![a-z0-9])", cmd_l)]
+                if prioritized:
+                    ordered_names = prioritized + [sn for sn in ordered_names if sn not in prioritized]
+                for idx, sname in enumerate(ordered_names[:24], start=1):
+                    examined_pages.append(idx)
                     ws = wb[sname]
-                    rows = [
+                    all_s_rows = [
                         [("" if c is None else str(c).strip()) for c in r]
                         for r_idx, r in enumerate(ws.iter_rows(values_only=True))
-                        if r_idx < 100 and any(c is not None and str(c).strip() for c in r)
+                        if r_idx < 220 and any(c is not None and str(c).strip() for c in r)
                     ]
-                    if rows:
-                        headers = rows[0]
-                        sheets.append({"name": sname, "headers": headers, "row_count": len(rows) - 1, "rows": rows[:80]})
-                        tables.append({"sheet": sname, "rows": rows[:80]})
+                    if len(all_s_rows) >= 219:
+                        truncated = True
+                        truncation_note = f"Sheet '{sname}' exceeded row extraction window (first 220 non-empty rows)."
+                        warnings.append(truncation_note)
+                    if all_s_rows:
+                        headers = all_s_rows[0]
+                        sheets.append({"name": sname, "headers": headers, "row_count": len(all_s_rows) - 1, "rows": all_s_rows[:150]})
+                        tables.append({"sheet": sname, "rows": all_s_rows[:150]})
                         md_lines = [f"# Sheet: {sname}", "| " + " | ".join(headers) + " |", "| " + " | ".join("---" for _ in headers) + " |"]
-                        for r in rows[1:50]:
+                        for r in all_s_rows[1:80]:
                             md_lines.append("| " + " | ".join(r) + " |")
                         pages.append({"page_num": idx, "label": f"Sheet: {sname}", "text": "\n".join(md_lines)})
                     else:
                         pages.append({"page_num": idx, "label": f"Sheet: {sname}", "text": f"# Sheet: {sname}\n(empty)"})
+                if page_count > 24:
+                    truncated = True
+                    warnings.append(f"Workbook has {page_count} sheets; examined first 24.")
             finally:
                 wb.close()
             if not sheets:
                 readability_status = "empty"
 
         elif ext == ".json":
-            raw_txt = p.read_text(encoding="utf-8", errors="replace")
+            raw_txt = resolved_p.read_text(encoding="utf-8", errors="replace")
             try:
                 parsed_json = json.loads(raw_txt)
-                pretty = json.dumps(parsed_json, indent=2, ensure_ascii=False)[:max_chars]
+                pretty = json.dumps(parsed_json, indent=2, ensure_ascii=False)
             except Exception:
-                pretty = raw_txt[:max_chars]
+                pretty = raw_txt
+            if len(pretty) > max_chars:
+                truncated = True
+                truncation_note = f"JSON text truncated to {max_chars} of {len(pretty)} chars."
+                warnings.append(truncation_note)
             page_count = 1
-            pages.append({"page_num": 1, "label": "JSON", "text": pretty})
+            examined_pages = [1]
+            pages.append({"page_num": 1, "label": "JSON", "text": pretty[:max_chars]})
 
-        elif ext in TEXT_DOC_EXTS or p.stat().st_size <= 2 * 1024 * 1024:
-            raw_txt = _normalize_text(p.read_text(encoding="utf-8", errors="replace"))
+        elif ext in TEXT_DOC_EXTS or resolved_p.stat().st_size <= 2 * 1024 * 1024:
+            raw_txt = _normalize_text(resolved_p.read_text(encoding="utf-8", errors="replace"))
             page_count = 1
+            examined_pages = [1]
             if not raw_txt:
                 readability_status = "empty"
             else:
+                if len(raw_txt) > max_chars:
+                    truncated = True
+                    truncation_note = f"Text file truncated to {max_chars} of {len(raw_txt)} chars."
+                    warnings.append(truncation_note)
                 pages.append({"page_num": 1, "label": "Text", "text": raw_txt[:max_chars]})
         else:
             return {
                 "name": p.name,
-                "path": str(p.resolve()),
+                "path": str(resolved_p),
                 "ext": ext,
                 "exists": True,
                 "readable": False,
                 "readability_status": "unsupported_format",
                 "page_count": 0,
+                "examined_pages": [],
+                "unreadable_pages": [],
+                "truncated": False,
+                "truncation_note": "",
                 "error": f"Unsupported binary attachment format '{ext}'.",
                 "pages": [],
                 "sections": [],
@@ -380,12 +598,16 @@ def extract_document_structure(
     except Exception as exc:
         return {
             "name": p.name,
-            "path": str(p.resolve()) if p.exists() else str(p),
+            "path": str(resolved_p),
             "ext": ext,
             "exists": p.exists(),
             "readable": False,
             "readability_status": "error",
             "page_count": page_count,
+            "examined_pages": examined_pages,
+            "unreadable_pages": unreadable_pages,
+            "truncated": truncated,
+            "truncation_note": truncation_note,
             "error": f"Extraction failed for '{p.name}': {exc}",
             "pages": [],
             "sections": [],
@@ -395,22 +617,34 @@ def extract_document_structure(
             "full_text": "",
         }
 
-    sections, questions = _parse_sections_and_questions(pages)
+    sections, questions = _parse_sections_and_questions(pages, doc_id=doc_id, doc_name=p.name)
     full_text = "\n\n".join(
         f"--- {pg['label']} ---\n{pg['text']}" if len(pages) > 1 else pg["text"]
         for pg in pages
         if pg.get("text")
-    )[:max_chars]
+    )
+    if len(full_text) > max_chars:
+        truncated = True
+        if not truncation_note:
+            truncation_note = f"Extracted document text capped at {max_chars} of {len(full_text)} chars."
+            warnings.append(truncation_note)
+        full_text = full_text[:max_chars]
 
-    return {
+    res = {
+        "doc_id": doc_id,
         "name": p.name,
-        "path": str(p.resolve()),
+        "path": str(resolved_p),
         "ext": ext,
         "exists": True,
         "readable": readability_status in ("readable", "partial_text") and bool(full_text.strip()),
         "readability_status": readability_status,
         "ocr_used": ocr_used,
         "page_count": page_count or len(pages),
+        "examined_pages": examined_pages,
+        "unreadable_pages": unreadable_pages,
+        "unread_pages_count": max(0, (page_count or len(pages)) - len(examined_pages)),
+        "truncated": truncated,
+        "truncation_note": truncation_note,
         "pages": pages,
         "sections": sections,
         "questions": questions,
@@ -420,6 +654,10 @@ def extract_document_structure(
         "error": "" if full_text.strip() else f"No readable text found in '{p.name}'.",
         "full_text": full_text,
     }
+    _DOC_EXTRACT_CACHE[cache_key] = dict(res)
+    if len(_DOC_EXTRACT_CACHE) > _DOC_CACHE_LIMIT:
+        _DOC_EXTRACT_CACHE.popitem(last=False)
+    return res
 
 
 def extract_plain_text_for_vault(file_path: str | Path, max_chars: int = 120000) -> list[tuple[int, str]]:
@@ -435,37 +673,101 @@ def extract_plain_text_for_vault(file_path: str | Path, max_chars: int = 120000)
     return out
 
 
-def _select_target_scope(doc: dict[str, Any], command: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+def _resolve_target_scope_detail(doc: dict[str, Any], command: str) -> dict[str, Any]:
     """
-    Determine which document section(s) / question(s) the user specifically requested
-    (e.g., 'Tutorial 11', 'Question 3 to 5', 'Page 2', 'Section 1', or 'all').
+    Resolve requested document scope (multiple tutorials/chapters/units/sections/sheets/pages/question ranges/subquestions)
+    using exact boundary matching and reporting unresolved scope honestly rather than falling back to unrelated items.
     """
     cmd = (command or "").strip()
     low = cmd.lower()
     sections = list(doc.get("sections") or [])
     questions = list(doc.get("questions") or [])
+    sheets = list(doc.get("sheets") or [])
+    pages = list(doc.get("pages") or [])
 
-    if not sections and not questions:
-        return [], [], ""
+    if not sections and not questions and not sheets:
+        return {
+            "selected_sections": [],
+            "scoped_questions": [],
+            "selected_sheets": [],
+            "target_label": "",
+            "scope_requested": False,
+            "scope_resolved": True,
+            "unresolved_scope": "",
+        }
 
     selected_sections: list[dict[str, Any]] = []
-    target_label = ""
+    selected_sheets: list[dict[str, Any]] = []
+    target_labels: list[str] = []
+    scope_requested = False
+    missing_scopes: list[str] = []
 
-    # Match explicit section labels ("tutorial 11", "section 2", "chapter 1", etc.)
-    m_sec = re.search(r"\b(tutorial|chapter|section|part|unit|module|worksheet|lab)\s*#?\s*([A-Za-z0-9IVX]+)\b", low)
-    if m_sec:
-        needle_a = f"{m_sec.group(1)} {m_sec.group(2)}".lower()
-        needle_b = f"{m_sec.group(1)}{m_sec.group(2)}".lower()
-        for sec in sections:
-            norm = sec.get("normalized", "")
-            if needle_a in norm or needle_b in norm or re.search(rf"\b{re.escape(needle_a)}\b", norm):
-                selected_sections.append(sec)
-        if selected_sections:
-            target_label = selected_sections[0]["title"]
+    # 1. Match explicit section labels with exact boundaries ("tutorial 1" NEVER matches "tutorial 11")
+    sec_reqs = list(
+        re.finditer(r"\b(tutorial|chapter|section|part|unit|module|worksheet|lab|appendix)\s*#?\s*([A-Za-z0-9IVX]+)\b", low)
+    )
+    # Also support range like "Tutorial 11 and 12" or "Tutorial 11-12"
+    m_sec_pair = re.search(
+        r"\b(tutorial|chapter|section|part|unit|module|worksheet|lab)\s*#?\s*(\d{1,3})\s*(?:and|&|,|-|to)\s*(\d{1,3})\b",
+        low,
+    )
+    sec_needles: list[tuple[str, str]] = []
+    if m_sec_pair:
+        kind = m_sec_pair.group(1)
+        a_n, b_n = int(m_sec_pair.group(2)), int(m_sec_pair.group(3))
+        if b_n - a_n <= 8 and b_n >= a_n:
+            for k_n in range(a_n, b_n + 1):
+                sec_needles.append((f"{kind} {k_n}", f"{kind}{k_n}"))
+        else:
+            sec_needles.append((f"{kind} {a_n}", f"{kind}{a_n}"))
+            sec_needles.append((f"{kind} {b_n}", f"{kind}{b_n}"))
+    for m_sec in sec_reqs:
+        pair = (f"{m_sec.group(1)} {m_sec.group(2)}", f"{m_sec.group(1)}{m_sec.group(2)}")
+        if pair not in sec_needles:
+            sec_needles.append(pair)
 
-    if not selected_sections and sections:
-        # Score section title token overlap against command
-        cmd_words = set(re.findall(r"[a-z0-9]{3,}", low)) - {"solve", "question", "questions", "explain", "answer", "from", "all", "the", "attached", "pdf", "file"}
+    if sec_needles:
+        scope_requested = True
+        seen_sec_ids: set[str] = set()
+        for na, nb in sec_needles:
+            matched_here = False
+            pat_a = re.compile(rf"(?<![a-z0-9]){re.escape(na)}(?![a-z0-9])", re.IGNORECASE)
+            pat_b = re.compile(rf"(?<![a-z0-9]){re.escape(nb)}(?![a-z0-9])", re.IGNORECASE)
+            for sec in sections:
+                norm = sec.get("normalized", "")
+                if pat_a.search(norm) or pat_b.search(norm):
+                    matched_here = True
+                    if sec["id"] not in seen_sec_ids:
+                        seen_sec_ids.add(sec["id"])
+                        selected_sections.append(sec)
+                        target_labels.append(sec["title"])
+            if not matched_here:
+                missing_scopes.append(na.title())
+
+    # 2. Match explicit spreadsheet sheet names if requested
+    if sheets:
+        m_sheet_q = re.search(r"\bsheet\s+[\"']([^\"']{1,60})[\"']", cmd, re.IGNORECASE)
+        if m_sheet_q:
+            scope_requested = True
+            sname_req = m_sheet_q.group(1).strip().lower()
+            hit_sh = [sh for sh in sheets if sh.get("name", "").strip().lower() == sname_req]
+            if hit_sh:
+                selected_sheets.extend(hit_sh)
+                target_labels.extend(sh["name"] for sh in hit_sh)
+            else:
+                missing_scopes.append(f"Sheet '{m_sheet_q.group(1).strip()}'")
+        else:
+            for sh in sheets:
+                sn = sh.get("name", "").strip()
+                if sn and re.search(rf"(?<![a-z0-9]){re.escape(sn.lower())}(?![a-z0-9])", low):
+                    selected_sheets.append(sh)
+                    target_labels.append(sn)
+
+    # 3. Token overlap ONLY when no explicit section label was requested and failed
+    if not selected_sections and not missing_scopes and sections:
+        cmd_words = set(re.findall(r"[a-z0-9]{3,}", low)) - {
+            "solve", "question", "questions", "explain", "answer", "from", "all", "the", "attached", "pdf", "file", "sheet", "page",
+        }
         best_sec = None
         best_score = 0
         for sec in sections:
@@ -476,114 +778,411 @@ def _select_target_scope(doc: dict[str, Any], command: str) -> tuple[list[dict[s
                 best_sec = sec
         if best_sec and best_score >= 1:
             selected_sections = [best_sec]
-            target_label = best_sec["title"]
+            target_labels.append(best_sec["title"])
 
-    # Determine expected questions in scope
+    # 4. Page scope (if explicitly requested)
+    req_pages = _parse_requested_page_indices(cmd, max([int(p.get("page_num", 1)) for p in pages] or [0]))
+    page_requested = bool(re.search(r"\bpages?\s*\d+\b", low))
+    if page_requested:
+        scope_requested = True
+        avail_pnums = {int(p.get("page_num", 0)) for p in pages}
+        if not req_pages or not (set(req_pages) & avail_pnums):
+            m_pg = re.search(r"\bpages?\s*(\d{1,4})\b", low)
+            missing_scopes.append(f"Page {m_pg.group(1) if m_pg else '?'}")
+        elif not target_labels:
+            target_labels.append(f"Page {req_pages[0]}" if len(req_pages) == 1 else f"Pages {req_pages[0]}–{req_pages[-1]}")
+
+    # If an explicit section/sheet/page was requested and NOT found, report unresolved scope honestly without substituting unrelated items
+    if missing_scopes and not selected_sections and not selected_sheets and not (req_pages and not missing_scopes):
+        avail_secs = [s["title"] for s in sections if s.get("title") and s.get("title") != "Document Body"]
+        avail_note = f" Available sections: {', '.join(avail_secs[:6])}." if avail_secs else ""
+        return {
+            "selected_sections": [],
+            "scoped_questions": [],
+            "selected_sheets": [],
+            "target_label": ", ".join(missing_scopes),
+            "scope_requested": True,
+            "scope_resolved": False,
+            "unresolved_scope": f"Requested scope ({', '.join(missing_scopes)}) was not found in '{doc.get('name', 'document')}'.{avail_note}",
+        }
+
+    # 5. Determine expected questions in scope
     scoped_questions: list[dict[str, Any]] = []
-    pool = (
-        [q for s in selected_sections for q in (s.get("questions") or [])]
-        if selected_sections
-        else questions
-    )
+    if selected_sections:
+        pool = [q for s in selected_sections for q in (s.get("questions") or [])]
+    elif req_pages:
+        req_set = set(req_pages)
+        pool = [q for q in questions if int(q.get("page_num", 0)) in req_set]
+    else:
+        pool = list(questions)
 
-    # Specific question numbers / ranges (e.g. "Q3", "question 4 and 5", "questions 1-4")
-    m_range = re.search(r"\bquestions?\s*(\d{1,3})\s*(?:to|through|-|–)\s*(\d{1,3})\b", low)
+    m_range = re.search(r"\b(?:questions?|q|problems?|exercises?)\s*#?\s*(\d{1,3})\s*(?:to|through|-|–)\s*(\d{1,3})\b", low)
     if m_range:
+        scope_requested = True
         lo_n, hi_n = int(m_range.group(1)), int(m_range.group(2))
         scoped_questions = [q for q in pool if lo_n <= int(q.get("number", 0)) <= hi_n]
+        if not scoped_questions:
+            missing_scopes.append(f"Questions {lo_n}-{hi_n}")
     else:
-        explicit_nums = [int(n) for n in re.findall(r"\b(?:question|q|problem|exercise)\s*#?\s*(\d{1,3})\b", low)]
-        if explicit_nums:
-            num_set = set(explicit_nums)
-            scoped_questions = [q for q in pool if int(q.get("number", 0)) in num_set]
+        explicit_items = re.findall(r"\b(?:question|q|problem|exercise)\s*#?\s*(\d{1,3})(?:\s*\(([a-z]|[ivx]{1,4})\)|([a-z]))?\b", low)
+        if explicit_items:
+            scope_requested = True
+            wanted_pairs = {(int(num), (s1 or s2 or "").lower()) for num, s1, s2 in explicit_items}
+            wanted_nums = {int(num) for num, s1, s2 in explicit_items if not (s1 or s2)}
+            for q in pool:
+                qn = int(q.get("number", 0))
+                qs = str(q.get("subquestion") or "").lower()
+                if (qn, qs) in wanted_pairs or qn in wanted_nums:
+                    scoped_questions.append(q)
+            if not scoped_questions:
+                missing_scopes.append("Requested question number(s)")
         elif pool and (
             selected_sections
-            or re.search(r"\b(?:all\s+(?:the\s+)?(?:questions?|problems?|exercises?)|every\s+question|solve\s+(?:all|everything|the\s+tutorial))\b", low)
+            or req_pages
+            or re.search(r"\b(?:all\s+(?:the\s+)?(?:questions?|problems?|exercises?)|every\s+question|solve\s+(?:all|everything|the\s+tutorial|the\s+sheet|the\s+worksheet))\b", low)
         ):
             scoped_questions = list(pool)
 
-    # Also match explicit page scope
-    m_page = re.search(r"\bpage\s*(\d{1,3})\b", low)
-    if m_page and not selected_sections and not scoped_questions:
-        pnum = int(m_page.group(1))
-        scoped_questions = [q for q in questions if int(q.get("page_num", 0)) == pnum]
-        target_label = f"Page {pnum}"
+    unresolved_msg = ""
+    if missing_scopes:
+        unresolved_msg = f"Could not find {', '.join(missing_scopes)} in '{doc.get('name', 'document')}'."
 
-    if not target_label and selected_sections:
-        target_label = ", ".join(s["title"] for s in selected_sections[:2])
+    target_label = ", ".join(dict.fromkeys(target_labels))
+    return {
+        "selected_sections": selected_sections,
+        "scoped_questions": scoped_questions,
+        "selected_sheets": selected_sheets,
+        "target_label": target_label,
+        "scope_requested": scope_requested,
+        "scope_resolved": not bool(missing_scopes and not scoped_questions and not selected_sections and not selected_sheets),
+        "unresolved_scope": unresolved_msg,
+    }
 
-    return selected_sections, scoped_questions, target_label
+
+def _select_target_scope(doc: dict[str, Any], command: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    """Backward-compatible wrapper returning (selected_sections, scoped_questions, target_label)."""
+    info = _resolve_target_scope_detail(doc, command)
+    return info["selected_sections"], info["scoped_questions"], info["target_label"]
 
 
 def build_coverage_manifest(docs: list[dict[str, Any]], command: str) -> dict[str, Any]:
     """
-    Create a compact deterministic CoverageManifest tracking expected sections/questions
-    so execution and verification both know exact item completion status.
+    Create a deterministic CoverageManifest using collision-free composite item IDs
+    while preserving human-readable display labels and unresolved-scope diagnostics.
     """
     expected_items: list[str] = []
     item_texts: dict[str, str] = {}
+    item_meta: dict[str, dict[str, Any]] = {}
+    display_labels: dict[str, str] = {}
     target_sections: list[str] = []
     source_names: list[str] = []
+    unresolved_scopes: list[str] = []
+    truncated_sources: list[str] = []
 
     for doc in docs:
         if not doc.get("readable"):
             continue
-        source_names.append(str(doc.get("name") or ""))
-        sel_secs, scoped_qs, target_lbl = _select_target_scope(doc, command)
-        if target_lbl:
-            target_sections.append(target_lbl)
-        for q in scoped_qs:
+        dname = str(doc.get("name") or "")
+        source_names.append(dname)
+        if doc.get("truncated") and doc.get("truncation_note"):
+            truncated_sources.append(f"{dname}: {doc['truncation_note']}")
+        info = _resolve_target_scope_detail(doc, command)
+        if info.get("unresolved_scope"):
+            unresolved_scopes.append(info["unresolved_scope"])
+        if info.get("target_label") and not info.get("unresolved_scope"):
+            target_sections.append(info["target_label"])
+        for q in info.get("scoped_questions") or []:
             iid = str(q["item_id"])
             if iid not in item_texts:
                 expected_items.append(iid)
                 item_texts[iid] = str(q.get("text") or "")
+                sec_t = str(q.get("section_title") or "")
+                disp = str(q.get("display_label") or f"Question {q.get('number', '')}")
+                display_labels[iid] = f"{sec_t} · {disp}" if (sec_t and sec_t != "Document Body") else disp
+                item_meta[iid] = {
+                    "item_id": iid,
+                    "display_label": disp,
+                    "short_label": str(q.get("short_label") or disp),
+                    "number": int(q.get("number") or 0),
+                    "subquestion": str(q.get("subquestion") or ""),
+                    "section_id": str(q.get("section_id") or ""),
+                    "section_title": sec_t,
+                    "page_num": int(q.get("page_num") or 1),
+                    "doc_name": dname,
+                }
 
+    status = "unresolved_scope" if (unresolved_scopes and not expected_items) else ("pending" if expected_items else "not_applicable")
+    short_labels = {iid: meta.get("short_label", iid) for iid, meta in item_meta.items()}
     return {
         "sources": [s for s in source_names if s],
-        "target_sections": target_sections,
+        "target_sections": list(dict.fromkeys(target_sections)),
         "expected_items": expected_items,
         "covered_items": [],
         "missing_items": list(expected_items),
+        "items_identified": list(expected_items),
+        "items_answered": [],
+        "substantive_items": [],
+        "incomplete_items": [],
+        "unresolved_items": [],
+        "format_fulfilled_items": [],
+        "format_missing_items": [],
         "item_texts": item_texts,
+        "item_meta": item_meta,
+        "short_labels": short_labels,
+        "display_labels": display_labels,
+        "unresolved_scopes": unresolved_scopes,
+        "truncated_sources": truncated_sources,
         "expected_count": len(expected_items),
         "covered_count": 0,
-        "status": "pending" if expected_items else "not_applicable",
+        "substantive_count": 0,
+        "status": status,
     }
 
 
-def evaluate_document_coverage(manifest: dict[str, Any] | None, response_text: str) -> dict[str, Any]:
+_PLACEHOLDER_OR_REFUSAL_RE = re.compile(
+    r"(?:\b(?:tbd|todo|to\s+be\s+(?:solved|completed|done|determined)|will\s+(?:solve|complete|answer)\s+later|"
+    r"left\s+as\s+an?\s+exercise|see\s+above|placeholder|omitted\s+for\s+brevity|skip(?:ped)?|"
+    r"cannot\s+(?:solve|answer|read|access)|unable\s+to\s+(?:solve|read|access)|don'?t\s+have\s+file[\s\-]?upload)\b"
+    r"|^\s*(?:\.{3,}|…+|\-+|_+|\?\?+)\s*$)",
+    re.IGNORECASE,
+)
+
+_ITEM_HEADING_EXPLICIT_RE = re.compile(
+    r"(?:^|\n)\s*(?:#{1,4}\s*)?(?:\*\*|__)?\s*(?:Question|Problem|Exercise|Task|Item|Q)\s*#?\s*(\d{1,3})"
+    r"(?:\s*\(([a-z]|[ivx]{1,4})\)|([a-z]))?\s*(?:\*\*|__)?\s*(?:[:.\-—]|$|\s)",
+    re.IGNORECASE,
+)
+_ITEM_HEADING_NUM_RE = re.compile(
+    r"(?:^|\n)\s*(?:#{1,4}\s*)?(?:\*\*|__)?\s*(\d{1,3})(?:\s*\(([a-z]|[ivx]{1,4})\))?[.)]\s+(?=\S)",
+    re.IGNORECASE,
+)
+_SECTION_LINE_RE = re.compile(r"^\s*#{1,4}\s+(.+)$")
+
+
+def _extract_required_format_stages(required_formatting: str) -> list[str]:
+    if not required_formatting or not required_formatting.strip():
+        return []
+    parts = [
+        re.sub(r"[^a-z0-9\s]", "", p).strip().lower()
+        for p in re.split(r"\s*(?:->|→|=>|>|\||,|/)\s*", required_formatting)
+    ]
+    out: list[str] = []
+    for p in parts:
+        if not p or p in ("question", "problem", "item"):
+            continue
+        if "given" in p:
+            out.append("given")
+        elif "formula" in p or "theorem" in p or "equation" in p:
+            out.append("formula")
+        elif "working" in p or "step" in p or "derivation" in p or "solution" in p:
+            out.append("working")
+        elif "final" in p or "answer" in p or "result" in p or "conclusion" in p:
+            out.append("final_answer")
+    return list(dict.fromkeys(out))
+
+
+def _is_substantive_item_answer(
+    ans_body: str,
+    orig_question: str,
+    required_stages: list[str],
+) -> tuple[bool, bool, str]:
     """
-    Check deterministically which expected items from `manifest` were substantively
-    addressed in `response_text` without trusting generic claims of completion.
+    Evaluate whether `ans_body` provides a substantive answer beyond restating `orig_question`
+    or emitting placeholders/refusals, and check requested format stages.
+    Returns (is_substantive, format_fulfilled, reason).
+    """
+    body = re.sub(r"\s+", " ", (ans_body or "")).strip()
+    if len(body) < 20:
+        return False, False, "Answer body too short or missing."
+    if _PLACEHOLDER_OR_REFUSAL_RE.search(body):
+        return False, False, "Placeholder, deferral, or refusal detected instead of a solution."
+
+    # Strip question restatement prefix & markdown symbols to compare added substance vs prompt text
+    clean_ans = re.sub(r"[`*_#>]", " ", body).lower()
+    clean_q = re.sub(r"^\s*\d+(?:\([a-z0-9]+\))?[.)]\s*", "", orig_question or "").strip()
+    clean_q_low = re.sub(r"[`*_#>]", " ", clean_q).lower()
+
+    ans_tokens = re.findall(r"[a-z0-9]{2,}", clean_ans)
+    q_tokens = set(re.findall(r"[a-z0-9]{2,}", clean_q_low))
+    if clean_q_low and clean_q_low in clean_ans:
+        remainder = clean_ans.replace(clean_q_low, " ").strip()
+    else:
+        remainder = clean_ans
+
+    rem_clean = re.sub(r"\b(?:question|given|formula|working|solution|answer|final\s+answer)\b", " ", remainder)
+    rem_tokens = [t for t in re.findall(r"[a-z0-9]{2,}", rem_clean) if t not in q_tokens]
+    has_math_ops = bool(re.search(r"[=+\-*/^]|\\frac|\\sum|\\int|\$\$|therefore|hence|thus|so\b|proof|since\b", remainder, re.I))
+
+    if q_tokens and ans_tokens:
+        overlap_ratio = sum(1 for t in ans_tokens if t in q_tokens) / max(1, len(ans_tokens))
+        if overlap_ratio >= 0.85 and len(rem_tokens) < 4 and not has_math_ops:
+            return False, False, "Repeated question prompt without substantive solution steps."
+
+    if len(re.sub(r"\s+", "", remainder)) < 18 and len(rem_tokens) < 3 and not has_math_ops:
+        return False, False, "Insufficient working/answer beyond restated question."
+
+    # Format check (preserving mathematical proof reasoning for proof prompts without forcing numerical templates)
+    format_ok = True
+    if required_stages:
+        is_proof = bool(re.search(r"\b(?:prove|show\s+that|verify\s+that)\b", clean_q_low))
+        missing_f: list[str] = []
+        for stg in required_stages:
+            if stg == "given":
+                if not re.search(r"\bgiven\b|\blet\b|\bsuppose\b|\bassume\b", clean_ans):
+                    missing_f.append("Given")
+            elif stg == "formula":
+                if not is_proof and not re.search(r"\b(?:formula|theorem|definition|property|identity|law)\b|[=^]|\\frac|\\sum", clean_ans):
+                    missing_f.append("Formula")
+            elif stg == "working":
+                if len(rem_tokens) < 5 and not has_math_ops:
+                    missing_f.append("Working")
+            elif stg == "final_answer":
+                if not re.search(r"\b(?:final\s+answer|answer|result|therefore|hence|thus|proved|qed|conclusion)\b", clean_ans) and not is_proof:
+                    missing_f.append("Final Answer")
+        if missing_f:
+            format_ok = False
+            if len(missing_f) >= 2 and len(required_stages) >= 3:
+                return False, False, f"Missing required format sections: {', '.join(missing_f)}."
+
+    return True, format_ok, "OK"
+
+
+def evaluate_document_coverage(
+    manifest: dict[str, Any] | None,
+    response_text: str,
+    required_formatting: str = "",
+) -> dict[str, Any]:
+    """
+    Segment `response_text` into exact answer boundaries, associate each with its original
+    composite manifest item, and validate substantive working (rejecting repeated headings,
+    copied questions, placeholders, refusals, and deferred promises).
     """
     m = dict(manifest or {})
     expected = list(m.get("expected_items") or [])
+    if m.get("unresolved_scopes") and not expected:
+        m["status"] = "unresolved_scope"
+        return m
     if not expected:
         m["status"] = "not_applicable"
         return m
 
     txt = str(response_text or "")
+    item_meta = dict(m.get("item_meta") or {})
+    item_texts = dict(m.get("item_texts") or {})
+    req_stages = _extract_required_format_stages(required_formatting)
+
+    # Parse answer heading boundaries cleanly (preferring explicit Question/Problem/Q headings)
+    explicit_hits = list(_ITEM_HEADING_EXPLICIT_RE.finditer(txt))
+    use_explicit = len(explicit_hits) > 0
+    hits = explicit_hits if use_explicit else list(_ITEM_HEADING_NUM_RE.finditer(txt))
+
+    # Map character offset -> nearest preceding markdown section heading
+    section_spans: list[tuple[int, str]] = []
+    pos = 0
+    for ln in txt.splitlines(keepends=True):
+        mh = _SECTION_LINE_RE.match(ln.strip())
+        if mh and not _ITEM_HEADING_EXPLICIT_RE.match("\n" + ln.strip()):
+            section_spans.append((pos, mh.group(1).strip().lower()))
+        pos += len(ln)
+
+    def _sec_at(offset: int) -> str:
+        cur = ""
+        for spos, stitle in section_spans:
+            if spos <= offset:
+                cur = stitle
+            else:
+                break
+        return cur
+
+    parsed_segments: list[dict[str, Any]] = []
+    for idx_h, mt in enumerate(hits):
+        end_bound = hits[idx_h + 1].start() if idx_h + 1 < len(hits) else len(txt)
+        body = txt[mt.end():end_bound].strip()
+        if use_explicit:
+            q_num = int(mt.group(1))
+            sub_q = (mt.group(2) or mt.group(3) or "").lower()
+        else:
+            q_num = int(mt.group(1))
+            sub_q = (mt.group(2) or "").lower()
+        parsed_segments.append({
+            "num": q_num,
+            "sub": sub_q,
+            "section": _sec_at(mt.start()),
+            "body": body,
+            "used": False,
+        })
+
+    # Detect if multiple sections share question numbers so we match section-aware
+    num_counts: dict[int, int] = {}
+    for iid in expected:
+        meta = item_meta.get(iid) or {}
+        num = int(meta.get("number") or (re.search(r"Q(\d+)", iid).group(1) if re.search(r"Q(\d+)", iid) else 0) or 0)
+        num_counts[num] = num_counts.get(num, 0) + 1
+
     covered: list[str] = []
     missing: list[str] = []
+    items_answered: list[str] = []
+    substantive_items: list[str] = []
+    incomplete_items: list[str] = []
+    unresolved_items: list[str] = []
+    format_fulfilled_items: list[str] = []
+    format_missing_items: list[str] = []
 
     for iid in expected:
-        num = re.sub(r"\D", "", iid)
-        pat = re.compile(
-            rf"(?:^|\n)\s*(?:#{{1,4}}\s*)?(?:\*\*|__)?\s*(?:Question|Problem|Exercise|Task|Item|Q)?\s*#?\s*{re.escape(num)}(?:\b|[.):])",
-            re.IGNORECASE,
-        ) if num else re.compile(re.escape(iid), re.IGNORECASE)
-        match = pat.search(txt)
-        if match:
-            # Verify there is substantive text (>= 35 chars) after heading before next question
-            after = txt[match.end():match.end() + 400].strip()
-            if len(after) >= 24:
-                covered.append(iid)
-                continue
-        missing.append(iid)
+        meta = item_meta.get(iid) or {}
+        num = int(meta.get("number") or (re.search(r"Q(\d+)", iid).group(1) if re.search(r"Q(\d+)", iid) else 0) or 0)
+        sub_q = str(meta.get("subquestion") or "").lower()
+        sec_title = str(meta.get("section_title") or "").lower()
+        orig_q = str(item_texts.get(iid) or "")
+
+        cand_seg = None
+        # Prefer exact section + number + subquestion match when duplicate numbers exist across sections
+        if num_counts.get(num, 0) > 1 and sec_title and sec_title != "document body":
+            sec_words = [w for w in re.findall(r"[a-z0-9]+", sec_title) if len(w) >= 2]
+            for seg in parsed_segments:
+                if seg["used"] or seg["num"] != num or (sub_q and seg["sub"] != sub_q):
+                    continue
+                if seg["section"] and any(re.search(rf"(?<![a-z0-9]){re.escape(w)}(?![a-z0-9])", seg["section"]) for w in sec_words[:2]):
+                    cand_seg = seg
+                    break
+        if cand_seg is None:
+            for seg in parsed_segments:
+                if not seg["used"] and seg["num"] == num and (not sub_q or seg["sub"] == sub_q):
+                    cand_seg = seg
+                    break
+
+        if cand_seg is None:
+            missing.append(iid)
+            unresolved_items.append(iid)
+            continue
+
+        cand_seg["used"] = True
+        items_answered.append(iid)
+        sub_ok, fmt_ok, _ = _is_substantive_item_answer(cand_seg["body"], orig_q, req_stages)
+        if sub_ok:
+            covered.append(iid)
+            substantive_items.append(iid)
+            if fmt_ok:
+                format_fulfilled_items.append(iid)
+            else:
+                format_missing_items.append(iid)
+        else:
+            missing.append(iid)
+            incomplete_items.append(iid)
+            if not fmt_ok:
+                format_missing_items.append(iid)
 
     m["covered_items"] = covered
     m["missing_items"] = missing
+    m["items_identified"] = list(expected)
+    m["items_answered"] = items_answered
+    m["substantive_items"] = substantive_items
+    m["incomplete_items"] = incomplete_items
+    m["unresolved_items"] = unresolved_items
+    m["format_fulfilled_items"] = format_fulfilled_items
+    m["format_missing_items"] = format_missing_items
     m["covered_count"] = len(covered)
+    m["substantive_count"] = len(substantive_items)
     m["expected_count"] = len(expected)
     if len(covered) >= len(expected):
         m["status"] = "complete"
@@ -602,12 +1201,14 @@ def build_grounded_document_context(
 ) -> dict[str, Any]:
     """
     Extract and assemble structured, token-budgeted untrusted document context + sources metadata +
-    coverage manifest for any list of file attachments.
+    coverage manifest for attached files while disclosing truncation, unreadable scans, and unresolved scope.
     """
     docs: list[dict[str, Any]] = []
     sources: list[dict[str, Any]] = []
+    raw_atts = list(attachments or [])
+    max_atts = 10
 
-    for att in (attachments or [])[:6]:
+    for att in raw_atts[:max_atts]:
         ap = str(att.get("path") or "").strip()
         aname = str(att.get("name") or (Path(ap).name if ap else "attachment")).strip()
         if not ap:
@@ -620,7 +1221,7 @@ def build_grounded_document_context(
                 "error": "No file path supplied.",
             })
             continue
-        doc = extract_document_structure(ap)
+        doc = extract_document_structure(ap, command=command)
         docs.append(doc)
         sources.append({
             "kind": "attached_file",
@@ -630,11 +1231,24 @@ def build_grounded_document_context(
             "status": "extracted" if doc.get("readable") else str(doc.get("readability_status") or "error"),
             "role": "input_source",
             "page_count": int(doc.get("page_count") or 0),
+            "examined_pages": list(doc.get("examined_pages") or []),
+            "unreadable_pages": list(doc.get("unreadable_pages") or []),
+            "truncated": bool(doc.get("truncated", False)),
+            "truncation_note": str(doc.get("truncation_note") or ""),
             "sections": [s.get("title") for s in (doc.get("sections") or []) if s.get("title")],
             "question_count": len(doc.get("questions") or []),
             "sheet_names": [sh.get("name") for sh in (doc.get("sheets") or [])],
             "warnings": list(doc.get("warnings") or []),
             "error": str(doc.get("error") or ""),
+        })
+
+    if len(raw_atts) > max_atts:
+        sources.append({
+            "kind": "attachment_limit_notice",
+            "name": f"{len(raw_atts) - max_atts} additional attachment(s) omitted",
+            "status": "truncated",
+            "role": "read_only",
+            "error": f"Only the first {max_atts} attachments were processed.",
         })
 
     manifest = build_coverage_manifest(docs, command)
@@ -649,43 +1263,64 @@ def build_grounded_document_context(
             )
             continue
 
-        sel_secs, scoped_qs, target_lbl = _select_target_scope(doc, command)
+        scope_info = _resolve_target_scope_detail(doc, command)
+        sel_secs = scope_info["selected_sections"]
+        scoped_qs = scope_info["scoped_questions"]
+        target_lbl = scope_info["target_label"]
         all_secs = doc.get("sections") or []
         sec_outline = ", ".join(
             f"{s['title']} ({len(s.get('questions') or [])} Qs, p.{s['page_start']})"
-            for s in all_secs[:8]
+            for s in all_secs[:12]
             if s.get("title")
         )
         hdr = (
             f"[ATTACHED DOCUMENT START: {dname} | pages={doc.get('page_count', 1)} | "
             f"status={doc.get('readability_status')}]"
         )
+        if doc.get("truncation_note"):
+            hdr += f"\nExtraction Scope Note: {doc['truncation_note']}"
+        if doc.get("unreadable_pages"):
+            hdr += f"\nUnreadable/Scanned Pages: {doc['unreadable_pages'][:15]}"
         if sec_outline:
             hdr += f"\nDetected Sections: {sec_outline}"
         if doc.get("sheets"):
             hdr += "\nSheets: " + ", ".join(f"{sh['name']} ({sh['row_count']} rows)" for sh in doc["sheets"])
-        if target_lbl:
+        if scope_info.get("unresolved_scope"):
+            hdr += f"\nUNRESOLVED SCOPE WARNING: {scope_info['unresolved_scope']}"
+        elif target_lbl:
             hdr += f"\nRequested Target Section: {target_lbl}"
 
         body_parts: list[str] = []
-        if scoped_qs:
+        if scope_info.get("unresolved_scope") and not scoped_qs and not sel_secs:
+            body_parts.append(
+                f"Requested scope could not be resolved: {scope_info['unresolved_scope']} "
+                "Do NOT invent or substitute questions from other sections."
+            )
+        elif scoped_qs:
             body_parts.append(
                 f"Exact Extracted Items ({len(scoped_qs)} items"
                 + (f" in {target_lbl}" if target_lbl else "")
                 + "):"
             )
             for q in scoped_qs:
-                body_parts.append(q["text"])
+                disp = q.get("display_label") or q.get("short_label") or q.get("item_id")
+                body_parts.append(f"[{disp} | {q.get('section_title', '')} | p.{q.get('page_num', 1)}]\n{q['text']}")
         elif sel_secs:
             for s in sel_secs:
                 body_parts.append(f"## {s['title']}\n{s['text']}")
+        elif scope_info.get("selected_sheets"):
+            for sh in scope_info["selected_sheets"]:
+                hdr_row = sh.get("headers") or []
+                lines_sh = [f"# Sheet: {sh['name']}", "| " + " | ".join(hdr_row) + " |"]
+                for r in (sh.get("rows") or [])[1:80]:
+                    lines_sh.append("| " + " | ".join(str(c) for c in r) + " |")
+                body_parts.append("\n".join(lines_sh))
         else:
             body_parts.append(str(doc.get("full_text") or ""))
 
         combined_body = "\n\n".join(body_parts).strip()
-        per_doc_cap = max(1200, char_budget // max(1, len([d for d in docs if d.get("readable")])))
+        per_doc_cap = max(1400, char_budget // max(1, len([d for d in docs if d.get("readable")])))
         if len(combined_body) > per_doc_cap:
-            # Prefer keeping beginning + boundary cleanly at newline
             cut = combined_body[:per_doc_cap].rfind("\n")
             if cut < per_doc_cap // 2:
                 cut = per_doc_cap

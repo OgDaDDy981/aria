@@ -118,6 +118,9 @@
     const ctype = String(comp.type || "").toLowerCase();
     const card = document.createElement("div");
     card.className = `canvas-card canvas-type-${ctype.replace(/[^a-z0-9_-]/g, "")}`;
+    if (comp.component_id || ctx.componentId) {
+      card.dataset.componentId = String(comp.component_id || ctx.componentId);
+    }
 
     try {
       if (CHART_TYPES.has(ctype) && window.AriaCanvasCharts) {
@@ -210,21 +213,24 @@
   }
 
   function renderBatch(parentEl, components = [], ctx = {}) {
-    if (!parentEl || !Array.isArray(components)) return { ok: true, renderedCount: 0, errors: [] };
+    if (!parentEl || !Array.isArray(components)) return { ok: true, renderedCount: 0, errors: [], components: [] };
     let renderedCount = 0;
     const errors = [];
-    components.forEach((comp) => {
-      const card = renderComponent(parentEl, comp, ctx);
-      if (card && card.dataset.renderOk === "true") {
-        renderedCount += 1;
-      } else {
-        errors.push(card?.dataset?.renderError || `Failed to render ${comp?.type || "component"}`);
-      }
+    const results = [];
+    components.forEach((comp, idx) => {
+      const cid = String(comp?.component_id || `idx-${idx}`);
+      const card = renderComponent(parentEl, comp, { ...ctx, componentId: cid });
+      const ok = Boolean(card && card.dataset.renderOk === "true");
+      const err = ok ? "" : (card?.dataset?.renderError || `Failed to render ${comp?.type || "component"}`);
+      if (ok) renderedCount += 1;
+      else errors.push(err);
+      results.push({ component_id: cid, rendered: ok, error: err });
     });
     return {
       ok: components.length === 0 || (renderedCount > 0 && errors.length === 0),
       renderedCount,
       errors,
+      components: results,
     };
   }
 

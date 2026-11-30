@@ -358,6 +358,13 @@
       container.appendChild(d);
     }
     setZoom(1.0);
+    // Auto-fit oversized wide diagrams to initial container width on mount so labels never start clipped offscreen
+    requestAnimationFrame(() => {
+      const availW = Math.max(320, (vp.clientWidth || container.clientWidth || 640) - 20);
+      if (origW > availW * 1.04) {
+        setZoom(Math.max(0.55, Math.min(1.0, availW / origW)));
+      }
+    });
   }
 
   // ── Structural & Algorithm Diagrams ───────────────────────────────────────
@@ -389,8 +396,9 @@
       if (n.right) { eS += svgLn(x, y, x + sp, ny); walk(n.right, x + sp, ny, nsp, lvl + 1); }
       const cls = hl && String(n.val) === hl ? "diag-node-circle active" : lvl === 1 ? "diag-node-circle root" : "diag-node-circle";
       const lbl = String(n.val);
-      const r = Math.max(22, Math.min(32, Math.round(measureTextPx(lbl, 13) / 2 + 12)));
-      nS += `<circle cx="${x}" cy="${y}" r="${r}" class="${cls}"/><title>${esc(lbl)}</title>` + svgTxt(x, y + 4.5, esc(lbl.slice(0, 12)), "diag-node-text") + (lvl === 1 ? svgTxt(x, y - r - 8, "root") : "");
+      const r = Math.max(22, Math.min(42, Math.round(measureTextPx(lbl, 13) / 2 + 12)));
+      const disp = measureTextPx(lbl, 13) <= r * 1.75 ? lbl : (lbl.slice(0, 16) + "…");
+      nS += `<circle cx="${x}" cy="${y}" r="${r}" class="${cls}"/><title>${esc(lbl)}</title>` + svgTxt(x, y + 4.5, esc(disp), "diag-node-text") + (lvl === 1 ? svgTxt(x, y - r - 8, "root") : "");
     };
     walk(root, W / 2, 48, W / 4.2, 1);
     svg.innerHTML = `<g>${eS}</g><g>${nS}</g>`;

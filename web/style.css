@@ -1309,6 +1309,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   width: 100%;
   height: auto;
   display: block;
+  min-height: 230px;
   max-height: 440px;
 }
 .aria-svg-diagram {
@@ -2210,6 +2211,9 @@ body.focus-mode .composer-wrap {
 @media (max-width: 1279px) {
   .conv-timeline { display: none !important; }
 }
+@media (max-width: 1560px) {
+  .workspace-grid:not(.insp-collapsed) .conv-timeline { display: none !important; }
+}
 
 /* Composer Mode Strip, Tools Menu & Smart Attachment Cards */
 .composer-wrap {
@@ -2305,6 +2309,15 @@ body.focus-mode .composer-wrap {
   background: var(--bg-surface);
   border: 1px solid var(--border-strong);
   gap: 8px;
+  max-width: min(440px, 100%);
+  align-items: center;
+}
+.attach-chip .open-att-studio {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+  line-height: 1.3;
+  color: var(--text-primary);
 }
 .attach-badge {
   font-family: var(--font-mono);

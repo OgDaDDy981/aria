@@ -233,6 +233,7 @@ class OllamaClient(BaseLLMClient):
         eval_duration_ns = 0
         load_duration_ns = 0
         prompt_eval_duration_ns = 0
+        done_reason = ""
         t_first: float | None = None
         stop_watch = threading.Event()
         req_client: Optional[httpx.Client] = None
@@ -334,6 +335,7 @@ class OllamaClient(BaseLLMClient):
                         eval_duration_ns = int(chunk.get("eval_duration", 0) or 0)
                         load_duration_ns = int(chunk.get("load_duration", 0) or 0)
                         prompt_eval_duration_ns = int(chunk.get("prompt_eval_duration", 0) or 0)
+                        done_reason = str(chunk.get("done_reason") or "").strip().lower()
                         break
 
             total_s = max(time.perf_counter() - t0, 0.001)
@@ -361,6 +363,8 @@ class OllamaClient(BaseLLMClient):
                 total_ms=total_ms,
                 tokens_per_sec=tps,
                 success=True,
+                done_reason=done_reason,
+                truncated=(done_reason == "length"),
             )
 
         except httpx.ConnectError:

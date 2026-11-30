@@ -605,7 +605,7 @@
     }
   }
 
-  function sendRenderAck(taskId, messageId, rendered, count, errors = [], msgCard = null, totalCount = null, failedComponents = []) {
+  function sendRenderAck(taskId, messageId, rendered, count, errors = [], msgCard = null, totalCount = null, failedComponents = [], componentResults = []) {
     if (!taskId && typeof messageId !== "number") return;
     const tot = Number(totalCount ?? count ?? 0);
     fetch("/api/messages/render_ack", {
@@ -613,11 +613,13 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         task_id: taskId || "",
+        conversation_id: state.activeConversationId || "",
         message_id: typeof messageId === "number" ? messageId : undefined,
         rendered: Boolean(rendered),
         component_count: tot,
         rendered_count: Number(count || 0),
         failed_components: Array.isArray(failedComponents) ? failedComponents : [],
+        components: Array.isArray(componentResults) ? componentResults : [],
         error: Array.isArray(errors) ? errors.join("; ") : String(errors || ""),
       }),
     })
@@ -627,12 +629,17 @@
           const strip = msgCard.querySelector(".exec-summary-strip");
           if (strip && res?.verification) {
             const st = String(res.verification.overall_status || "").toLowerCase();
-            if (!rendered || res.verification.frontend_render_error) {
+            if (!res.rendered || !rendered || res.verification.frontend_render_error) {
               strip.className = "exec-summary-strip tone-failed";
               strip.innerHTML = `<strong>Render Failed</strong><span>• ${esc(res.verification.summary || "Component failed to mount")}</span>`;
+            } else if (st === "partial" || st === "partially_completed") {
+              strip.className = "exec-summary-strip tone-partial";
+              strip.innerHTML = `<strong>Partially Completed</strong><span>• ${esc(res.verification.summary || `${count}/${tot} rendered`)}</span>`;
             } else if (res.verification.verified && st !== "failed") {
-              strip.className = "exec-summary-strip tone-verified";
-              strip.innerHTML = `<strong>Verified Output</strong><span>• ${tot} visual${tot > 1 ? "s" : ""}</span>`;
+              const basis = String(res.verification.verified_basis || "").toLowerCase();
+              const isResp = basis === "response_delivered" && tot === 0;
+              strip.className = `exec-summary-strip ${isResp ? "tone-neutral" : "tone-verified"}`;
+              strip.innerHTML = `<strong>${isResp ? "Response Delivered" : "Verified Output"}</strong><span>• ${tot} visual${tot > 1 ? "s" : ""}</span>`;
             }
           }
         }
@@ -685,23 +692,31 @@
     let okCount = 0;
     const errs = [];
     const failedComps = [];
-    components.forEach((comp) => {
+    const componentResults = [];
+    components.forEach((comp, idx) => {
+      const cid = String(comp?.component_id || `idx-${idx}`);
       const wKey = comp?.data?.widget_type || comp?.data?.template || comp?.type || "";
       const wState = wByKey[wKey] || (savedWidgetState && !savedWidgetState.template ? savedWidgetState : null);
       const renderedCard = window.AriaCanvas.renderComponent(slot, comp, {
+        componentId: cid,
         widgetState: wState,
         onSaveWidgetState: (nextState) => renderCtx.onSaveWidgetState(nextState, wKey),
       });
-      if (renderedCard && renderedCard.dataset.renderOk === "true") okCount += 1;
-      else {
+      const ok = Boolean(renderedCard && renderedCard.dataset.renderOk === "true");
+      if (ok) {
+        okCount += 1;
+        componentResults.push({ component_id: cid, rendered: true, error: "" });
+      } else {
         const compLabel = String(comp?.title || comp?.type || "component");
-        failedComps.push(compLabel);
-        errs.push(renderedCard?.dataset?.renderError || `Failed to render ${compLabel}`);
+        const rErr = renderedCard?.dataset?.renderError || `Failed to render ${compLabel}`;
+        failedComps.push({ component_id: cid, error: rErr });
+        errs.push(rErr);
+        componentResults.push({ component_id: cid, rendered: false, error: rErr });
       }
     });
     if (components.length > 0 && !card.dataset.renderAckSent) {
       card.dataset.renderAckSent = "1";
-      sendRenderAck(taskId, messageId, okCount > 0 && errs.length === 0, okCount, errs, card, components.length, failedComps);
+      sendRenderAck(taskId, messageId, okCount > 0 && errs.length === 0, okCount, errs, card, components.length, failedComps, componentResults);
     }
   }
 
@@ -1394,6 +1409,7 @@
 
   async function selectConversation(convId, switchToCommand = true) {
     if (!convId) return;
+    const prevConvId = state.activeConversationId;
     if (switchToCommand) state.userNavigated = true;
     window.AriaAtelier?.saveConvScroll?.(state.activeConversationId);
     try {
@@ -1402,6 +1418,11 @@
       const snap = res.task_snapshot;
       state.activeConversationId = conv.id;
       localStorage.setItem("aria_active_conv_id", conv.id);
+      if (prevConvId && prevConvId !== conv.id) {
+        state.attachments = [];
+        state.citedVaultDocs = [];
+        renderAttachments();
+      }
 
       if (switchToCommand && state.view !== "command") {
         switchView("command");
@@ -1487,6 +1508,9 @@
       const conv = res.conversation;
       state.activeConversationId = conv.id;
       localStorage.setItem("aria_active_conv_id", conv.id);
+      state.attachments = [];
+      state.citedVaultDocs = [];
+      renderAttachments();
       switchView("command");
       $("#messages-list").innerHTML = "";
       $("#empty-welcome").classList.remove("hidden");

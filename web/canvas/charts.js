@@ -259,33 +259,33 @@
             if (nCats <= 12 && visibleIdx.length <= 2) g += sTx((bx + Math.max(4, barW - 2) / 2).toFixed(1), (y >= 0 ? Math.max(M.top + 10, by - 5) : by + bh + 12).toFixed(1), esc(fmtNum(y)), "chart-val-lbl");
           });
         });
-      } else if (type === "scatter_plot" || data.discrete) {
+      } else {
         const zy = sy(Math.max(yMin, Math.min(yMax, 0))).toFixed(1);
         series.forEach((s, si) => {
           if (hiddenSeries.has(si)) return;
           const col = PALETTE[si % PALETTE.length];
-          eachPt(s, (x, y) => {
-            const px = sx(x).toFixed(1), py = sy(y).toFixed(1);
-            if (type !== "scatter_plot") g += `<line x1="${px}" y1="${zy}" x2="${px}" y2="${py}" stroke="${col}" stroke-width="2"/>`;
-            g += `<circle cx="${px}" cy="${py}" r="${type === "scatter_plot" ? 4 : 3.5}" fill="${col}" class="chart-hover-target" data-tip="${type === "scatter_plot" ? `(${fmtNum(x)}, ${fmtNum(y)})` : `n=${fmtNum(x)}: ${fmtNum(y)}`}"/>`;
-          });
-        });
-      } else {
-        series.forEach((s, si) => {
-          if (hiddenSeries.has(si)) return;
-          const col = PALETTE[si % PALETTE.length], isTarget = String(s.label || s.name || "").toLowerCase().includes("target");
-          let segs = [], cur = [], prevY = null;
-          (s.points || s.values || []).forEach((p, idx) => {
-            const x = typeof p === "object" ? Number(p.x) : idx, y = typeof p === "object" ? p.y : p;
-            if (y === null || y === undefined || !Number.isFinite(Number(y))) { if (cur.length > 1) segs.push(cur); cur = []; prevY = null; return; }
-            const ny = Number(y);
-            if (prevY !== null && Math.abs(ny - prevY) > (yMax - yMin) * 0.75) { if (cur.length > 1) segs.push(cur); cur = []; }
-            cur.push(`${sx(x).toFixed(1)},${sy(ny).toFixed(1)}`);
-            prevY = ny;
-          });
-          if (cur.length > 1) segs.push(cur);
-          const dashAttr = isTarget ? ` stroke-dasharray="5 3" opacity="0.88"` : "";
-          segs.forEach((sg) => { g += `<polyline fill="none" stroke="${col}" stroke-width="${isTarget ? "1.9" : "2.2"}"${dashAttr} points="${sg.join(" ")}"/>`; });
+          const isSeriesDiscrete = (s.discrete !== undefined ? Boolean(s.discrete) : Boolean(data.discrete));
+          if (type === "scatter_plot" || isSeriesDiscrete) {
+            eachPt(s, (x, y) => {
+              const px = sx(x).toFixed(1), py = sy(y).toFixed(1);
+              if (type !== "scatter_plot") g += `<line x1="${px}" y1="${zy}" x2="${px}" y2="${py}" stroke="${col}" stroke-width="2" opacity="0.88"/>`;
+              g += `<circle cx="${px}" cy="${py}" r="${type === "scatter_plot" ? 4 : 3.5}" fill="${col}" class="chart-hover-target" data-tip="${type === "scatter_plot" ? `(${fmtNum(x)}, ${fmtNum(y)})` : `${esc(s.label || s.name || "k")}: k=${fmtNum(x)} → ${fmtNum(y)}`}"/>`;
+            });
+          } else {
+            const isTarget = String(s.label || s.name || "").toLowerCase().includes("target");
+            let segs = [], cur = [], prevY = null;
+            (s.points || s.values || []).forEach((p, idx) => {
+              const x = typeof p === "object" ? Number(p.x) : idx, y = typeof p === "object" ? p.y : p;
+              if (y === null || y === undefined || !Number.isFinite(Number(y))) { if (cur.length > 1) segs.push(cur); cur = []; prevY = null; return; }
+              const ny = Number(y);
+              if (prevY !== null && Math.abs(ny - prevY) > (yMax - yMin) * 0.75) { if (cur.length > 1) segs.push(cur); cur = []; }
+              cur.push(`${sx(x).toFixed(1)},${sy(ny).toFixed(1)}`);
+              prevY = ny;
+            });
+            if (cur.length > 1) segs.push(cur);
+            const dashAttr = isTarget ? ` stroke-dasharray="5 3" opacity="0.88"` : "";
+            segs.forEach((sg) => { g += `<polyline fill="none" stroke="${col}" stroke-width="${isTarget ? "1.9" : "2.2"}"${dashAttr} points="${sg.join(" ")}"/>`; });
+          }
         });
       }
 

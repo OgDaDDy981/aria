@@ -324,6 +324,8 @@ def get_component_visualization_families(comp: dict[str, Any]) -> set[str]:
     if ctype == "scatter_plot":
         return {VisualizationFamily.CORRELATION_SCATTER}
     if ctype == "math_graph":
+        if bool(data.get("discrete", False)):
+            return {VisualizationFamily.DISCRETE_SEQUENCE, VisualizationFamily.PROBABILITY_DISTRIBUTION, VisualizationFamily.CONTINUOUS_FUNCTION}
         return {VisualizationFamily.CONTINUOUS_FUNCTION, VisualizationFamily.PROBABILITY_DISTRIBUTION}
     if ctype == "flowchart":
         return {VisualizationFamily.PROCESS_FLOWCHART, VisualizationFamily.HIERARCHICAL_DIAGRAM}
@@ -464,10 +466,60 @@ def _exponential_pdf(x: float, lam: float = 1.0) -> float:
     return lam * math.exp(-lam * x) if x >= 0 else 0.0
 
 
+def _exponential_cdf(x: float, lam: float = 1.0) -> float:
+    if not (math.isfinite(x) and math.isfinite(lam)) or lam <= 0:
+        return math.nan
+    return 1.0 - math.exp(-lam * x) if x >= 0 else 0.0
+
+
 def _normal_cdf(x: float, mu: float = 0.0, sigma: float = 1.0) -> float:
     if not (math.isfinite(x) and math.isfinite(mu) and math.isfinite(sigma)) or sigma <= 0:
         return math.nan
     return 0.5 * (1.0 + math.erf((x - mu) / (sigma * math.sqrt(2.0))))
+
+
+def _poisson_cdf(k: float, lam: float = 1.0) -> float:
+    if not (math.isfinite(k) and math.isfinite(lam)) or lam < 0:
+        return math.nan
+    ki = int(math.floor(k))
+    if ki < 0:
+        return 0.0
+    if ki > 2000:
+        return 1.0
+    total = 0.0
+    for j in range(ki + 1):
+        v = _poisson_pmf(float(j), lam)
+        if math.isfinite(v):
+            total += v
+    return min(1.0, total)
+
+
+def _binomial_cdf(k: float, n: float = 10.0, p: float = 0.5) -> float:
+    if not (math.isfinite(k) and math.isfinite(n) and math.isfinite(p)) or abs(n - round(n)) > 1e-6 or n < 0 or n > 2000 or p < 0 or p > 1:
+        return math.nan
+    ki = int(math.floor(k))
+    ni = int(round(n))
+    if ki < 0:
+        return 0.0
+    if ki >= ni:
+        return 1.0
+    total = 0.0
+    for j in range(ki + 1):
+        v = _binomial_pmf(float(j), float(ni), p)
+        if math.isfinite(v):
+            total += v
+    return min(1.0, total)
+
+
+def _geometric_cdf(k: float, p: float = 0.5) -> float:
+    if not (math.isfinite(k) and math.isfinite(p)) or p <= 0 or p > 1:
+        return math.nan
+    ki = int(math.floor(k))
+    if ki < 1:
+        return 0.0
+    if p == 1.0:
+        return 1.0
+    return min(1.0, 1.0 - math.pow(1.0 - p, ki))
 
 
 _SAFE_FUNCS: dict[str, Any] = {
@@ -503,9 +555,13 @@ _SAFE_FUNCS: dict[str, Any] = {
     "normcdf": _normal_cdf,
     "normal_cdf": _normal_cdf,
     "poisson_pmf": _poisson_pmf,
+    "poisson_cdf": _poisson_cdf,
     "binomial_pmf": _binomial_pmf,
+    "binomial_cdf": _binomial_cdf,
     "geometric_pmf": _geometric_pmf,
+    "geometric_cdf": _geometric_cdf,
     "exponential_pdf": _exponential_pdf,
+    "exponential_cdf": _exponential_cdf,
     "sinc": lambda x: 1.0 if abs(x) < 1e-12 else math.sin(math.pi * x) / (math.pi * x),
     "step": lambda x: 1.0 if x >= 0 else 0.0,
     "rect": lambda x: 1.0 if abs(x) <= 0.5 else 0.0,
@@ -688,7 +744,7 @@ def sample_math_graph(
     variable: str = "x",
     constants: dict[str, float] | None = None,
 ) -> dict[str, Any]:
-    """Deterministically calculate plot series points from safe expressions."""
+    """Deterministically calculate plot series points from safe expressions (supports mixed discrete & continuous series)."""
     if x_max <= x_min:
         raise ValueError("x_max must be greater than x_min")
     n_pts = max(8, min(int(samples), MAX_CHART_POINTS))
@@ -696,19 +752,19 @@ def sample_math_graph(
     const_vals = {k: float(v) for k, v in (constants or {}).items()}
     extra_vars = set(const_vals.keys())
 
-    if discrete:
-        start_i = int(math.ceil(x_min))
-        end_i = int(math.floor(x_max))
-        if end_i - start_i > MAX_CHART_POINTS:
-            end_i = start_i + MAX_CHART_POINTS
-        xs = [float(i) for i in range(start_i, end_i + 1)] or [float(x_min), float(x_max)]
-    else:
-        step = (x_max - x_min) / (n_pts - 1)
-        xs = [round(x_min + i * step, 6) for i in range(n_pts)]
+    start_i = int(math.ceil(x_min))
+    end_i = int(math.floor(x_max))
+    if end_i - start_i > MAX_CHART_POINTS:
+        end_i = start_i + MAX_CHART_POINTS
+    xs_discrete = [float(i) for i in range(start_i, end_i + 1)] or [float(x_min), float(x_max)]
+    step = (x_max - x_min) / (n_pts - 1)
+    xs_cont = [round(x_min + i * step, 6) for i in range(n_pts)]
 
     for item in expressions[:MAX_CHART_SERIES]:
         expr_str = str(item.get("expr") or "").strip()
         label = sanitize_plain_text(item.get("label") or expr_str, 80)
+        s_discrete = bool(item["discrete"]) if "discrete" in item else bool(discrete)
+        xs = xs_discrete if s_discrete else xs_cont
         compiled = SafeMathExpression(expr_str, extra_vars=extra_vars, variable=variable)
         points = []
         for x in xs:
@@ -717,14 +773,15 @@ def sample_math_graph(
         compiled_series.append({
             "label": label,
             "expr": expr_str,
+            "discrete": s_discrete,
             "points": points,
         })
 
     return {
         "x_min": x_min,
         "x_max": x_max,
-        "discrete": discrete,
-        "samples": len(xs),
+        "discrete": bool(discrete) or (bool(compiled_series) and all(s.get("discrete") for s in compiled_series)),
+        "samples": max((len(s["points"]) for s in compiled_series), default=0),
         "series": compiled_series,
     }
 
@@ -1446,8 +1503,13 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
     if ctype == "math_graph":
         exprs = data.get("expressions")
         pre_series = data.get("series")
-        x_min = float(data.get("x_min", -6.283185))
-        x_max = float(data.get("x_max", 6.283185))
+        try:
+            x_min = float(data.get("x_min", -6.283185))
+            x_max = float(data.get("x_max", 6.283185))
+        except Exception:
+            return False, {}, "math_graph x_min and x_max must be numeric."
+        if not (math.isfinite(x_min) and math.isfinite(x_max)) or x_max <= x_min:
+            return False, {}, f"math_graph requires finite domain with x_max > x_min (got [{x_min}, {x_max}])."
         discrete = bool(data.get("discrete", False))
         var_name = str(data.get("variable") or ("n" if discrete else "x")).strip() or "x"
         raw_consts = data.get("constants")
@@ -1495,7 +1557,15 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
                         yv = pt.get("y")
                         clean_pts.append({"x": float(pt["x"]), "y": None if yv is None else float(yv)})
                 if clean_pts:
-                    clean_s.append({"label": sanitize_plain_text(s.get("label") or "Series", 80), "points": clean_pts})
+                    s_obj: dict[str, Any] = {
+                        "label": sanitize_plain_text(s.get("label") or "Series", 80),
+                        "points": clean_pts,
+                    }
+                    if "discrete" in s:
+                        s_obj["discrete"] = bool(s["discrete"])
+                    if s.get("expr"):
+                        s_obj["expr"] = sanitize_plain_text(s["expr"], 200)
+                    clean_s.append(s_obj)
             if not clean_s:
                 return False, {}, "math_graph precomputed series contained no valid coordinate points."
             sampled = {

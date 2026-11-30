@@ -118,6 +118,7 @@ class VisualizationFamily:
     CATEGORICAL_COMPARISON = "categorical_comparison"
     TIME_SERIES = "time_series"
     CONTINUOUS_FUNCTION = "continuous_function"
+    DISCRETE_SEQUENCE = "discrete_sequence"
     PROBABILITY_DISTRIBUTION = "probability_distribution"
     FREQUENCY_DISTRIBUTION = "frequency_distribution"
     PROPORTIONAL_BREAKDOWN = "proportional_breakdown"
@@ -133,6 +134,7 @@ VISUALIZATION_FAMILY_DELIVERABLE_MAP: dict[str, str] = {
     VisualizationFamily.CATEGORICAL_COMPARISON: DeliverableType.DATA_CHART,
     VisualizationFamily.TIME_SERIES: DeliverableType.DATA_CHART,
     VisualizationFamily.CONTINUOUS_FUNCTION: DeliverableType.MATHEMATICAL_GRAPH,
+    VisualizationFamily.DISCRETE_SEQUENCE: DeliverableType.MATHEMATICAL_GRAPH,
     VisualizationFamily.PROBABILITY_DISTRIBUTION: DeliverableType.MATHEMATICAL_GRAPH,
     VisualizationFamily.FREQUENCY_DISTRIBUTION: DeliverableType.DATA_CHART,
     VisualizationFamily.PROPORTIONAL_BREAKDOWN: DeliverableType.DATA_CHART,
@@ -279,6 +281,82 @@ class TaskContract:
     formatting: str = ""
     authorization_required: bool = False
     contract_id: str = field(default_factory=lambda: f"ctr-{uuid.uuid4().hex[:8]}")
+
+    def validate(self) -> tuple[bool, list[str]]:
+        """
+        Validate internal consistency of the authoritative TaskContract before execution,
+        normalizing safe invariants (disjoint tool sets, outcome coverage, authorization flags)
+        and reporting irreconcilable contradictions.
+        """
+        issues: list[str] = []
+        if not (self.raw_command or "").strip():
+            issues.append("TaskContract has empty raw_command.")
+        if not (self.objective or "").strip():
+            self.objective = (self.normalized_command or self.raw_command or "Complete user request")[:180]
+
+        allowed_set = {str(t).strip() for t in (self.allowed_tools or []) if str(t).strip()}
+        forbidden_set = {str(t).strip() for t in (self.forbidden_tools or []) if str(t).strip()}
+        overlap = sorted(allowed_set & forbidden_set)
+        if overlap:
+            issues.append(f"Tools listed as both allowed and forbidden: {overlap}")
+            # Strictly honor forbidden_tools over permissive overlaps
+            self.allowed_tools = [t for t in self.allowed_tools if t not in forbidden_set]
+            allowed_set -= forbidden_set
+
+        # Ensure pure conversational/code-gen intents never retain consequential tools unless explicit
+        if self.intent in (IntentCategory.GENERAL_CONVERSATION, IntentCategory.KNOWLEDGE_EXPLANATION, IntentCategory.CODE_GENERATION):
+            for cons_tool in ("desktop_automation", "browser_control", "office_suite", "code_runner"):
+                if cons_tool in allowed_set:
+                    issues.append(f"Consequential tool '{cons_tool}' is incompatible with intent '{self.intent}'.")
+                    self.allowed_tools = [t for t in self.allowed_tools if t != cons_tool]
+                    if cons_tool not in forbidden_set:
+                        self.forbidden_tools.append(cons_tool)
+
+        # Authorization flag consistency for consequential local/web/code tools
+        consequential_tools = {"desktop_automation", "browser_control", "file_manager", "office_suite", "code_runner"}
+        read_only_only = bool((self.constraints or {}).get("grounded_in_attachments")) and self.intent in (
+            IntentCategory.INFORMATION_RETRIEVAL,
+            IntentCategory.MATHEMATICAL_COMPUTATION,
+        )
+        if not read_only_only and (set(self.allowed_tools) & consequential_tools):
+            if self.intent in (
+                IntentCategory.DESKTOP_OPERATION,
+                IntentCategory.BROWSER_OPERATION,
+                IntentCategory.MEDIA_PLAYBACK,
+                IntentCategory.FILE_MANAGEMENT,
+                IntentCategory.DOCUMENT_CREATION,
+                IntentCategory.DOCUMENT_MODIFICATION,
+                IntentCategory.CODE_EXECUTION,
+                IntentCategory.DEBUGGING,
+                IntentCategory.COMBINED_WORKFLOW,
+            ):
+                self.authorization_required = True
+
+        # Ensure required visual deliverables have matching visual_rendered outcome
+        existing_keys = {o.key for o in (self.required_outcomes or [])}
+        if self.required_visual_deliverables() and "visual_rendered" not in existing_keys:
+            self.required_outcomes.append(
+                OutcomeRequirement("visual_rendered", "Validated visual component rendered in ARIA Canvas")
+            )
+            existing_keys.add("visual_rendered")
+
+        # Ensure code_requested enforces source_code_included outcome
+        if self.code_requested and "source_code_included" not in existing_keys and self.intent not in (
+            IntentCategory.CODE_EXECUTION,
+            IntentCategory.DEBUGGING,
+        ):
+            self.required_outcomes.append(
+                OutcomeRequirement("source_code_included", "Explicitly requested source code included cleanly")
+            )
+            existing_keys.add("source_code_included")
+
+        # Ensure attachment-grounded requests retain source_accessed outcome
+        if (self.constraints or {}).get("grounded_in_attachments") and "source_accessed" not in existing_keys:
+            self.required_outcomes.append(
+                OutcomeRequirement("source_accessed", "Attached document(s) extracted and grounded")
+            )
+
+        return (len(issues) == 0), issues
 
     def required_visual_deliverables(self) -> list[DeliverableSpec]:
         return [d for d in self.deliverables if d.required and d.type in VISUAL_DELIVERABLE_TYPES]
