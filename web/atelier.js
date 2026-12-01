@@ -198,20 +198,67 @@
     $("#proj-name-input")?.focus();
   }
 
-  // ── Persistent Drafts ──────────────────────────────────────────────────────
+  // ── Persistent Drafts (Versioned + Stale-Write Safe) ─────────────────────
+  const draftTimers = new Map();
+  const draftVersions = new Map();
+  let lastRestoredConvId = "__init__";
+
   function _draftMap() {
     try {
-      return JSON.parse(localStorage.getItem("aria_drafts_v1") || "{}");
+      const raw = JSON.parse(localStorage.getItem("aria_drafts_v1") || "{}");
+      return raw && typeof raw === "object" ? raw : {};
     } catch (_) {
       return {};
     }
   }
 
-  function saveLocalDraft(convId, text) {
+  function _readLocalDraftEntry(convId) {
+    const key = convId || "__new__";
+    const entry = _draftMap()[key];
+    if (entry === undefined) return null;
+    if (typeof entry === "string") {
+      return { text: entry, deleted: !entry.trim(), ts: 0, version: 0 };
+    }
+    if (entry && typeof entry === "object") {
+      return {
+        text: String(entry.text || ""),
+        deleted: Boolean(entry.deleted),
+        ts: Number(entry.ts || 0),
+        version: Number(entry.version || 0),
+      };
+    }
+    return null;
+  }
+
+  function _nextDraftVersion(key) {
+    const nextV = (draftVersions.get(key) || 0) + 1;
+    draftVersions.set(key, nextV);
+    return nextV;
+  }
+
+  function _cancelPendingDraftTimer(key) {
+    const t = draftTimers.get(key);
+    if (t) {
+      clearTimeout(t);
+      draftTimers.delete(key);
+    }
+    if (draftSaveTimer) {
+      clearTimeout(draftSaveTimer);
+      draftSaveTimer = null;
+    }
+  }
+
+  function saveLocalDraft(convId, text, deleted = false) {
     const key = convId || "__new__";
     const map = _draftMap();
-    if (text && text.trim()) map[key] = text;
-    else delete map[key];
+    const version = draftVersions.get(key) || 0;
+    if (!deleted && text && text.trim()) {
+      map[key] = { text, deleted: false, ts: Date.now(), version };
+    } else if (deleted) {
+      map[key] = { text: "", deleted: true, ts: Date.now(), version };
+    } else {
+      delete map[key];
+    }
     try {
       localStorage.setItem("aria_drafts_v1", JSON.stringify(map));
     } catch (_) {}
@@ -222,30 +269,48 @@
     const inp = $("#command-input");
     if (!inp) return;
     const cid = ctx.state.activeConversationId || "";
+    const key = cid || "__new__";
     const txt = inp.value;
-    saveLocalDraft(cid, txt);
+    const v = _nextDraftVersion(key);
+    const isDel = !txt.trim();
+    saveLocalDraft(cid, txt, isDel);
     const stEl = $("#composer-draft-status");
     if (stEl) stEl.textContent = txt.trim() ? "Draft saved" : "";
-    clearTimeout(draftSaveTimer);
+    _cancelPendingDraftTimer(key);
     if (cid) {
-      draftSaveTimer = setTimeout(() => {
+      const timer = setTimeout(() => {
+        draftTimers.delete(key);
+        if ((draftVersions.get(key) || 0) !== v) return;
+        const latestLocal = _readLocalDraftEntry(cid);
+        if (latestLocal && latestLocal.deleted && txt.trim()) return;
         ctx.api(`/api/conversations/${encodeURIComponent(cid)}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ draft_text: txt }),
         }).catch(() => {});
       }, 550);
+      draftTimers.set(key, timer);
+      draftSaveTimer = timer;
     }
   }
 
   function restoreDraftForConv(conv) {
     const inp = $("#command-input");
     if (!inp) return;
-    if (document.activeElement === inp && inp.value.trim()) return;
     const cid = conv?.id || (ctx?.state?.activeConversationId || "");
-    const localVal = _draftMap()[cid || "__new__"] || "";
-    const dbVal = conv?.draft_text || "";
-    const best = localVal || dbVal;
+    const key = cid || "__new__";
+    const switchedConv = lastRestoredConvId !== key;
+    if (!switchedConv && document.activeElement === inp && inp.value.trim()) return;
+    lastRestoredConvId = key;
+
+    const localEntry = _readLocalDraftEntry(cid);
+    const dbVal = String(conv?.draft_text || "");
+    let best = "";
+    if (localEntry !== null) {
+      best = localEntry.deleted ? "" : localEntry.text;
+    } else {
+      best = dbVal;
+    }
     inp.value = best;
     inp.style.height = "auto";
     if (best) inp.style.height = Math.min(inp.scrollHeight, 150) + "px";
@@ -254,11 +319,20 @@
   }
 
   function clearDraftForConv(convId) {
-    saveLocalDraft(convId || "", "");
+    const cid = convId || "";
+    const key = cid || "__new__";
+    _cancelPendingDraftTimer(key);
+    _nextDraftVersion(key);
+    saveLocalDraft(cid, "", true);
+    if (key !== "__new__") {
+      _cancelPendingDraftTimer("__new__");
+      _nextDraftVersion("__new__");
+      saveLocalDraft("", "", true);
+    }
     const stEl = $("#composer-draft-status");
     if (stEl) stEl.textContent = "";
-    if (convId && ctx) {
-      ctx.api(`/api/conversations/${encodeURIComponent(convId)}`, {
+    if (cid && ctx) {
+      ctx.api(`/api/conversations/${encodeURIComponent(cid)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ draft_text: "" }),
@@ -820,13 +894,17 @@
       const rBar = document.createElement("div");
       rBar.className = "targeted-recovery-bar";
       const origCmd = String(richOpts.command || "");
+      const retryAtts = Array.isArray(richOpts.attachments) ? richOpts.attachments : [];
       if (covMissing.length > 0) {
         const lbls = covMissing.map(humanItemLabel);
         const cBtn = document.createElement("button");
         cBtn.type = "button";
         cBtn.className = "tiny-btn accent";
         cBtn.textContent = `Continue Missing (${covMissing.length})`;
-        cBtn.onclick = () => ctx.executeCommand(`Continue and solve ONLY the missing items (${lbls.join(", ")}) from the attached document, preserving exact requested format.`);
+        cBtn.onclick = () => ctx.executeCommand(
+          `Continue and solve ONLY the missing items (${lbls.join(", ")}) from the attached document, preserving exact requested format.`,
+          { attachments: retryAtts }
+        );
         rBar.appendChild(cBtn);
       }
       if (failCat === "extraction") {
@@ -834,7 +912,7 @@
         eBtn.type = "button";
         eBtn.className = "tiny-btn";
         eBtn.textContent = "Retry Extraction";
-        eBtn.onclick = () => { if (origCmd) ctx.executeCommand(origCmd); };
+        eBtn.onclick = () => { if (origCmd) ctx.executeCommand(origCmd, { attachments: retryAtts }); };
         rBar.appendChild(eBtn);
       }
       if ((compCount > 0 || ver?.frontend_render_error || ver?.frontend_rendered === false) && badgeTone === "failed" && origCmd) {
@@ -842,7 +920,7 @@
         vBtn.type = "button";
         vBtn.className = "tiny-btn";
         vBtn.textContent = "Repair Visual";
-        vBtn.onclick = () => ctx.executeCommand(origCmd);
+        vBtn.onclick = () => ctx.executeCommand(origCmd, { attachments: retryAtts });
         rBar.appendChild(vBtn);
       }
       if (failCat || traceId) {

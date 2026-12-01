@@ -72,9 +72,18 @@ class SourceRole:
 class FailureCategory:
     INTENT = "intent"
     CONTEXT = "context"
+    ATTACHMENT = "attachment"
+    FILE_ACCESS = "file_access"
     SOURCE = "source"
     EXTRACTION = "extraction"
+    SCOPE_RESOLUTION = "scope_unresolved"
+    MODEL_INFERENCE = "model_inference"
+    INFERENCE_TIMEOUT = "inference_timeout"
+    CONTEXT_OVERFLOW = "context_overflow"
     GENERATION = "generation"
+    GENERATION_TRUNCATED = "generation_truncated"
+    PERSISTENCE = "persistence"
+    STREAMING = "streaming"
     SCHEMA = "schema"
     MATH = "math"
     RENDER = "render"
@@ -280,12 +289,22 @@ class TaskContract:
     coverage: dict[str, Any] = field(default_factory=dict)
     formatting: str = ""
     authorization_required: bool = False
+    subject: str = ""
+    requested_action: str = ""
+    action_mode: str = "explanatory"  # conversational | explanatory | analytical | creative | executable
+    relevant_sources: list[dict[str, Any]] = field(default_factory=list)
+    referenced_messages: list[int] = field(default_factory=list)
+    referenced_artifacts: list[dict[str, Any]] = field(default_factory=list)
+    scope: dict[str, Any] = field(default_factory=dict)
+    exclusions: list[str] = field(default_factory=list)
+    ambiguities: list[str] = field(default_factory=list)
+    verification_requirements: list[str] = field(default_factory=list)
     contract_id: str = field(default_factory=lambda: f"ctr-{uuid.uuid4().hex[:8]}")
 
     def validate(self) -> tuple[bool, list[str]]:
         """
         Validate internal consistency of the authoritative TaskContract before execution,
-        normalizing safe invariants (disjoint tool sets, outcome coverage, authorization flags)
+        normalizing safe invariants (disjoint tool sets, exclusions, outcome coverage, authorization flags)
         and reporting irreconcilable contradictions.
         """
         issues: list[str] = []
@@ -293,9 +312,58 @@ class TaskContract:
             issues.append("TaskContract has empty raw_command.")
         if not (self.objective or "").strip():
             self.objective = (self.normalized_command or self.raw_command or "Complete user request")[:180]
+        if self.subject and not self.topic:
+            self.topic = self.subject
+        elif self.topic and not self.subject:
+            self.subject = self.topic
+        if self.relevant_sources and not self.sources:
+            self.sources = list(self.relevant_sources)
+        elif self.sources and not self.relevant_sources:
+            self.relevant_sources = list(self.sources)
 
         allowed_set = {str(t).strip() for t in (self.allowed_tools or []) if str(t).strip()}
         forbidden_set = {str(t).strip() for t in (self.forbidden_tools or []) if str(t).strip()}
+
+        # Enforce explicit exclusions & negations deterministically
+        excl_set = {str(e).strip().lower() for e in (self.exclusions or []) if str(e).strip()}
+        if excl_set & {"create_pdf", "create_docx", "create_pptx", "create_xlsx", "create_document", "office_artifact"}:
+            for dt in ("office_suite", "content_generator"):
+                if dt in allowed_set:
+                    allowed_set.discard(dt)
+                    self.allowed_tools = [t for t in self.allowed_tools if t != dt]
+                if dt not in forbidden_set:
+                    forbidden_set.add(dt)
+                    self.forbidden_tools.append(dt)
+            self.deliverables = [
+                d for d in (self.deliverables or [])
+                if not (d.type == DeliverableType.DOCUMENT and d.required)
+            ]
+            if self.fast_path.get("kind") == "direct_document":
+                self.fast_path = {}
+        if excl_set & {"execute_code", "run_code", "code_execution"}:
+            if "code_runner" in allowed_set:
+                allowed_set.discard("code_runner")
+                self.allowed_tools = [t for t in self.allowed_tools if t != "code_runner"]
+            if "code_runner" not in forbidden_set:
+                forbidden_set.add("code_runner")
+                self.forbidden_tools.append("code_runner")
+        if excl_set & {"open_browser", "browse_web"}:
+            if "browser_control" in allowed_set:
+                allowed_set.discard("browser_control")
+                self.allowed_tools = [t for t in self.allowed_tools if t != "browser_control"]
+            if "browser_control" not in forbidden_set:
+                forbidden_set.add("browser_control")
+                self.forbidden_tools.append("browser_control")
+        if excl_set & {"open_app", "desktop_operation"}:
+            if "desktop_automation" in allowed_set:
+                allowed_set.discard("desktop_automation")
+                self.allowed_tools = [t for t in self.allowed_tools if t != "desktop_automation"]
+            if "desktop_automation" not in forbidden_set:
+                forbidden_set.add("desktop_automation")
+                self.forbidden_tools.append("desktop_automation")
+        if excl_set & {"source_code", "code", "python_code"}:
+            self.code_requested = False
+
         overlap = sorted(allowed_set & forbidden_set)
         if overlap:
             issues.append(f"Tools listed as both allowed and forbidden: {overlap}")
@@ -311,6 +379,8 @@ class TaskContract:
                     self.allowed_tools = [t for t in self.allowed_tools if t != cons_tool]
                     if cons_tool not in forbidden_set:
                         self.forbidden_tools.append(cons_tool)
+            if not allowed_set:
+                self.authorization_required = False
 
         # Authorization flag consistency for consequential local/web/code tools
         consequential_tools = {"desktop_automation", "browser_control", "file_manager", "office_suite", "code_runner"}
@@ -356,6 +426,9 @@ class TaskContract:
                 OutcomeRequirement("source_accessed", "Attached document(s) extracted and grounded")
             )
 
+        if not self.verification_requirements and self.required_outcomes:
+            self.verification_requirements = [o.name for o in self.required_outcomes if o.required]
+
         return (len(issues) == 0), issues
 
     def required_visual_deliverables(self) -> list[DeliverableSpec]:
@@ -392,10 +465,18 @@ class TaskContract:
     def summary_prompt_block(self) -> str:
         """Compact contract block anchoring LLM planning without wasting context tokens."""
         lines = [
-            f"TASK CONTRACT [{self.intent}]: {self.objective}",
+            f"TASK CONTRACT [{self.intent} | mode={self.action_mode}]: {self.objective}",
         ]
-        if self.topic:
-            lines.append(f"Resolved Topic: {self.topic}")
+        if self.topic or self.subject:
+            lines.append(f"Resolved Subject: {self.subject or self.topic}")
+        if self.requested_action:
+            lines.append(f"Requested Action: {self.requested_action}")
+        if self.exclusions:
+            lines.append(f"Explicit Exclusions (MUST NOT DO): {', '.join(self.exclusions)}")
+        if self.scope:
+            lines.append(f"Explicit Scope: {self.scope}")
+        if self.formatting:
+            lines.append(f"Formatting: {self.formatting}")
         if self.application:
             lines.append(f"Requested Application: {self.application}")
         if self.service:
@@ -437,7 +518,17 @@ class TaskContract:
             "canvas_hint": dict(self.canvas_hint or {}),
             "visualization": dict(self.visualization or {}),
             "sources": list(self.sources or []),
+            "relevant_sources": list(self.relevant_sources or self.sources or []),
             "coverage": dict(self.coverage or {}),
             "formatting": self.formatting,
             "authorization_required": bool(self.authorization_required),
+            "subject": self.subject or self.topic,
+            "requested_action": self.requested_action,
+            "action_mode": self.action_mode,
+            "referenced_messages": list(self.referenced_messages or []),
+            "referenced_artifacts": list(self.referenced_artifacts or []),
+            "scope": dict(self.scope or {}),
+            "exclusions": list(self.exclusions or []),
+            "ambiguities": list(self.ambiguities or []),
+            "verification_requirements": list(self.verification_requirements or []),
         }

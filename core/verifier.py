@@ -734,42 +734,52 @@ class VerificationEngine:
         # (only using command regexes when contract is absent OR to identify requested Office subtype inside DOCUMENT_CREATION/MODIFICATION)
         contract_delivs = list(getattr(contract, "deliverables", []) or []) if contract is not None else []
         contract_intent = str(getattr(contract, "intent", "") or "") if contract is not None else ""
+        contract_action_mode = str(getattr(contract, "action_mode", "") or "") if contract is not None else ""
+        contract_exclusions = {str(x).lower() for x in (getattr(contract, "exclusions", []) or [])} if contract is not None else set()
         contract_outcome_keys = {str(getattr(o, "key", "") or "") for o in (getattr(contract, "required_outcomes", []) or [])} if contract is not None else set()
         contract_has_doc_req = any(getattr(d, "type", "") == "document" and getattr(d, "required", False) for d in contract_delivs)
+        is_explanatory = contract is not None and contract_action_mode == "explanatory"
         allows_office_check = (
-            contract is None
-            or contract_has_doc_req
-            or contract_intent in ("document_creation", "document_modification", "combined_workflow")
+            not is_explanatory
+            and "create_document" not in contract_exclusions
+            and (
+                contract is None
+                or contract_has_doc_req
+                or contract_intent in ("document_creation", "document_modification", "combined_workflow")
+            )
         )
         create_verb = bool(re.search(r"\b(?:create|make|build|generate|prepare|draft|write|export|save|produce)\b", cmd_lower))
         analysis_verb = bool(re.search(r"\b(?:read|solve|answer|summar(?:y|ize)|extract|inspect|analy[sz]e|explain|from\s+(?:the\s+)?(?:attached|uploaded))\b", cmd_lower))
         wants_word = (
-            False if not allows_office_check else bool(
+            False if (not allows_office_check or "create_docx" in contract_exclusions) else bool(
                 re.search(r"\b(?:word\s+(?:blank\s+)?doc(?:ument)?|microsoft\s+word|blank\s+word|\.docx|in\s+word)\b", cmd_lower)
                 or (re.search(r"\bword\b", cmd_lower) and re.search(r"\b(?:document|notes|report|essay|blank)\b", cmd_lower) and create_verb)
             )
         )
         wants_excel = (
-            False if not allows_office_check else bool(
+            False if (not allows_office_check or "create_xlsx" in contract_exclusions) else bool(
                 re.search(r"\b(?:excel|spreadsheet|\.xlsx|expense\s+tracker|workbook)\b", cmd_lower) and (create_verb or "expense tracker" in cmd_lower)
             )
         )
         wants_ppt = (
-            False if not allows_office_check else bool(
+            False if (not allows_office_check or "create_ppt" in contract_exclusions) else bool(
                 re.search(r"\b(?:powerpoint|presentation|\.pptx|slide\s*deck|slides)\b", cmd_lower)
                 and (create_verb or re.search(r"\b(?:\d+\s*[-\s]?\s*slides?|powerpoint|\.pptx)\b", cmd_lower))
                 and not analysis_verb
             )
         )
         wants_pdf = (
-            False if not allows_office_check else bool(
+            False if (not allows_office_check or "create_pdf" in contract_exclusions) else bool(
                 re.search(r"\b(?:pdf\s+document|create\s+(?:a\s+)?pdf|revision\s+pdf|save\s+as\s+pdf|export\s+(?:to|as)\s+pdf|generate\s+(?:a\s+)?pdf)\b", cmd_lower)
             )
         )
         wants_c_test = (
-            (contract_intent in ("code_execution", "debugging") or "code_ran" in contract_outcome_keys or "tests_passed" in contract_outcome_keys)
-            if contract is not None
-            else bool(re.search(r"\b(?:c|c\+\+)\s+(?:program|code|script)\b", cmd_lower) and re.search(r"\b(?:test|compile|run)\b", cmd_lower))
+            False if (is_explanatory or "execute_code" in contract_exclusions)
+            else (
+                (contract_intent in ("code_execution", "debugging") or "code_ran" in contract_outcome_keys or "tests_passed" in contract_outcome_keys)
+                if contract is not None
+                else bool(re.search(r"\b(?:c|c\+\+)\s+(?:program|code|script)\b", cmd_lower) and re.search(r"\b(?:test|compile|run)\b", cmd_lower))
+            )
         )
         wants_organize = (
             (contract_intent == "file_management" and "organize" in cmd_lower)
@@ -785,6 +795,19 @@ class VerificationEngine:
             and (s.get("params") or {}).get("mode") == "edit_active_word"
             for s in step_records
         )
+
+        if "create_pdf" in contract_exclusions and ".pdf" in exts_created:
+            report.verified = False
+            report.failures.append("Excluded PDF file creation occurred despite explicit user exclusion.")
+        if "create_ppt" in contract_exclusions and ".pptx" in exts_created:
+            report.verified = False
+            report.failures.append("Excluded PowerPoint creation occurred despite explicit user exclusion.")
+        if "create_docx" in contract_exclusions and ".docx" in exts_created:
+            report.verified = False
+            report.failures.append("Excluded Word document creation occurred despite explicit user exclusion.")
+        if "create_xlsx" in contract_exclusions and ".xlsx" in exts_created:
+            report.verified = False
+            report.failures.append("Excluded Excel workbook creation occurred despite explicit user exclusion.")
 
         if wants_word and ".docx" not in exts_created and not com_word_ok:
             report.verified = False
@@ -1086,13 +1109,27 @@ class VerificationEngine:
                 format_missing = list(cov.get("format_missing_items") or [])
                 missing = list(cov.get("missing_items") or [])
                 unresolved_scopes = list(cov.get("unresolved_scopes") or [])
+                srcs = list(getattr(contract, "sources", []) or [])
+                unread_pages = sum(int(s.get("unread_pages_count") or len(s.get("unreadable_pages") or [])) for s in srcs if isinstance(s, dict))
+                has_truncated_doc = any(bool(s.get("truncated")) for s in srcs if isinstance(s, dict))
+                partial_auth = bool(
+                    (getattr(contract, "constraints", {}) or {}).get("partial_coverage_authorized")
+                    or (getattr(contract, "scope", {}) or {}).get("partial_visible_only")
+                )
                 if unresolved_scopes:
                     status = OutcomeStatus.FAILED
                     detail = f"Requested document scope could not be resolved: {', '.join(str(x) for x in unresolved_scopes[:4])}"
                 elif expected:
                     if not missing and not incomplete and not format_missing and len(substantive) >= len(expected):
-                        status = OutcomeStatus.VERIFIED
-                        detail = f"All {len(expected)} requested document item(s)/section(s) covered substantively."
+                        if partial_auth and (unread_pages > 0 or has_truncated_doc):
+                            status = OutcomeStatus.PARTIAL
+                            detail = (
+                                f"Covered all {len(substantive)} readable item(s) substantively; "
+                                f"{unread_pages or 'some'} page(s)/section lacked extractable text."
+                            )
+                        else:
+                            status = OutcomeStatus.VERIFIED
+                            detail = f"All {len(expected)} requested document item(s)/section(s) covered substantively."
                     elif substantive or covered or incomplete:
                         parts_msg: list[str] = []
                         if missing:
@@ -1103,7 +1140,8 @@ class VerificationEngine:
                             parts_msg.append(f"missing requested format details in {', '.join(str(x) for x in format_missing[:4])}")
                         if substantive or covered:
                             status = OutcomeStatus.PARTIAL
-                            detail = f"Partial coverage ({len(substantive)}/{len(expected)} substantive): {'; '.join(parts_msg)}"
+                            extra_unread = f"; {unread_pages} unreadable page(s) skipped" if unread_pages else ""
+                            detail = f"Partial coverage ({len(substantive)}/{len(expected)} substantive): {'; '.join(parts_msg)}{extra_unread}"
                         else:
                             status = OutcomeStatus.FAILED
                             detail = f"Requested document items lacked substantive solutions: {'; '.join(parts_msg)}"
@@ -1111,10 +1149,13 @@ class VerificationEngine:
                         status = OutcomeStatus.FAILED
                         detail = f"Requested document items were not covered (missing {', '.join(str(x) for x in missing[:6])})."
                 else:
-                    srcs = list(getattr(contract, "sources", []) or [])
                     if srcs and any(s.get("status") in ("extracted", "loaded") for s in srcs) and len((final_output or "").strip()) >= 40:
-                        status = OutcomeStatus.VERIFIED
-                        detail = "Document content addressed in response."
+                        if partial_auth and (unread_pages > 0 or has_truncated_doc):
+                            status = OutcomeStatus.PARTIAL
+                            detail = f"Addressed readable document content ({unread_pages} page(s) lacked extractable text)."
+                        else:
+                            status = OutcomeStatus.VERIFIED
+                            detail = "Document content addressed in response."
                     else:
                         status = OutcomeStatus.UNVERIFIED
                         detail = "Document section coverage could not be independently confirmed."

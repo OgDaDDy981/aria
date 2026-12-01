@@ -70,15 +70,22 @@ CORS(app, resources={r"/api/*": {"origins": ["http://127.0.0.1:*", "http://local
 
 
 def _clean_stale_temp_files() -> int:
-    """Delete application-owned temporary files older than TEMP_MAX_AGE_HOURS."""
+    """Delete unreferenced application-owned temporary files older than TEMP_MAX_AGE_HOURS."""
     removed = 0
     cutoff = time.time() - (TEMP_MAX_AGE_HOURS * 3600)
+    try:
+        protected_paths = db.get_referenced_attachment_paths()
+    except Exception:
+        protected_paths = set()
     for root in (TEMP_DIR, SCREENSHOT_TEMP_DIR):
         if not root.exists():
             continue
         for p in root.rglob("*"):
             if p.is_file():
                 try:
+                    resolved_str = str(p.resolve()).lower()
+                    if resolved_str in protected_paths:
+                        continue
                     if p.stat().st_mtime < cutoff:
                         p.unlink(missing_ok=True)
                         removed += 1
@@ -357,6 +364,15 @@ def api_conversation_detail(conv_id: str):
             task_snapshot = live_task.to_snapshot()
         elif conv.get("tasks"):
             latest = conv["tasks"][0]
+            matching_user = next(
+                (m for m in (conv.get("messages") or []) if m.get("task_id") == latest["id"] and m.get("role") == "user"),
+                {},
+            )
+            matching_asst = next(
+                (m for m in (conv.get("messages") or []) if m.get("task_id") == latest["id"] and m.get("role") == "assistant"),
+                {},
+            )
+            asst_meta = matching_asst.get("metadata") or {}
             task_snapshot = {
                 "task_id": latest["id"],
                 "conversation_id": conv_id,
@@ -381,6 +397,9 @@ def api_conversation_detail(conv_id: str):
                 ],
                 "verification": latest.get("verification") or {},
                 "artifacts": [a for a in (conv.get("artifacts") or []) if a.get("task_id") == latest["id"]],
+                "attachments": matching_user.get("attachments") or asst_meta.get("attachments") or [],
+                "components": asst_meta.get("components") or [],
+                "activity": asst_meta.get("activity") or [],
                 "timings": latest.get("timings") or {},
                 "final_output": latest.get("final_output") or "",
                 "error": latest.get("error") or "",
@@ -508,7 +527,13 @@ def api_chat():
         _, active_model = backend.inference.get_preferred_info()
         eff_profile, _, _ = backend.inference.get_profile_config()
 
-        task = task_manager.create_task(command, model_used=active_model, conversation_id=conv_id, profile=eff_profile)
+        task = task_manager.create_task(
+            command,
+            model_used=active_model,
+            conversation_id=conv_id,
+            profile=eff_profile,
+            attachments=attachments,
+        )
         # Save user message immediately bound to task_id and stable DB message ID
         user_msg_id = db.add_message(
             "user",
@@ -673,6 +698,7 @@ def api_chat():
                 "needs_clarification": res.needs_clarification,
                 "error": merged_ver.get("frontend_render_error") or res.error,
                 "command": command,
+                "attachments": attachments,
                 "artifacts": res.artifacts,
                 "components": res.components,
                 "activity": res.activity,
@@ -724,6 +750,7 @@ def api_chat():
                 "complete",
                 {
                     "command": command,
+                    "attachments": attachments,
                     "model": active_model,
                     "message_id": saved_msg_id,
                     "success": final_state == TaskState.COMPLETED,
@@ -746,32 +773,62 @@ def api_chat():
                 current_operation=final_state.title(),
             )
         except Exception as e:
-            logger.error(f"Task crashed: {e}", "SERVER")
+            logger.error(f"Task {task.task_id} crashed: {e}", "SERVER")
             task.error = str(e)
             task.completed_at = time.time()
             err_out = f"An unexpected error occurred while executing the task: {e}"
             task.final_output = err_out
-            db.add_message(
-                "assistant",
-                err_out,
-                conversation_id=conv_id,
-                task_id=task.task_id,
-                metadata={"success": False, "error": str(e), "command": command},
-            )
-            db.save_task_record(
-                task_id=task.task_id,
-                conversation_id=conv_id,
-                command=command,
-                status=TaskState.FAILED,
-                current_operation="Failed",
-                error=str(e),
-                final_output=err_out,
-                completed_at=task.completed_at,
-            )
-            db.update_conversation(conv_id, status=TaskState.FAILED, active_task_id="", pending_clarification={})
+            err_ver = {
+                "verified": False,
+                "overall_status": "failed",
+                "verified_basis": "failed",
+                "delivery_stage": "execution_error",
+                "failure_category": "runtime_error",
+                "trace_id": task.task_id,
+                "summary": str(e)[:220],
+            }
+            err_msg_id = None
+            try:
+                err_msg_id = db.add_message(
+                    "assistant",
+                    err_out,
+                    conversation_id=conv_id,
+                    task_id=task.task_id,
+                    metadata={
+                        "success": False,
+                        "error": str(e),
+                        "command": command,
+                        "attachments": attachments,
+                        "verification": err_ver,
+                    },
+                )
+                db.save_task_record(
+                    task_id=task.task_id,
+                    conversation_id=conv_id,
+                    command=command,
+                    status=TaskState.FAILED,
+                    current_operation="Failed",
+                    error=str(e),
+                    final_output=err_out,
+                    verification=err_ver,
+                    completed_at=task.completed_at,
+                )
+                db.update_conversation(conv_id, status=TaskState.FAILED, active_task_id="", pending_clarification={})
+            except Exception as db_exc:
+                logger.error(f"Failed to persist crash state for task {task.task_id}: {db_exc}", "SERVER")
             task.emit_event(
                 "complete",
-                {"success": False, "conversation_id": conv_id, "summary": err_out, "final_output": err_out, "error": str(e)},
+                {
+                    "success": False,
+                    "conversation_id": conv_id,
+                    "command": command,
+                    "attachments": attachments,
+                    "message_id": err_msg_id,
+                    "summary": err_out,
+                    "final_output": err_out,
+                    "error": str(e),
+                    "verification": err_ver,
+                },
                 new_state=TaskState.FAILED,
                 current_operation="Failed",
             )
@@ -1440,12 +1497,21 @@ def api_storage_cleanup():
         "stale_builds": [(PROJECT_DIR / "build", "Intermediate PyInstaller build cache")],
     }
     now = time.time()
+    try:
+        protected_paths = db.get_referenced_attachment_paths()
+    except Exception:
+        protected_paths = set()
     for t in targets:
         for d, reason in target_dirs.get(t, []):
             if not d or not d.exists():
                 continue
             for p in list(d.rglob("*")):
                 if p.is_file():
+                    try:
+                        if str(p.resolve()).lower() in protected_paths:
+                            continue
+                    except Exception:
+                        pass
                     if backend.is_executing and "uploads" in p.parts and (now - p.stat().st_mtime) < 1800:
                         continue
                     sz = p.stat().st_size

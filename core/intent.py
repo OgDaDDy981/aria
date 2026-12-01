@@ -79,32 +79,47 @@ def safe_eval_math(expr: str) -> float | int | None:
 
 
 def normalize_informal_command(command: str) -> str:
-    """Normalize common conversational typos and informal abbreviations without mutating code/paths."""
+    """Normalize clear conversational typos without mutating code spans, filenames, URLs, or technical format names."""
     s = (command or "").strip()
     if not s:
         return s
+
+    # Preserve fenced/inline code blocks and file paths verbatim
+    protected: list[str] = []
+
+    def _stash(m: re.Match[str]) -> str:
+        protected.append(m.group(0))
+        return f"__ARIA_PROT_{len(protected) - 1}__"
+
+    work = re.sub(r"```[\s\S]*?```|`[^`\n]+`|https?://[^\s<>\"']+|[A-Za-z]:\\[^\s\"']+|[A-Za-z0-9_.\-/\\]+\.[A-Za-z0-9]{1,8}\b", _stash, s)
     replacements = [
         (r"\bopne\b|\boepn\b|\bopn\b", "open"),
         (r"\blauch\b|\blaunc\b", "launch"),
         (r"\bcalcluate\b|\bcalclate\b|\bcalcualte\b", "calculate"),
         (r"\bwaht\b|\bwht\b", "what"),
         (r"\bpls\b|\bplz\b", "please"),
-        (r"\bexlpain\b|\bexpln\b|\bexaplin\b", "explain"),
+        (r"\bexlpain\b|\bexpln\b|\bexaplin\b|\bexplian\b", "explain"),
+        (r"\btech\s+me\b", "teach me"),
         (r"\bteech\b", "teach"),
         (r"\balgoritm\b|\balgorihm\b", "algorithm"),
         (r"\bprogam\b|\bprogrm\b", "program"),
         (r"\bexmple\b|\bexmaple\b", "example"),
         (r"\bimplmentation\b|\bimplementaion\b", "implementation"),
+        (r"\bslove\b", "solve"),
+        (r"\bquestons\b|\bquestins\b", "questions"),
+        (r"\bqueston\b|\bquestin\b", "question"),
+        (r"\btutrial\b|\btutorail\b", "tutorial"),
+        (r"\bformual\b|\bformla\b", "formula"),
         (r"\bms\s+word\b", "microsoft word"),
         (r"\bms\s+excel\b", "microsoft excel"),
         (r"\bms\s+powerpoint\b", "microsoft powerpoint"),
-        (r"\bppt\b", "powerpoint"),
-        (r"\bdocx\b", "word document"),
     ]
-    out = s
+    out = work
     for pat, repl in replacements:
-        # Avoid modifying explicit file extensions like .docx or .ppt
         out = re.sub(rf"(?<!\.){pat}", repl, out, flags=re.IGNORECASE)
+
+    for idx, orig in enumerate(protected):
+        out = out.replace(f"__ARIA_PROT_{idx}__", orig)
     return out
 
 
@@ -233,6 +248,134 @@ _CONSEQUENTIAL_FILE_OR_SYSTEM_RE = re.compile(
 )
 
 
+_EXPLANATORY_CLAUSE_RE = re.compile(
+    r"(?:\b(?:explain|teach(?:\s+me)?|help\s+me\s+(?:understand|learn)|"
+    r"how\s+(?:to|do\s+(?:i|you|we|they)|can\s+(?:i|you|we)|does|is|would)|"
+    r"what\s+(?:is|are|does|do|happens|would)|why\s+(?:does|do|is|are|would)|"
+    r"walk\s+me\s+through|demonstrate\s+how|concept\s+of|theory\s+of|"
+    r"techniques?\s+(?:for|of)|tips?\s+(?:for|on)|guide\s+(?:to|for)|best\s+practices\s+(?:for|of)|"
+    r"meaning\s+of|syntax\s+(?:of|for)|algorithm\s+(?:for|to))\b"
+    r"|\b(?:show|give|write|provide|implement)\s+(?:me\s+)?(?:a|an|the|some)?\s*"
+    r"(?:c\+\+|c|python|java|javascript|js|typescript|ts|rust|go|sql)\s+"
+    r"(?:program|code|snippet|function|implementation|example|solution)\b"
+    r"|\b(?:linked[\s\-]?list|binary\s+(?:search\s+)?tree|avl\s+tree|red[\s\-]?black\s+tree|heap|hash\s+table|stack|queue)\s+(?:node|element|item|entry|key)\b)",
+    re.IGNORECASE,
+)
+
+_NEGATION_LEAD_RE = re.compile(
+    r"(?:^|\b)(?:don'?t|do\s+not|doesn'?t|never|avoid|skip|stop|without|no\s+|not\s+|instead\s+of|rather\s+than)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_clause_exclusions(clause_low: str) -> list[str]:
+    """Identify negated actions or excluded artifact formats in a negated clause."""
+    excl: list[str] = []
+    if re.search(r"\b(?:don'?t|do\s+not|never|avoid|skip|no|not|without|instead\s+of)\b.{0,35}\b(?:pdf|\.pdf)\b", clause_low):
+        excl.append("create_pdf")
+    if re.search(r"\b(?:don'?t|do\s+not|never|avoid|skip|no|not|without|instead\s+of)\b.{0,35}\b(?:word|docx|\.docx)\b", clause_low):
+        excl.append("create_docx")
+    if re.search(r"\b(?:don'?t|do\s+not|never|avoid|skip|no|not|without|instead\s+of)\b.{0,35}\b(?:powerpoint|pptx|\.pptx|slides?|presentation)\b", clause_low):
+        excl.append("create_pptx")
+    if re.search(r"\b(?:don'?t|do\s+not|never|avoid|skip|no|not|without|instead\s+of)\b.{0,35}\b(?:excel|xlsx|\.xlsx|spreadsheet|workbook)\b", clause_low):
+        excl.append("create_xlsx")
+    if re.search(r"\b(?:don'?t|do\s+not|never|avoid|skip|no|not|without|instead\s+of)\b.{0,35}\b(?:create|make|generate|save|export|write)\s+(?:a\s+|an\s+|the\s+)?(?:document|file|doc|report)\b", clause_low):
+        excl.append("create_document")
+    if re.search(r"\b(?:don'?t|do\s+not|never|avoid|skip|no|not|without|instead\s+of)\b.{0,35}\b(?:run|execute|compile|test)\b", clause_low):
+        excl.append("execute_code")
+    if re.search(r"\b(?:don'?t|do\s+not|never|avoid|skip|no|not|without|instead\s+of)\b.{0,35}\b(?:python(?:\s+code)?|matplotlib|code|scripts?)\b", clause_low):
+        excl.append("source_code")
+    if re.search(r"\b(?:don'?t|do\s+not|never|avoid|skip|no|not|without|instead\s+of)\b.{0,35}\b(?:chrome|edge|firefox|browser|open\s+(?:the\s+)?(?:web|site|url))\b", clause_low):
+        excl.append("open_browser")
+    if re.search(r"\b(?:don'?t|do\s+not|never|avoid|skip|no|not|without|instead\s+of)\b.{0,35}\b(?:open|launch|start)\b", clause_low):
+        excl.append("open_app")
+    return excl
+
+
+def analyze_command_semantics(command: str, has_attachments: bool = False) -> dict[str, Any]:
+    """
+    Separate negated, educational/explanatory, and affirmative operational clauses before
+    any deterministic tool or artifact rule runs, preventing isolated lexical collisions.
+    """
+    raw = (command or "").strip()
+    cmd = normalize_informal_command(raw)
+    if not cmd:
+        return {
+            "normalized": "",
+            "clauses": [],
+            "affirmative_text": "",
+            "explanatory_text": "",
+            "exclusions": [],
+            "is_pure_explanatory": True,
+            "has_affirmative_action": False,
+            "action_mode": "conversational",
+        }
+
+    # Mask quoted strings and fenced code blocks before splitting clauses
+    raw_clauses = [
+        c.strip()
+        for c in re.split(r"(?:[.!?;\n]+|,\s*(?=(?:but|instead|rather|just|and\s+(?:don'?t|do\s+not|explain|never))\b))", cmd)
+        if c and c.strip()
+    ]
+    if not raw_clauses:
+        raw_clauses = [cmd]
+
+    clauses_info: list[dict[str, Any]] = []
+    affirmative_parts: list[str] = []
+    explanatory_parts: list[str] = []
+    exclusions: list[str] = []
+
+    for cl in raw_clauses:
+        cl_low = cl.lower()
+        cl_excl = _extract_clause_exclusions(cl_low)
+        for ex in cl_excl:
+            if ex not in exclusions:
+                exclusions.append(ex)
+
+        is_neg = bool(cl_excl) or bool(_NEGATION_LEAD_RE.search(cl_low) and re.search(r"\b(?:create|make|open|launch|run|execute|compile|save|export|write|delete|remove|build|generate)\b", cl_low))
+        has_explicit_exec_suffix = bool(
+            re.search(r"\b(?:and\s+(?:run|compile|execute|test)\s+it|compile\s+and\s+(?:run|execute|test))\b", cl_low)
+        )
+        is_expl = bool(_EXPLANATORY_CLAUSE_RE.search(cl_low)) and not has_explicit_exec_suffix
+
+        # Data-structure concepts mentioning "delete/insert/remove" are educational unless targeting files/folders
+        if re.search(r"\b(?:linked[\s\-]?list|binary\s+tree|bst|avl|heap|node|array|stack|queue)\b", cl_low) and not re.search(r"\b(?:downloads|documents|desktop|folder|directory|\.[a-z0-9]{1,5}\b|[A-Za-z]:\\)\b", cl_low):
+            is_expl = True
+
+        # Question-form "can you explain ..." / "how do I ..." is explanatory unless explicitly asking ARIA to perform an operational command
+        if re.match(r"^(?:how\s+(?:do|can|should|would|to)|why\s+(?:do|does|is|are)|what\s+(?:is|are|does|happens))\b", _strip_polite_openers(cl_low)):
+            is_expl = True
+
+        clauses_info.append({
+            "text": cl,
+            "negated": is_neg,
+            "explanatory": is_expl,
+            "exclusions": cl_excl,
+        })
+        if is_expl or is_neg:
+            explanatory_parts.append(cl)
+        else:
+            affirmative_parts.append(cl)
+
+    affirmative_text = ". ".join(affirmative_parts).strip()
+    explanatory_text = ". ".join(explanatory_parts).strip()
+    is_pure_explanatory = bool(explanatory_parts) and not affirmative_parts and not has_attachments
+    action_mode = (
+        "analytical" if has_attachments
+        else ("explanatory" if is_pure_explanatory else ("executable" if affirmative_parts else "conversational"))
+    )
+    return {
+        "normalized": cmd,
+        "clauses": clauses_info,
+        "affirmative_text": affirmative_text,
+        "explanatory_text": explanatory_text,
+        "exclusions": exclusions,
+        "is_pure_explanatory": is_pure_explanatory,
+        "has_affirmative_action": bool(affirmative_parts),
+        "action_mode": action_mode,
+    }
+
+
 def _strip_polite_openers(text: str) -> str:
     s = (text or "").strip()
     while s:
@@ -244,32 +387,41 @@ def _strip_polite_openers(text: str) -> str:
 
 
 def _has_external_action_signal(cmd: str, has_attachments: bool = False) -> bool:
-    """Return True ONLY when command plausibly requests an external tool/execution/visual workflow."""
+    """Return True ONLY when affirmative non-explanatory clauses plausibly request an external tool/execution/visual workflow."""
     if has_attachments:
         return True
-    low = (cmd or "").lower()
-    is_edu_code_only = bool(_EDU_CODING_QA_RE.search(cmd)) and not bool(_EXPLICIT_CODE_EXEC_STRICT_RE.search(cmd))
-    if not is_edu_code_only and (_EXPLICIT_CODE_EXEC_STRICT_RE.search(cmd) or _EXPLICIT_CODE_EXEC_RE.search(cmd)):
+    sem = analyze_command_semantics(cmd, has_attachments=has_attachments)
+    aff = sem["affirmative_text"]
+    exclusions = set(sem["exclusions"])
+    if not aff:
+        # Negated or purely explanatory commands never invoke external operational tools;
+        # only check explicit affirmative visual requests if not pure explanatory coding
+        return False
+
+    low = aff.lower()
+    is_edu_code_only = bool(_EDU_CODING_QA_RE.search(aff)) and not bool(_EXPLICIT_CODE_EXEC_STRICT_RE.search(aff))
+    if not is_edu_code_only and "execute_code" not in exclusions and (_EXPLICIT_CODE_EXEC_STRICT_RE.search(aff) or _EXPLICIT_CODE_EXEC_RE.search(aff)):
         return True
-    if _EXPLICIT_WEB_MEDIA_RE.search(cmd):
+    if "open_browser" not in exclusions and _EXPLICIT_WEB_MEDIA_RE.search(aff):
         return True
-    if re.search(
+    if "open_browser" not in exclusions and re.search(
         r"(?:\b(?:search\s+(?:the\s+)?web|search\s+online|research\s+online|look\s+up\s+online|"
         r"browse\s+(?:to\s+)?(?:the\s+)?(?:website|url)|visit\s+(?:https?://|[a-z0-9\-]+\.(?:com|org|net|edu|io))|"
-        r"open\s+(?:chrome|edge|browser)|word\s+document|powerpoint|spreadsheet)\b|https?://|\.(?:docx|xlsx|pptx)\b)",
+        r"open\s+(?:chrome|edge|browser))\b|https?://)",
         low,
     ):
         return True
-    if _has_explicit_office_creation_intent(low, has_attachments=has_attachments):
+    if _has_explicit_office_creation_intent(low, has_attachments=has_attachments, exclusions=exclusions):
         return True
-    if _CONSEQUENTIAL_FILE_OR_SYSTEM_RE.search(cmd):
+    if _CONSEQUENTIAL_FILE_OR_SYSTEM_RE.search(aff):
         return True
     # Explicit visual canvas request (unless user strictly asked for code only)
-    delivs, _, _, code_only_visual = classify_deliverables(cmd)
+    delivs, _, _, code_only_visual = classify_deliverables(aff)
     if (not code_only_visual) and any(d.required and d.type in VISUAL_DELIVERABLE_TYPES for d in delivs):
         return True
     if (
         not is_edu_code_only
+        and "open_app" not in exclusions
         and not re.search(r"\b(?:how\s+to|what\s+happens\s+(?:when|if)|why\s+does|explain\s+how\s+to)\b", low)
         and re.search(r"\b(?:open|launch|start|close|kill|minimize|maximize|focus)\s+(?:the\s+|my\s+)?[a-z0-9_.-]+", low)
     ):
@@ -279,9 +431,12 @@ def _has_external_action_signal(cmd: str, has_attachments: bool = False) -> bool
 
 
 def classify_intent(command: str, has_attachments: bool = False) -> IntentDecision:
-    """Classify user input cleanly without treating long unrecognized questions as agentic workflows."""
+    """Classify user input cleanly using clause modality, preserving conversational/explanatory requests."""
     raw = (command or "").strip()
-    cmd = normalize_informal_command(raw)
+    sem = analyze_command_semantics(raw, has_attachments=has_attachments)
+    cmd = sem["normalized"]
+    aff = sem["affirmative_text"]
+    exclusions = set(sem["exclusions"])
     core = _strip_polite_openers(cmd)
     low = cmd.lower()
 
@@ -311,9 +466,15 @@ def classify_intent(command: str, has_attachments: bool = False) -> IntentDecisi
     if _SYSINFO_RE.match(cmd) and not has_attachments:
         return IntentDecision(kind="deterministic_sysinfo", payload={"info_type": "all"})
 
-    # 4. Deterministic Simple App Launch (zero AI)
-    if not has_attachments and not re.search(r"\b(?:document|notes|blank|file|sheet|deck|presentation|report|inside)\b", low):
-        m_app = _SIMPLE_APP_OPEN_RE.match(cmd)
+    # 4. Deterministic Simple App Launch (zero AI) — ONLY when affirmative and not explanatory/negated
+    if (
+        not has_attachments
+        and aff
+        and "open_app" not in exclusions
+        and not sem["explanatory_text"]
+        and not re.search(r"\b(?:document|notes|blank|file|sheet|deck|presentation|report|inside|using\s+python)\b", low)
+    ):
+        m_app = _SIMPLE_APP_OPEN_RE.match(aff)
         if m_app:
             app_candidate = m_app.group(1).strip().lower()
             if app_candidate in _KNOWN_SIMPLE_APPS:
@@ -321,8 +482,11 @@ def classify_intent(command: str, has_attachments: bool = False) -> IntentDecisi
                 return IntentDecision(kind="deterministic_app", payload={"app_name": canonical})
 
     # 5. Pure Conversational Q&A / Knowledge Explanation / Educational Coding (NO external action signals)
-    is_edu_code_only = bool(_EDU_CODING_QA_RE.search(cmd)) and not bool(_EXPLICIT_CODE_EXEC_STRICT_RE.search(cmd))
-    has_exec = (not is_edu_code_only) and bool(_EXPLICIT_CODE_EXEC_STRICT_RE.search(cmd) or _EXPLICIT_CODE_EXEC_RE.search(cmd))
+    if not has_attachments and (sem["is_pure_explanatory"] or not aff):
+        return IntentDecision(kind="chat", payload={})
+
+    is_edu_code_only = bool(_EDU_CODING_QA_RE.search(cmd)) and not bool(_EXPLICIT_CODE_EXEC_STRICT_RE.search(aff or ""))
+    has_exec = (not is_edu_code_only) and bool(_EXPLICIT_CODE_EXEC_STRICT_RE.search(aff) or _EXPLICIT_CODE_EXEC_RE.search(aff))
     pure_qa_signals = bool(
         re.match(
             r"^(?:explain|teach(?:\s+me)?|compare|how\s+(?:does|do|is|to|can|much)|why\s+(?:does|do|is|are)|"
@@ -341,16 +505,15 @@ def classify_intent(command: str, has_attachments: bool = False) -> IntentDecisi
         pure_qa_signals
         and not has_attachments
         and not has_exec
-        and not _EXPLICIT_WEB_MEDIA_RE.search(cmd)
-        and not _CONSEQUENTIAL_FILE_OR_SYSTEM_RE.search(cmd)
-        and not _has_explicit_office_creation_intent(low, has_attachments=has_attachments)
-        and not re.search(r"\.(?:docx|xlsx|pptx|pdf)\b", low)
+        and not _EXPLICIT_WEB_MEDIA_RE.search(aff)
+        and not _CONSEQUENTIAL_FILE_OR_SYSTEM_RE.search(aff)
+        and not _has_explicit_office_creation_intent(aff.lower(), has_attachments=has_attachments, exclusions=exclusions)
+        and not re.search(r"\.(?:docx|xlsx|pptx|pdf)\b", aff.lower())
     ):
         return IntentDecision(kind="chat", payload={})
 
-    # 6. Only escalate to agentic if an explicit external action/tool/visual signal exists;
-    # NEVER classify unrecognized long conversational text as agentic based on word count!
-    if _has_external_action_signal(cmd, has_attachments=has_attachments):
+    # 6. Only escalate to agentic if an explicit external action/tool/visual signal exists in affirmative clauses
+    if _has_external_action_signal(raw, has_attachments=has_attachments):
         return IntentDecision(kind="agentic", payload={})
 
     return IntentDecision(kind="chat", payload={})
@@ -422,48 +585,77 @@ def detect_domain_ambiguity(command: str, context_text: str = "") -> tuple[bool,
     return False, "", ""
 
 
-def _has_explicit_office_creation_intent(cmd_l: str, has_attachments: bool = False) -> bool:
-    """True only when user requests creating, editing, or exporting an Office/PDF artifact (never reading/analyzing an attachment or matching 'representation')."""
+def _has_explicit_office_creation_intent(
+    cmd_l: str,
+    has_attachments: bool = False,
+    exclusions: set[str] | list[str] | None = None,
+) -> bool:
+    """True only when affirmative non-negated text requests creating/editing an Office/PDF artifact."""
     if not cmd_l:
         return False
+    excl = {str(e).lower() for e in (exclusions or [])}
+    if "create_document" in excl or {"create_pdf", "create_docx", "create_pptx", "create_xlsx"}.issubset(excl):
+        return False
+    sem = analyze_command_semantics(cmd_l, has_attachments=has_attachments)
+    excl.update(sem["exclusions"])
+    eff_l = (sem["affirmative_text"] or "").lower()
+    if not eff_l:
+        return False
+
     create_or_edit_verb = bool(re.search(
         r"\b(?:create|make|build|generate|prepare|draft|write|export|save|produce|convert|add|edit|append|update|insert|format)\b",
-        cmd_l,
+        eff_l,
     ))
     analysis_only_cue = bool(re.search(
         r"\b(?:solve|answer|explain|summar(?:y|ize)|extract|read|inspect|analy[sz]e|list|from\s+(?:the\s+)?(?:attached|uploaded|this|that)\s+(?:pdf|docx|xlsx|file|document))\b",
-        cmd_l,
+        eff_l,
     ))
     explicit_output_phrase = bool(re.search(
         r"(?:\b(?:create|make|build|generate|prepare|draft|export|save|produce|convert)\b[^.!?\n]{0,40}"
         r"\b(?:word|docx|powerpoint|presentation|pptx|excel|xlsx|pdf|slides|slide\s*deck|workbook|spreadsheet|report|document)\b"
         r"|\b(?:save|export|write|output)\s+(?:it\s+|the\s+\w+\s+)?(?:as|to|into)\s+(?:a\s+)?(?:new\s+)?(?:pdf|word|docx|pptx|xlsx|powerpoint|spreadsheet)\b"
         r"|\b(?:blank\s+word|revision\s+pdf|expense\s+tracker|pdf\s+document|word\s+document)\b)",
-        cmd_l,
+        eff_l,
     ))
     if has_attachments and analysis_only_cue and not explicit_output_phrase:
         return False
 
-    has_word = bool(
-        (
-            re.search(r"\b(?:word\s+(?:blank\s+)?doc(?:ument)?|microsoft\s+word|blank\s+word|\.docx)\b", cmd_l)
-            or (re.search(r"\bword\b", cmd_l) and re.search(r"\b(?:document|notes|report|essay|guide|sheet)\b", cmd_l))
+    has_word = (
+        "create_docx" not in excl
+        and "create_document" not in excl
+        and bool(
+            (
+                re.search(r"\b(?:word\s+(?:blank\s+)?doc(?:ument)?|microsoft\s+word|blank\s+word|\.docx)\b", eff_l)
+                or (re.search(r"\bword\b", eff_l) and re.search(r"\b(?:document|notes|report|essay|guide|sheet)\b", eff_l))
+            )
+            and create_or_edit_verb
         )
-        and create_or_edit_verb
     )
-    has_excel = bool(
-        re.search(r"\b(?:excel|spreadsheet|\.xlsx|expense\s+tracker|workbook)\b", cmd_l)
-        and (create_or_edit_verb or "expense tracker" in cmd_l or "budget" in cmd_l)
-        and not analysis_only_cue
+    has_excel = (
+        "create_xlsx" not in excl
+        and "create_document" not in excl
+        and bool(
+            re.search(r"\b(?:excel|spreadsheet|\.xlsx|expense\s+tracker|workbook)\b", eff_l)
+            and (create_or_edit_verb or "expense tracker" in eff_l or "budget" in eff_l)
+            and not analysis_only_cue
+        )
     )
-    has_ppt = bool(
-        re.search(r"\b(?:powerpoint|presentation|\.pptx|slide\s*deck|slides)\b", cmd_l)
-        and (create_or_edit_verb or re.search(r"\b(?:\d+\s*[-\s]?\s*slides?|\.pptx)\b", cmd_l))
-        and not analysis_only_cue
+    has_ppt = (
+        "create_pptx" not in excl
+        and "create_document" not in excl
+        and bool(
+            re.search(r"\b(?:powerpoint|presentation|\.pptx|slide\s*deck|slides)\b", eff_l)
+            and (create_or_edit_verb or re.search(r"\b(?:\d+\s*[-\s]?\s*slides?|\.pptx)\b", eff_l))
+            and not analysis_only_cue
+        )
     )
-    has_pdf = bool(
-        re.search(r"\b(?:pdf\s+doc(?:ument)?|create\s+(?:a\s+)?pdf|revision\s+pdf|save\s+as\s+pdf|export\s+(?:to|as)\s+pdf|generate\s+(?:a\s+)?pdf)\b", cmd_l)
-        or (".pdf" in cmd_l and create_or_edit_verb and not has_attachments)
+    has_pdf = (
+        "create_pdf" not in excl
+        and "create_document" not in excl
+        and bool(
+            re.search(r"\b(?:pdf\s+doc(?:ument)?|create\s+(?:a\s+)?pdf|revision\s+pdf|save\s+as\s+pdf|export\s+(?:to|as)\s+pdf|generate\s+(?:a\s+)?pdf)\b", eff_l)
+            or (".pdf" in eff_l and create_or_edit_verb and not has_attachments)
+        )
     )
     return has_word or has_excel or has_ppt or has_pdf
 
@@ -473,14 +665,18 @@ def detect_document_request(command: str, has_attachments: bool = False) -> Docu
     Identify self-contained Word/PDF document creation or open-Word edit requests
     that can be executed cleanly via the deterministic single-call pipeline
     (skipping multi-turn ReAct tool-calling overhead).
-    Returns None if the request involves web search, folder organization, code compilation,
-    Excel formulas/charts, PowerPoint slide decks, or reading attachments first.
+    Honors negations and explanatory clauses so 'Don't create a PDF. Explain it here.' never creates a PDF.
     """
-    cmd = normalize_informal_command(command)
-    cmd_l = cmd.lower()
+    sem = analyze_command_semantics(command, has_attachments=has_attachments)
+    cmd = sem["normalized"]
+    aff = sem["affirmative_text"]
+    exclusions = set(sem["exclusions"])
+    if not aff or has_attachments:
+        return None
+    cmd_l = aff.lower()
 
-    # Multi-tool / non-prose workflows stay on the full ReAct orchestrator (word-bounded so 'representation' never matches 'presentation')
-    if has_attachments or re.search(
+    # Multi-tool / non-prose workflows stay on the full ReAct orchestrator
+    if re.search(
         r"\b(?:search|research|online|web|browser|youtube|url|http|organize|folder|directory|"
         r"compile|gcc|g\+\+|test\s+case|c\s+program|c\+\+\s+program|python\s+script|screenshot|whatsapp|"
         r"excel|spreadsheet|powerpoint|presentation|slides|read|summarize\s+the\s+file|from\s+my|attached)\b"
@@ -493,17 +689,25 @@ def detect_document_request(command: str, has_attachments: bool = False) -> Docu
         r"\b(?:create|make|prepare|generate|draft|write|export|save|produce|convert|add|edit|append|update|insert|format|open)\b",
         cmd_l,
     ))
-    wants_word = bool(
-        (
+    wants_word = (
+        "create_docx" not in exclusions
+        and "create_document" not in exclusions
+        and bool(
             (
-                re.search(r"\b(?:word\s+(?:blank\s+)?doc(?:ument)?|microsoft\s+word|blank\s+word|\.docx)\b", cmd_l)
-                or (re.search(r"\bword\b", cmd_l) and re.search(r"\b(?:document|notes|report|essay|guide|sheet)\b", cmd_l))
+                (
+                    re.search(r"\b(?:word\s+(?:blank\s+)?doc(?:ument)?|microsoft\s+word|blank\s+word|\.docx)\b", cmd_l)
+                    or (re.search(r"\bword\b", cmd_l) and re.search(r"\b(?:document|notes|report|essay|guide|sheet)\b", cmd_l))
+                )
+                and create_or_edit_verb
             )
-            and create_or_edit_verb
+            or re.search(r"\b(?:create|make|prepare|generate|draft)\s+(?:formatted\s+|detailed\s+|comprehensive\s+|short\s+)?(?:study\s+)?notes\b", cmd_l)
         )
-        or re.search(r"\b(?:create|make|prepare|generate|draft)\s+(?:formatted\s+|detailed\s+|comprehensive\s+|short\s+)?(?:study\s+)?notes\b", cmd_l)
     )
-    wants_pdf = bool(re.search(r"\b(?:pdf\s+doc(?:ument)?|create\s+(?:a\s+)?pdf|save\s+as\s+pdf|export\s+(?:to|as)\s+pdf|generate\s+(?:a\s+)?pdf)\b", cmd_l) or (".pdf" in cmd_l and create_or_edit_verb))
+    wants_pdf = (
+        "create_pdf" not in exclusions
+        and "create_document" not in exclusions
+        and bool(re.search(r"\b(?:pdf\s+doc(?:ument)?|create\s+(?:a\s+)?pdf|save\s+as\s+pdf|export\s+(?:to|as)\s+pdf|generate\s+(?:a\s+)?pdf)\b", cmd_l) or (".pdf" in cmd_l and create_or_edit_verb))
+    )
     if not wants_word and not wants_pdf:
         return None
 
@@ -1043,10 +1247,11 @@ _EXPLICIT_LINE_CHART_RE = re.compile(
 )
 _EXPLICIT_LINE_GRAPH_RE = re.compile(r"\bline\s+graphs?\b", re.IGNORECASE)
 _PROBABILITY_DIST_RE = re.compile(
-    r"\b(?:probability\s+(?:distributions?|density(?:\s+function)?)|bell\s+curves?|normal\s+distribution|"
-    r"gaussian\s+(?:distribution|curve)|standard\s+normal|z[\s\-]?distribution|student'?s?\s+t[\s\-]?distribution|"
-    r"chi[\s\-]?square\s+distribution|poisson\s+distribution|binomial\s+distribution|exponential\s+distribution|"
-    r"probability\s+mass\s+function|\bpdf\b|\bcdf\b)\b",
+    r"(?:\b(?:probability\s+(?:distributions?|density(?:\s+function)?)|cumulative\s+distribution(?:\s+function)?|"
+    r"bell\s+curves?|normal\s+distribution|gaussian\s+(?:distribution|curve)|standard\s+normal|"
+    r"z[\s\-]?distribution|student'?s?\s+t[\s\-]?distribution|chi[\s\-]?square\s+distribution|"
+    r"poisson\s+distribution|binomial\s+distribution|exponential\s+distribution|probability\s+mass\s+function)\b|"
+    r"(?<!\.)\b(?:pdf|cdf)\s+(?:of|for)\s+(?:a\s+|an\s+|the\s+)?(?:normal|gaussian|exponential|poisson|binomial|uniform|standard|random|distribution)\b)",
     re.IGNORECASE,
 )
 _EXPLICIT_STRUCT_DIAGRAM_RE = re.compile(
@@ -1350,6 +1555,9 @@ def classify_deliverables(
     }
 
     explicit_no_code = bool(_NO_CODE_RE.search(low))
+    sem = analyze_command_semantics(cmd, has_attachments=bool(attachments))
+    if "source_code" in sem["exclusions"]:
+        explicit_no_code = True
     code_requested = (not explicit_no_code) and bool(
         _CODE_REQ_RE.search(low)
         or (
@@ -2072,7 +2280,7 @@ def detect_canvas_request(
     topic_low = (resolved_topic or "").lower()
     eff_low = f"{low} {topic_low}".strip()
 
-    # Negative guard: educational coding questions must NOT hijack into visual canvas unless explicitly requested
+    # Negative guard: educational coding questions OR negated/document-solving requests without explicit visual cues
     _explicit_canvas_word = re.search(
         r"\b(?:plot|graph|chart|diagram|flowchart|interactive(?:ly)?|sliders?|widget|explorer|visuali[sz](?:e|ation)|illustrate|draw)\b",
         low,
@@ -2318,6 +2526,74 @@ def detect_canvas_request(
     return None
 
 
+def extract_formatting_preference(raw: str) -> str:
+    """Extract explicit response-formatting requirements without misinterpreting them as document sections."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    patterns = [
+        re.compile(
+            r"(?:the\s+)?format\s+(?:will\s+be|should\s+be|must\s+be|is|:)\s*([^\n.?!]+?)"
+            r"(?=\s*(?:\bsolve\s+(?:till|until|all|only|from)\b|\bfor\s+(?:tutorial|chapter|section)\b|[.?!]|$))",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"(?:using|in|follow)\s+(?:the\s+|this\s+)?(?:following\s+)?format\s*:?\s*([^\n.?!]+)",
+            re.IGNORECASE,
+        ),
+    ]
+    for pat in patterns:
+        m = pat.search(s)
+        if m:
+            cand = m.group(1).strip(" .,:;-")
+            if len(cand) >= 4:
+                return cand[:260]
+    if re.search(r"\b(?:show\s+all\s+(?:the\s+)?(?:solving\s+)?steps|step[\s\-]?by[\s\-]?step)\b", s, re.IGNORECASE):
+        return "Show complete step-by-step working"
+    return ""
+
+
+def is_document_followup(
+    command: str,
+    prior_doc: dict[str, Any] | None,
+    has_attachments: bool = False,
+) -> bool:
+    """
+    True ONLY when the user explicitly refers back to a previously attached document/task
+    (or modifies its coverage/formatting/continuation), and NEVER on unrelated new educational topics.
+    """
+    if has_attachments:
+        return bool(prior_doc and prior_doc.get("attachments"))
+    if not prior_doc or not prior_doc.get("attachments"):
+        return False
+    cmd = (command or "").strip()
+    if not cmd:
+        return False
+    low = cmd.lower()
+
+    # Explicit document/attachment/continuation references
+    explicit_doc_ref = bool(
+        re.search(
+            r"\b(?:attached|uploaded|this\s+(?:pdf|file|document|doc|sheet|tutorial|worksheet)|"
+            r"that\s+(?:pdf|file|document|doc|sheet|tutorial|worksheet)|"
+            r"the\s+(?:pdf|file|document|doc|sheet|tutorial|worksheet|rest\s+of\s+(?:the\s+)?(?:questions?|items?))|"
+            r"remaining\s+(?:questions?|items?|problems?)|continue\s+(?:solving|missing|from)|"
+            r"same\s+(?:format|document|file|pdf)|visible\s+part|partially\s+visible|readable\s+part)\b",
+            low,
+        )
+    )
+    if explicit_doc_ref:
+        return True
+
+    # Explicit section/question numbers matching the prior document task (e.g., "now solve question 5", "what about tutorial 7?")
+    if re.search(r"\b(?:tutorial|chapter|worksheet|lab)\s*[:#]?\s*\d+\b", low) or re.search(
+        r"\b(?:question|problem|exercise|q)\s*#?\s*\d+\b", low
+    ):
+        return True
+
+    return False
+
+
 # ── Unified Authoritative TaskContract Builder ────────────────────────────────
 
 def build_task_contract(
@@ -2330,20 +2606,43 @@ def build_task_contract(
 ) -> TaskContract:
     """
     Build the authoritative TaskContract before tool selection or execution.
-    Uses fast deterministic routing + entity extraction first (0 LLM overhead for clear requests),
-    falling back to compact structured JSON classification only when truly ambiguous.
+    Uses clause-level modality & negation analysis + deterministic extraction first
+    (0 extra LLM overhead for clear requests), invoking at most one compact semantic-planning
+    pass ONLY when requests are genuinely ambiguous or conflicting.
     """
     raw = (command or "").strip()
-    cmd = normalize_informal_command(raw)
+    sem = analyze_command_semantics(raw, has_attachments=bool(attachments))
+    cmd = sem["normalized"]
     cmd_l = cmd.lower()
-    has_att = bool(attachments)
+    aff = sem["affirmative_text"]
+    aff_l = aff.lower()
+    exclusions = list(sem["exclusions"])
+    excl_set = set(exclusions)
+
+    prior_doc = (context_bundle or {}).get("prior_document_context") if isinstance(context_bundle, dict) else None
+    is_doc_fu = is_document_followup(raw, prior_doc, has_attachments=bool(attachments))
+    eff_attachments = list(attachments or [])
+    if not eff_attachments and is_doc_fu and isinstance(prior_doc, dict):
+        eff_attachments = [
+            {"name": a.get("name", ""), "path": a.get("path", "")}
+            for a in (prior_doc.get("attachments") or [])
+            if isinstance(a, dict) and a.get("path")
+        ]
+
+    has_att = bool(eff_attachments)
+    if has_att and sem["action_mode"] != "analytical":
+        sem = analyze_command_semantics(raw, has_attachments=True)
+
     mode_hint = str(requested_mode or "auto").strip().lower()
     if mode_hint not in ("auto", "quick", "explain", "create", "operate"):
         mode_hint = "auto"
     entities = extract_named_entities(raw)
     decision = classify_intent(raw, has_attachments=has_att)
-    resolved_topic = resolve_contextual_topic(raw, context_text, attachments=attachments, context_bundle=context_bundle)
-    deliverables, code_requested, clean_topic, code_only_visual = classify_deliverables(raw, resolved_topic, attachments=attachments)
+    resolved_topic = resolve_contextual_topic(raw, context_text, attachments=eff_attachments, context_bundle=context_bundle)
+    deliverables, code_requested, clean_topic, code_only_visual = classify_deliverables(raw, resolved_topic, attachments=eff_attachments)
+    if "source_code" in excl_set:
+        code_requested = False
+
     # Preserve prior equation/parameters on anaphoric follow-ups when current turn lacks an explicit formula
     if resolved_topic and context_bundle:
         anchors = list(context_bundle.get("structured_anchors") or [])
@@ -2360,49 +2659,71 @@ def build_task_contract(
 
     # 1. Deterministic Time / Math / SysInfo / App Open
     if decision.kind == "deterministic_time":
-        return TaskContract(
+        ctr = TaskContract(
             raw_command=raw,
             normalized_command=cmd,
             intent=IntentCategory.INFORMATION_RETRIEVAL,
             response_mode=ResponseMode.SHORT_ANSWER,
             objective="Return current local date/time",
+            subject="current time and date",
+            requested_action="retrieve_time",
+            action_mode="conversational",
             entities=entities,
+            exclusions=exclusions,
             required_outcomes=[OutcomeRequirement("time_read", "Return current system time/date")],
             fast_path={"kind": "deterministic_time", **decision.payload},
         )
+        ctr.validate()
+        return ctr
     if decision.kind == "deterministic_math":
-        return TaskContract(
+        ctr = TaskContract(
             raw_command=raw,
             normalized_command=cmd,
             intent=IntentCategory.MATHEMATICAL_COMPUTATION,
             response_mode=ResponseMode.MATH_SOLUTION,
             objective=f"Compute expression: {decision.payload.get('expression')}",
+            subject=str(decision.payload.get("expression") or "arithmetic"),
+            requested_action="evaluate_math",
+            action_mode="analytical",
             entities=entities,
+            exclusions=exclusions,
             required_outcomes=[OutcomeRequirement("math_eval", "Evaluate arithmetic accurately")],
             fast_path={"kind": "deterministic_math", **decision.payload},
         )
+        ctr.validate()
+        return ctr
     if decision.kind == "deterministic_sysinfo":
-        return TaskContract(
+        ctr = TaskContract(
             raw_command=raw,
             normalized_command=cmd,
             intent=IntentCategory.INFORMATION_RETRIEVAL,
             response_mode=ResponseMode.SHORT_ANSWER,
             objective="Inspect local system and hardware telemetry",
+            subject="system diagnostics",
+            requested_action="inspect_system",
+            action_mode="analytical",
+            exclusions=exclusions,
             allowed_tools=["system_info"],
             forbidden_tools=["content_generator", "office_suite"],
             required_outcomes=[OutcomeRequirement("sysinfo", "Read local system info")],
             fast_path={"kind": "deterministic_sysinfo", **decision.payload},
         )
+        ctr.validate()
+        return ctr
     if decision.kind == "deterministic_app":
         app_name = decision.payload["app_name"]
-        return TaskContract(
+        ctr = TaskContract(
             raw_command=raw,
             normalized_command=cmd,
             intent=IntentCategory.DESKTOP_OPERATION,
             response_mode=ResponseMode.ACTION_RESULT,
             objective=f"Open application: {app_name}",
+            subject=app_name,
+            requested_action="open_application",
+            action_mode="executable",
             application=app_name,
             entities=entities,
+            exclusions=exclusions,
             constraints={"use_requested_application": True},
             allowed_tools=["desktop_automation"],
             forbidden_tools=["content_generator", "office_suite", "code_runner"],
@@ -2412,20 +2733,22 @@ def build_task_contract(
             ],
             fast_path={"kind": "deterministic_app", **decision.payload},
         )
+        ctr.validate()
+        return ctr
 
-    # 2. Media Playback & Combined Browser-Media Operations (ZERO drift into content_generator!)
+    # 2. Media Playback & Combined Browser-Media Operations (only on affirmative non-explanatory clauses!)
     is_media_action = bool(
-        re.search(r"\b(?:play|watch|stream|pause|resume|mute|unmute|search)\b", cmd_l)
-        and (
-            any(w in cmd_l for w in ("youtube", "youtu.be", "spotify", "video", "music", "song", "podcast", "channel", "track"))
-        )
+        aff_l
+        and "open_browser" not in excl_set
+        and re.search(r"\b(?:play|watch|stream|pause|resume|mute|unmute|search)\b", aff_l)
+        and any(w in aff_l for w in ("youtube", "youtu.be", "spotify", "video", "music", "song", "podcast", "channel", "track"))
     )
-    if is_media_action and not any(w in cmd_l for w in ("word", ".docx", ".pdf", "spreadsheet", "powerpoint")):
+    if is_media_action and not any(w in aff_l for w in ("word", ".docx", ".pdf", "spreadsheet", "powerpoint")):
         app = next((e.raw_text for e in entities if e.entity_type == "application"), "")
-        svc = next((e.raw_text for e in entities if e.entity_type == "service"), "YouTube" if "youtube" in cmd_l else "")
+        svc = next((e.raw_text for e in entities if e.entity_type == "service"), "YouTube" if "youtube" in aff_l else "")
         channel_ent = next((e for e in entities if e.entity_type == "youtube_channel"), None)
         title_ent = next((e for e in entities if e.entity_type == "media_title"), None)
-        action_verb = "pause" if re.search(r"\bpause\b", cmd_l) else ("resume" if re.search(r"\bresume\b", cmd_l) else ("search" if re.search(r"\bsearch\b", cmd_l) and not re.search(r"\bplay\b", cmd_l) else "play"))
+        action_verb = "pause" if re.search(r"\bpause\b", aff_l) else ("resume" if re.search(r"\bresume\b", aff_l) else ("search" if re.search(r"\bsearch\b", aff_l) and not re.search(r"\bplay\b", aff_l) else "play"))
         target_label = (channel_ent.raw_text if channel_ent else (title_ent.raw_text if title_ent else ""))
 
         outcomes: list[OutcomeRequirement] = []
@@ -2453,7 +2776,7 @@ def build_task_contract(
             outcomes.append(OutcomeRequirement("media_paused", "Media playback paused"))
             plan.append(PlanStepContract(step_i, "Pause active media playback", tool="browser_control", purpose="Pause active media element", expected_result="player paused"))
 
-        return TaskContract(
+        ctr = TaskContract(
             raw_command=raw,
             normalized_command=cmd,
             intent=IntentCategory.MEDIA_PLAYBACK if action_verb in ("play", "pause", "resume") else IntentCategory.BROWSER_OPERATION,
@@ -2462,9 +2785,13 @@ def build_task_contract(
                 f"{action_verb.title()} a video from requested channel '{target_label}' on {svc or 'browser'}"
                 if channel_ent else f"{action_verb.title()} requested media '{target_label or svc}' using {app or 'browser'}"
             ),
+            subject=target_label or svc,
+            requested_action=f"{action_verb}_media",
+            action_mode="executable",
             application=app,
             service=svc,
             entities=entities,
+            exclusions=exclusions,
             constraints={"use_requested_application": bool(app), "preserve_exact_entities": True, "action": action_verb, "target": target_label},
             allowed_tools=["desktop_automation", "browser_control"],
             forbidden_tools=["content_generator", "office_suite", "code_runner", "file_manager"],
@@ -2472,18 +2799,25 @@ def build_task_contract(
             plan_steps=plan,
             fast_path={"kind": "direct_media", "action": action_verb, "app": app, "service": svc, "channel": channel_ent.raw_text if channel_ent else "", "query": target_label},
         )
+        ctr.validate()
+        return ctr
 
-    # 3. Document Creation & Modification (Direct pipeline or multi-step office)
+    # 3. Document Creation & Modification (Direct pipeline; respects negations & explanatory clauses)
     doc_spec = detect_document_request(raw, has_attachments=has_att)
     if doc_spec is not None:
-        return TaskContract(
+        ctr = TaskContract(
             raw_command=raw,
             normalized_command=cmd,
             intent=IntentCategory.DOCUMENT_MODIFICATION if doc_spec.edit_active_word else IntentCategory.DOCUMENT_CREATION,
             response_mode=ResponseMode.ARTIFACT_RESULT,
             objective=f"{'Edit active Word document' if doc_spec.edit_active_word else 'Create and verify'} {doc_spec.doc_type.upper()} document on '{doc_spec.topic}'",
+            subject=doc_spec.topic,
+            requested_action="modify_document" if doc_spec.edit_active_word else f"create_{doc_spec.doc_type}",
+            action_mode="creative",
             application="Microsoft Word" if doc_spec.doc_type == "docx" and doc_spec.open_app else "",
             entities=entities,
+            exclusions=exclusions,
+            deliverables=[DeliverableSpec(type=DeliverableType.DOCUMENT, required=True, detail=f"{doc_spec.doc_type.upper()} artifact")],
             allowed_tools=["content_generator", "office_suite", "desktop_automation"],
             forbidden_tools=["browser_control", "code_runner"],
             required_outcomes=[
@@ -2492,16 +2826,28 @@ def build_task_contract(
             ],
             fast_path={"kind": "direct_document", "spec": doc_spec},
         )
+        ctr.validate()
+        return ctr
 
     # 4. Explicit or Contextual Visualization / Interactive Widget / Diagram / Flowchart Deliverables
-    has_visual_deliverable = any(d.required and d.type in VISUAL_DELIVERABLE_TYPES for d in deliverables)
-    canvas_req = None if code_only_visual else detect_canvas_request(raw, resolved_topic, attachments=attachments)
-    is_desktop_doc_or_file = (
-        _has_explicit_office_creation_intent(cmd_l, has_attachments=has_att)
-        or bool(re.search(r"\b(?:save\s+file|organize)\b", cmd_l))
-        or (bool(re.search(r"\.xlsx\b", cmd_l)) and not canvas_req and not has_att)
+    #    Guard: attached document problem-solving ("Solve ... show all steps ... PDF") NEVER gets hijacked by visualization
+    is_doc_solve_request = bool(
+        has_att
+        and not _has_explicit_office_creation_intent(aff_l, has_attachments=has_att, exclusions=excl_set)
+        and (
+            is_doc_fu
+            or re.search(r"\b(?:solve|tutorial|questions?|problems?|exercises?|visible\s+part|partially\s+visible|summar(?:y|ize)|extract|read|answer)\b", cmd_l)
+        )
+        and not re.search(r"\b(?:plot|bar\s+chart|line\s+chart|pie\s+chart|donut\s+chart|scatter\s+plot|histogram|flowchart)\b", cmd_l)
     )
-    if (canvas_req or has_visual_deliverable) and not code_only_visual and not is_desktop_doc_or_file:
+    has_visual_deliverable = (not is_doc_solve_request) and any(d.required and d.type in VISUAL_DELIVERABLE_TYPES for d in deliverables)
+    canvas_req = None if (code_only_visual or is_doc_solve_request) else detect_canvas_request(raw, resolved_topic, attachments=eff_attachments)
+    is_desktop_doc_or_file = (
+        _has_explicit_office_creation_intent(aff_l, has_attachments=has_att, exclusions=excl_set)
+        or bool(aff_l and re.search(r"\b(?:save\s+file|organize)\b", aff_l))
+        or (bool(aff_l and re.search(r"\.xlsx\b", aff_l)) and not canvas_req and not has_att)
+    )
+    if (canvas_req or has_visual_deliverable) and not code_only_visual and not is_desktop_doc_or_file and not is_doc_solve_request:
         comp = (canvas_req or {}).get("component") or (((canvas_req or {}).get("components") or [{}])[0])
         comp_type = comp.get("type", "")
         is_interactive = "interactive" in comp_type or any(d.type == DeliverableType.INTERACTIVE_WIDGET for d in deliverables)
@@ -2523,7 +2869,7 @@ def build_task_contract(
         ]
         att_sources: list[dict[str, Any]] = []
         if has_att:
-            for att in (attachments or [])[:8]:
+            for att in (eff_attachments or [])[:8]:
                 ap = str(att.get("path") or "").strip()
                 aname = str(att.get("name") or (Path(ap).name if ap else "attachment")).strip()
                 att_sources.append({
@@ -2539,8 +2885,8 @@ def build_task_contract(
         if any(d.type == DeliverableType.MARKDOWN and d.required for d in deliverables):
             req_outcomes.append(OutcomeRequirement("explanation_delivered", "Structured Markdown explanation delivered"))
 
-        allowed = ["visualizer"] + (["code_runner"] if code_requested else [])
-        forbidden = ["office_suite", "desktop_automation", "content_generator"] + ([] if code_requested else ["code_runner"])
+        allowed = ["visualizer"] + (["code_runner"] if (code_requested and "execute_code" not in excl_set and re.search(r"\b(?:run|compile|execute)\b", aff_l)) else [])
+        forbidden = ["office_suite", "desktop_automation", "content_generator"] + ([] if "code_runner" in allowed else ["code_runner"])
         subj = comp.get("title") or clean_topic or raw[:90]
         primary_dv = next((d for d in deliverables if d.required and d.type in VISUAL_DELIVERABLE_TYPES), None)
         vis_contract = {
@@ -2560,7 +2906,11 @@ def build_task_contract(
             response_mode=rmode,
             objective=f"Explain and render visual deliverable for '{subj}'" if any(d.type == DeliverableType.MARKDOWN and d.required for d in deliverables) else f"Render validated visual deliverable for '{subj}'",
             topic=clean_topic,
+            subject=subj,
+            requested_action="visualize",
+            action_mode="analytical",
             entities=entities,
+            exclusions=exclusions,
             deliverables=deliverables,
             code_requested=code_requested,
             resolved_context_topic=resolved_topic,
@@ -2581,8 +2931,13 @@ def build_task_contract(
         return ctr
 
     # 5. Pure Knowledge Explanation / Comparison / Tutorial / Educational Coding (Direct Streaming Chat, 0 external tools)
-    has_exec = bool(_EXPLICIT_CODE_EXEC_STRICT_RE.search(cmd) or _EXPLICIT_CODE_EXEC_RE.search(cmd))
-    if (decision.kind == "chat" or (code_only_visual and not has_exec)) and not has_exec:
+    has_exec = bool(
+        aff
+        and "execute_code" not in excl_set
+        and (_EXPLICIT_CODE_EXEC_STRICT_RE.search(aff) or _EXPLICIT_CODE_EXEC_RE.search(aff))
+        and not (bool(_EDU_CODING_QA_RE.search(cmd)) and not bool(_EXPLICIT_CODE_EXEC_STRICT_RE.search(aff)))
+    )
+    if (decision.kind == "chat" or (code_only_visual and not has_exec)) and not has_exec and not has_att:
         rmode = ResponseMode.DETAILED_EXPLANATION
         intent_cat = IntentCategory.KNOWLEDGE_EXPLANATION
         if code_only_visual or code_requested or _EDU_CODING_QA_RE.search(cmd) or any(w in cmd_l for w in ("write a python", "write a c", "write a java", "algorithm", "function in", "code example", "python code")):
@@ -2621,14 +2976,18 @@ def build_task_contract(
             else {}
         )
 
-        return TaskContract(
+        ctr = TaskContract(
             raw_command=raw,
             normalized_command=cmd,
             intent=intent_cat,
             response_mode=rmode,
             objective=f"Answer and explain concisely & clearly: {raw[:100]}",
             topic=clean_topic,
+            subject=clean_topic or raw[:80],
+            requested_action="explain" if intent_cat != IntentCategory.CODE_GENERATION else "generate_code",
+            action_mode="conversational" if intent_cat == IntentCategory.GENERAL_CONVERSATION else "explanatory",
             entities=entities,
+            exclusions=exclusions,
             deliverables=deliverables,
             code_requested=code_requested,
             resolved_context_topic=resolved_topic,
@@ -2656,16 +3015,22 @@ def build_task_contract(
             ],
             visualization=vis_meta,
         )
+        ctr.validate()
+        return ctr
 
-    # 6. Code Execution & Compilation Tasks
-    if has_exec and not _has_explicit_office_creation_intent(cmd_l, has_attachments=has_att):
+    # 6. Code Execution & Compilation Tasks (only on affirmative execution clauses)
+    if has_exec and not _has_explicit_office_creation_intent(aff_l, has_attachments=has_att, exclusions=excl_set):
         ctr = TaskContract(
             raw_command=raw,
             normalized_command=cmd,
-            intent=IntentCategory.DEBUGGING if "debug" in cmd_l or "fix " in cmd_l else IntentCategory.CODE_EXECUTION,
+            intent=IntentCategory.DEBUGGING if "debug" in aff_l or "fix " in aff_l else IntentCategory.CODE_EXECUTION,
             response_mode=ResponseMode.PROGRAMMING,
             objective=f"Write, compile/execute, and verify code with tests: {raw[:100]}",
+            subject=clean_topic or "code execution",
+            requested_action="execute_code",
+            action_mode="executable",
             entities=entities,
+            exclusions=exclusions,
             deliverables=[DeliverableSpec(type=DeliverableType.ACTION, required=True, detail="Verified compilation/execution output")] + deliverables,
             code_requested=True,
             allowed_tools=["code_runner", "file_manager"],
@@ -2679,15 +3044,19 @@ def build_task_contract(
         ctr.validate()
         return ctr
 
-    # 7. File Management Tasks
-    if any(w in cmd_l for w in ("organize", "duplicate", "zip ", "unzip ", "rename file", "downloads folder", "list files", "clean up")) and not _EXPLICIT_WEB_MEDIA_RE.search(cmd):
+    # 7. File Management Tasks (only on affirmative filesystem clauses)
+    if aff_l and any(w in aff_l for w in ("organize", "duplicate", "zip ", "unzip ", "rename file", "downloads folder", "list files", "clean up")) and not _EXPLICIT_WEB_MEDIA_RE.search(aff):
         ctr = TaskContract(
             raw_command=raw,
             normalized_command=cmd,
             intent=IntentCategory.FILE_MANAGEMENT,
             response_mode=ResponseMode.ACTION_RESULT,
             objective=f"Safely inspect/organize files as requested: {raw[:100]}",
+            subject=clean_topic or "local files",
+            requested_action="manage_files",
+            action_mode="executable",
             entities=entities,
+            exclusions=exclusions,
             deliverables=deliverables,
             allowed_tools=["file_manager"],
             forbidden_tools=["browser_control", "content_generator", "code_runner"],
@@ -2697,33 +3066,41 @@ def build_task_contract(
         ctr.validate()
         return ctr
 
-    # 8. Browser Navigation / Web Research (ONLY explicit navigation/research/URL commands, never bare mentions of 'chrome'/'browser'/'url')
+    # 8. Browser Navigation / Web Research (ONLY explicit affirmative navigation/research/URL commands)
     has_explicit_browser_action = bool(
-        _EXPLICIT_WEB_MEDIA_RE.search(cmd)
-        or re.search(
-            r"(?:\b(?:open|launch|start|close)\s+(?:the\s+|my\s+)?(?:chrome|google\s+chrome|edge|microsoft\s+edge|firefox|browser)\b"
-            r"|\b(?:browse|navigate|go)\s+to\s+(?:https?://|[a-z0-9\-]+\.(?:com|org|net|edu|io|gov))\b"
-            r"|\bvisit\s+(?:https?://|[a-z0-9\-]+\.(?:com|org|net|edu|io|gov)|the\s+website)\b"
-            r"|\b(?:search\s+(?:the\s+)?web|search\s+online|research\s+online|look\s+up\s+online)\b"
-            r"|https?://[^\s<>\"']+)",
-            cmd_l,
+        aff_l
+        and "open_browser" not in excl_set
+        and (
+            _EXPLICIT_WEB_MEDIA_RE.search(aff)
+            or re.search(
+                r"(?:\b(?:open|launch|start|close)\s+(?:the\s+|my\s+)?(?:chrome|google\s+chrome|edge|microsoft\s+edge|firefox|browser)\b"
+                r"|\b(?:browse|navigate|go)\s+to\s+(?:https?://|[a-z0-9\-]+\.(?:com|org|net|edu|io|gov))\b"
+                r"|\bvisit\s+(?:https?://|[a-z0-9\-]+\.(?:com|org|net|edu|io|gov)|the\s+website)\b"
+                r"|\b(?:search\s+(?:the\s+)?web|search\s+online|research\s+online|look\s+up\s+online)\b"
+                r"|https?://[^\s<>\"']+)",
+                aff_l,
+            )
         )
     )
     if has_explicit_browser_action:
         app = next((e.raw_text for e in entities if e.entity_type == "application"), "")
         svc = next((e.raw_text for e in entities if e.entity_type == "service"), "")
-        is_research = any(w in cmd_l for w in ("research", "find out", "look up", "summarize", "latest"))
+        is_research = any(w in aff_l for w in ("research", "find out", "look up", "summarize", "latest"))
         ctr = TaskContract(
             raw_command=raw,
             normalized_command=cmd,
             intent=IntentCategory.WEB_RESEARCH if is_research else IntentCategory.BROWSER_OPERATION,
             response_mode=ResponseMode.RESEARCH_REPORT if is_research else ResponseMode.ACTION_RESULT,
             objective=f"Execute browser operation / research: {raw[:110]}",
+            subject=svc or app or "web browser",
+            requested_action="web_research" if is_research else "open_browser",
+            action_mode="executable",
             application=app,
             service=svc,
             entities=entities,
+            exclusions=exclusions,
             deliverables=deliverables,
-            allowed_tools=["desktop_automation", "browser_control"] + (["content_generator", "office_suite"] if is_research and _has_explicit_office_creation_intent(cmd_l) else []),
+            allowed_tools=["desktop_automation", "browser_control"] + (["content_generator", "office_suite"] if is_research and _has_explicit_office_creation_intent(aff_l, exclusions=excl_set) else []),
             forbidden_tools=["code_runner"] if is_research else ["content_generator", "office_suite", "code_runner"],
             required_outcomes=[
                 *([] if not app else [OutcomeRequirement("app_open", f"{app} opened")]),
@@ -2734,10 +3111,10 @@ def build_task_contract(
         ctr.validate()
         return ctr
 
-    # 8b. Attached Document Analysis / Problem-Solving / Summarization (NOT document creation)
-    if has_att and not _has_explicit_office_creation_intent(cmd_l, has_attachments=True):
+    # 8b. Attached Document Analysis / Problem-Solving / Summarization (with Follow-Up Scope & Format Inheritance!)
+    if has_att and not _has_explicit_office_creation_intent(aff_l, has_attachments=True, exclusions=excl_set):
         att_sources: list[dict[str, Any]] = []
-        for att in (attachments or [])[:8]:
+        for att in (eff_attachments or [])[:8]:
             ap = str(att.get("path") or "").strip()
             aname = str(att.get("name") or (Path(ap).name if ap else "attachment")).strip()
             att_sources.append({
@@ -2747,27 +3124,80 @@ def build_task_contract(
                 "status": "pending_extraction",
                 "role": "input_source",
             })
-        fmt_match = re.search(r"(?:using\s+(?:the\s+)?following\s+format|format\s*:)\s*([^\n]+)", raw, re.IGNORECASE)
-        formatting_pref = fmt_match.group(1).strip() if fmt_match else ""
-        has_math_solve = bool(re.search(r"\b(?:solve|calculate|derive|formula|prove|tutorial|question|problem|equation)\b", cmd_l))
-        doc_delivs = list(deliverables) if deliverables else [
+
+        from core.document_intel import _extract_section_requests
+        formatting_pref = extract_formatting_preference(raw)
+        explicit_secs = _extract_section_requests(cmd)
+        target_sections = [f"{k.title()} {v.upper() if len(v) == 1 else v}" for k, v in explicit_secs]
+        partial_visible = bool(re.search(r"\b(?:visible\s+part|partially\s+visible|readable\s+part|readable\s+only|what\s+is\s+visible)\b", cmd_l))
+        follow_up_merged = False
+        ref_msgs: list[int] = []
+        prior_obj = ""
+
+        if is_doc_fu and isinstance(prior_doc, dict):
+            follow_up_merged = True
+            if prior_doc.get("message_id"):
+                ref_msgs.append(int(prior_doc["message_id"]))
+            prior_scope = prior_doc.get("scope") if isinstance(prior_doc.get("scope"), dict) else {}
+            prior_cov = prior_doc.get("coverage") if isinstance(prior_doc.get("coverage"), dict) else {}
+            if not target_sections:
+                prior_secs = prior_scope.get("target_sections") or prior_cov.get("target_sections") or []
+                if not prior_secs and prior_doc.get("command"):
+                    prior_secs = [
+                        f"{k.title()} {v.upper() if len(v) == 1 else v}"
+                        for k, v in _extract_section_requests(str(prior_doc["command"]))
+                    ]
+                target_sections = list(prior_secs)
+            if not formatting_pref:
+                formatting_pref = str(prior_doc.get("formatting") or "") or extract_formatting_preference(str(prior_doc.get("command") or ""))
+            prior_obj = str(prior_doc.get("objective") or "")
+
+        scope_obj = {
+            "target_sections": target_sections,
+            "partial_visible_only": partial_visible,
+            "follow_up_merged": follow_up_merged,
+        }
+        has_math_solve = bool(
+            re.search(r"\b(?:solve|calculate|derive|formula|prove|tutorial|question|problem|equation)\b", cmd_l)
+            or (follow_up_merged and re.search(r"\b(?:solve|formula|derive|question)\b", str((prior_doc or {}).get("command") or ""), re.I))
+        )
+        doc_delivs = [
+            d for d in deliverables
+            if d.type in (DeliverableType.MARKDOWN, DeliverableType.MATHEMATICS, DeliverableType.SOURCE_CODE)
+        ] or [
             DeliverableSpec(type=DeliverableType.MARKDOWN, required=True, detail="Structured grounded response from attached document")
         ]
         if has_math_solve and not any(d.type == DeliverableType.MATHEMATICS for d in doc_delivs):
             doc_delivs.append(DeliverableSpec(type=DeliverableType.MATHEMATICS, required=True, detail="LaTeX formulas and step-by-step derivations"))
         rmode = ResponseMode.MATH_SOLUTION if has_math_solve else ResponseMode.DETAILED_EXPLANATION
+        eff_obj = (
+            f"Analyze attached document(s) ({', '.join(target_sections)}) and solve readable questions"
+            if (follow_up_merged and target_sections)
+            else (prior_obj if (follow_up_merged and prior_obj and len(raw.split()) <= 16) else f"Analyze attached document(s) and fulfill request accurately: {raw[:110]}")
+        )
+        if partial_visible:
+            eff_obj += " (readable/visible portion only)"
+
         ctr = TaskContract(
             raw_command=raw,
             normalized_command=cmd,
-            intent=IntentCategory.INFORMATION_RETRIEVAL if not has_math_solve else IntentCategory.MATHEMATICAL_COMPUTATION,
+            intent=IntentCategory.MATHEMATICAL_COMPUTATION if has_math_solve else IntentCategory.INFORMATION_RETRIEVAL,
             response_mode=rmode,
-            objective=f"Analyze attached document(s) and fulfill request accurately: {raw[:110]}",
+            objective=eff_obj,
             topic=clean_topic or (att_sources[0]["name"] if att_sources else ""),
+            subject=", ".join(target_sections) or (att_sources[0]["name"] if att_sources else clean_topic),
+            requested_action="solve_document" if has_math_solve else "analyze_document",
+            action_mode="analytical",
             entities=entities,
+            exclusions=exclusions,
             deliverables=doc_delivs,
             code_requested=code_requested,
             resolved_context_topic=resolved_topic,
-            constraints={"grounded_in_attachments": True, "preserve_response_format": bool(formatting_pref)},
+            constraints={
+                "grounded_in_attachments": True,
+                "preserve_response_format": bool(formatting_pref),
+                "partial_coverage_authorized": partial_visible,
+            },
             allowed_tools=["file_manager"] + (["code_runner"] if code_requested else []),
             forbidden_tools=["office_suite", "content_generator", "browser_control", "desktop_automation"] + ([] if code_requested else ["code_runner"]),
             required_outcomes=[
@@ -2776,21 +3206,28 @@ def build_task_contract(
                 OutcomeRequirement("explanation_delivered", "Complete formatted solution delivered from grounded source"),
             ],
             sources=att_sources,
+            relevant_sources=att_sources,
+            referenced_messages=ref_msgs,
+            scope=scope_obj,
             formatting=formatting_pref,
         )
         ctr.validate()
         return ctr
 
-    # 9. PowerPoint / Excel / Document Creation (strict word-bounded & creation-intent check)
-    if _has_explicit_office_creation_intent(cmd_l, has_attachments=has_att):
+    # 9. PowerPoint / Excel / Document Creation (strict affirmative creation-intent check)
+    if _has_explicit_office_creation_intent(aff_l, has_attachments=has_att, exclusions=excl_set):
         ctr = TaskContract(
             raw_command=raw,
             normalized_command=cmd,
             intent=IntentCategory.DOCUMENT_CREATION if not has_att else IntentCategory.COMBINED_WORKFLOW,
             response_mode=ResponseMode.ARTIFACT_RESULT,
             objective=f"Create and verify requested deliverable: {raw[:110]}",
+            subject=clean_topic or raw[:80],
+            requested_action="create_artifact",
+            action_mode="creative",
             entities=entities,
-            deliverables=deliverables,
+            exclusions=exclusions,
+            deliverables=[d for d in deliverables if d.type != DeliverableType.DOCUMENT] + [DeliverableSpec(type=DeliverableType.DOCUMENT, required=True, detail="Office/PDF file")],
             allowed_tools=["content_generator", "office_suite", "file_manager", "desktop_automation"],
             forbidden_tools=["code_runner"],
             required_outcomes=[OutcomeRequirement("file_verified", "Requested deliverable saved & verified on disk")],
@@ -2799,13 +3236,14 @@ def build_task_contract(
         ctr.validate()
         return ctr
 
-    # 10. Least-Privilege Fallback + Bounded Classifier for Genuinely Ambiguous Actionable Requests
+    # 10. Least-Privilege Fallback + Single Compact LLM Semantic-Planning Pass for Genuinely Ambiguous Requests
     has_ambiguous_action = bool(
         has_att
-        or _CONSEQUENTIAL_FILE_OR_SYSTEM_RE.search(cmd)
+        or (aff and _CONSEQUENTIAL_FILE_OR_SYSTEM_RE.search(aff))
         or (
-            re.search(r"\b(?:open|launch|close|check|inspect|manage|move|copy|rename|delete|clean|search|find)\b", cmd_l)
-            and re.search(r"\b(?:downloads|documents|desktop|files?|folder|directory|app|window|browser)\b", cmd_l)
+            aff_l
+            and re.search(r"\b(?:open|launch|close|check|inspect|manage|move|copy|rename|delete|clean|search|find)\b", aff_l)
+            and re.search(r"\b(?:downloads|documents|desktop|files?|folder|directory|app|window|browser)\b", aff_l)
         )
         or (mode_hint == "operate" and len(cmd.split()) > 1)
     )
@@ -2820,7 +3258,11 @@ def build_task_contract(
             ),
             objective=f"Answer concisely and clearly without external tools: {raw[:120]}",
             topic=clean_topic,
+            subject=clean_topic or raw[:80],
+            requested_action="generate_code" if code_requested else "explain",
+            action_mode="explanatory",
             entities=entities,
+            exclusions=exclusions,
             deliverables=deliverables,
             code_requested=code_requested,
             resolved_context_topic=resolved_topic,
@@ -2862,15 +3304,16 @@ def build_task_contract(
             from models.base_client import parse_llm_json_response
 
             prompt = (
-                f"Classify this ambiguous request into ONE intent and minimal allowed tools without inventing facts.\n"
+                "Resolve the user's semantic intent into a compact plan without inventing facts or overriding negations.\n"
                 f"Request: {raw}\n"
+                f"Detected Exclusions: {exclusions}\n"
                 f"Entities: {[e.raw_text for e in entities]}\n"
-                'JSON schema: {"intent":"general_conversation|knowledge_explanation|code_generation|file_management|document_creation|code_execution|browser_operation|web_research|desktop_operation|visualization","objective":"...","allowed_tools":["tool1"],"deliverables":["markdown|file|source_code|mathematical_graph"]}'
+                'JSON schema: {"intent":"general_conversation|knowledge_explanation|code_generation|file_management|document_creation|code_execution|browser_operation|web_research|desktop_operation|visualization","action_mode":"conversational|explanatory|analytical|creative|executable","subject":"...","objective":"...","exclusions":[],"allowed_tools":["tool1"],"deliverables":["markdown|file|source_code|mathematical_graph"]}'
             )
             jr_raw = inference_manager.generate_json(
                 prompt=prompt,
-                system_prompt="Classify user intent accurately with least-privilege tools. Never rewrite proper nouns.",
-                max_tokens=180,
+                system_prompt="Classify user intent semantically: distinguish talking about an action from authorizing execution, honor negations/exclusions, and preserve proper nouns.",
+                max_tokens=220,
             )
             jr = parse_llm_json_response(jr_raw)
             parsed = jr.parsed if (jr.success and isinstance(jr.parsed, dict)) else None
@@ -2879,6 +3322,8 @@ def build_task_contract(
                 if c_intent in _VALID_INTENT_TOOLS:
                     default_tools, c_mode = _VALID_INTENT_TOOLS[c_intent]
                     raw_tools = parsed.get("allowed_tools")
+                    p_excl = [str(x).strip().lower() for x in (parsed.get("exclusions") or []) if str(x).strip()]
+                    merged_excl = list(dict.fromkeys(exclusions + p_excl))
                     if c_intent in (
                         IntentCategory.GENERAL_CONVERSATION,
                         IntentCategory.KNOWLEDGE_EXPLANATION,
@@ -2927,6 +3372,8 @@ def build_task_contract(
 
                     c_forbidden = sorted(t for t in known_tools if t not in set(c_allowed))
                     c_obj = str(parsed.get("objective") or raw[:160])[:180]
+                    c_subj = str(parsed.get("subject") or clean_topic or raw[:80])[:100]
+                    c_amode = str(parsed.get("action_mode") or ("explanatory" if not c_allowed else "executable")).lower()
                     c_outcomes: list[OutcomeRequirement] = []
                     if any(d.required and d.type in VISUAL_DELIVERABLE_TYPES for d in c_delivs):
                         c_outcomes.append(OutcomeRequirement("visual_rendered", "Validated visual component rendered cleanly in ARIA Canvas"))
@@ -2953,17 +3400,20 @@ def build_task_contract(
                         if primary_c_dv
                         else {}
                     )
-                    fmt_match = re.search(r"(?:using\s+(?:the\s+)?following\s+format|format\s*:)\s*([^\n]+)", raw, re.IGNORECASE)
                     ctr = TaskContract(
                         raw_command=raw,
                         normalized_command=cmd,
                         intent=c_intent,
                         response_mode=c_mode,
                         objective=c_obj,
-                        topic=clean_topic,
+                        topic=clean_topic or c_subj,
+                        subject=c_subj,
+                        requested_action=c_intent,
+                        action_mode=c_amode,
                         entities=entities,
+                        exclusions=merged_excl,
                         deliverables=c_delivs,
-                        code_requested=code_requested or (c_intent == IntentCategory.CODE_GENERATION),
+                        code_requested=(code_requested or (c_intent == IntentCategory.CODE_GENERATION)) and ("source_code" not in merged_excl),
                         resolved_context_topic=resolved_topic,
                         constraints={
                             "requested_mode": mode_hint,
@@ -2973,7 +3423,7 @@ def build_task_contract(
                         forbidden_tools=c_forbidden,
                         required_outcomes=c_outcomes,
                         visualization=c_vis,
-                        formatting=fmt_match.group(1).strip() if fmt_match else "",
+                        formatting=extract_formatting_preference(raw),
                     )
                     ctr.validate()
                     return ctr
@@ -2982,7 +3432,7 @@ def build_task_contract(
 
     # Deterministic least-privilege minimal subset when offline/unclassified (NEVER all 8 tools!)
     minimal_tools: list[str] = []
-    if re.search(r"\b(?:downloads|documents|files?|folder|directory)\b", cmd_l):
+    if aff_l and re.search(r"\b(?:downloads|documents|files?|folder|directory)\b", aff_l):
         minimal_tools = ["file_manager"]
         fallback_intent = IntentCategory.FILE_MANAGEMENT
         fallback_mode = ResponseMode.ACTION_RESULT
@@ -3001,7 +3451,11 @@ def build_task_contract(
         response_mode=fallback_mode,
         objective=raw[:160],
         topic=clean_topic,
+        subject=clean_topic or raw[:80],
+        requested_action=fallback_intent,
+        action_mode="executable" if minimal_tools else "conversational",
         entities=entities,
+        exclusions=exclusions,
         deliverables=deliverables,
         code_requested=code_requested,
         resolved_context_topic=resolved_topic,

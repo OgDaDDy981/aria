@@ -33,14 +33,22 @@ OFFICE_OR_PDF_EXTS = {".pdf", ".docx", ".pptx"}
 SUPPORTED_DOC_EXTS = TEXT_DOC_EXTS | SPREADSHEET_EXTS | OFFICE_OR_PDF_EXTS | {".json"}
 
 _EXPLICIT_SECTION_RE = re.compile(
-    r"^\s*(?:#{1,4}\s*(.+)|((?:tutorial|chapter|section|part|unit|module|worksheet|lab|appendix)\s+"
-    r"[A-Za-z0-9IVX]+(?:[\s:.\-]+[^\n]{0,80})?))\s*$",
+    r"^\s*(?:#{1,4}\s*(.+)|((?:tutorial|chapter|section|part|unit|module|worksheet|lab|appendix)"
+    r"(?:\s*[:#\-]\s*|\s+)(?:\d+(?:\.\d+)*|[IVXLCDM]+|[A-Za-z](?![a-z]))(?:[\s:.\-]*[^\n]{0,90})?))\s*$",
     re.IGNORECASE,
 )
 _QUESTION_ITEM_RE = re.compile(
     r"^\s*(?:(?:Question|Problem|Exercise|Task|Item|Q)\s*#?\s*(\d{1,3})(?:\s*\(([a-z]|[ivx]{1,4})\)|([a-z]))?\s*[.):\s\-]+|(\d{1,3})(?:\s*\(([a-z]|[ivx]{1,4})\))?[.)]\s+(?=\S))(.*)$",
     re.IGNORECASE,
 )
+_QUESTION_NOSPACE_SEQ_RE = re.compile(
+    r"^\s*(\d{1,3})(?:\s*\(([a-z]|[ivx]{1,4})\))?[.)](?=[A-Za-z(])(.*)$"
+)
+_STRICT_ROMAN_RE = re.compile(
+    r"^(?=[ivxlcdm]+$)m{0,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})$",
+    re.IGNORECASE,
+)
+_SECTION_KEYWORD_PAT = r"(?:tutorial|chapter|section|part|unit|module|worksheet|lab|appendix)"
 
 # File-stat-validated bounded extraction cache: (resolved_path, mtime_ns, size, sig) -> extracted descriptor
 _DOC_EXTRACT_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
@@ -188,11 +196,34 @@ def _parse_sections_and_questions(
             current_section["lines"].append(st)
 
             m_q = _QUESTION_ITEM_RE.match(st)
+            is_explicit_q_kw = bool(m_q and re.match(r"^\s*(?:Question|Problem|Exercise|Task|Item|Q)\b", st, re.I))
+            q_num = 0
+            sub_q = ""
+            q_body = ""
             if m_q:
                 q_num_str = m_q.group(1) or m_q.group(4) or ""
                 q_num = int(q_num_str) if q_num_str.isdigit() else 0
                 sub_q = (m_q.group(2) or m_q.group(3) or m_q.group(5) or "").strip().lower()
                 q_body = (m_q.group(6) or "").strip()
+            elif current_q is not None:
+                m_ns = _QUESTION_NOSPACE_SEQ_RE.match(st)
+                if m_ns and int(m_ns.group(1)) == int(current_q["number"]) + 1:
+                    q_num = int(m_ns.group(1))
+                    sub_q = (m_ns.group(2) or "").strip().lower()
+                    q_body = (m_ns.group(3) or "").strip()
+                    m_q = m_ns
+
+            # Reject wrapped-line trailing numbers like "circle of radius\n2. Show..." when in the same section
+            is_wrapped_num = False
+            if m_q and not is_explicit_q_kw and current_q is not None and current_q.get("section_id") == current_section["id"]:
+                prev_line = (current_q["raw_lines"][-1] if current_q.get("raw_lines") else "").strip()
+                prev_ended_sentence = bool(prev_line and prev_line[-1] in ".?!:")
+                if 1 < q_num <= int(current_q["number"]) and not prev_ended_sentence:
+                    is_wrapped_num = True
+                elif q_num == 1 and int(current_q["number"]) >= 3 and not prev_ended_sentence:
+                    is_wrapped_num = True
+
+            if m_q and not is_wrapped_num:
                 # Avoid treating numbered sub-bullet dates/years like "2024." or huge numbers as question items
                 if 1 <= q_num <= 200 and q_body:
                     _flush_question()
@@ -337,16 +368,14 @@ def extract_document_structure(
                 target_indices = req_pages[:max_pages]
             elif page_count > max_pages and command.strip():
                 # Targeted section search beyond page 80 so chapters/tutorials later in large PDFs are reachable
-                sec_matches = [
-                    f"{m.group(1)} {m.group(2)}".lower()
-                    for m in re.finditer(r"\b(tutorial|chapter|section|part|unit|module|worksheet|lab|appendix)\s*#?\s*([A-Za-z0-9IVX]+)\b", command, re.I)
-                ]
-                if sec_matches:
+                sec_reqs = _extract_section_requests(command)
+                if sec_reqs:
                     scan_cap = min(page_count, 500)
                     hit_pages: list[int] = []
                     for idx0 in range(scan_cap):
-                        head_txt = _normalize_text(reader.pages[idx0].extract_text() or "")[:1400].lower()
-                        for needle in sec_matches:
+                        head_txt = _normalize_section_for_match(_normalize_text(reader.pages[idx0].extract_text() or "")[:1400])
+                        for kind_s, id_s in sec_reqs:
+                            needle = f"{kind_s} {id_s}".lower()
                             if re.search(rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", head_txt):
                                 hit_pages.append(idx0 + 1)
                                 break
@@ -673,10 +702,125 @@ def extract_plain_text_for_vault(file_path: str | Path, max_chars: int = 120000)
     return out
 
 
-def _resolve_target_scope_detail(doc: dict[str, Any], command: str) -> dict[str, Any]:
+def _roman_to_int(sym: str) -> int | None:
+    s = (sym or "").strip().upper()
+    if not s or not _STRICT_ROMAN_RE.match(s):
+        return None
+    vals = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
+    tot = 0
+    prev = 0
+    for ch in reversed(s):
+        v = vals[ch]
+        tot = tot - v if v < prev else tot + v
+        prev = v
+    return tot if 1 <= tot <= 400 else None
+
+
+def _canonical_section_id(raw_id: str) -> str:
+    s = (raw_id or "").strip()
+    if not s:
+        return ""
+    if re.fullmatch(r"\d+(?:\.\d+)*", s):
+        return ".".join(str(int(p)) for p in s.split("."))
+    if _STRICT_ROMAN_RE.match(s):
+        return s.lower()
+    return s.lower()
+
+
+def _normalize_section_for_match(text: str) -> str:
     """
-    Resolve requested document scope (multiple tutorials/chapters/units/sections/sheets/pages/question ranges/subquestions)
-    using exact boundary matching and reporting unresolved scope honestly rather than falling back to unrelated items.
+    Normalize extracted section titles so PDF extraction quirks like 'Tutorial: 07Pigeon hole...'
+    match 'tutorial 7' cleanly without blurring 'tutorial 1' and 'tutorial 11'.
+    """
+    s = str(text or "")
+    s = re.sub(r"(\d)([A-Za-z])", r"\1 \2", s)
+    s = re.sub(r"([A-Za-z])(\d)", r"\1 \2", s)
+    s = re.sub(r"[:#_/\\\-]+", " ", s)
+    s = re.sub(r"\b0+(\d+)\b", r"\1", s)
+    s = re.sub(r"\s+", " ", s).strip().lower()
+    return s
+
+
+def _extract_section_requests(command: str) -> list[tuple[str, str]]:
+    """
+    Extract genuinely structured section identifiers (e.g. 'Tutorial 7', 'Chapter 3',
+    'Unit IV', 'Section 2.1', 'Part A', 'Appendix B') WITHOUT treating ordinary English prose
+    like 'part then', 'part of', 'partially', 'given part', or 'visible part' as section IDs.
+    """
+    cmd = (command or "").strip()
+    if not cmd:
+        return []
+    out: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _push(kind: str, raw_id: str) -> None:
+        k = kind.lower()
+        cid = _canonical_section_id(raw_id)
+        if cid and (k, cid) not in seen:
+            seen.add((k, cid))
+            out.append((k, cid))
+
+    # 1. Explicit numeric ranges ("Tutorial 11 and 12", "Chapters 1-3", "Sections 2 to 4")
+    for m_rng in re.finditer(
+        rf"\b({_SECTION_KEYWORD_PAT})(?:\s*[:#]\s*|\s+)(\d{{1,3}})\s*(?:and|&|,|-|–|to)\s*(\d{{1,3}})\b",
+        cmd,
+        re.IGNORECASE,
+    ):
+        kind = m_rng.group(1)
+        a_n, b_n = int(m_rng.group(2)), int(m_rng.group(3))
+        if 0 <= b_n - a_n <= 8:
+            for k_n in range(a_n, b_n + 1):
+                _push(kind, str(k_n))
+        else:
+            _push(kind, str(a_n))
+            _push(kind, str(b_n))
+
+    # 2. Explicit structured identifiers:
+    #    - Numeric / dotted numeric: "Tutorial 7", "Section 2.1", "Tut #07" (requires separator unless digits directly follow short prefix? No, require separator for safety!)
+    #    - Strict Roman numeral: "Unit IV", "Chapter II", "Part III" (never single lowercase 'i' in English prose)
+    #    - Single letter identifier: "Part A", "Appendix B", or lowercase "part a" when NOT followed by an English noun/pronoun
+    pat_struct = re.compile(
+        rf"\b({_SECTION_KEYWORD_PAT})(?:\s*[:#]\s*|\s+)"
+        r"(?:(\d+(?:\.\d+)*)|([IVXLCDM]{2,}|[IVXLCDM](?=\b))|([A-Za-z])(?![A-Za-z0-9]))"
+        r"(?=\s|$|[,.;:?!)\]])",
+        re.IGNORECASE,
+    )
+    for m in pat_struct.finditer(cmd):
+        kind = m.group(1)
+        num_g = m.group(2)
+        rom_g = m.group(3)
+        let_g = m.group(4)
+        if num_g:
+            _push(kind, num_g)
+        elif rom_g:
+            # Verify strict Roman numeral and reject lowercase single 'i' pronoun in prose ("part i don't")
+            raw_tok = rom_g
+            if len(raw_tok) == 1 and raw_tok.islower():
+                continue
+            if _STRICT_ROMAN_RE.match(raw_tok):
+                _push(kind, raw_tok)
+        elif let_g:
+            # Single-letter ID like "Part A", "Appendix B" (if lowercase, only accept 'a'..'f' when followed by boundary/of/and/in, not "part a lot")
+            if let_g.isupper():
+                _push(kind, let_g)
+            elif let_g.lower() in ("a", "b", "c", "d", "e", "f"):
+                after = cmd[m.end():].lstrip()
+                if not after or re.match(r"^(?:[,.;:?!)\]]|and\b|or\b|only\b|from\b|of\s+(?:question|problem|tutorial|the)\b)", after, re.I):
+                    _push(kind, let_g)
+
+    return out
+
+
+def _resolve_target_scope_detail(
+    doc: dict[str, Any],
+    command: str,
+    scope_hint: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Resolve requested document scope (tutorials/chapters/units/sections/sheets/pages/question ranges)
+    using strict structured identifier parsing, normalized heading matching, and optional inherited
+    follow-up scope context without mistaking ordinary English prose ('part then', 'part of', 'partially')
+    for missing section references.
     """
     cmd = (command or "").strip()
     low = cmd.lower()
@@ -684,6 +828,7 @@ def _resolve_target_scope_detail(doc: dict[str, Any], command: str) -> dict[str,
     questions = list(doc.get("questions") or [])
     sheets = list(doc.get("sheets") or [])
     pages = list(doc.get("pages") or [])
+    hint = dict(scope_hint or {})
 
     if not sections and not questions and not sheets:
         return {
@@ -702,47 +847,47 @@ def _resolve_target_scope_detail(doc: dict[str, Any], command: str) -> dict[str,
     scope_requested = False
     missing_scopes: list[str] = []
 
-    # 1. Match explicit section labels with exact boundaries ("tutorial 1" NEVER matches "tutorial 11")
-    sec_reqs = list(
-        re.finditer(r"\b(tutorial|chapter|section|part|unit|module|worksheet|lab|appendix)\s*#?\s*([A-Za-z0-9IVX]+)\b", low)
-    )
-    # Also support range like "Tutorial 11 and 12" or "Tutorial 11-12"
-    m_sec_pair = re.search(
-        r"\b(tutorial|chapter|section|part|unit|module|worksheet|lab)\s*#?\s*(\d{1,3})\s*(?:and|&|,|-|to)\s*(\d{1,3})\b",
-        low,
-    )
-    sec_needles: list[tuple[str, str]] = []
-    if m_sec_pair:
-        kind = m_sec_pair.group(1)
-        a_n, b_n = int(m_sec_pair.group(2)), int(m_sec_pair.group(3))
-        if b_n - a_n <= 8 and b_n >= a_n:
-            for k_n in range(a_n, b_n + 1):
-                sec_needles.append((f"{kind} {k_n}", f"{kind}{k_n}"))
-        else:
-            sec_needles.append((f"{kind} {a_n}", f"{kind}{a_n}"))
-            sec_needles.append((f"{kind} {b_n}", f"{kind}{b_n}"))
-    for m_sec in sec_reqs:
-        pair = (f"{m_sec.group(1)} {m_sec.group(2)}", f"{m_sec.group(1)}{m_sec.group(2)}")
-        if pair not in sec_needles:
-            sec_needles.append(pair)
+    # 1. Match explicit structured section labels (e.g., Tutorial 7, Chapter 3, Unit IV, Section 2.1, Part A)
+    sec_reqs = _extract_section_requests(cmd)
+    if not sec_reqs and hint.get("target_sections"):
+        for ts in (hint.get("target_sections") or []):
+            for pair in _extract_section_requests(str(ts)):
+                if pair not in sec_reqs:
+                    sec_reqs.append(pair)
 
-    if sec_needles:
+    if sec_reqs:
         scope_requested = True
         seen_sec_ids: set[str] = set()
-        for na, nb in sec_needles:
+        for kind_s, id_s in sec_reqs:
             matched_here = False
-            pat_a = re.compile(rf"(?<![a-z0-9]){re.escape(na)}(?![a-z0-9])", re.IGNORECASE)
-            pat_b = re.compile(rf"(?<![a-z0-9]){re.escape(nb)}(?![a-z0-9])", re.IGNORECASE)
+            candidates = [f"{kind_s} {id_s}", f"{kind_s}{id_s}"]
+            rom_val = _roman_to_int(id_s)
+            if rom_val is not None:
+                candidates.append(f"{kind_s} {rom_val}")
+            elif id_s.isdigit():
+                # Also match Roman numeral heading if user wrote numeric (e.g. Unit 4 -> Unit IV)
+                for sec in sections:
+                    norm_sec = _normalize_section_for_match(sec.get("title", ""))
+                    for m_sec_rom in re.finditer(rf"\b{re.escape(kind_s)}\s+([ivxlcdm]+)\b", norm_sec, re.I):
+                        if _roman_to_int(m_sec_rom.group(1)) == int(id_s):
+                            matched_here = True
+                            if sec["id"] not in seen_sec_ids:
+                                seen_sec_ids.add(sec["id"])
+                                selected_sections.append(sec)
+                                target_labels.append(sec["title"])
+
+            pats = [re.compile(rf"(?<![a-z0-9]){re.escape(c)}(?![a-z0-9])", re.IGNORECASE) for c in candidates]
             for sec in sections:
-                norm = sec.get("normalized", "")
-                if pat_a.search(norm) or pat_b.search(norm):
+                norm_sec = _normalize_section_for_match(sec.get("title", "") or sec.get("normalized", ""))
+                if any(p.search(norm_sec) for p in pats):
                     matched_here = True
                     if sec["id"] not in seen_sec_ids:
                         seen_sec_ids.add(sec["id"])
                         selected_sections.append(sec)
                         target_labels.append(sec["title"])
             if not matched_here:
-                missing_scopes.append(na.title())
+                disp_id = id_s.upper() if (_STRICT_ROMAN_RE.match(id_s) or len(id_s) == 1) else id_s
+                missing_scopes.append(f"{kind_s.title()} {disp_id}")
 
     # 2. Match explicit spreadsheet sheet names if requested
     if sheets:
@@ -763,22 +908,38 @@ def _resolve_target_scope_detail(doc: dict[str, Any], command: str) -> dict[str,
                     selected_sheets.append(sh)
                     target_labels.append(sn)
 
-    # 3. Token overlap ONLY when no explicit section label was requested and failed
+    # 3. Natural-language heading match ONLY when no explicit structured section label failed
+    #    and there are multiple real named headings where the user referenced >= 2 meaningful heading tokens
+    #    (or matched an explicitly carried-over section title from follow-up hint)
     if not selected_sections and not missing_scopes and sections:
-        cmd_words = set(re.findall(r"[a-z0-9]{3,}", low)) - {
-            "solve", "question", "questions", "explain", "answer", "from", "all", "the", "attached", "pdf", "file", "sheet", "page",
-        }
-        best_sec = None
-        best_score = 0
-        for sec in sections:
-            sec_words = set(re.findall(r"[a-z0-9]{3,}", sec.get("normalized", "")))
-            ov = len(cmd_words & sec_words)
-            if ov > best_score and sec.get("questions"):
-                best_score = ov
-                best_sec = sec
-        if best_sec and best_score >= 1:
-            selected_sections = [best_sec]
-            target_labels.append(best_sec["title"])
+        if hint.get("target_sections"):
+            hint_titles = {str(t).strip().lower() for t in (hint.get("target_sections") or []) if str(t).strip()}
+            for sec in sections:
+                if sec.get("title", "").strip().lower() in hint_titles and sec.get("questions"):
+                    selected_sections.append(sec)
+                    target_labels.append(sec["title"])
+        if not selected_sections:
+            real_secs = [s for s in sections if s.get("title") and s.get("title") != "Document Body" and s.get("questions")]
+            _COMMON_WORDS = {
+                "solve", "question", "questions", "explain", "answer", "from", "all", "the", "attached",
+                "pdf", "file", "sheet", "page", "document", "visible", "part", "partially", "only",
+                "show", "steps", "solving", "format", "first", "under", "that", "given", "then",
+                "formula", "used", "till", "last", "please", "with", "using", "about", "this",
+            }
+            cmd_words = set(re.findall(r"[a-z0-9]{3,}", low)) - _COMMON_WORDS
+            best_sec = None
+            best_score = 0
+            for sec in real_secs:
+                sec_norm = _normalize_section_for_match(sec.get("title", ""))
+                sec_words = set(re.findall(r"[a-z0-9]{3,}", sec_norm)) - _COMMON_WORDS
+                ov = len(cmd_words & sec_words)
+                min_needed = 1 if len(real_secs) == 1 and ov >= 1 else 2
+                if ov >= min_needed and ov > best_score:
+                    best_score = ov
+                    best_sec = sec
+            if best_sec is not None:
+                selected_sections = [best_sec]
+                target_labels.append(best_sec["title"])
 
     # 4. Page scope (if explicitly requested)
     req_pages = _parse_requested_page_indices(cmd, max([int(p.get("page_num", 1)) for p in pages] or [0]))
@@ -839,7 +1000,13 @@ def _resolve_target_scope_detail(doc: dict[str, Any], command: str) -> dict[str,
         elif pool and (
             selected_sections
             or req_pages
-            or re.search(r"\b(?:all\s+(?:the\s+)?(?:questions?|problems?|exercises?)|every\s+question|solve\s+(?:all|everything|the\s+tutorial|the\s+sheet|the\s+worksheet))\b", low)
+            or bool(hint.get("partial_visible_only"))
+            or re.search(
+                r"\b(?:all\s+(?:the\s+)?(?:questions?|problems?|exercises?)|every\s+question|"
+                r"solve\s+(?:all|everything|the\s+tutorial|the\s+sheet|the\s+worksheet|only\s+the\s+visible|the\s+visible)|"
+                r"(?:visible|readable)\s+part)\b",
+                low,
+            )
         ):
             scoped_questions = list(pool)
 
@@ -856,6 +1023,10 @@ def _resolve_target_scope_detail(doc: dict[str, Any], command: str) -> dict[str,
         "scope_requested": scope_requested,
         "scope_resolved": not bool(missing_scopes and not scoped_questions and not selected_sections and not selected_sheets),
         "unresolved_scope": unresolved_msg,
+        "partial_coverage_authorized": bool(
+            hint.get("partial_visible_only")
+            or re.search(r"\b(?:visible\s+part|partially\s+visible|readable\s+part|readable\s+only|what\s+is\s+visible)\b", low)
+        ),
     }
 
 
@@ -865,7 +1036,11 @@ def _select_target_scope(doc: dict[str, Any], command: str) -> tuple[list[dict[s
     return info["selected_sections"], info["scoped_questions"], info["target_label"]
 
 
-def build_coverage_manifest(docs: list[dict[str, Any]], command: str) -> dict[str, Any]:
+def build_coverage_manifest(
+    docs: list[dict[str, Any]],
+    command: str,
+    scope_hint: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """
     Create a deterministic CoverageManifest using collision-free composite item IDs
     while preserving human-readable display labels and unresolved-scope diagnostics.
@@ -878,6 +1053,7 @@ def build_coverage_manifest(docs: list[dict[str, Any]], command: str) -> dict[st
     source_names: list[str] = []
     unresolved_scopes: list[str] = []
     truncated_sources: list[str] = []
+    partial_authorized = bool((scope_hint or {}).get("partial_visible_only"))
 
     for doc in docs:
         if not doc.get("readable"):
@@ -886,7 +1062,9 @@ def build_coverage_manifest(docs: list[dict[str, Any]], command: str) -> dict[st
         source_names.append(dname)
         if doc.get("truncated") and doc.get("truncation_note"):
             truncated_sources.append(f"{dname}: {doc['truncation_note']}")
-        info = _resolve_target_scope_detail(doc, command)
+        info = _resolve_target_scope_detail(doc, command, scope_hint=scope_hint)
+        if info.get("partial_coverage_authorized"):
+            partial_authorized = True
         if info.get("unresolved_scope"):
             unresolved_scopes.append(info["unresolved_scope"])
         if info.get("target_label") and not info.get("unresolved_scope"):
@@ -932,6 +1110,7 @@ def build_coverage_manifest(docs: list[dict[str, Any]], command: str) -> dict[st
         "display_labels": display_labels,
         "unresolved_scopes": unresolved_scopes,
         "truncated_sources": truncated_sources,
+        "partial_coverage_authorized": partial_authorized,
         "expected_count": len(expected_items),
         "covered_count": 0,
         "substantive_count": 0,
@@ -1198,6 +1377,7 @@ def build_grounded_document_context(
     command: str = "",
     *,
     token_budget: int = 2400,
+    scope_hint: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Extract and assemble structured, token-budgeted untrusted document context + sources metadata +
@@ -1251,7 +1431,7 @@ def build_grounded_document_context(
             "error": f"Only the first {max_atts} attachments were processed.",
         })
 
-    manifest = build_coverage_manifest(docs, command)
+    manifest = build_coverage_manifest(docs, command, scope_hint=scope_hint)
     char_budget = max(1800, int(token_budget * 4))
     blocks: list[str] = []
 
@@ -1263,7 +1443,7 @@ def build_grounded_document_context(
             )
             continue
 
-        scope_info = _resolve_target_scope_detail(doc, command)
+        scope_info = _resolve_target_scope_detail(doc, command, scope_hint=scope_hint)
         sel_secs = scope_info["selected_sections"]
         scoped_qs = scope_info["scoped_questions"]
         target_lbl = scope_info["target_label"]

@@ -32,6 +32,8 @@
     activeEventSource: null,
     activeStreamTaskId: "",
     lastEventSeq: {},         // task_id -> last processed seq
+    taskStreamState: {},      // task_id -> { convId, text, components, activity, artifacts, attachments }
+    convLoadSeq: 0,           // request-version guard for selectConversation / createNewChat
     reconnectAttempt: 0,
     logsEventSource: null,
     activePermId: null,
@@ -291,7 +293,7 @@
       if (state.activeTask && ACTIVE_STATES.has(state.activeTask.state)) {
         const after = state.lastEventSeq[state.activeTask.task_id] || 0;
         if (state.activeStreamTaskId !== state.activeTask.task_id || !state.activeEventSource) {
-          connectTaskStream(state.activeTask.task_id, after);
+          connectTaskStream(state.activeTask.task_id, after, state.activeTask.conversation_id || "", state.activeTask);
         }
       }
       renderActiveTaskBanner();
@@ -305,7 +307,26 @@
           state.activeTask.state.toLowerCase(),
           state.activeTask.started_at ? state.activeTask.started_at * 1000 : null
         );
-        updateLiveChatProgress(state.activeTask.current_operation || "Working...", state.activeTask.state);
+        const streamKey = buildStreamKey(state.activeTask.conversation_id, state.activeTask.task_id);
+        const liveCard = $("#messages-list").querySelector(`[data-stream-key="${CSS.escape(streamKey)}"]`);
+        if (liveCard) {
+          const st = state.taskStreamState[state.activeTask.task_id];
+          if (st) renderLiveCardFromStreamState(liveCard, st, true);
+        } else if (state.activeTask.streamed_text || (state.activeTask.components || []).length) {
+          const st = state.taskStreamState[state.activeTask.task_id] || {
+            convId: state.activeTask.conversation_id,
+            text: state.activeTask.streamed_text || "",
+            components: state.activeTask.components || [],
+            activity: state.activeTask.activity || [],
+            artifacts: state.activeTask.artifacts || [],
+            attachments: state.activeTask.attachments || [],
+          };
+          state.taskStreamState[state.activeTask.task_id] = st;
+          const card = ensureLiveAssistantCardForTask(state.activeTask.task_id, state.activeTask.conversation_id);
+          renderLiveCardFromStreamState(card, st, true);
+        } else {
+          updateLiveChatProgress(state.activeTask.current_operation || "Working...", state.activeTask.state);
+        }
       }
     } catch (_) {}
   }
@@ -540,7 +561,7 @@
     card.appendChild(strip);
   }
 
-  function attachAssistantActionBar(card, rawMarkdown, cmdForRegen = "") {
+  function attachAssistantActionBar(card, rawMarkdown, cmdForRegen = "", attachmentsForRegen = []) {
     const prev = card.querySelector(".msg-action-bar");
     if (prev) prev.remove();
     const bar = document.createElement("div");
@@ -589,7 +610,7 @@
           );
           if (!ok) return;
         }
-        executeCommand(cmdForRegen);
+        executeCommand(cmdForRegen, { attachments: Array.isArray(attachmentsForRegen) ? attachmentsForRegen : [] });
       };
     }
     card.appendChild(bar);
@@ -720,6 +741,37 @@
     }
   }
 
+  function buildStreamKey(convId, taskId) {
+    return `${String(convId || "")}::${String(taskId || "")}::assistant`;
+  }
+
+  function renderUserAttachmentsIntoCard(card, attachments) {
+    const old = card.querySelector(".msg-user-attachments");
+    if (old) old.remove();
+    if (!Array.isArray(attachments) || !attachments.length) return;
+    const strip = document.createElement("div");
+    strip.className = "msg-user-attachments";
+    strip.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;";
+    strip.innerHTML = attachments
+      .map((a) => {
+        const nm = String(a?.name || (a?.path ? String(a.path).split(/[\\/]/).pop() : "attachment"));
+        const ext = (nm.split(".").pop() || "FILE").slice(0, 6).toUpperCase();
+        const missing = a?.exists === false;
+        return `<span class="attach-chip${missing ? " missing-source" : ""}"><span class="attach-badge">${esc(ext)}</span><button type="button" class="open-att-studio" data-path="${esc(a?.path || "")}" data-name="${esc(nm)}" title="${missing ? "Source file moved or missing on disk" : "Inspect in Studio"}">${esc(nm)}${missing ? " (missing)" : ""}</button></span>`;
+      })
+      .join("");
+    strip.querySelectorAll(".open-att-studio").forEach((btn) => {
+      btn.onclick = () => {
+        if (btn.dataset.path && typeof window.openPathInStudio === "function") {
+          window.openPathInStudio(btn.dataset.path, btn.dataset.name);
+        }
+      };
+    });
+    const body = card.querySelector(".msg-body");
+    if (body) card.insertBefore(strip, body.nextSibling);
+    else card.appendChild(strip);
+  }
+
   function appendMessage(role, content, meta = "", artifacts = [], recoveryMeta = null, richOpts = {}) {
     const trimmed = String(content || "").trim();
     if (role === "assistant" && /^(?:assistant|model|user|system)$/i.test(trimmed) && !(richOpts.components || []).length) {
@@ -728,13 +780,21 @@
     removeLiveChatProgress();
     $("#empty-welcome").classList.add("hidden");
     const list = $("#messages-list");
-    if (richOpts.taskId) {
-      const existing = list.querySelector(`[data-task-id="${CSS.escape(String(richOpts.taskId))}"]`);
-      if (existing) return existing;
+    if (richOpts.messageId !== undefined && richOpts.messageId !== null && String(richOpts.messageId) !== "") {
+      const existingByMsg = list.querySelector(`[data-msg-id="${CSS.escape(String(richOpts.messageId))}"]`);
+      if (existingByMsg) return existingByMsg;
+    } else if (richOpts.streamKey) {
+      const existingLive = list.querySelector(`[data-stream-key="${CSS.escape(String(richOpts.streamKey))}"]`);
+      if (existingLive) return existingLive;
     }
     const card = document.createElement("div");
     card.className = role === "assistant" ? "msg-card assistant editorial" : `msg-card ${role}`;
+    card.dataset.role = String(role || "");
+    if (richOpts.messageId !== undefined && richOpts.messageId !== null && String(richOpts.messageId) !== "") {
+      card.dataset.msgId = String(richOpts.messageId);
+    }
     if (richOpts.taskId) card.dataset.taskId = String(richOpts.taskId);
+    if (richOpts.streamKey) card.dataset.streamKey = String(richOpts.streamKey);
 
     const head = document.createElement("div");
     head.className = "msg-meta";
@@ -754,6 +814,10 @@
     }
     card.appendChild(body);
 
+    if (role === "user" && Array.isArray(richOpts.attachments) && richOpts.attachments.length) {
+      renderUserAttachmentsIntoCard(card, richOpts.attachments);
+    }
+
     if (role === "assistant") {
       populateCanvasComponents(card, richOpts.components || [], richOpts.messageId || null, richOpts.widgetState || null, richOpts.taskId || "");
     }
@@ -761,6 +825,7 @@
 
     if (role === "assistant" && recoveryMeta && recoveryMeta.showRecovery) {
       const cmd = recoveryMeta.command || "";
+      const retryAtts = Array.isArray(recoveryMeta.attachments) ? recoveryMeta.attachments : (Array.isArray(richOpts.attachments) ? richOpts.attachments : []);
       const rec = document.createElement("div");
       rec.className = "msg-recovery-strip";
       rec.innerHTML =
@@ -768,9 +833,15 @@
         (cmd ? `<button type="button" class="tiny-btn rec-edit" data-cmd="${esc(cmd)}">Edit Instruction</button>` : "") +
         (Array.isArray(artifacts) && artifacts.length ? `<button type="button" class="tiny-btn rec-open" data-path="${esc(artifacts[0].file_path)}">Open Partial Result</button>` : "") +
         `<button type="button" class="tiny-btn rec-inspect">View Error Details</button>`;
-      rec.querySelectorAll(".rec-retry").forEach((b) => (b.onclick = () => executeCommand(b.dataset.cmd)));
+      rec.querySelectorAll(".rec-retry").forEach((b) => (b.onclick = () => executeCommand(b.dataset.cmd, { attachments: retryAtts })));
       rec.querySelectorAll(".rec-edit").forEach((b) => {
         b.onclick = () => {
+          if (retryAtts.length) {
+            for (const ra of retryAtts) {
+              if (ra?.path && !state.attachments.some((x) => x.path === ra.path)) state.attachments.push({ name: ra.name, path: ra.path });
+            }
+            renderAttachments();
+          }
           $("#command-input").value = b.dataset.cmd;
           $("#command-input").focus();
         };
@@ -786,7 +857,7 @@
     }
 
     if (role === "assistant") {
-      attachAssistantActionBar(card, content, recoveryMeta?.command || richOpts.command || "");
+      attachAssistantActionBar(card, content, recoveryMeta?.command || richOpts.command || "", richOpts.attachments || []);
       window.AriaAtelier?.decorateAssistantMessage?.(card, content, richOpts);
     } else if (role === "user") {
       window.AriaAtelier?.attachUserMessageUI?.(card, content, richOpts.messageId || null);
@@ -877,10 +948,22 @@
     }
     if (snap.verification && Array.isArray(snap.verification.checks) && snap.verification.checks.length) {
       $("#insp-verify-block").classList.remove("hidden");
-      $("#insp-verify-summary").textContent = snap.verification.summary || "";
+      const diagBits = [];
+      if (snap.verification.failure_category) diagBits.push(`stage: ${snap.verification.failure_category}`);
+      if (snap.verification.trace_id || snap.task_id) diagBits.push(`trace: ${snap.verification.trace_id || snap.task_id}`);
+      const verSummary = snap.verification.summary || "";
+      $("#insp-verify-summary").textContent = diagBits.length ? `${verSummary} (${diagBits.join(" • ")})` : verSummary;
       $("#insp-verify-checks").innerHTML = snap.verification.checks
         .map((c) => `<li>${c.passed ? "✓" : "✗"} <strong>${esc(c.target)}</strong>: ${esc(c.detail)}</li>`)
         .join("");
+    } else if (snap.error || snap.verification?.failure_category) {
+      $("#insp-verify-block").classList.remove("hidden");
+      const stage = snap.verification?.failure_category ? `Stage: ${snap.verification.failure_category}` : "Diagnostic";
+      const tr = snap.verification?.trace_id || snap.task_id || "";
+      $("#insp-verify-summary").textContent = [stage, tr ? `trace: ${tr}` : ""].filter(Boolean).join(" • ");
+      $("#insp-verify-checks").innerHTML = snap.error
+        ? `<li>✗ <strong>Failure Detail</strong>: ${esc(snap.error)}</li>`
+        : "";
     }
     const st = String(snap.state || "IDLE").toUpperCase();
     const isActive = ACTIVE_STATES.has(st);
@@ -896,7 +979,57 @@
     }
   }
 
-  function connectTaskStream(taskId, afterSeq = 0) {
+  function renderLiveCardFromStreamState(card, st, isStreaming = true) {
+    if (!card || !st) return;
+    if (Array.isArray(st.activity) && st.activity.length) {
+      renderActivityAccordion(card, st.activity);
+    }
+    const body = card.querySelector(".msg-body");
+    if (body && st.text) {
+      renderRichMarkdownElement(body, st.text, isStreaming);
+    }
+    const slot = card.querySelector(".canvas-slot");
+    if (slot && Array.isArray(st.components) && st.components.length && window.AriaCanvas) {
+      const renderedCount = slot.querySelectorAll(".canvas-card").length;
+      if (renderedCount < st.components.length) {
+        slot.innerHTML = "";
+        for (const comp of st.components) {
+          window.AriaCanvas.renderComponent(slot, comp);
+        }
+      }
+    }
+  }
+
+  function ensureLiveAssistantCardForTask(taskId, convIdHint = "") {
+    const st = state.taskStreamState[taskId] || {};
+    const effConv = convIdHint || st.convId || state.activeTask?.conversation_id || state.activeConversationId || "";
+    const streamKey = buildStreamKey(effConv, taskId);
+    const list = $("#messages-list");
+    const existing =
+      list.querySelector(`[data-stream-key="${CSS.escape(streamKey)}"]`) ||
+      list.querySelector(`.msg-card.assistant.streaming-active[data-task-id="${CSS.escape(taskId)}"]`);
+    if (existing) return existing;
+
+    removeLiveChatProgress();
+    $("#empty-welcome").classList.add("hidden");
+    const card = document.createElement("div");
+    card.className = "msg-card assistant editorial streaming-active";
+    card.dataset.role = "assistant";
+    card.dataset.taskId = String(taskId);
+    card.dataset.streamKey = streamKey;
+    card.innerHTML =
+      `<div class="msg-meta"><strong>ARIA</strong><span>Streaming response...</span></div>` +
+      `<div class="msg-body"><p class="empty-hint">Thinking...</p></div>` +
+      `<div class="canvas-slot"></div>`;
+    list.appendChild(card);
+    if (st.text || (st.components || []).length || (st.activity || []).length) {
+      renderLiveCardFromStreamState(card, st, true);
+    }
+    scrollFeedToBottomIfNear(true);
+    return card;
+  }
+
+  function connectTaskStream(taskId, afterSeq = 0, convIdHint = "", initialSnap = null) {
     if (state.activeEventSource) {
       state.activeEventSource.close();
       state.activeEventSource = null;
@@ -904,47 +1037,34 @@
     state.activeStreamTaskId = taskId;
     state.reconnectAttempt = 0;
 
-    const es = new EventSource(`/api/task_stream/${encodeURIComponent(taskId)}?after_seq=${afterSeq}`);
+    const prevSt = state.taskStreamState[taskId] || {};
+    const st = {
+      convId: convIdHint || initialSnap?.conversation_id || prevSt.convId || state.activeTask?.conversation_id || "",
+      text: initialSnap?.streamed_text ?? prevSt.text ?? "",
+      finalAnswer: prevSt.finalAnswer || "",
+      components: Array.isArray(initialSnap?.components) ? [...initialSnap.components] : [...(prevSt.components || [])],
+      activity: Array.isArray(initialSnap?.activity) ? [...initialSnap.activity] : [...(prevSt.activity || [])],
+      artifacts: Array.isArray(initialSnap?.artifacts) ? [...initialSnap.artifacts] : [...(prevSt.artifacts || [])],
+      attachments: Array.isArray(initialSnap?.attachments) ? [...initialSnap.attachments] : [...(prevSt.attachments || [])],
+      command: initialSnap?.command || prevSt.command || state.activeTask?.command || "",
+      model: initialSnap?.model_used || prevSt.model || state.activeTask?.model_used || "",
+    };
+    state.taskStreamState[taskId] = st;
+
+    const effAfter = Math.max(Number(afterSeq || 0), Number(state.lastEventSeq[taskId] || 0));
+    const es = new EventSource(`/api/task_stream/${encodeURIComponent(taskId)}?after_seq=${effAfter}`);
     state.activeEventSource = es;
 
-    let latestFinalAnswer = "";
-    let latestArtifacts = [];
-    let liveCard = null;
-    let streamBuf = "";
     let streamTimer = null;
-    let liveComponents = [];
-    let liveActivity = [];
-    let liveArtifacts = [];
     let completed = false;
 
-    function ensureLiveAssistantCard() {
-      if (liveCard && liveCard.isConnected) return liveCard;
-      const list = $("#messages-list");
-      const existing = list.querySelector(`[data-task-id="${CSS.escape(taskId)}"]`);
-      if (existing) {
-        liveCard = existing;
-        return existing;
-      }
-      removeLiveChatProgress();
-      $("#empty-welcome").classList.add("hidden");
-      const card = document.createElement("div");
-      card.className = "msg-card assistant editorial streaming-active";
-      card.dataset.taskId = taskId;
-      card.innerHTML =
-        `<div class="msg-meta"><strong>ARIA</strong><span>Streaming response...</span></div>` +
-        `<div class="msg-body"><p class="empty-hint">Thinking...</p></div>` +
-        `<div class="canvas-slot"></div>`;
-      list.appendChild(card);
-      liveCard = card;
-      scrollFeedToBottomIfNear(true);
-      return card;
-    }
-
     function flushStreamMarkdown(isStreaming) {
-      if (!liveCard) return;
-      const body = liveCard.querySelector(".msg-body");
-      if (body && streamBuf) {
-        renderRichMarkdownElement(body, streamBuf, isStreaming);
+      const convId = st.convId || state.activeTask?.conversation_id || "";
+      if (state.activeConversationId !== convId) return;
+      const card = ensureLiveAssistantCardForTask(taskId, convId);
+      const body = card?.querySelector(".msg-body");
+      if (body && st.text) {
+        renderRichMarkdownElement(body, st.text, isStreaming);
         scrollFeedToBottomIfNear(false);
       }
     }
@@ -960,10 +1080,11 @@
 
       const seq = Number(evt.seq || 0);
       const prevSeq = state.lastEventSeq[taskId] || 0;
-      if (seq > 0 && seq <= prevSeq) return;
-      if (seq > 0) state.lastEventSeq[taskId] = seq;
+      if (evt.type !== "snapshot_sync" && seq > 0 && seq <= prevSeq) return;
+      if (seq > 0) state.lastEventSeq[taskId] = Math.max(prevSeq, seq);
 
-      const convId = evt.conversation_id || state.activeTask?.conversation_id || "";
+      if (evt.conversation_id) st.convId = evt.conversation_id;
+      const convId = st.convId || state.activeTask?.conversation_id || "";
       const isViewingThisConv = state.activeConversationId === convId;
 
       if (state.activeTask && state.activeTask.task_id === taskId) {
@@ -973,18 +1094,38 @@
       }
       renderActiveTaskBanner();
 
+      if (evt.type === "snapshot_sync") {
+        if (typeof evt.streamed_text === "string" && evt.streamed_text.length >= st.text.length) {
+          st.text = evt.streamed_text;
+        }
+        if (Array.isArray(evt.components)) st.components = [...evt.components];
+        if (Array.isArray(evt.activity)) st.activity = [...evt.activity];
+        if (Array.isArray(evt.artifacts)) st.artifacts = [...evt.artifacts];
+        if (isViewingThisConv && (st.text || st.components.length || st.activity.length)) {
+          const card = ensureLiveAssistantCardForTask(taskId, convId);
+          renderLiveCardFromStreamState(card, st, true);
+        }
+        return;
+      }
+
       if (evt.type === "plan_ready" && Array.isArray(evt.steps) && evt.steps.length && isViewingThisConv) {
         $("#insp-plan-block").classList.remove("hidden");
         $("#insp-plan-list").innerHTML = evt.steps.map((s) => `<li><strong>${esc(s.tool || "step")}:</strong> ${esc(s.title)}</li>`).join("");
-      } else if (evt.type === "activity_update" && isViewingThisConv) {
-        if (Array.isArray(evt.items)) liveActivity = evt.items;
-        if (liveCard) {
-          renderActivityAccordion(liveCard, liveActivity);
-        } else if (evt.latest?.label) {
-          updateLiveChatProgress(evt.latest.label, evt.state || "EXECUTING");
+      } else if (evt.type === "activity_update") {
+        if (Array.isArray(evt.items)) st.activity = [...evt.items];
+        if (isViewingThisConv) {
+          const streamKey = buildStreamKey(convId, taskId);
+          const curCard = $("#messages-list").querySelector(`[data-stream-key="${CSS.escape(streamKey)}"]`);
+          if (curCard) {
+            renderActivityAccordion(curCard, st.activity);
+          } else if (evt.latest?.label) {
+            updateLiveChatProgress(evt.latest.label, evt.state || "EXECUTING");
+          }
         }
       } else if (evt.type === "task_stage" && isViewingThisConv) {
-        if (!liveCard) updateLiveChatProgress(evt.message || evt.current_operation, evt.state || "EXECUTING");
+        const streamKey = buildStreamKey(convId, taskId);
+        const curCard = $("#messages-list").querySelector(`[data-stream-key="${CSS.escape(streamKey)}"]`);
+        if (!curCard) updateLiveChatProgress(evt.message || evt.current_operation, evt.state || "EXECUTING");
         setExecutionUI(true, evt.state || "EXECUTING", String(evt.state || "executing").toLowerCase());
       } else if (evt.type === "tool_call" && isViewingThisConv) {
         addStepCard(evt.step, evt.tool, "active", JSON.stringify(evt.params || {}).slice(0, 180));
@@ -992,7 +1133,9 @@
       } else if (evt.type === "step_progress" && isViewingThisConv) {
         const last = $("#insp-steps-list").lastElementChild;
         if (last && last.querySelector(".step-out")) last.querySelector(".step-out").textContent = evt.message || "";
-        if (!liveCard) updateLiveChatProgress(evt.message || "Working...", evt.state || "EXECUTING");
+        const streamKey = buildStreamKey(convId, taskId);
+        const curCard = $("#messages-list").querySelector(`[data-stream-key="${CSS.escape(streamKey)}"]`);
+        if (!curCard) updateLiveChatProgress(evt.message || "Working...", evt.state || "EXECUTING");
       } else if (evt.type === "tool_result" && isViewingThisConv) {
         addStepCard(
           evt.step,
@@ -1000,34 +1143,40 @@
           evt.success ? "ok" : "err",
           evt.success ? `${evt.output || "OK"} (${evt.duration_ms || 0} ms)` : `ERROR: ${evt.error}`
         );
-      } else if (evt.type === "visual_component" && evt.component && isViewingThisConv) {
-        liveComponents.push(evt.component);
-        const card = ensureLiveAssistantCard();
-        const slot = card.querySelector(".canvas-slot");
-        if (slot && window.AriaCanvas) window.AriaCanvas.renderComponent(slot, evt.component);
-        scrollFeedToBottomIfNear(false);
+      } else if (evt.type === "visual_component" && evt.component) {
+        st.components.push(evt.component);
+        if (isViewingThisConv) {
+          const card = ensureLiveAssistantCardForTask(taskId, convId);
+          const slot = card.querySelector(".canvas-slot");
+          if (slot && window.AriaCanvas) window.AriaCanvas.renderComponent(slot, evt.component);
+          scrollFeedToBottomIfNear(false);
+        }
       } else if (evt.type === "artifact_created" && evt.artifact) {
-        liveArtifacts.push(evt.artifact);
-      } else if (evt.type === "answer_started" && isViewingThisConv) {
-        ensureLiveAssistantCard();
-        if (liveActivity.length) renderActivityAccordion(liveCard, liveActivity);
-      } else if (evt.type === "answer_delta" && isViewingThisConv) {
-        ensureLiveAssistantCard();
-        streamBuf += evt.delta || "";
-        if (!streamTimer) {
-          streamTimer = setTimeout(() => {
-            streamTimer = null;
-            flushStreamMarkdown(true);
-          }, 80);
+        st.artifacts.push(evt.artifact);
+      } else if (evt.type === "answer_started") {
+        if (isViewingThisConv) {
+          const card = ensureLiveAssistantCardForTask(taskId, convId);
+          if (st.activity.length) renderActivityAccordion(card, st.activity);
         }
-      } else if (evt.type === "answer_completed" && isViewingThisConv) {
+      } else if (evt.type === "answer_delta") {
+        st.text += evt.delta || "";
+        if (isViewingThisConv) {
+          ensureLiveAssistantCardForTask(taskId, convId);
+          if (!streamTimer) {
+            streamTimer = setTimeout(() => {
+              streamTimer = null;
+              flushStreamMarkdown(true);
+            }, 80);
+          }
+        }
+      } else if (evt.type === "answer_completed") {
         if (streamTimer) { clearTimeout(streamTimer); streamTimer = null; }
-        latestFinalAnswer = evt.content || streamBuf;
-        if (Array.isArray(evt.components) && evt.components.length && !liveComponents.length) {
-          liveComponents = evt.components;
+        st.finalAnswer = evt.content || st.text;
+        if (st.finalAnswer) st.text = st.finalAnswer;
+        if (Array.isArray(evt.components) && evt.components.length && !st.components.length) {
+          st.components = [...evt.components];
         }
-        if (liveCard && latestFinalAnswer) {
-          streamBuf = latestFinalAnswer;
+        if (isViewingThisConv && st.finalAnswer) {
           flushStreamMarkdown(false);
         }
       } else if (evt.type === "recovery_attempt" && isViewingThisConv) {
@@ -1035,7 +1184,10 @@
         note.className = "step-card active";
         note.innerHTML = `<div class="step-head"><span>Recovery</span><span>↻</span></div><div class="step-out">${esc(evt.note || "")}</div>`;
         $("#insp-steps-list").appendChild(note);
-        if (!liveCard) updateLiveChatProgress(evt.note || "Recovering from error...", "RECOVERING");
+        const streamKey = buildStreamKey(convId, taskId);
+        if (!$("#messages-list").querySelector(`[data-stream-key="${CSS.escape(streamKey)}"]`)) {
+          updateLiveChatProgress(evt.note || "Recovering from error...", "RECOVERING");
+        }
       } else if (evt.type === "permission_request") {
         syncInspectorVisibility("open_action");
         state.activePermId = evt.id;
@@ -1045,7 +1197,10 @@
         $("#modal-permission").classList.remove("hidden");
         if (isViewingThisConv) {
           setExecutionUI(true, "AWAITING_APPROVAL", "awaiting_approval");
-          if (!liveCard) updateLiveChatProgress(`Waiting for your approval: ${evt.title}`, "AWAITING_APPROVAL");
+          const streamKey = buildStreamKey(convId, taskId);
+          if (!$("#messages-list").querySelector(`[data-stream-key="${CSS.escape(streamKey)}"]`)) {
+            updateLiveChatProgress(`Waiting for your approval: ${evt.title}`, "AWAITING_APPROVAL");
+          }
         }
       } else if (evt.type === "permission_resolved") {
         $("#modal-permission").classList.add("hidden");
@@ -1055,33 +1210,44 @@
         state.isPaused = true;
         if (isViewingThisConv) {
           setExecutionUI(true, evt.takeover ? "TAKEOVER" : "PAUSED", "paused");
-          if (!liveCard) updateLiveChatProgress(evt.message || "Paused by user.", "PAUSED");
+          const streamKey = buildStreamKey(convId, taskId);
+          if (!$("#messages-list").querySelector(`[data-stream-key="${CSS.escape(streamKey)}"]`)) {
+            updateLiveChatProgress(evt.message || "Paused by user.", "PAUSED");
+          }
         }
       } else if (evt.type === "execution_resumed") {
         state.isPaused = false;
         if (isViewingThisConv) {
           setExecutionUI(true, "EXECUTING", "executing");
-          if (!liveCard) updateLiveChatProgress("Resuming execution...", "EXECUTING");
+          const streamKey = buildStreamKey(convId, taskId);
+          if (!$("#messages-list").querySelector(`[data-stream-key="${CSS.escape(streamKey)}"]`)) {
+            updateLiveChatProgress("Resuming execution...", "EXECUTING");
+          }
         }
       } else if (evt.type === "verification_result" && isViewingThisConv) {
         $("#insp-verify-block").classList.remove("hidden");
-        $("#insp-verify-summary").textContent = evt.summary || "";
+        const diagBits = [];
+        if (evt.failure_category) diagBits.push(`stage: ${evt.failure_category}`);
+        if (evt.trace_id || taskId) diagBits.push(`trace: ${evt.trace_id || taskId}`);
+        $("#insp-verify-summary").textContent = diagBits.length ? `${evt.summary || ""} (${diagBits.join(" • ")})` : (evt.summary || "");
         $("#insp-verify-checks").innerHTML = (evt.checks || [])
           .map((c) => `<li>${c.passed ? "✓" : "✗"} <strong>${esc(c.target)}</strong>: ${esc(c.detail)}</li>`)
           .join("");
       } else if (evt.type === "final_answer") {
-        latestFinalAnswer = evt.content || "";
-        latestArtifacts = evt.artifacts || [];
-        if (Array.isArray(evt.components) && evt.components.length && !liveComponents.length) {
-          liveComponents = evt.components;
+        st.finalAnswer = evt.content || "";
+        if (st.finalAnswer) st.text = st.finalAnswer;
+        if (Array.isArray(evt.artifacts) && evt.artifacts.length) st.artifacts = [...evt.artifacts];
+        if (Array.isArray(evt.components) && evt.components.length && !st.components.length) {
+          st.components = [...evt.components];
         }
       } else if (evt.type === "complete" || evt.type === "task_cancelled") {
         completed = true;
         if (streamTimer) { clearTimeout(streamTimer); streamTimer = null; }
         es.close();
         if (state.activeStreamTaskId !== taskId) return;
-        const modelLabel = evt.model || state.activeTask?.model_used || "ARIA";
-        const cmdLabel = evt.command || state.activeTask?.command || "";
+        const modelLabel = evt.model || st.model || state.activeTask?.model_used || "ARIA";
+        const cmdLabel = evt.command || st.command || state.activeTask?.command || "";
+        const attList = Array.isArray(evt.attachments) ? evt.attachments : st.attachments;
         state.activeEventSource = null;
         state.activeStreamTaskId = "";
         state.activeTask = null;
@@ -1092,17 +1258,25 @@
         renderActiveTaskBanner();
 
         if (isViewingThisConv) {
-          const out = evt.final_output || latestFinalAnswer || streamBuf || evt.message || "Completed.";
-          const arts = evt.artifacts || (liveArtifacts.length ? liveArtifacts : latestArtifacts) || [];
-          const comps = Array.isArray(evt.components) && evt.components.length ? evt.components : liveComponents;
-          const act = Array.isArray(evt.activity) && evt.activity.length ? evt.activity : liveActivity;
+          const out = evt.final_output || st.finalAnswer || st.text || evt.message || "Completed.";
+          const arts = evt.artifacts || st.artifacts || [];
+          const comps = Array.isArray(evt.components) && evt.components.length ? evt.components : st.components;
+          const act = Array.isArray(evt.activity) && evt.activity.length ? evt.activity : st.activity;
           const msgDbId = evt.message_id || null;
           const dur = evt.duration_ms ? `${(evt.duration_ms / 1000).toFixed(1)}s` : "";
           const metaStr = `${modelLabel}${dur ? " • " + dur : ""}`;
           const showRec = !evt.success && !evt.needs_clarification && !evt.cancelled;
+          const streamKey = buildStreamKey(convId, taskId);
+          const list = $("#messages-list");
+          const existingByMsg = msgDbId ? list.querySelector(`[data-msg-id="${CSS.escape(String(msgDbId))}"]`) : null;
+          const liveCard =
+            existingByMsg ||
+            list.querySelector(`[data-stream-key="${CSS.escape(streamKey)}"]`) ||
+            list.querySelector(`.msg-card.assistant.streaming-active[data-task-id="${CSS.escape(taskId)}"]`);
 
           if (liveCard && liveCard.isConnected) {
             liveCard.classList.remove("streaming-active");
+            if (msgDbId) liveCard.dataset.msgId = String(msgDbId);
             const metaEl = liveCard.querySelector(".msg-meta");
             if (metaEl) metaEl.innerHTML = `<strong>ARIA</strong><span>${esc(metaStr)}</span>`;
             if (act.length) renderActivityAccordion(liveCard, act);
@@ -1110,6 +1284,8 @@
             if (bodyEl) renderRichMarkdownElement(bodyEl, out, false);
             populateCanvasComponents(liveCard, comps, msgDbId, null, taskId);
             renderArtifactsIntoCard(liveCard, arts);
+            const oldRec = liveCard.querySelector(".msg-recovery-strip");
+            if (oldRec) oldRec.remove();
             if (showRec) {
               const rec = document.createElement("div");
               rec.className = "msg-recovery-strip";
@@ -1117,20 +1293,30 @@
                 (cmdLabel ? `<button type="button" class="tiny-btn accent rec-retry" data-cmd="${esc(cmdLabel)}">Retry Task</button>` : "") +
                 (cmdLabel ? `<button type="button" class="tiny-btn rec-edit" data-cmd="${esc(cmdLabel)}">Edit Instruction</button>` : "") +
                 `<button type="button" class="tiny-btn rec-inspect">View Error Details</button>`;
-              rec.querySelectorAll(".rec-retry").forEach((b) => (b.onclick = () => executeCommand(b.dataset.cmd)));
-              rec.querySelectorAll(".rec-edit").forEach((b) => (b.onclick = () => { $("#command-input").value = b.dataset.cmd; $("#command-input").focus(); }));
+              rec.querySelectorAll(".rec-retry").forEach((b) => (b.onclick = () => executeCommand(b.dataset.cmd, { attachments: attList })));
+              rec.querySelectorAll(".rec-edit").forEach((b) => (b.onclick = () => {
+                if (attList.length) {
+                  for (const ra of attList) {
+                    if (ra?.path && !state.attachments.some((x) => x.path === ra.path)) state.attachments.push({ name: ra.name, path: ra.path });
+                  }
+                  renderAttachments();
+                }
+                $("#command-input").value = b.dataset.cmd;
+                $("#command-input").focus();
+              }));
               rec.querySelectorAll(".rec-inspect").forEach((b) => (b.onclick = () => {
                 state.inspectorPinned = true;
                 syncInspectorVisibility("open_action");
               }));
               liveCard.appendChild(rec);
             }
-            attachAssistantActionBar(liveCard, out, cmdLabel);
+            attachAssistantActionBar(liveCard, out, cmdLabel, attList);
             window.AriaAtelier?.decorateAssistantMessage?.(liveCard, out, {
               components: comps,
               activity: act,
               messageId: msgDbId,
               taskId,
+              attachments: attList,
               contract: evt.contract || null,
               verification: evt.verification || null,
               sources: evt.verification?.sources || evt.contract?.sources || [],
@@ -1143,11 +1329,13 @@
             appendMessage("assistant", out, metaStr, arts, {
               showRecovery: showRec,
               command: cmdLabel,
+              attachments: attList,
             }, {
               components: comps,
               activity: act,
               messageId: msgDbId,
               taskId,
+              attachments: attList,
               contract: evt.contract || null,
               verification: evt.verification || null,
               sources: evt.verification?.sources || evt.contract?.sources || [],
@@ -1180,6 +1368,7 @@
           );
         }
 
+        delete state.taskStreamState[taskId];
         loadConversations();
         loadArtifactsCount();
         refreshStatus();
@@ -1204,11 +1393,13 @@
             const snap = snapRes.snapshot;
             if (!snap) return;
             if (ACTIVE_STATES.has(snap.state)) {
-              connectTaskStream(taskId, state.lastEventSeq[taskId] || 0);
+              connectTaskStream(taskId, state.lastEventSeq[taskId] || 0, snap.conversation_id || st.convId, snap);
             } else {
               // Task finished while disconnected: reload conversation from backend!
+              state.activeStreamTaskId = "";
               state.activeTask = null;
               state.isExecuting = false;
+              delete state.taskStreamState[taskId];
               renderActiveTaskBanner();
               if (state.activeConversationId === snap.conversation_id) {
                 await selectConversation(snap.conversation_id, false);
@@ -1230,7 +1421,7 @@
   }
 
   // ── Command Execution ──────────────────────────────────────────────────────
-  async function executeCommand(explicitText = null) {
+  async function executeCommand(explicitText = null, execOpts = {}) {
     if (state.isExecuting) {
       toast("A task is already running. Pause or stop it first.", "err");
       return;
@@ -1242,22 +1433,14 @@
     if (!cmd) return;
 
     switchView("command");
-    if (explicitText === null) {
-      state.promptHistory.unshift(cmd);
-      state.historyIndex = -1;
-      inputEl.value = "";
-      inputEl.style.height = "auto";
-    }
-
-    const atts = [...state.attachments];
-    const citedDocs = [...(state.citedVaultDocs || [])];
+    const hasExplicitAtts = Array.isArray(execOpts?.attachments);
+    const pendingAtts = hasExplicitAtts ? [...execOpts.attachments] : [...state.attachments];
+    const pendingCited = hasExplicitAtts ? [] : [...(state.citedVaultDocs || [])];
     const prevConvId = state.activeConversationId;
-    state.attachments = [];
-    state.citedVaultDocs = [];
-    renderAttachments();
+    const prevInputVal = explicitText === null ? inputEl.value : null;
 
-    const attLabel = atts.length ? `📎 ${atts.map((a) => a.name).join(", ")}` : "";
-    const userCard = appendMessage("user", cmd, attLabel);
+    const attLabel = pendingAtts.length ? `📎 ${pendingAtts.map((a) => a.name).join(", ")}` : "";
+    const userCard = appendMessage("user", cmd, attLabel, [], null, { attachments: pendingAtts });
     updateLiveChatProgress("Understanding your request...", "QUEUED");
     resetInspector(cmd);
     syncInspectorVisibility("collapse_unless_pinned");
@@ -1271,17 +1454,35 @@
         body: JSON.stringify({
           command: cmd,
           conversation_id: state.activeConversationId,
-          attachments: atts,
+          attachments: pendingAtts,
           response_mode: state.responseMode || "auto",
           include_project_context: Boolean(state.includeProjectContext),
-          vault_doc_ids: citedDocs.map((d) => d.id),
+          vault_doc_ids: pendingCited.map((d) => d.id),
           project_id: state.activeProjectId || "",
         }),
       });
-      if (userCard && start.user_message_id) {
-        window.AriaAtelier?.attachUserMessageUI?.(userCard, cmd, start.user_message_id);
+      if (explicitText === null) {
+        state.promptHistory.unshift(cmd);
+        state.historyIndex = -1;
+        inputEl.value = "";
+        inputEl.style.height = "auto";
       }
-      window.AriaAtelier?.clearDraftForConv?.(prevConvId || start.conversation_id);
+      if (!hasExplicitAtts) {
+        state.attachments = [];
+        state.citedVaultDocs = [];
+        renderAttachments();
+      }
+      if (userCard) {
+        userCard.dataset.role = "user";
+        if (start.user_message_id) userCard.dataset.msgId = String(start.user_message_id);
+        if (start.task_id) userCard.dataset.taskId = String(start.task_id);
+        if (start.user_message_id) {
+          window.AriaAtelier?.attachUserMessageUI?.(userCard, cmd, start.user_message_id);
+        }
+      }
+      if (prevConvId) window.AriaAtelier?.clearDraftForConv?.(prevConvId);
+      if (start.conversation_id) window.AriaAtelier?.clearDraftForConv?.(start.conversation_id);
+      if (!prevConvId) window.AriaAtelier?.clearDraftForConv?.("");
       state.activeConversationId = start.conversation_id;
       localStorage.setItem("aria_active_conv_id", start.conversation_id);
       state.activeTask = {
@@ -1292,18 +1493,36 @@
         current_operation: "Understanding your request...",
         model_used: start.model,
         started_at: Date.now() / 1000,
+        attachments: pendingAtts,
       };
       // Immediately refresh sidebar so the active conversation appears right away!
       loadConversations();
-      connectTaskStream(start.task_id, 0);
+      connectTaskStream(start.task_id, 0, start.conversation_id, {
+        conversation_id: start.conversation_id,
+        command: cmd,
+        model_used: start.model,
+        attachments: pendingAtts,
+      });
       if (state.cancelPendingStart) {
         state.cancelPendingStart = false;
         api("/api/cancel", { method: "POST" }).catch(() => {});
       }
     } catch (e) {
       removeLiveChatProgress();
+      if (userCard && userCard.isConnected && !userCard.dataset.msgId) {
+        userCard.remove();
+        window.AriaAtelier?.refreshTimeline?.();
+      }
+      if (prevInputVal !== null) {
+        inputEl.value = prevInputVal;
+      }
+      if (!hasExplicitAtts) {
+        state.attachments = pendingAtts;
+        state.citedVaultDocs = pendingCited;
+        renderAttachments();
+      }
       setExecutionUI(false, "FAILED", "failed");
-      appendMessage("assistant", `Could not start task: ${e.message}`, "Error", [], { showRecovery: true, command: cmd });
+      appendMessage("assistant", `Could not start task: ${e.message}`, "Error", [], { showRecovery: true, command: cmd, attachments: pendingAtts }, { attachments: pendingAtts });
       toast(e.message, "err");
     } finally {
       $("#btn-send").disabled = false;
@@ -1409,11 +1628,13 @@
 
   async function selectConversation(convId, switchToCommand = true) {
     if (!convId) return;
+    const reqSeq = ++state.convLoadSeq;
     const prevConvId = state.activeConversationId;
     if (switchToCommand) state.userNavigated = true;
-    window.AriaAtelier?.saveConvScroll?.(state.activeConversationId);
+    window.AriaAtelier?.saveConvScroll?.(prevConvId);
     try {
       const res = await api(`/api/conversations/${encodeURIComponent(convId)}`);
+      if (reqSeq !== state.convLoadSeq) return;
       const conv = res.conversation;
       const snap = res.task_snapshot;
       state.activeConversationId = conv.id;
@@ -1439,6 +1660,12 @@
         if (r === "assistant" && !comps.length && /^(?:assistant|model|user|system)?$/i.test(txt)) return false;
         return true;
       });
+      const taskAttachmentsById = {};
+      for (const m of msgs) {
+        if (m.task_id && Array.isArray(m.attachments) && m.attachments.length) {
+          taskAttachmentsById[m.task_id] = m.attachments;
+        }
+      }
       if (!msgs.length) {
         $("#empty-welcome").classList.remove("hidden");
         window.AriaAtelier?.refreshWelcome?.();
@@ -1447,7 +1674,13 @@
         for (const m of msgs) {
           const meta = m.metadata || {};
           const arts = meta.artifacts || [];
+          const msgAtts = (Array.isArray(m.attachments) && m.attachments.length)
+            ? m.attachments
+            : (m.role === "assistant" ? (meta.attachments || taskAttachmentsById[m.task_id] || []) : []);
           const infoParts = [];
+          if (m.role === "user" && msgAtts.length) {
+            infoParts.push(`📎 ${msgAtts.map((a) => a.name).join(", ")}`);
+          }
           if (meta.model) infoParts.push(meta.model);
           if (meta.duration_ms) infoParts.push(`${(Number(meta.duration_ms) / 1000).toFixed(1)}s`);
           const isFailed = m.role === "assistant" && meta.success === false && !meta.needs_clarification;
@@ -1456,12 +1689,13 @@
             m.content,
             infoParts.join(" • "),
             arts,
-            isFailed ? { showRecovery: true, command: meta.command || "" } : null,
+            isFailed ? { showRecovery: true, command: meta.command || "", attachments: msgAtts } : null,
             {
               components: meta.components || [],
               activity: meta.activity || [],
               messageId: m.id,
               taskId: m.task_id || "",
+              attachments: msgAtts,
               widgetState: meta.widget_state || null,
               contract: meta.contract || null,
               verification: meta.verification || null,
@@ -1481,9 +1715,38 @@
 
       if (snap && ACTIVE_STATES.has(snap.state)) {
         state.activeTask = snap;
-        updateLiveChatProgress(snap.current_operation || "Task is running...", snap.state);
+        const alreadyPersisted = Boolean(snap.task_id && msgs.some((m) => m.role === "assistant" && m.task_id === snap.task_id));
+        if (!alreadyPersisted) {
+          const liveSt = state.taskStreamState[snap.task_id] || {};
+          const snapText = String(snap.streamed_text || "");
+          const bufText = String(liveSt.text || "");
+          const bestText = snapText.length >= bufText.length ? snapText : bufText;
+          const bestComps = (snap.components && snap.components.length) ? snap.components : (liveSt.components || []);
+          const bestAct = (snap.activity && snap.activity.length) ? snap.activity : (liveSt.activity || []);
+          const bestArts = (snap.artifacts && snap.artifacts.length) ? snap.artifacts : (liveSt.artifacts || []);
+          state.taskStreamState[snap.task_id] = {
+            convId: conv.id,
+            text: bestText,
+            finalAnswer: liveSt.finalAnswer || "",
+            components: [...bestComps],
+            activity: [...bestAct],
+            artifacts: [...bestArts],
+            attachments: snap.attachments || taskAttachmentsById[snap.task_id] || liveSt.attachments || [],
+            command: snap.command || liveSt.command || "",
+            model: snap.model_used || liveSt.model || "",
+          };
+          if (snap.last_seq) {
+            state.lastEventSeq[snap.task_id] = Math.max(Number(state.lastEventSeq[snap.task_id] || 0), Number(snap.last_seq || 0));
+          }
+          if (bestText || bestComps.length || bestAct.length) {
+            const card = ensureLiveAssistantCardForTask(snap.task_id, conv.id);
+            renderLiveCardFromStreamState(card, state.taskStreamState[snap.task_id], true);
+          } else {
+            updateLiveChatProgress(snap.current_operation || "Task is running...", snap.state);
+          }
+        }
         if (state.activeStreamTaskId !== snap.task_id || !state.activeEventSource) {
-          connectTaskStream(snap.task_id, state.lastEventSeq[snap.task_id] || 0);
+          connectTaskStream(snap.task_id, state.lastEventSeq[snap.task_id] || 0, conv.id, snap);
         }
       } else {
         removeLiveChatProgress();
@@ -1492,11 +1755,14 @@
       renderActiveTaskBanner();
       loadConversations();
     } catch (e) {
-      toast(`Could not load conversation: ${e.message}`, "err");
+      if (reqSeq === state.convLoadSeq) {
+        toast(`Could not load conversation: ${e.message}`, "err");
+      }
     }
   }
 
   async function createNewChat() {
+    const reqSeq = ++state.convLoadSeq;
     state.userNavigated = true;
     window.AriaAtelier?.saveConvScroll?.(state.activeConversationId);
     try {
@@ -1505,6 +1771,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ title: "New Chat", project_id: state.activeProjectId || "" }),
       });
+      if (reqSeq !== state.convLoadSeq) return;
       const conv = res.conversation;
       state.activeConversationId = conv.id;
       localStorage.setItem("aria_active_conv_id", conv.id);

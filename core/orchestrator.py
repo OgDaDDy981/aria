@@ -31,6 +31,7 @@ from core.canvas_schema import (
 from core.content_validator import ContentValidator, sanitize_model_output
 from core.contracts import (
     DeliverableType,
+    FailureCategory,
     IntentCategory,
     OutcomeStatus,
     ResponseMode,
@@ -51,6 +52,7 @@ from core.intent import (
     detect_document_request,
     detect_domain_ambiguity,
     generate_smart_filename,
+    is_document_followup,
     normalize_informal_command,
 )
 from core.prompts import EXECUTION_ORCHESTRATOR_PROMPT, build_chat_system_prompt
@@ -227,12 +229,22 @@ class Orchestrator:
             pass
 
     @staticmethod
-    def _extract_attachment_bundle(attachments: list[dict[str, Any]], command: str = "") -> dict[str, Any]:
+    def _extract_attachment_bundle(
+        attachments: list[dict[str, Any]],
+        command: str = "",
+        *,
+        scope_hint: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Use shared core/document_intel.py extractor for structured grounding & coverage tracking."""
         if not attachments:
             return {"docs": [], "sources": [], "manifest": {}, "context_text": "", "has_unreadable": False, "all_unreadable": False}
         from core.document_intel import build_grounded_document_context
-        return build_grounded_document_context(attachments, command=command, token_budget=2400)
+        return build_grounded_document_context(
+            attachments,
+            command=command,
+            token_budget=2400,
+            scope_hint=scope_hint,
+        )
 
     @staticmethod
     def _attachment_context_preview(attachments: list[dict[str, Any]]) -> str:
@@ -324,26 +336,56 @@ class Orchestrator:
                 conversation_id=conversation_id,
                 exclude_message_id=current_message_id,
             )
-            # Resolve explicit current attachments OR valid persistent document follow-ups from this conversation
+            # Resolve explicit current attachments OR validated persistent document follow-ups from this conversation
+            prior_doc = context_bundle.get("prior_document_context") if isinstance(context_bundle, dict) else None
             effective_attachments = list(attachments or [])
-            if not effective_attachments and (context_bundle.get("active_attachments") or []):
-                if re.search(
-                    r"\b(?:attached|uploaded|this\s+(?:pdf|file|document|sheet|tutorial)|that\s+(?:pdf|file|document)|"
-                    r"the\s+(?:pdf|file|document|tutorial|worksheet)|tutorial\s+\d+|question\s+\d+|remaining\s+questions?|rest\s+of)\b",
-                    effective_command,
-                    re.IGNORECASE,
-                ):
-                    for prev_att in context_bundle.get("active_attachments") or []:
-                        if prev_att.get("exists") and prev_att.get("path"):
-                            effective_attachments.append({"name": prev_att["name"], "path": prev_att["path"]})
-                        elif prev_att.get("path"):
-                            # Keep descriptor so missing-file status is reported honestly instead of hallucinating
-                            effective_attachments.append({"name": prev_att["name"], "path": prev_att["path"]})
+            if not effective_attachments:
+                is_doc_fu = is_document_followup(effective_command, prior_doc, has_attachments=False)
+                active_atts = context_bundle.get("active_attachments") or []
+                if not is_doc_fu and active_atts:
+                    is_doc_fu = is_document_followup(
+                        effective_command,
+                        {"attachments": active_atts, "command": ""},
+                        has_attachments=False,
+                    )
+                if is_doc_fu:
+                    src_atts = (prior_doc.get("attachments") if isinstance(prior_doc, dict) else None) or active_atts
+                    for prev_att in src_atts or []:
+                        if isinstance(prev_att, dict) and prev_att.get("path"):
+                            effective_attachments.append({"name": prev_att.get("name", ""), "path": prev_att["path"]})
 
-            att_bundle = self._extract_attachment_bundle(effective_attachments, effective_command)
+            clean_extra = str(extra_context or "").strip()
+            prelim_context = "\n\n".join(p for p in (ctx_snippet, clean_extra[:2000]) if p)
+
+            # Build authoritative TaskContract before document extraction / tool selection so follow-up scope & formatting flow down cleanly
+            contract = build_task_contract(
+                effective_command,
+                context_text=prelim_context,
+                context_bundle=context_bundle,
+                attachments=effective_attachments,
+                inference_manager=self.inference,
+                requested_mode=requested_mode,
+            )
+            if not effective_attachments and contract.sources:
+                effective_attachments = [
+                    {"name": s.get("name", ""), "path": s["path"]}
+                    for s in contract.sources
+                    if isinstance(s, dict) and s.get("path")
+                ]
+
+            att_bundle = self._extract_attachment_bundle(
+                effective_attachments,
+                effective_command,
+                scope_hint=dict(contract.scope or {}) or None,
+            )
+            if att_bundle.get("sources"):
+                contract.sources = list(att_bundle["sources"])
+                contract.relevant_sources = list(att_bundle["sources"])
+            if att_bundle.get("manifest"):
+                contract.coverage = dict(att_bundle["manifest"])
+
             att_ctx = str(att_bundle.get("context_text") or "")
             reference_context = self._format_non_authoritative_context(context_bundle, att_ctx)
-            clean_extra = str(extra_context or "").strip()
             if clean_extra:
                 reference_context = (
                     f"{reference_context}\n\n"
@@ -352,16 +394,6 @@ class Orchestrator:
                     f"[USER-SELECTED WORKSPACE / VAULT CONTEXT END]"
                 ).strip()
             combined_context = "\n\n".join(p for p in (ctx_snippet, att_ctx, clean_extra[:2000]) if p)
-
-            # Build authoritative TaskContract before any tool selection or planning
-            contract = build_task_contract(
-                effective_command,
-                context_text=combined_context,
-                context_bundle=context_bundle,
-                attachments=effective_attachments,
-                inference_manager=self.inference,
-                requested_mode=requested_mode,
-            )
             if isinstance(pending_clarification, dict) and pending_clarification.get("constraints"):
                 for ck, cv in (pending_clarification.get("constraints") or {}).items():
                     contract.constraints.setdefault(ck, cv)
@@ -704,9 +736,10 @@ class Orchestrator:
             contract=contract,
         )
         req_fmt = str(getattr(contract, "formatting", "") or "").strip()
-        fmt_rule = f"\nREQUIRED OUTPUT FORMAT PER ITEM: {req_fmt}" if req_fmt else ""
+        fmt_rule = f"REQUIRED OUTPUT FORMAT PER ITEM (FOLLOW STRICTLY): {req_fmt}" if req_fmt else ""
         item_texts = dict(manifest.get("item_texts") or {})
         short_labels = dict(manifest.get("short_labels") or {})
+        target_secs = [str(s) for s in (manifest.get("target_sections") or []) if str(s).strip()]
         doc_ctx_block = str(att_bundle.get("context_text") or "").strip()
         msg_id = f"msg-{ctx.task_id}"
 
@@ -714,98 +747,215 @@ class Orchestrator:
             return str(short_labels.get(iid) or iid)
 
         prof_cfg = self._inference_profile_dict()
-        prof_ctx = int(prof_cfg.get("num_ctx") or 4096)
-        prof_predict = min(4096, max(1200, int(prof_cfg.get("num_predict") or prof_cfg.get("max_tokens") or 2048)))
-        detailed_fmt = bool(req_fmt and re.search(r"\b(?:step[\s\-]?by[\s\-]?step|proof|derive|full\s+working|explain|verify)\b", req_fmt, re.I))
+        effective_ctx = max(2048, int(prof_cfg.get("num_ctx") or 4096))
+        prof_predict = min(4096, max(768, int(prof_cfg.get("num_predict") or prof_cfg.get("max_tokens") or 2048)))
+        detailed_fmt = bool(
+            req_fmt and re.search(r"\b(?:step[\s\-]?by[\s\-]?step|proof|derive|full\s+working|explain|verify|given|formula)\b", req_fmt, re.I)
+        )
+        batch_cap = (
+            (2 if detailed_fmt else 3)
+            if effective_ctx <= 2500
+            else ((3 if detailed_fmt else 4) if effective_ctx <= 4500 else (4 if detailed_fmt else 5))
+        )
+        tok_per_item = 420 if detailed_fmt else 300
+        sys_toks = max(80, (len(sys_prompt or "") + 3) // 4)
+        min_input_reserve = 780 if effective_ctx <= 2500 else 1200
+        max_safe_out = max(650, min(prof_predict, effective_ctx - sys_toks - min_input_reserve - 96))
 
-        def _stream_doc_prompt(prompt_body: str, max_tok: int = 2600, started: bool = False) -> tuple[str, bool]:
-            trim_budget = max(768, prof_ctx - max_tok - (len(sys_prompt) // 4) - 180)
+        answer_started_emitted = False
+
+        def _stream_doc_prompt(
+            prompt_body: str,
+            *,
+            include_full_doc: bool = False,
+            max_tok: int = 1200,
+        ) -> dict[str, Any]:
+            nonlocal answer_started_emitted
+            safe_tok = max(600, min(int(max_tok or 1200), max_safe_out))
+            trim_budget = max(560, effective_ctx - safe_tok - sys_toks - 96)
+
+            protected_parts = [p for p in (fmt_rule, f"USER REQUEST:\n{prompt_body}") if p]
+            protected_text = "\n\n".join(protected_parts).strip()
+            prot_toks = max(64, (len(protected_text) + 3) // 4)
+            avail_ref_toks = max(0, trim_budget - prot_toks - 72)
+
+            doc_header = f"[GROUNDED DOCUMENT(S): {doc_names}" + (f" | TARGET SCOPE: {', '.join(target_secs)}" if target_secs else "") + "]"
+            if include_full_doc or not expected_items:
+                max_ref_chars = max(600, avail_ref_toks * 3)
+                ref_piece = doc_ctx_block[:max_ref_chars] if doc_ctx_block else doc_header
+            elif avail_ref_toks >= 260 and doc_ctx_block:
+                max_ref_chars = min(1400, max(240, (avail_ref_toks - 120) * 3))
+                ref_piece = f"{doc_header}\n{doc_ctx_block[:max_ref_chars]}"
+            else:
+                ref_piece = doc_header
+
+            full_user_content = f"{ref_piece}\n\n{protected_text}".strip() if ref_piece else protected_text
             hist_clean = [
-                {"role": m["role"], "content": m["content"]}
-                for m in (history_messages or [])
+                {"role": m["role"], "content": m["content"], "_truncatable": True}
+                for m in (history_messages or [])[-4:]
                 if m.get("role") in ("user", "assistant") and m.get("content")
             ]
-            max_doc_chars = max(1800, (trim_budget - 450) * 3)
-            bounded_doc = doc_ctx_block[:max_doc_chars]
-            raw_msgs = hist_clean + [{
-                "role": "user",
-                "content": (
-                    f"{bounded_doc}{fmt_rule}\n\n"
-                    f"USER REQUEST: {prompt_body}"
-                ),
-            }]
-            msgs = self._trim_messages(raw_msgs, token_budget=trim_budget)
-            if started:
+
+            if not answer_started_emitted:
                 emit({"type": "answer_started", "message_id": msg_id, "response_mode": contract.response_mode})
-            ctx.inference_calls += 1
-            buf: list[str] = []
-            last_flush = time.perf_counter()
+                answer_started_emitted = True
 
-            def on_tok(delta: str, count: int) -> None:
-                nonlocal last_flush
-                buf.append(delta)
-                now = time.perf_counter()
-                if len(buf) >= 6 or (now - last_flush) >= 0.075:
+            last_resp: LLMResponse | None = None
+            last_text = ""
+            for attempt in (0, 1):
+                raw_msgs = (
+                    [{"role": "user", "content": protected_text, "_protected": True}]
+                    if attempt == 1 and last_resp is not None and self._classify_llm_failure(last_resp) == FailureCategory.CONTEXT_OVERFLOW
+                    else hist_clean + [{"role": "user", "content": full_user_content, "_protected": True}]
+                )
+                msgs = self._trim_messages(raw_msgs, token_budget=trim_budget)
+                ctx.inference_calls += 1
+                buf: list[str] = []
+                last_flush = time.perf_counter()
+                streamed_chars = 0
+
+                def on_tok(delta: str, count: int) -> None:
+                    nonlocal last_flush, streamed_chars
+                    buf.append(delta)
+                    streamed_chars += len(delta)
+                    now = time.perf_counter()
+                    if len(buf) >= 6 or (now - last_flush) >= 0.075:
+                        chunk = "".join(buf)
+                        buf.clear()
+                        last_flush = now
+                        emit({"type": "answer_delta", "message_id": msg_id, "delta": chunk})
+
+                resp = self._call_structured_chat(
+                    messages=msgs,
+                    system_prompt=sys_prompt,
+                    max_tokens=safe_tok,
+                    on_token=on_tok,
+                    cancel_event=ctx.cancel_event,
+                    ctx=ctx,
+                )
+                if buf:
                     chunk = "".join(buf)
-                    buf.clear()
-                    last_flush = now
+                    streamed_chars += len(chunk)
                     emit({"type": "answer_delta", "message_id": msg_id, "delta": chunk})
+                    buf.clear()
+                ctx.total_tokens += getattr(resp, "tokens_used", 0) or 0
+                last_resp = resp
+                last_text = sanitize_model_output(getattr(resp, "text", "") or "")
+                fail_cat = self._classify_llm_failure(resp)
 
-            resp = self._call_structured_chat(
-                messages=msgs,
-                system_prompt=sys_prompt,
-                max_tokens=max_tok,
-                on_token=on_tok,
-                cancel_event=ctx.cancel_event,
-                ctx=ctx,
-            )
-            if buf:
-                emit({"type": "answer_delta", "message_id": msg_id, "delta": "".join(buf)})
-                buf.clear()
-            ctx.total_tokens += getattr(resp, "tokens_used", 0) or 0
-            truncated_hit = bool(getattr(resp, "truncated", False) or getattr(resp, "done_reason", "") == "length")
-            return sanitize_model_output(getattr(resp, "text", "") or ""), truncated_hit
+                if getattr(resp, "user_cancelled", False) or ctx.cancel_event.is_set():
+                    return {
+                        "text": last_text,
+                        "truncated": False,
+                        "success": False,
+                        "cancelled": True,
+                        "error": "Cancelled by user.",
+                        "failure_category": "",
+                    }
+                if getattr(resp, "success", True):
+                    truncated_hit = bool(getattr(resp, "truncated", False) or getattr(resp, "done_reason", "") == "length")
+                    return {
+                        "text": last_text,
+                        "truncated": truncated_hit,
+                        "success": True,
+                        "cancelled": False,
+                        "error": "",
+                        "failure_category": FailureCategory.GENERATION_TRUNCATED if truncated_hit else "",
+                    }
+                # Only retry once if nothing has streamed yet and time budget permits
+                recoverable = fail_cat in (
+                    FailureCategory.INFERENCE_TIMEOUT,
+                    FailureCategory.CONTEXT_OVERFLOW,
+                    FailureCategory.MODEL_INFERENCE,
+                )
+                time_ok = (time.perf_counter() - t0) < min(180.0, ctx.max_wall_seconds - 25.0)
+                if attempt == 0 and recoverable and not streamed_chars and not last_text and time_ok:
+                    retry_lbl = (
+                        "Retrying with reduced reference context"
+                        if fail_cat == FailureCategory.CONTEXT_OVERFLOW
+                        else "Retrying local inference pass"
+                    )
+                    self._push_activity(ctx, emit, retry_lbl, "running", str(getattr(resp, "error", "") or "")[:120])
+                    continue
+                return {
+                    "text": last_text,
+                    "truncated": bool(getattr(resp, "truncated", False)),
+                    "success": False,
+                    "cancelled": False,
+                    "error": str(getattr(resp, "error", "") or "Local model inference failed."),
+                    "failure_category": fail_cat or FailureCategory.MODEL_INFERENCE,
+                }
+
+            return {
+                "text": last_text,
+                "truncated": False,
+                "success": False,
+                "cancelled": False,
+                "error": str(getattr(last_resp, "error", "") or "Local model inference failed."),
+                "failure_category": FailureCategory.MODEL_INFERENCE,
+            }
 
         emit({"type": "task_stage", "stage": "generating", "message": f"Analyzing {doc_names}..."})
         collected_parts: list[str] = []
         last_truncated = False
+        any_truncated = False
+        llm_failed = False
+        last_llm_error = ""
+        last_failure_category = ""
 
-        batch_cap = 4 if detailed_fmt else 5
-        tok_per_item = 440 if detailed_fmt else 320
-        if len(expected_items) > batch_cap:
+        obj_hdr = f"OBJECTIVE: {contract.objective or command}"
+        if expected_items and len(expected_items) > batch_cap:
             first_batch = expected_items[:batch_cap]
             first_lbls = [_human_lbl(iid) for iid in first_batch]
             first_prompts = "\n\n".join(item_texts[iid] for iid in first_batch if iid in item_texts)
-            b1_tok = min(prof_predict, max(950, tok_per_item * len(first_batch)))
+            b1_tok = min(max_safe_out, max(760, tok_per_item * len(first_batch)))
             p1 = (
-                f"{command}\n\n"
+                f"{obj_hdr}\n{command}\n\n"
                 f"Solve items {', '.join(first_lbls)} cleanly and substantively (use exact headings like "
                 f"'### {first_lbls[0]}'; a continuation pass will handle remaining items):\n{first_prompts}"
             )
-            part1, last_truncated = _stream_doc_prompt(p1, max_tok=b1_tok, started=True)
-            collected_parts.append(part1)
+            b_res = _stream_doc_prompt(p1, include_full_doc=False, max_tok=b1_tok)
+        elif expected_items:
+            all_lbls = [_human_lbl(iid) for iid in expected_items]
+            all_prompts = "\n\n".join(item_texts[iid] for iid in expected_items if iid in item_texts)
+            b1_tok = min(max_safe_out, max(820, tok_per_item * max(2, len(expected_items))))
+            p1 = (
+                f"{obj_hdr}\n{command}\n\n"
+                f"Solve items {', '.join(all_lbls)} cleanly and substantively (use headings for {', '.join(all_lbls)}):\n{all_prompts}"
+            )
+            b_res = _stream_doc_prompt(p1, include_full_doc=False, max_tok=b1_tok)
         else:
-            b1_tok = min(prof_predict, max(1050, tok_per_item * max(3, len(expected_items))))
-            lbl_hint = f" (use headings for {', '.join(_human_lbl(i) for i in expected_items)})" if expected_items else ""
-            part1, last_truncated = _stream_doc_prompt(f"{command}{lbl_hint}", max_tok=b1_tok, started=True)
-            collected_parts.append(part1)
+            b1_tok = min(max_safe_out, 1400)
+            b_res = _stream_doc_prompt(f"{obj_hdr}\n{command}", include_full_doc=True, max_tok=b1_tok)
+
+        if b_res["text"]:
+            collected_parts.append(b_res["text"])
+        last_truncated = bool(b_res["truncated"])
+        any_truncated = any_truncated or last_truncated
+        if not b_res["success"] and not b_res["cancelled"]:
+            llm_failed = True
+            last_llm_error = b_res["error"]
+            last_failure_category = b_res["failure_category"]
 
         full_text = "\n\n".join(p for p in collected_parts if p).strip()
         cov = evaluate_document_coverage(manifest, full_text, required_formatting=req_fmt) if expected_items else manifest
 
-        # Up to 2 bounded targeted continuations for missing, placeholder/incomplete, or truncated items
+        # Bounded targeted continuations for remaining, incomplete, format-missing, or length-truncated items
         cont_round = 0
+        max_cont_rounds = max(2, min(6, ((len(expected_items) + batch_cap - 1) // max(1, batch_cap)) + 1)) if expected_items else 0
+        no_progress_rounds = 0
         while (
             expected_items
+            and not llm_failed
             and (
                 cov.get("missing_items")
                 or cov.get("incomplete_items")
                 or cov.get("format_missing_items")
                 or last_truncated
             )
-            and cont_round < 2
+            and cont_round < max_cont_rounds
             and not ctx.cancel_event.is_set()
-            and (time.perf_counter() - t0) < min(120.0, ctx.max_wall_seconds - 20.0)
+            and (time.perf_counter() - t0) < min(240.0, ctx.max_wall_seconds - 18.0)
         ):
             rem_ids = list(dict.fromkeys(
                 list(cov.get("missing_items") or [])
@@ -817,41 +967,53 @@ class Orchestrator:
             rem_prompts = "\n\n".join(item_texts[iid] for iid in rem_ids if iid in item_texts)
             if not rem_prompts:
                 break
+            prev_sub = int(cov.get("substantive_count") or 0)
             cont_round += 1
             rem_lbls = [_human_lbl(iid) for iid in rem_ids]
-            rem_tok = min(prof_predict, max(800, tok_per_item * len(rem_ids)))
+            rem_tok = min(max_safe_out, max(720, tok_per_item * len(rem_ids)))
             self._push_activity(ctx, emit, f"Completing remaining items ({', '.join(rem_lbls)})", "running")
             emit({"type": "answer_delta", "message_id": msg_id, "delta": "\n\n"})
             p_cont = (
+                f"{obj_hdr}\n"
                 f"Continue and write complete, substantive solutions ONLY for: {', '.join(rem_lbls)} "
                 f"(use headings matching '{rem_lbls[0]}') for: {command}\n"
                 f"Do NOT repeat items already solved completely, and NEVER write placeholders.\n\n{rem_prompts}"
             )
-            part, last_truncated = _stream_doc_prompt(p_cont, max_tok=rem_tok, started=False)
-            if part:
-                collected_parts.append(part)
+            b_cont = _stream_doc_prompt(p_cont, include_full_doc=False, max_tok=rem_tok)
+            if b_cont["text"]:
+                collected_parts.append(b_cont["text"])
                 full_text = "\n\n".join(p for p in collected_parts if p).strip()
+            last_truncated = bool(b_cont["truncated"])
+            any_truncated = any_truncated or last_truncated
+            if not b_cont["success"] and not b_cont["cancelled"]:
+                llm_failed = True
+                last_llm_error = b_cont["error"]
+                last_failure_category = b_cont["failure_category"]
+                self._push_activity(ctx, emit, f"Batch {cont_round} failed", "failed", last_llm_error[:120])
+                break
             cov = evaluate_document_coverage(manifest, full_text, required_formatting=req_fmt)
             self._push_activity(ctx, emit, f"Completed batch {cont_round}", "completed")
+            if int(cov.get("substantive_count") or 0) <= prev_sub and not b_cont["text"]:
+                no_progress_rounds += 1
+                if no_progress_rounds >= 1:
+                    break
 
         unread_notes: list[str] = []
         for s in sources:
             if s.get("truncated") and s.get("truncation_note"):
                 unread_notes.append(f"{s.get('name', 'Document')}: {s['truncation_note']}")
-            elif s.get("unread_pages_count"):
+            elif s.get("unread_pages_count") or s.get("unreadable_pages"):
+                up_list = list(s.get("unreadable_pages") or [])
+                ucnt = int(s.get("unread_pages_count") or len(up_list))
+                up_str = f" (page(s) {', '.join(str(p) for p in up_list[:6])})" if up_list else ""
                 unread_notes.append(
-                    f"{s.get('name', 'Document')}: {s['unread_pages_count']} page(s) contained no extractable text (possibly scanned images without OCR)."
+                    f"{s.get('name', 'Document')}: {ucnt} page(s){up_str} contained no extractable text (possibly scanned images without OCR)."
                 )
-        if unread_notes and "truncat" not in full_text.lower() and "unreadable" not in full_text.lower():
+        if unread_notes and "truncat" not in full_text.lower() and "extractable text" not in full_text.lower():
             full_text = (full_text + "\n\n> **Source Coverage Notice:** " + " ".join(unread_notes)).strip()
 
-        emit({"type": "answer_completed", "message_id": msg_id, "content": full_text})
-
-        contract.coverage = cov
-        contract.sources = sources
-        emit({"type": "document_coverage", "coverage": cov, "sources": sources})
-
         if ctx.cancel_event.is_set():
+            emit({"type": "answer_completed", "message_id": msg_id, "cancelled": True, "content": full_text})
             return ExecutionResult(
                 command=command,
                 success=False,
@@ -865,12 +1027,72 @@ class Orchestrator:
                 response_mode=contract.response_mode,
             )
 
+        if llm_failed and not full_text.strip():
+            fail_msg = _friendly_error_summary(last_llm_error or "Local inference failed.")
+            contract.coverage = cov
+            contract.sources = sources
+            emit({"type": "answer_completed", "message_id": msg_id, "content": fail_msg})
+            v_dict = {
+                "verified": False,
+                "summary": fail_msg,
+                "checks": [],
+                "outcomes": [],
+                "overall_status": "failed",
+                "verified_basis": "none",
+                "delivery_stage": "generation",
+                "sources": sources,
+                "coverage": cov,
+                "failure_category": last_failure_category or FailureCategory.MODEL_INFERENCE,
+                "trace_id": ctx.task_id,
+            }
+            emit({"type": "verification_result", **v_dict})
+            emit({"type": "final_answer", "content": fail_msg, "verified": False, "verification": v_dict, "sources": sources, "coverage": cov})
+            dur = int((time.perf_counter() - t0) * 1000)
+            return ExecutionResult(
+                command=command,
+                success=False,
+                partial_success=False,
+                summary=fail_msg,
+                final_output=fail_msg,
+                error=last_llm_error or fail_msg,
+                verification=v_dict,
+                total_duration_ms=dur,
+                timings={"total_ms": dur, "inference_calls": ctx.inference_calls},
+                activity=list(ctx.activity),
+                contract=contract.to_dict(),
+                response_mode=contract.response_mode,
+            )
+
+        if llm_failed and full_text.strip():
+            full_text = (
+                f"{full_text}\n\n> **Partial Generation Notice:** Some remaining items could not be completed "
+                f"because local inference failed ({_friendly_error_summary(last_llm_error)}). Completed solutions above are preserved."
+            ).strip()
+
+        emit({"type": "answer_completed", "message_id": msg_id, "content": full_text})
+
+        contract.coverage = cov
+        contract.sources = sources
+        emit({"type": "document_coverage", "coverage": cov, "sources": sources})
+
         vrep = self.verifier.verify_task(
             command, [], task_id=ctx.task_id, conversation_id=ctx.conversation_id,
             contract=contract, final_output=full_text,
         )
-        is_partial = vrep.overall_status == "partial" or cov.get("status") == "partial"
-        overall_ok = bool(vrep.verified) and not is_partial
+        is_partial = bool(vrep.overall_status == "partial" or cov.get("status") == "partial" or (llm_failed and bool(full_text.strip())))
+        overall_ok = bool(vrep.verified) and not is_partial and not llm_failed
+        fail_cat = ""
+        if not overall_ok:
+            if last_failure_category:
+                fail_cat = last_failure_category
+            elif all_unreadable:
+                fail_cat = FailureCategory.EXTRACTION
+            elif unresolved_scopes:
+                fail_cat = FailureCategory.SCOPE_RESOLUTION
+            elif any_truncated:
+                fail_cat = FailureCategory.GENERATION_TRUNCATED
+            else:
+                fail_cat = FailureCategory.VERIFY
         v_dict = {
             "verified": bool(overall_ok),
             "summary": vrep.summary,
@@ -881,7 +1103,7 @@ class Orchestrator:
             "delivery_stage": vrep.delivery_stage,
             "sources": sources,
             "coverage": cov,
-            "failure_category": "" if overall_ok else ("extraction" if all_unreadable else "verify"),
+            "failure_category": fail_cat,
             "trace_id": ctx.task_id,
         }
         emit({"type": "verification_result", **v_dict})
@@ -893,7 +1115,7 @@ class Orchestrator:
             partial_success=is_partial,
             summary=vrep.summary,
             final_output=full_text,
-            error="" if overall_ok else ("; ".join(vrep.failures) or vrep.summary),
+            error="" if overall_ok else (last_llm_error or "; ".join(vrep.failures) or vrep.summary),
             verification=v_dict,
             total_duration_ms=dur,
             timings={"total_ms": dur, "inference_calls": ctx.inference_calls},
@@ -901,6 +1123,24 @@ class Orchestrator:
             contract=contract.to_dict(),
             response_mode=contract.response_mode,
         )
+
+    @staticmethod
+    def _classify_llm_failure(resp: Any) -> str:
+        """Classify LLMResponse failures or length truncations into standard FailureCategory values."""
+        if resp is None:
+            return FailureCategory.MODEL_INFERENCE
+        if getattr(resp, "user_cancelled", False):
+            return ""
+        if not getattr(resp, "success", True):
+            err_low = str(getattr(resp, "error", "") or "").lower()
+            if "timeout" in err_low or "timed out" in err_low:
+                return FailureCategory.INFERENCE_TIMEOUT
+            if any(k in err_low for k in ("context", "num_ctx", "token limit", "exceeds", "too long", "overflow")):
+                return FailureCategory.CONTEXT_OVERFLOW
+            return FailureCategory.MODEL_INFERENCE
+        if bool(getattr(resp, "truncated", False) or getattr(resp, "done_reason", "") == "length"):
+            return FailureCategory.GENERATION_TRUNCATED
+        return ""
 
     def _inference_profile_dict(self) -> dict[str, Any]:
         """Extract the profile dict from `inference.get_profile_config()` (handles `(name, cfg, reason)` tuple or `cfg` dict)."""
@@ -2443,11 +2683,11 @@ class Orchestrator:
             sys_prompt = f"{sys_prompt}\n\n{combined_context}"
         chat_msgs: list[dict[str, Any]] = [
             *[
-                {"role": m["role"], "content": m["content"]}
+                {"role": m["role"], "content": m["content"], "_truncatable": True}
                 for m in (history_messages or [])
                 if m.get("role") in ("user", "assistant") and m.get("content")
             ],
-            {"role": "user", "content": command},
+            {"role": "user", "content": command, "_protected": True},
         ]
         msg_id = f"msg-{ctx.task_id}"
         step_records: list[dict[str, Any]] = []
@@ -2493,7 +2733,14 @@ class Orchestrator:
             )
         )
         _c_cfg = self._inference_profile_dict()
-        _chat_budget = max(768, int(_c_cfg.get("num_ctx") or 4096) - chat_max_tokens - (len(sys_prompt) // 4) - 180)
+        _eff_ctx = max(2048, int(_c_cfg.get("num_ctx") or 4096))
+        _sys_toks = max(80, (len(sys_prompt or "") + 3) // 4)
+        _min_chat_in = 520 if _eff_ctx <= 2500 else 900
+        chat_max_tokens = min(
+            chat_max_tokens,
+            max(520, _eff_ctx - _sys_toks - _min_chat_in - 96),
+        )
+        _chat_budget = max(480, _eff_ctx - chat_max_tokens - _sys_toks - 96)
         trimmed_chat_msgs = self._trim_messages(chat_msgs, token_budget=_chat_budget)
         resp = self._call_structured_chat(
             messages=trimmed_chat_msgs,
@@ -2525,12 +2772,31 @@ class Orchestrator:
             )
         if not resp.success:
             msg = _friendly_error_summary(resp.error or "Inference error")
+            fail_cat = self._classify_llm_failure(resp) or FailureCategory.MODEL_INFERENCE
+            partial_txt = sanitize_model_output(resp.text or "")
+            out_txt = f"{partial_txt}\n\n> **Error Notice:** {msg}".strip() if partial_txt else msg
+            v_dict = {
+                "verified": False,
+                "summary": msg,
+                "checks": [],
+                "outcomes": [],
+                "overall_status": "failed",
+                "verified_basis": "none",
+                "delivery_stage": "generation",
+                "failure_category": fail_cat,
+                "trace_id": ctx.task_id,
+            }
+            emit({"type": "answer_completed", "message_id": msg_id, "content": out_txt, "components": list(ctx.components)})
+            emit({"type": "verification_result", **v_dict})
+            emit({"type": "final_answer", "content": out_txt, "verified": False, "verification": v_dict, "components": list(ctx.components)})
             return ExecutionResult(
                 command=command,
                 success=False,
+                partial_success=bool(partial_txt),
                 summary=msg,
-                final_output=msg,
+                final_output=out_txt,
                 error=resp.error or "Inference error",
+                verification=v_dict,
                 total_duration_ms=dur,
                 components=list(ctx.components),
                 contract=contract.to_dict(),
@@ -2538,6 +2804,12 @@ class Orchestrator:
             )
 
         ans = sanitize_model_output(resp.text)
+        was_truncated = bool(getattr(resp, "truncated", False) or getattr(resp, "done_reason", "") == "length")
+        if was_truncated and ans and "token limit" not in ans.lower():
+            ans = (
+                f"{ans}\n\n> **Response Length Notice:** Generation reached the local token limit "
+                f"and may be incomplete. Ask me to continue if you want the remaining details."
+            ).strip()
         ans = self._process_chat_embedded_visuals(
             command=command,
             ans=ans,
@@ -2556,26 +2828,32 @@ class Orchestrator:
             components=list(ctx.components),
             final_output=ans,
         )
-        ok_final = bool(ans) and ans.lower() not in ("assistant", "user", "system", "model") and vrep.verified
-        emit({"type": "verification_result", "verified": ok_final, "summary": vrep.summary, "checks": vrep.checks, "outcomes": vrep.outcomes, "overall_status": vrep.overall_status, "verified_basis": vrep.verified_basis, "delivery_stage": vrep.delivery_stage})
+        ok_final = bool(ans) and ans.lower() not in ("assistant", "user", "system", "model") and vrep.verified and not was_truncated
+        v_dict = {
+            "verified": ok_final,
+            "summary": vrep.summary,
+            "checks": vrep.checks,
+            "outcomes": vrep.outcomes,
+            "overall_status": "partial" if was_truncated and ans else vrep.overall_status,
+            "verified_basis": vrep.verified_basis,
+            "delivery_stage": vrep.delivery_stage,
+            "truncated": was_truncated,
+            "done_reason": getattr(resp, "done_reason", ""),
+            "failure_category": FailureCategory.GENERATION_TRUNCATED if was_truncated else ("" if ok_final else FailureCategory.VERIFY),
+            "trace_id": ctx.task_id,
+        }
+        emit({"type": "verification_result", **v_dict})
         emit({"type": "answer_completed", "message_id": msg_id, "content": ans, "components": list(ctx.components)})
-        emit({"type": "final_answer", "content": ans, "verified": ok_final, "components": list(ctx.components)})
+        emit({"type": "final_answer", "content": ans, "verified": ok_final, "verification": v_dict, "components": list(ctx.components)})
         return ExecutionResult(
             command=command,
             success=ok_final,
+            partial_success=bool(was_truncated and ans),
             steps=step_records,
             summary=vrep.summary if not ok_final else "Responded via local model.",
             final_output=ans,
-            error="" if ok_final else ("; ".join(vrep.failures) or "Response contract verification incomplete"),
-            verification={
-                "verified": ok_final,
-                "summary": vrep.summary,
-                "checks": vrep.checks,
-                "outcomes": vrep.outcomes,
-                "overall_status": vrep.overall_status,
-                "verified_basis": vrep.verified_basis,
-                "delivery_stage": vrep.delivery_stage,
-            },
+            error="" if ok_final else ("; ".join(vrep.failures) or ("Response reached local output token limit" if was_truncated else "Response contract verification incomplete")),
+            verification=v_dict,
             total_duration_ms=dur,
             timings={
                 "total_ms": dur,
@@ -2583,6 +2861,8 @@ class Orchestrator:
                 "tokens_used": resp.tokens_used,
                 "tokens_per_sec": resp.tokens_per_sec,
                 "ttft_ms": resp.ttft_ms,
+                "truncated": was_truncated,
+                "done_reason": getattr(resp, "done_reason", ""),
             },
             components=list(ctx.components),
             activity=list(ctx.activity),
@@ -3457,16 +3737,32 @@ class Orchestrator:
 
     @staticmethod
     def _trim_messages(messages: list[dict[str, Any]], token_budget: int = 3400) -> list[dict[str, Any]]:
-        """Token-aware message trimmer preserving system/latest-user anchors, tool pairs, and formatting blocks."""
+        """Token-aware message trimmer preserving system anchors, protected instructions/questions, and tool pairs."""
         if not messages:
             return []
+
+        def _strip_flags(m: dict[str, Any]) -> dict[str, Any]:
+            return {k: v for k, v in m.items() if k not in ("_protected", "_truncatable")}
 
         def _toks(m: dict[str, Any]) -> int:
             return max(8, (len(str(m.get("content") or "")) + len(str(m.get("tool_calls") or "")) + 3) // 4)
 
-        def _safe_clip_content(text: str, max_chars: int) -> str:
+        def _safe_clip_content(text: str, max_chars: int, *, preserve_tail: bool = False) -> str:
             if len(text) <= max_chars:
                 return text
+            if preserve_tail and max_chars >= 360:
+                # Preserve top objective/formatting header AND bottom active questions/constraints
+                head_chars = max(140, int(max_chars * 0.42))
+                tail_chars = max(160, max_chars - head_chars - 44)
+                head_sl = text[:head_chars]
+                tail_sl = text[-tail_chars:]
+                nl_h = head_sl.rfind("\n")
+                if nl_h > head_chars // 2:
+                    head_sl = head_sl[:nl_h].rstrip()
+                nl_t = tail_sl.find("\n")
+                if nl_t != -1 and nl_t < len(tail_sl) // 3:
+                    tail_sl = tail_sl[nl_t + 1:].lstrip()
+                return f"{head_sl}\n[...middle reference context trimmed for token budget...]\n{tail_sl}"
             sl = text[:max_chars]
             if sl.count("$$") % 2 == 1:
                 idx = sl.rfind("$$")
@@ -3483,16 +3779,17 @@ class Orchestrator:
 
         budget = max(320, int(token_budget or 3400))
         if sum(_toks(m) for m in messages) <= budget:
-            return list(messages)
+            return [_strip_flags(m) for m in messages]
 
         # Keep explicit leading system prompt(s) if present; otherwise head is empty so latest turns fit cleanly
         head_len = 0
         while head_len < len(messages) and messages[head_len].get("role") == "system":
             head_len += 1
-        head = [dict(m) for m in messages[:head_len]]
+        head = [_strip_flags(m) for m in messages[:head_len]]
         tail = messages[head_len:]
-        if not tail:
-            tail = [dict(head.pop())]
+        if not tail and head:
+            tail = [dict(messages[head_len - 1])]
+            head = head[:-1]
 
         # Group tool_call assistant turns with their immediate tool result messages so pairs stay intact
         groups: list[list[dict[str, Any]]] = []
@@ -3512,12 +3809,26 @@ class Orchestrator:
                 i += 1
 
         head_toks = sum(_toks(m) for m in head)
-        # Guarantee the latest turn/group is always preserved (clipping safely only if it alone exceeds budget)
+        # Drop _truncatable historical turns (oldest first) BEFORE touching protected or latest messages
+        total_now = head_toks + sum(_toks(m) for g in groups for m in g)
+        if total_now > budget and len(groups) > 1:
+            filtered: list[list[dict[str, Any]]] = []
+            last_idx = len(groups) - 1
+            for idx_g, grp in enumerate(groups):
+                is_trunc = idx_g < last_idx and all(bool(m.get("_truncatable")) and not bool(m.get("_protected")) for m in grp)
+                if total_now > budget and is_trunc:
+                    total_now -= sum(_toks(m) for m in grp)
+                    continue
+                filtered.append(grp)
+            groups = filtered
+
+        # Walk from newest to oldest, always preserving protected / latest group (middle-clipping if needed)
         kept_rev: list[dict[str, Any]] = []
         used = head_toks
         for idx_g, grp in enumerate(reversed(groups)):
             g_toks = sum(_toks(m) for m in grp)
-            if idx_g == 0:
+            is_prot = idx_g == 0 or any(bool(m.get("_protected")) for m in grp)
+            if is_prot:
                 if used + g_toks > budget:
                     avail_toks = max(180, budget - used)
                     max_chars_last = max(600, avail_toks * 3)
@@ -3525,16 +3836,22 @@ class Orchestrator:
                     for m in grp:
                         mc = dict(m)
                         if isinstance(mc.get("content"), str) and len(mc["content"]) > max_chars_last:
-                            mc["content"] = _safe_clip_content(mc["content"], max_chars_last)
-                        clipped_grp.append(mc)
+                            mc["content"] = _safe_clip_content(
+                                mc["content"],
+                                max_chars_last,
+                                preserve_tail=bool(mc.get("_protected")),
+                            )
+                        clipped_grp.append(_strip_flags(mc))
                     grp = clipped_grp
                     g_toks = sum(_toks(m) for m in grp)
+                else:
+                    grp = [_strip_flags(m) for m in grp]
                 kept_rev = grp + kept_rev
                 used += g_toks
                 continue
             if used + g_toks > budget:
                 break
-            kept_rev = grp + kept_rev
+            kept_rev = [_strip_flags(m) for m in grp] + kept_rev
             used += g_toks
 
         return head + kept_rev

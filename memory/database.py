@@ -243,6 +243,85 @@ class AriaDatabase:
         if col not in cols:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
 
+    def _backup_database(self, conn: sqlite3.Connection, reason: str = "migration") -> Path | None:
+        """Create an atomic SQLite online backup (safe under WAL mode) before any migration/reconciliation."""
+        try:
+            if not self.db_path.exists():
+                return None
+            safe_reason = re.sub(r"[^A-Za-z0-9_-]+", "_", reason or "backup")[:24]
+            bak = self.db_path.with_name(f"{self.db_path.stem}_pre_{safe_reason}_{int(time.time())}.db.bak")
+            if not bak.exists():
+                bak_conn = sqlite3.connect(str(bak))
+                try:
+                    conn.backup(bak_conn)
+                finally:
+                    bak_conn.close()
+            return bak
+        except Exception:
+            return None
+
+    def _reconcile_missing_task_messages(self, conn: sqlite3.Connection) -> int:
+        """Idempotently restore an assistant message ONLY when a conversation task persisted final_output without an assistant message row."""
+        missing = conn.execute(
+            """
+            SELECT t.id, t.conversation_id, t.command, t.status, t.model, t.final_output,
+                   t.error, t.verification_json, t.timings_json, t.duration_ms,
+                   COALESCE(t.completed_at, t.created_at) AS msg_ts
+            FROM tasks t
+            INNER JOIN conversations c ON c.id = t.conversation_id
+            WHERE t.conversation_id != ''
+              AND trim(coalesce(t.final_output, '')) != ''
+              AND lower(trim(t.final_output)) NOT IN ('assistant', 'user', 'system', 'model')
+              AND upper(t.status) IN ('COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED', 'INTERRUPTED', 'CANCELLED')
+              AND NOT EXISTS (
+                  SELECT 1 FROM messages m
+                  WHERE m.task_id = t.id AND lower(trim(m.role)) = 'assistant'
+              )
+            ORDER BY t.created_at ASC
+            """
+        ).fetchall()
+        if not missing:
+            return 0
+        self._backup_database(conn, "reconcile_tasks")
+        restored = 0
+        for tr in missing:
+            st = str(tr["status"] or "").upper()
+            try:
+                ver = json.loads(tr["verification_json"] or "{}")
+            except Exception:
+                ver = {}
+            try:
+                timings = json.loads(tr["timings_json"] or "{}")
+            except Exception:
+                timings = {}
+            meta = {
+                "success": st == "COMPLETED",
+                "partial_success": st == "PARTIALLY_COMPLETED",
+                "cancelled": st == "CANCELLED",
+                "command": tr["command"] or "",
+                "model": tr["model"] or "",
+                "error": tr["error"] or "",
+                "verification": ver if isinstance(ver, dict) else {},
+                "timings": timings if isinstance(timings, dict) else {},
+                "duration_ms": int(tr["duration_ms"] or 0),
+                "reconciled_from_task": True,
+            }
+            conn.execute(
+                "INSERT INTO messages(session_id, conversation_id, task_id, role, content, attachments_json, metadata_json, created_at) "
+                "VALUES ('default', ?, ?, 'assistant', ?, '[]', ?, ?)",
+                (
+                    tr["conversation_id"],
+                    tr["id"],
+                    str(tr["final_output"]),
+                    json.dumps(meta),
+                    float(tr["msg_ts"] or time.time()),
+                ),
+            )
+            restored += 1
+        if restored:
+            logger.info(f"Reconciled {restored} persisted task output(s) missing assistant message rows.", "DB")
+        return restored
+
     def _repair_malformed_history(self, conn: sqlite3.Connection) -> None:
         """Back up DB if malformed role/title entries exist, then clean corrupt artifacts safely."""
         bad_msgs = conn.execute(
@@ -254,13 +333,7 @@ class AriaDatabase:
         ).fetchall()
         if not bad_msgs and not bad_convs:
             return
-        try:
-            if self.db_path.exists():
-                bak = self.db_path.with_name(f"{self.db_path.stem}_pre_repair_{int(time.time())}.db.bak")
-                if not bak.exists():
-                    shutil.copy2(self.db_path, bak)
-        except Exception:
-            pass
+        self._backup_database(conn, "repair")
         if bad_msgs:
             conn.execute(
                 "DELETE FROM messages WHERE lower(trim(role)) NOT IN ('user', 'assistant', 'system') "
@@ -546,6 +619,7 @@ class AriaDatabase:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_artifacts_conv ON artifacts(conversation_id, created_at)")
 
             self._repair_malformed_history(conn)
+            self._reconcile_missing_task_messages(conn)
 
             # Sanitize stale legacy llava preference if present
             row_vm = conn.execute("SELECT value FROM preferences WHERE key = 'vision_model'").fetchone()
@@ -982,17 +1056,65 @@ class AriaDatabase:
                     meta = json.loads(r["metadata_json"] or "{}")
                 except Exception:
                     meta = {}
+                try:
+                    raw_atts = json.loads(r["attachments_json"] or "[]")
+                except Exception:
+                    raw_atts = []
+                atts: list[dict[str, Any]] = []
+                for a in (raw_atts if isinstance(raw_atts, list) else []):
+                    if not isinstance(a, dict):
+                        continue
+                    ap = str(a.get("path") or "").strip()
+                    item_a = dict(a)
+                    item_a["exists"] = bool(ap and Path(ap).is_file())
+                    atts.append(item_a)
                 out.append({
                     "id": r["id"],
                     "conversation_id": r["conversation_id"],
                     "task_id": r["task_id"],
                     "role": r["role"],
                     "content": r["content"],
-                    "attachments": json.loads(r["attachments_json"] or "[]"),
+                    "attachments": atts,
                     "metadata": meta,
                     "created_at": r["created_at"],
                 })
             return out
+
+    def get_referenced_attachment_paths(self) -> set[str]:
+        """Return resolved paths of all attachments still referenced by saved conversations/messages."""
+        refs: set[str] = set()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT attachments_json FROM messages WHERE attachments_json IS NOT NULL AND attachments_json != '[]' AND attachments_json != ''"
+            ).fetchall()
+            for r in rows:
+                try:
+                    atts = json.loads(r["attachments_json"] or "[]")
+                except Exception:
+                    continue
+                if isinstance(atts, list):
+                    for a in atts:
+                        if isinstance(a, dict) and a.get("path"):
+                            try:
+                                refs.add(str(Path(str(a["path"])).resolve()).lower())
+                            except Exception:
+                                refs.add(str(a["path"]).lower())
+            c_rows = conn.execute(
+                "SELECT pending_clarification_json FROM conversations WHERE pending_clarification_json IS NOT NULL AND pending_clarification_json != '{}'"
+            ).fetchall()
+            for cr in c_rows:
+                try:
+                    pc = json.loads(cr["pending_clarification_json"] or "{}")
+                except Exception:
+                    continue
+                if isinstance(pc, dict):
+                    for a in (pc.get("attachments") or []):
+                        if isinstance(a, dict) and a.get("path"):
+                            try:
+                                refs.add(str(Path(str(a["path"])).resolve()).lower())
+                            except Exception:
+                                refs.add(str(a["path"]).lower())
+        return refs
 
     def get_recent_messages(self, limit: int = 12, session_id: str = "default", conversation_id: str = "") -> list[dict]:
         if conversation_id:
@@ -1409,6 +1531,7 @@ class AriaDatabase:
         referenced_artifacts: list[dict[str, Any]] = []
         active_attachments: list[dict[str, Any]] = []
         structured_anchors: list[dict[str, Any]] = []
+        prior_document_context: dict[str, Any] = {}
         last_valid_topic = ""
         token_budget = max(300, max_history_chars // 4)
 
@@ -1520,6 +1643,42 @@ class AriaDatabase:
                 last_r = parsed_rows[-1]
                 if last_r["role"] == "user" and last_r["content"] == cmd:
                     parsed_rows = parsed_rows[:-1]
+
+            # Build structured prior_document_context from the newest attachment-bearing turn in this thread
+            # (preserving source, scope, and formatting even if the prior document run was partial/failed!)
+            by_task_asst: dict[str, dict[str, Any]] = {}
+            for pr in parsed_rows:
+                if pr["role"] == "assistant" and pr["task_id"]:
+                    by_task_asst[pr["task_id"]] = pr
+            for pr in reversed(parsed_rows):
+                if pr["role"] == "user" and pr.get("attachments"):
+                    p_atts = []
+                    for att in pr["attachments"][:6]:
+                        ap = str(att.get("path") or "").strip()
+                        p_atts.append({
+                            "name": str(att.get("name") or (Path(ap).name if ap else "")),
+                            "path": ap,
+                            "exists": bool(ap and Path(ap).is_file()),
+                        })
+                    asst_peer = by_task_asst.get(pr["task_id"], {})
+                    asst_meta = asst_peer.get("metadata") or {}
+                    prior_ctr = asst_meta.get("contract") if isinstance(asst_meta.get("contract"), dict) else {}
+                    prior_ver = asst_meta.get("verification") if isinstance(asst_meta.get("verification"), dict) else {}
+                    prior_cov = prior_ctr.get("coverage") or prior_ver.get("coverage") or {}
+                    prior_document_context = {
+                        "message_id": pr["id"],
+                        "task_id": pr["task_id"],
+                        "command": pr["content"],
+                        "attachments": p_atts,
+                        "contract": prior_ctr,
+                        "coverage": prior_cov if isinstance(prior_cov, dict) else {},
+                        "formatting": str(prior_ctr.get("formatting") or ""),
+                        "scope": dict(prior_ctr.get("scope") or {}) if isinstance(prior_ctr.get("scope"), dict) else {},
+                        "objective": str(prior_ctr.get("objective") or ""),
+                    }
+                    if not active_attachments:
+                        active_attachments = list(p_atts)
+                    break
 
             clean_rows: list[dict[str, Any]] = []
             for idx, item in enumerate(parsed_rows):
@@ -1662,6 +1821,7 @@ class AriaDatabase:
             "history_messages": history_messages,
             "referenced_artifacts": referenced_artifacts,
             "active_attachments": active_attachments,
+            "prior_document_context": prior_document_context,
             "structured_anchors": structured_anchors,
             "last_valid_topic": last_valid_topic,
             "token_budget": token_budget,

@@ -73,6 +73,7 @@ class AriaTask:
     timings: dict[str, Any] = field(default_factory=dict)
     components: list[dict[str, Any]] = field(default_factory=list)
     activity: list[dict[str, Any]] = field(default_factory=list)
+    attachments: list[dict[str, Any]] = field(default_factory=list)
     streamed_text: str = ""
     result: Optional[object] = None
     final_output: str = ""
@@ -135,6 +136,7 @@ class AriaTask:
                 "timings": dict(self.timings),
                 "components": list(self.components),
                 "activity": list(self.activity),
+                "attachments": list(self.attachments),
                 "streamed_text": self.streamed_text,
                 "final_output": self.final_output,
                 "error": self.error or "",
@@ -227,9 +229,35 @@ class AriaTask:
             return evt
 
     def subscribe(self, after_seq: int = 0) -> tuple[queue.Queue, Callable[[], None]]:
-        """Subscribe to live task events, replaying only unseen events (seq > after_seq)."""
+        """Subscribe to live task events, replaying unseen events or emitting snapshot_sync on replay-window gaps."""
         with self._lock:
             q: queue.Queue = queue.Queue(maxsize=500)
+            earliest_seq = int(self.events[0].get("seq", 0)) if self.events else (self.seq + 1)
+            has_replay_gap = after_seq > 0 and (
+                (not self.events and self.seq > after_seq)
+                or (self.events and earliest_seq > after_seq + 1)
+            )
+            if has_replay_gap:
+                ordered_steps = [self.steps[k] for k in sorted(self.steps)]
+                try:
+                    q.put_nowait({
+                        "seq": self.seq,
+                        "task_id": self.task_id,
+                        "conversation_id": self.conversation_id,
+                        "type": "snapshot_sync",
+                        "state": self.state,
+                        "current_operation": self.current_operation,
+                        "streamed_text": self.streamed_text,
+                        "components": list(self.components),
+                        "activity": list(self.activity),
+                        "artifacts": list(self.artifacts),
+                        "plan": list(self.plan),
+                        "steps": ordered_steps,
+                        "verification": dict(self.verification),
+                        "timestamp": round(time.time(), 3),
+                    })
+                except queue.Full:
+                    pass
             for evt in self.events:
                 if int(evt.get("seq", 0)) > after_seq:
                     try:
@@ -261,6 +289,7 @@ class TaskManager:
         model_used: str = "",
         conversation_id: str = "",
         profile: str = "balanced",
+        attachments: list[dict[str, Any]] | None = None,
     ) -> AriaTask:
         """Create and register a new task."""
         with self._lock:
@@ -271,6 +300,7 @@ class TaskManager:
                 command=command,
                 model_used=model_used,
                 profile=profile,
+                attachments=list(attachments or []),
                 state=TaskState.QUEUED,
                 current_operation="Understanding your request...",
             )
