@@ -29,6 +29,9 @@ class CodeRunnerTool:
     SIDE_EFFECTS = "writes_code_and_runs_local_binary"
     VERIFICATION_CAPABILITIES = ["compiler_exit_code", "test_case_stdout_assertions"]
     SAFE_TO_RETRY = True
+    ACTION_SPECS = {
+        "": {"summary": "Write, compile, and run code in sandbox workspace", "required_params": ["code"], "side_effects": "local_code_exec", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+    }
     PARAMETERS_SCHEMA = {
         "type": "object",
         "required": ["code"],

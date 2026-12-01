@@ -41,7 +41,12 @@ class OfficeSuiteTool:
     CAPABILITIES = ["create_docx", "append_docx", "edit_active_word", "create_xlsx", "create_pptx", "create_pdf"]
     SIDE_EFFECTS = "writes_document_files"
     VERIFICATION_CAPABILITIES = ["reopen_from_disk", "word_count", "table_count", "slide_count", "excel_formulas_and_charts"]
-    SAFE_TO_RETRY = True
+    SAFE_TO_RETRY = False
+    ACTION_SPECS = {
+        "create": {"summary": "Create Office/PDF artifact", "required_params": ["doc_type", "filename"], "side_effects": "local_file_write", "risk_level": "medium", "permission_level": "auto", "safe_to_retry": False, "idempotency": "pre_commit_only"},
+        "append": {"summary": "Append content to existing Word document", "required_params": ["doc_type", "filename"], "side_effects": "local_file_modify", "risk_level": "medium", "permission_level": "ask", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
+        "edit_active_word": {"summary": "Edit currently open Word document via COM", "required_params": ["content"], "side_effects": "active_document_modify", "risk_level": "medium", "permission_level": "ask", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
+    }
     PARAMETERS_SCHEMA = {
         "type": "object",
         "required": ["doc_type", "filename"],

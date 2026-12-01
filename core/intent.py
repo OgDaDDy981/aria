@@ -24,6 +24,7 @@ from core.contracts import (
     OutcomeRequirement,
     PlanStepContract,
     ResponseMode,
+    RouteConfidence,
     TaskContract,
     VISUAL_DELIVERABLE_TYPES,
     VisualizationFamily,
@@ -78,20 +79,137 @@ def safe_eval_math(expr: str) -> float | int | None:
         return None
 
 
+_COMMON_FILE_EXTENSIONS = frozenset({
+    "py", "c", "cpp", "cc", "h", "hpp", "java", "js", "ts", "jsx", "tsx", "html", "htm", "css",
+    "json", "md", "txt", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "tsv",
+    "png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico", "zip", "tar", "gz", "rar", "7z",
+    "exe", "msi", "lnk", "bat", "ps1", "sh", "log", "yaml", "yml", "xml", "sql", "rs", "go",
+})
+
+_COMMON_DOMAIN_TLDS = frozenset({
+    "com", "org", "net", "edu", "gov", "mil", "int", "io", "ai", "co", "dev", "app", "me", "tv",
+    "gg", "ly", "to", "cc", "info", "biz", "tech", "xyz", "site", "online", "club", "live",
+    "news", "blog", "shop", "store", "cloud", "space", "wiki", "so", "fm", "im", "sh", "is",
+    "local", "internal", "test", "localhost", "example",
+})
+
+_PROTECTED_SPAN_RE = re.compile(
+    r"(?P<code_block>```[\s\S]*?```)"
+    r"|(?P<inline_code>`[^`\n]+`)"
+    r"|(?P<url>(?:https?|file)://[^\s<>\"']+)"
+    r"|(?P<double_quote>\"[^\"\n]{1,1000}\")"
+    r"|(?P<single_quote>(?<![A-Za-z0-9_])'[^'\n]{1,1000}'(?![A-Za-z0-9_]))"
+    r"|(?P<email>\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,12}\b)"
+    r"|(?P<win_path>[A-Za-z]:\\[^\s\"'<>|?*]+|\\\\[^\s\"'<>|?*]+)"
+    r"|(?P<rel_path>(?:~|\.{1,2})?/[^\s\"'<>|?*]+|\b(?:Documents|Downloads|Desktop|Workspace|Artifacts)[/\\][^\s\"'<>|?*]+)"
+    r"|(?P<localhost>\blocalhost(?::\d{2,5})?(?:/[^\s<>\"']*)?)"
+    r"|(?P<ipv4>\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{2,5})?(?:/[^\s<>\"']*)?)"
+    r"|(?P<version>\bv?\d+(?:\.\d+){2,}[A-Za-z0-9._\-]*\b)"
+    r"|(?P<dotted>\b[A-Za-z0-9](?:[A-Za-z0-9_\-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9_\-]{0,61}[A-Za-z0-9])?)+(?::\d{2,5})?(?:/[^\s<>\"']*)?)"
+    r"|(?P<decimal>(?<![A-Za-z0-9_])\d+\.\d+(?![A-Za-z0-9_]))"
+    r"|(?P<handle>(?<![A-Za-z0-9_])@[A-Za-z0-9_.\-]{2,64})",
+    re.IGNORECASE,
+)
+
+
+def _classify_dotted_span(raw_val: str) -> str | None:
+    """Distinguish filenames and domain/hostnames from accidental missing-space sentence periods."""
+    base = raw_val.split("/", 1)[0].split(":", 1)[0]
+    parts = base.split(".")
+    if len(parts) < 2:
+        return None
+    last = parts[-1].lower()
+    if last in _COMMON_FILE_EXTENSIONS and "/" not in raw_val and ":" not in raw_val:
+        return "filename"
+    if last in _COMMON_DOMAIN_TLDS or (len(last) == 2 and last.isalpha() and len(parts[0]) >= 2):
+        # Reject obvious accidental lowercase sentence joins only if preceded by nothing? Domains have valid labels.
+        return "domain"
+    if len(parts) >= 3 and all(p and p.replace("-", "").isalnum() for p in parts) and last.isalpha() and 2 <= len(last) <= 10:
+        return "domain"
+    if "/" in raw_val or ":" in raw_val:
+        return "domain"
+    return None
+
+
+def extract_protected_spans(text: str) -> list[dict[str, Any]]:
+    """
+    Identify non-overlapping spans that must remain verbatim during normalization and clause analysis:
+    code blocks, URLs, quoted strings/payloads, emails, paths, domains, filenames, versions, decimals, handles.
+    """
+    s = text or ""
+    if not s:
+        return []
+    spans: list[dict[str, Any]] = []
+    for m in _PROTECTED_SPAN_RE.finditer(s):
+        kind = m.lastgroup or "literal"
+        raw_val = m.group(0)
+        start, end = m.start(), m.end()
+        if kind in ("url", "ipv4", "localhost", "dotted", "decimal", "handle"):
+            while raw_val and raw_val[-1] in ".,;:!?":
+                raw_val = raw_val[:-1]
+                end -= 1
+            if not raw_val:
+                continue
+        if kind in ("double_quote", "single_quote"):
+            kind = "quoted_text"
+        elif kind in ("win_path", "rel_path"):
+            kind = "file_path"
+        elif kind in ("localhost", "ipv4"):
+            kind = "domain"
+        elif kind == "dotted":
+            sub_kind = _classify_dotted_span(raw_val)
+            if sub_kind is None:
+                continue
+            kind = sub_kind
+        spans.append({
+            "kind": kind,
+            "raw": raw_val,
+            "inner": raw_val[1:-1] if kind == "quoted_text" and len(raw_val) >= 2 else raw_val,
+            "start": start,
+            "end": end,
+        })
+    return spans
+
+
+def mask_protected_spans(text: str) -> tuple[str, list[dict[str, Any]]]:
+    """Replace protected spans with collision-free sentinel tokens preserving exact offsets and originals."""
+    s = text or ""
+    spans = extract_protected_spans(s)
+    if not spans:
+        return s, []
+    sentinel_prefix = "__ARIASPAN"
+    while sentinel_prefix in s:
+        sentinel_prefix += "X"
+    out_parts: list[str] = []
+    cursor = 0
+    tokens_info: list[dict[str, Any]] = []
+    for idx, sp in enumerate(spans):
+        tok = f"{sentinel_prefix}_{idx}__"
+        out_parts.append(s[cursor:sp["start"]])
+        out_parts.append(tok)
+        cursor = sp["end"]
+        tokens_info.append({**sp, "token": tok})
+    out_parts.append(s[cursor:])
+    return "".join(out_parts), tokens_info
+
+
+def restore_protected_spans(masked_text: str, spans: list[dict[str, Any]]) -> str:
+    """Restore sentinel tokens back to exact original protected text."""
+    out = masked_text or ""
+    for sp in spans or []:
+        tok = sp.get("token")
+        if tok and tok in out:
+            out = out.replace(tok, sp["raw"])
+    return out
+
+
 def normalize_informal_command(command: str) -> str:
-    """Normalize clear conversational typos without mutating code spans, filenames, URLs, or technical format names."""
+    """Normalize clear conversational typos without mutating code spans, filenames, domains, URLs, quotes, or literals."""
     s = (command or "").strip()
     if not s:
         return s
 
-    # Preserve fenced/inline code blocks and file paths verbatim
-    protected: list[str] = []
-
-    def _stash(m: re.Match[str]) -> str:
-        protected.append(m.group(0))
-        return f"__ARIA_PROT_{len(protected) - 1}__"
-
-    work = re.sub(r"```[\s\S]*?```|`[^`\n]+`|https?://[^\s<>\"']+|[A-Za-z]:\\[^\s\"']+|[A-Za-z0-9_.\-/\\]+\.[A-Za-z0-9]{1,8}\b", _stash, s)
+    work, spans = mask_protected_spans(s)
     replacements = [
         (r"\bopne\b|\boepn\b|\bopn\b", "open"),
         (r"\blauch\b|\blaunc\b", "launch"),
@@ -110,17 +228,17 @@ def normalize_informal_command(command: str) -> str:
         (r"\bqueston\b|\bquestin\b", "question"),
         (r"\btutrial\b|\btutorail\b", "tutorial"),
         (r"\bformual\b|\bformla\b", "formula"),
+        (r"\bmsg\b", "message"),
+        (r"\bmsgs\b", "messages"),
         (r"\bms\s+word\b", "microsoft word"),
         (r"\bms\s+excel\b", "microsoft excel"),
         (r"\bms\s+powerpoint\b", "microsoft powerpoint"),
     ]
     out = work
     for pat, repl in replacements:
-        out = re.sub(rf"(?<!\.){pat}", repl, out, flags=re.IGNORECASE)
+        out = re.sub(rf"(?<!\.){pat}(?!\.)", repl, out, flags=re.IGNORECASE)
 
-    for idx, orig in enumerate(protected):
-        out = out.replace(f"__ARIA_PROT_{idx}__", orig)
-    return out
+    return restore_protected_spans(out, spans)
 
 
 @dataclass
@@ -289,89 +407,225 @@ def _extract_clause_exclusions(clause_low: str) -> list[str]:
         excl.append("open_browser")
     if re.search(r"\b(?:don'?t|do\s+not|never|avoid|skip|no|not|without|instead\s+of)\b.{0,35}\b(?:open|launch|start)\b", clause_low):
         excl.append("open_app")
+    if re.search(
+        r"\b(?:don'?t|do\s+not|never|avoid|skip|without|not|no)\b.{0,35}\b(?:send(?:ing)?|transmit|dispatch|post(?:ing)?|publish(?:ing)?|hit\s+send|press\s+send)\b"
+        r"|\bwithout\s+sending\b|\bbefore\s+sending\b",
+        clause_low,
+    ):
+        excl.append("send_message")
+    if re.search(
+        r"\b(?:don'?t|do\s+not|never|avoid|skip|without|not|no)\b.{0,35}\b(?:submit(?:ting)?|confirm(?:ing)?|checkout|pay)\b"
+        r"|\bwithout\s+submitting\b",
+        clause_low,
+    ):
+        excl.append("submit_form")
+    if re.search(
+        r"\b(?:don'?t|do\s+not|never|avoid|without|not)\b.{0,35}\b(?:overwrite|replace\s+existing)\b",
+        clause_low,
+    ):
+        excl.append("do_not_overwrite")
+    if re.search(
+        r"\b(?:don'?t|do\s+not|never|avoid|without|not)\b.{0,35}\b(?:delete|remove|erase)\b",
+        clause_low,
+    ):
+        excl.append("do_not_delete")
     return excl
+
+
+_TYPO_NORMALIZATIONS = [
+    (r"\bopne\b|\boepn\b|\bopn\b", "open"),
+    (r"\blauch\b|\blaunc\b", "launch"),
+    (r"\bcalcluate\b|\bcalclate\b|\bcalcualte\b", "calculate"),
+    (r"\bwaht\b|\bwht\b", "what"),
+    (r"\bpls\b|\bplz\b", "please"),
+    (r"\bexlpain\b|\bexpln\b|\bexaplin\b|\bexplian\b", "explain"),
+    (r"\btech\s+me\b", "teach me"),
+    (r"\bteech\b", "teach"),
+    (r"\balgoritm\b|\balgorihm\b", "algorithm"),
+    (r"\bprogam\b|\bprogrm\b", "program"),
+    (r"\bexmple\b|\bexmaple\b", "example"),
+    (r"\bimplmentation\b|\bimplementaion\b", "implementation"),
+    (r"\bslove\b", "solve"),
+    (r"\bquestons\b|\bquestins\b", "questions"),
+    (r"\bqueston\b|\bquestin\b", "question"),
+    (r"\btutrial\b|\btutorail\b", "tutorial"),
+    (r"\bformual\b|\bformla\b", "formula"),
+    (r"\bmsg\b", "message"),
+    (r"\bmsgs\b", "messages"),
+    (r"\bms\s+word\b", "microsoft word"),
+    (r"\bms\s+excel\b", "microsoft excel"),
+    (r"\bms\s+powerpoint\b", "microsoft powerpoint"),
+]
+
+
+def _apply_typo_replacements(masked_text: str) -> str:
+    out = masked_text
+    for pat, repl in _TYPO_NORMALIZATIONS:
+        out = re.sub(rf"(?<!\.){pat}(?!\.)", repl, out, flags=re.IGNORECASE)
+    return out
+
+
+_COMM_ACTION_RE = re.compile(
+    r"\b(?:message|dm|direct\s+message|text|reply|respond|email|chat\s+with|"
+    r"send\s+(?:a\s+|an\s+|the\s+)?(?:message|text|dm|email|reply)|"
+    r"type\s+(?:the\s+|a\s+)?(?:message|text|reply))\b",
+    re.IGNORECASE,
+)
+_UI_OPERATE_RE = re.compile(
+    r"\b(?:click|tap|press|fill|type|enter|select|choose|toggle|submit|post|publish|upload|download|"
+    r"scroll|login|sign\s+in|log\s+in|navigate|browse|visit|go\s+to)\b",
+    re.IGNORECASE,
+)
+_REVERSAL_ACTION_RE = re.compile(
+    r"\b(?:undo|revert|reverse|roll\s*back)\s+(?:the\s+|that\s+|last\s+|previous\s+)?(?:file|move|copy|rename|organize|operation|change|action)\b",
+    re.IGNORECASE,
+)
+_FILE_OPERATE_RE = re.compile(
+    r"\b(?:organize|duplicate|zip|unzip|archive|rename|move|copy|delete|remove|extract|clean\s+(?:\w+\s+)?up|"
+    r"list\s+files|read\s+file|save\s+(?:it\s+|results?\s+)?(?:to|as|into|locally)|write\s+to\s+file|export\s+(?:to|as))\b",
+    re.IGNORECASE,
+)
+_CONCEPTUAL_IDIOM_RE = re.compile(
+    r"\b(?:open\s+source|open\s+ended|open\s+question|close\s+loop|start\s+with\s+the\s+basics|"
+    r"focus\s+on\s+the\s+logic|type\s+of|enter\s+into|mental\s+plan|debug\s+my\s+understanding|"
+    r"check\s+how\s+\w+\s+works|build\s+intuition)\b",
+    re.IGNORECASE,
+)
 
 
 def analyze_command_semantics(command: str, has_attachments: bool = False) -> dict[str, Any]:
     """
-    Separate negated, educational/explanatory, and affirmative operational clauses before
-    any deterministic tool or artifact rule runs, preventing isolated lexical collisions.
+    Span-aware clause analyzer: protects URLs, domains, paths, filenames, decimals, versions,
+    emails, handles, code blocks, and quoted payloads BEFORE normalization and clause splitting,
+    then restores all protected literals cleanly into every resulting clause.
     """
     raw = (command or "").strip()
-    cmd = normalize_informal_command(raw)
-    if not cmd:
+    if not raw:
         return {
+            "raw": "",
             "normalized": "",
             "clauses": [],
             "affirmative_text": "",
             "explanatory_text": "",
             "exclusions": [],
+            "protected_spans": [],
+            "literal_payloads": [],
             "is_pure_explanatory": True,
             "has_affirmative_action": False,
+            "preparation_only": False,
             "action_mode": "conversational",
         }
 
-    # Mask quoted strings and fenced code blocks before splitting clauses
-    raw_clauses = [
+    masked_raw, spans = mask_protected_spans(raw)
+    masked_norm = _apply_typo_replacements(masked_raw)
+    cmd = restore_protected_spans(masked_norm, spans)
+
+    # Split ONLY on unprotected sentence/clause delimiters and contrastive/negated boundaries
+    # (protected domains/decimals/quotes stay intact via sentinels!)
+    masked_clauses = [
         c.strip()
-        for c in re.split(r"(?:[.!?;\n]+|,\s*(?=(?:but|instead|rather|just|and\s+(?:don'?t|do\s+not|explain|never))\b))", cmd)
+        for c in re.split(
+            r"(?:[.!?;\n]+|(?:,\s*|\s+)(?=(?:but(?:\s+(?:don'?t|do\s+not|never|avoid|skip|not|without|only|just))?|without\s+(?:sending|submitting|running|executing|overwriting|deleting|saving|opening|closing)|instead\s+of|rather\s+than|and\s+(?:don'?t|do\s+not|explain|never|avoid|skip|without))\b)|,\s*(?=(?:just|while)\b))",
+            masked_norm,
+            flags=re.IGNORECASE,
+        )
         if c and c.strip()
     ]
-    if not raw_clauses:
-        raw_clauses = [cmd]
+    if not masked_clauses:
+        masked_clauses = [masked_norm]
+
+    opaque_kinds = {"quoted_text", "code_block", "inline_code"}
+    opaque_spans = [sp for sp in spans if sp["kind"] in opaque_kinds]
+    transparent_spans = [sp for sp in spans if sp["kind"] not in opaque_kinds]
 
     clauses_info: list[dict[str, Any]] = []
     affirmative_parts: list[str] = []
     explanatory_parts: list[str] = []
     exclusions: list[str] = []
 
-    for cl in raw_clauses:
-        cl_low = cl.lower()
-        cl_excl = _extract_clause_exclusions(cl_low)
+    for m_cl in masked_clauses:
+        # Keep quoted strings & code blocks masked when scanning for negations/explanations,
+        # while restoring URLs, domains, filenames, paths, emails, decimals, versions, handles.
+        scan_cl = restore_protected_spans(m_cl, transparent_spans)
+        scan_low = scan_cl.lower()
+        restored_cl = restore_protected_spans(m_cl, spans)
+        cl_low = restored_cl.lower()
+
+        cl_excl = _extract_clause_exclusions(scan_low)
         for ex in cl_excl:
             if ex not in exclusions:
                 exclusions.append(ex)
 
-        is_neg = bool(cl_excl) or bool(_NEGATION_LEAD_RE.search(cl_low) and re.search(r"\b(?:create|make|open|launch|run|execute|compile|save|export|write|delete|remove|build|generate)\b", cl_low))
-        has_explicit_exec_suffix = bool(
-            re.search(r"\b(?:and\s+(?:run|compile|execute|test)\s+it|compile\s+and\s+(?:run|execute|test))\b", cl_low)
+        is_neg = bool(cl_excl) or bool(
+            _NEGATION_LEAD_RE.search(scan_low)
+            and re.search(
+                r"\b(?:create|make|open|launch|run|execute|compile|save|export|write|delete|remove|build|generate|send|submit|post|publish|overwrite|replace)\b",
+                scan_low,
+            )
         )
-        is_expl = bool(_EXPLANATORY_CLAUSE_RE.search(cl_low)) and not has_explicit_exec_suffix
+        has_explicit_exec_suffix = bool(
+            re.search(r"\b(?:and\s+(?:run|compile|execute|test)\s+it|compile\s+and\s+(?:run|execute|test))\b", scan_low)
+        )
+        is_expl = bool(_EXPLANATORY_CLAUSE_RE.search(scan_low)) and not has_explicit_exec_suffix
 
         # Data-structure concepts mentioning "delete/insert/remove" are educational unless targeting files/folders
-        if re.search(r"\b(?:linked[\s\-]?list|binary\s+tree|bst|avl|heap|node|array|stack|queue)\b", cl_low) and not re.search(r"\b(?:downloads|documents|desktop|folder|directory|\.[a-z0-9]{1,5}\b|[A-Za-z]:\\)\b", cl_low):
+        if re.search(r"\b(?:linked[\s\-]?list|binary\s+tree|bst|avl|heap|node|array|stack|queue)\b", scan_low) and not re.search(
+            r"\b(?:downloads|documents|desktop|folder|directory|\.[a-z0-9]{1,5}\b|[A-Za-z]:\\)\b",
+            scan_low,
+        ):
             is_expl = True
 
-        # Question-form "can you explain ..." / "how do I ..." is explanatory unless explicitly asking ARIA to perform an operational command
-        if re.match(r"^(?:how\s+(?:do|can|should|would|to)|why\s+(?:do|does|is|are)|what\s+(?:is|are|does|happens))\b", _strip_polite_openers(cl_low)):
+        # Question-form "can you explain ..." / "how do I ..." / "tell me how to ..." is explanatory
+        stripped_scan = _strip_polite_openers(scan_low)
+        if re.match(r"^(?:how\s+(?:do|can|should|would|to)|why\s+(?:do|does|is|are)|what\s+(?:is|are|does|happens))\b", stripped_scan):
+            is_expl = True
+        if re.match(r"^(?:tell\s+me\s+how\s+to|show\s+me\s+how\s+to|explain\s+how\s+to)\b", scan_low):
             is_expl = True
 
         clauses_info.append({
-            "text": cl,
+            "text": restored_cl,
+            "scan_text": scan_cl,
             "negated": is_neg,
             "explanatory": is_expl,
             "exclusions": cl_excl,
         })
         if is_expl or is_neg:
-            explanatory_parts.append(cl)
+            explanatory_parts.append(restored_cl)
         else:
-            affirmative_parts.append(cl)
+            affirmative_parts.append(restored_cl)
 
     affirmative_text = ". ".join(affirmative_parts).strip()
     explanatory_text = ". ".join(explanatory_parts).strip()
     is_pure_explanatory = bool(explanatory_parts) and not affirmative_parts and not has_attachments
-    action_mode = (
-        "analytical" if has_attachments
-        else ("explanatory" if is_pure_explanatory else ("executable" if affirmative_parts else "conversational"))
-    )
+    prep_only = bool(set(exclusions) & {"send_message", "submit_form"}) and bool(affirmative_parts)
+    if has_attachments:
+        action_mode = "analytical"
+    elif is_pure_explanatory:
+        action_mode = "explanatory"
+    elif prep_only:
+        action_mode = "preparation"
+    elif affirmative_parts:
+        action_mode = "executable"
+    else:
+        action_mode = "conversational"
+
+    literal_payloads = [
+        {"role": "quoted_payload", "value": sp["inner"], "raw": sp["raw"], "exact": True}
+        for sp in opaque_spans
+        if sp["kind"] == "quoted_text" and sp["inner"]
+    ]
     return {
+        "raw": raw,
         "normalized": cmd,
         "clauses": clauses_info,
         "affirmative_text": affirmative_text,
         "explanatory_text": explanatory_text,
         "exclusions": exclusions,
+        "protected_spans": spans,
+        "literal_payloads": literal_payloads,
         "is_pure_explanatory": is_pure_explanatory,
         "has_affirmative_action": bool(affirmative_parts),
+        "preparation_only": prep_only,
         "action_mode": action_mode,
     }
 
@@ -386,52 +640,153 @@ def _strip_polite_openers(text: str) -> str:
     return s
 
 
+def _assess_routing_signals(
+    raw: str,
+    sem: dict[str, Any],
+    has_attachments: bool = False,
+    mode_hint: str = "auto",
+) -> dict[str, Any]:
+    """Evaluate generalized operational, explanatory, compound, and ambiguity signals from span-aware semantics."""
+    aff = sem.get("affirmative_text") or ""
+    exclusions = set(sem.get("exclusions") or [])
+    spans = sem.get("protected_spans") or []
+    scan_aff = ". ".join(
+        c.get("scan_text") or c.get("text") or ""
+        for c in (sem.get("clauses") or [])
+        if not c.get("explanatory") and not c.get("negated")
+    ).strip()
+    scan_low = scan_aff.lower()
+    cmd_low = (sem.get("normalized") or raw or "").lower()
+
+    domain_or_url_spans = [sp for sp in spans if sp["kind"] in ("url", "domain") and sp["raw"] in aff]
+    file_spans = [sp for sp in spans if sp["kind"] in ("file_path", "filename") and sp["raw"] in aff]
+    quoted_spans = [sp for sp in spans if sp["kind"] == "quoted_text" and sp["raw"] in aff]
+    email_handle_spans = [sp for sp in spans if sp["kind"] in ("email", "handle") and sp["raw"] in aff]
+
+    is_edu_code_only = bool(_EDU_CODING_QA_RE.search(aff)) and not bool(_EXPLICIT_CODE_EXEC_STRICT_RE.search(aff))
+    has_exec = (not is_edu_code_only) and ("execute_code" not in exclusions) and bool(
+        _EXPLICIT_CODE_EXEC_STRICT_RE.search(scan_aff) or _EXPLICIT_CODE_EXEC_RE.search(scan_aff)
+    )
+    has_comm = bool(scan_aff) and bool(_COMM_ACTION_RE.search(scan_aff))
+    has_ui_op = bool(scan_aff) and bool(_UI_OPERATE_RE.search(scan_aff)) and not bool(_CONCEPTUAL_IDIOM_RE.search(scan_low))
+    has_file_op = bool(scan_aff) and (
+        bool(_CONSEQUENTIAL_FILE_OR_SYSTEM_RE.search(scan_aff))
+        or bool(_FILE_OPERATE_RE.search(scan_aff))
+        or bool(_REVERSAL_ACTION_RE.search(scan_aff))
+        or (bool(file_spans) and bool(re.search(r"\b(?:read|open|edit|modify|update|save|write|create|delete|move|copy|rename|inspect|run|execute|compile|check)\b", scan_low)))
+    ) and not bool(_CONCEPTUAL_IDIOM_RE.search(scan_low))
+    has_office = bool(scan_aff) and _has_explicit_office_creation_intent(scan_low, has_attachments=has_attachments, exclusions=exclusions)
+    has_web_media = bool(scan_aff) and ("open_browser" not in exclusions) and bool(_EXPLICIT_WEB_MEDIA_RE.search(scan_aff))
+    has_domain_nav = bool(scan_aff) and ("open_browser" not in exclusions) and (
+        bool(domain_or_url_spans)
+        or bool(re.search(
+            r"\b(?:search\s+(?:the\s+)?web|search\s+online|research\s+online|look\s+up\s+online|"
+            r"browse\s+(?:to\s+)?|visit\s+(?:the\s+)?(?:website|site|page|url)|"
+            r"open\s+(?:the\s+)?(?:website|site|webpage|url|chrome|edge|firefox|browser))\b",
+            scan_low,
+        ))
+    )
+    has_app_control = bool(scan_aff) and not is_edu_code_only and ("open_app" not in exclusions) and (
+        not _CONCEPTUAL_IDIOM_RE.search(scan_low)
+        and bool(re.search(
+            r"\b(?:open|launch|start|close|kill|minimize|maximize|focus|arrange)\s+(?:the\s+|my\s+)?"
+            r"(?!https?://|localhost\b|\d+\.\d+\.|[a-z0-9\-]+\.(?:com|org|net|io|ai|co|dev|app|in|edu|gov|local|test|example)\b)"
+            r"(?!website\b|site\b|webpage\b|url\b|page\b|chat\b|conversation\b|message\b|panel\b|controls\b|display\b)[A-Za-z0-9_.\-]+",
+            scan_low,
+        ))
+    )
+    has_setting_op = bool(scan_aff) and bool(
+        re.search(r"\b(?:turn\s+(?:on|off)|enable|disable|switch\s+\w+\s+(?:on|off)|change\s+(?:the\s+)?(?:setting|theme|mode|preference|volume|brightness))\b", scan_low)
+    )
+    has_visual = False
+    if scan_aff:
+        delivs, _, _, code_only_visual = classify_deliverables(aff)
+        has_visual = (not code_only_visual) and any(d.required and d.type in VISUAL_DELIVERABLE_TYPES for d in delivs)
+
+    # Guard pure conceptual/explanatory prompts even if words like "create" or "check" appear metaphorically
+    pure_qa_cue = bool(
+        re.match(
+            r"^(?:explain|teach(?:\s+me)?|compare|how\s+(?:does|do|is|to|can|much)|why\s+(?:does|do|is|are)|"
+            r"what\s+(?:is|are|does)|who\s+(?:is|are)|define|prove|derive|solve|walk\s+me\s+through|"
+            r"help\s+me\s+understand|summarize|understand|discuss)\b",
+            _strip_polite_openers(sem.get("normalized") or raw),
+            re.IGNORECASE,
+        )
+        or _EDU_CODING_QA_RE.search(sem.get("normalized") or raw)
+        or _CONCEPTUAL_IDIOM_RE.search(cmd_low)
+    )
+
+    op_categories = sum([
+        bool(has_exec),
+        bool(has_comm),
+        bool(has_domain_nav or has_web_media),
+        bool(has_file_op),
+        bool(has_office),
+        bool(has_visual),
+        bool(has_setting_op or (has_app_control and not has_domain_nav and not has_office)),
+    ])
+    is_compound = op_categories >= 2 or (has_attachments and (has_office or has_visual or has_exec or has_comm or has_domain_nav))
+
+    return {
+        "aff": aff,
+        "scan_aff": scan_aff,
+        "domain_or_url_spans": domain_or_url_spans,
+        "file_spans": file_spans,
+        "quoted_spans": quoted_spans,
+        "email_handle_spans": email_handle_spans,
+        "is_edu_code_only": is_edu_code_only,
+        "pure_qa_cue": pure_qa_cue,
+        "has_exec": has_exec,
+        "has_comm": has_comm,
+        "has_ui_op": has_ui_op,
+        "has_file_op": has_file_op,
+        "has_office": has_office,
+        "has_web_media": has_web_media,
+        "has_domain_nav": has_domain_nav,
+        "has_app_control": has_app_control,
+        "has_setting_op": has_setting_op,
+        "has_visual": has_visual,
+        "is_compound": is_compound,
+        "operate_mode": str(mode_hint or "").lower() == "operate",
+    }
+
+
 def _has_external_action_signal(cmd: str, has_attachments: bool = False) -> bool:
     """Return True ONLY when affirmative non-explanatory clauses plausibly request an external tool/execution/visual workflow."""
     if has_attachments:
         return True
     sem = analyze_command_semantics(cmd, has_attachments=has_attachments)
-    aff = sem["affirmative_text"]
-    exclusions = set(sem["exclusions"])
-    if not aff:
-        # Negated or purely explanatory commands never invoke external operational tools;
-        # only check explicit affirmative visual requests if not pure explanatory coding
+    if not sem["affirmative_text"]:
         return False
-
-    low = aff.lower()
-    is_edu_code_only = bool(_EDU_CODING_QA_RE.search(aff)) and not bool(_EXPLICIT_CODE_EXEC_STRICT_RE.search(aff))
-    if not is_edu_code_only and "execute_code" not in exclusions and (_EXPLICIT_CODE_EXEC_STRICT_RE.search(aff) or _EXPLICIT_CODE_EXEC_RE.search(aff)):
-        return True
-    if "open_browser" not in exclusions and _EXPLICIT_WEB_MEDIA_RE.search(aff):
-        return True
-    if "open_browser" not in exclusions and re.search(
-        r"(?:\b(?:search\s+(?:the\s+)?web|search\s+online|research\s+online|look\s+up\s+online|"
-        r"browse\s+(?:to\s+)?(?:the\s+)?(?:website|url)|visit\s+(?:https?://|[a-z0-9\-]+\.(?:com|org|net|edu|io))|"
-        r"open\s+(?:chrome|edge|browser))\b|https?://)",
-        low,
+    sig = _assess_routing_signals(cmd, sem, has_attachments=has_attachments)
+    if sig["pure_qa_cue"] and not (
+        sig["has_exec"]
+        or sig["has_comm"]
+        or sig["has_domain_nav"]
+        or sig["has_web_media"]
+        or sig["has_file_op"]
+        or sig["has_office"]
+        or sig["has_visual"]
+        or sig["domain_or_url_spans"]
     ):
-        return True
-    if _has_explicit_office_creation_intent(low, has_attachments=has_attachments, exclusions=exclusions):
-        return True
-    if _CONSEQUENTIAL_FILE_OR_SYSTEM_RE.search(aff):
-        return True
-    # Explicit visual canvas request (unless user strictly asked for code only)
-    delivs, _, _, code_only_visual = classify_deliverables(aff)
-    if (not code_only_visual) and any(d.required and d.type in VISUAL_DELIVERABLE_TYPES for d in delivs):
-        return True
-    if (
-        not is_edu_code_only
-        and "open_app" not in exclusions
-        and not re.search(r"\b(?:how\s+to|what\s+happens\s+(?:when|if)|why\s+does|explain\s+how\s+to)\b", low)
-        and re.search(r"\b(?:open|launch|start|close|kill|minimize|maximize|focus)\s+(?:the\s+|my\s+)?[a-z0-9_.-]+", low)
-    ):
-        if not re.search(r"\b(?:open\s+source|open\s+ended|open\s+question|open\s+a\s+file|close\s+loop|start\s+with\s+the\s+basics|focus\s+on\s+the\s+logic)\b", low):
-            return True
-    return False
+        return False
+    return bool(
+        sig["has_exec"]
+        or sig["has_comm"]
+        or sig["has_ui_op"]
+        or sig["has_domain_nav"]
+        or sig["has_web_media"]
+        or sig["has_file_op"]
+        or sig["has_office"]
+        or sig["has_visual"]
+        or sig["has_app_control"]
+        or sig["has_setting_op"]
+        or sig["domain_or_url_spans"]
+    )
 
 
 def classify_intent(command: str, has_attachments: bool = False) -> IntentDecision:
-    """Classify user input cleanly using clause modality, preserving conversational/explanatory requests."""
+    """Classify user input cleanly using span-aware clause modality and confidence-aware signals."""
     raw = (command or "").strip()
     sem = analyze_command_semantics(raw, has_attachments=has_attachments)
     cmd = sem["normalized"]
@@ -445,7 +800,10 @@ def classify_intent(command: str, has_attachments: bool = False) -> IntentDecisi
         now = datetime.datetime.now()
         return IntentDecision(
             kind="deterministic_time",
-            payload={"answer": now.strftime("It is %I:%M %p on %A, %B %d, %Y.")},
+            payload={
+                "answer": now.strftime("It is %I:%M %p on %A, %B %d, %Y."),
+                "route_confidence": RouteConfidence.HIGH_DETERMINISTIC,
+            },
         )
 
     # 2. Deterministic Arithmetic (zero AI)
@@ -459,19 +817,28 @@ def classify_intent(command: str, has_attachments: bool = False) -> IntentDecisi
     if val is not None and any(op in math_candidate for op in ("+", "-", "*", "/", "%", "^")):
         return IntentDecision(
             kind="deterministic_math",
-            payload={"expression": math_candidate, "answer": f"`{math_candidate}` = **{val}**"},
+            payload={
+                "expression": math_candidate,
+                "answer": f"`{math_candidate}` = **{val}**",
+                "route_confidence": RouteConfidence.HIGH_DETERMINISTIC,
+            },
         )
 
     # 3. Deterministic System Diagnostics (zero AI)
     if _SYSINFO_RE.match(cmd) and not has_attachments:
-        return IntentDecision(kind="deterministic_sysinfo", payload={"info_type": "all"})
+        return IntentDecision(
+            kind="deterministic_sysinfo",
+            payload={"info_type": "all", "route_confidence": RouteConfidence.HIGH_DETERMINISTIC},
+        )
 
-    # 4. Deterministic Simple App Launch (zero AI) — ONLY when affirmative and not explanatory/negated
+    # 4. Deterministic Simple App Launch (zero AI) — ONLY when single affirmative known app open without domain/payload/extra ops
     if (
         not has_attachments
         and aff
         and "open_app" not in exclusions
         and not sem["explanatory_text"]
+        and not sem["literal_payloads"]
+        and not any(sp["kind"] in ("url", "domain", "email") for sp in (sem.get("protected_spans") or []))
         and not re.search(r"\b(?:document|notes|blank|file|sheet|deck|presentation|report|inside|using\s+python)\b", low)
     ):
         m_app = _SIMPLE_APP_OPEN_RE.match(aff)
@@ -479,44 +846,41 @@ def classify_intent(command: str, has_attachments: bool = False) -> IntentDecisi
             app_candidate = m_app.group(1).strip().lower()
             if app_candidate in _KNOWN_SIMPLE_APPS:
                 canonical = app_candidate.replace("microsoft ", "").replace("google ", "")
-                return IntentDecision(kind="deterministic_app", payload={"app_name": canonical})
+                return IntentDecision(
+                    kind="deterministic_app",
+                    payload={"app_name": canonical, "route_confidence": RouteConfidence.HIGH_DETERMINISTIC},
+                )
 
     # 5. Pure Conversational Q&A / Knowledge Explanation / Educational Coding (NO external action signals)
     if not has_attachments and (sem["is_pure_explanatory"] or not aff):
-        return IntentDecision(kind="chat", payload={})
+        return IntentDecision(kind="chat", payload={"route_confidence": RouteConfidence.HIGH_DETERMINISTIC})
 
-    is_edu_code_only = bool(_EDU_CODING_QA_RE.search(cmd)) and not bool(_EXPLICIT_CODE_EXEC_STRICT_RE.search(aff or ""))
-    has_exec = (not is_edu_code_only) and bool(_EXPLICIT_CODE_EXEC_STRICT_RE.search(aff) or _EXPLICIT_CODE_EXEC_RE.search(aff))
-    pure_qa_signals = bool(
-        re.match(
-            r"^(?:explain|teach(?:\s+me)?|compare|how\s+(?:does|do|is|to|can|much)|why\s+(?:does|do|is|are)|"
-            r"what\s+(?:is|are|does)|who\s+(?:is|are)|define|prove|derive|solve|walk\s+me\s+through|"
-            r"help\s+me\s+understand|summarize|understand|discuss)\b",
-            core,
-            re.IGNORECASE,
-        )
-        or _EDU_CODING_QA_RE.search(cmd)
-        or re.search(
-            r"\b(?:explain\s+the\s+logic|in\s+the\s+most\s+(?:easy|ez|easiest|simple|simplest)\s+way)\b",
-            low,
-        )
-    )
+    sig = _assess_routing_signals(raw, sem, has_attachments=has_attachments)
     if (
-        pure_qa_signals
+        sig["pure_qa_cue"]
         and not has_attachments
-        and not has_exec
-        and not _EXPLICIT_WEB_MEDIA_RE.search(aff)
-        and not _CONSEQUENTIAL_FILE_OR_SYSTEM_RE.search(aff)
-        and not _has_explicit_office_creation_intent(aff.lower(), has_attachments=has_attachments, exclusions=exclusions)
+        and not sig["has_exec"]
+        and not sig["has_comm"]
+        and not sig["has_ui_op"]
+        and not sig["has_domain_nav"]
+        and not sig["has_web_media"]
+        and not sig["has_file_op"]
+        and not sig["has_office"]
+        and not sig["domain_or_url_spans"]
         and not re.search(r"\.(?:docx|xlsx|pptx|pdf)\b", aff.lower())
     ):
-        return IntentDecision(kind="chat", payload={})
+        return IntentDecision(kind="chat", payload={"route_confidence": RouteConfidence.HIGH_DETERMINISTIC})
 
-    # 6. Only escalate to agentic if an explicit external action/tool/visual signal exists in affirmative clauses
+    # 6. Escalate to agentic when any external action/tool/visual signal exists in affirmative clauses
     if _has_external_action_signal(raw, has_attachments=has_attachments):
-        return IntentDecision(kind="agentic", payload={})
+        conf = (
+            RouteConfidence.SEMANTIC_REQUIRED
+            if (sig["has_comm"] or sig["has_ui_op"] or sig["is_compound"] or sig["domain_or_url_spans"] or sig["has_setting_op"])
+            else RouteConfidence.HIGH_DETERMINISTIC
+        )
+        return IntentDecision(kind="agentic", payload={"route_confidence": conf})
 
-    return IntentDecision(kind="chat", payload={})
+    return IntentDecision(kind="chat", payload={"route_confidence": RouteConfidence.HIGH_DETERMINISTIC})
 
 
 # ── Ambiguity Detection & Single-Shot Document Intent Extraction ──────────────
@@ -867,7 +1231,7 @@ _KNOWN_SERVICE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 def extract_named_entities(command: str) -> list[NamedEntity]:
     """
     Extract named entities from user command while preserving exact raw strings
-    (never expanding proper nouns/acronyms like 'MJO' without explicit evidence).
+    (URLs, domains, paths, handles, quoted payloads, recipients, proper nouns, acronyms).
     """
     cmd = (command or "").strip()
     cmd_l = cmd.lower()
@@ -883,7 +1247,24 @@ def extract_named_entities(command: str) -> list[NamedEntity]:
             seen.add(k)
             entities.append(NamedEntity(raw_text=clean, entity_type=etype, context_clue=clue, preserve_exact=preserve))
 
-    # 1. Explicit @handle
+    # 0. Span-protected literals (URLs, domains, file paths, filenames, emails, handles, quoted payloads)
+    spans = extract_protected_spans(cmd)
+    for sp in spans:
+        sk = sp["kind"]
+        if sk == "url":
+            _add(sp["raw"], "url", "explicit URL")
+        elif sk == "domain":
+            _add(sp["raw"], "domain", "target domain")
+        elif sk in ("file_path", "filename"):
+            _add(sp["raw"], "file_path", "target file/path")
+        elif sk == "email":
+            _add(sp["raw"], "email", "email address")
+        elif sk == "handle":
+            _add(sp["raw"], "handle", "user/channel handle")
+        elif sk == "quoted_text" and sp.get("inner"):
+            _add(sp["inner"], "quoted_payload", "literal quoted payload")
+
+    # 1. Explicit YouTube @handle
     for m in re.finditer(r"(?:youtube\.com/|channel\s+)(@[A-Za-z0-9_.\-]+)", cmd, re.IGNORECASE):
         _add(m.group(1), "youtube_channel", "YouTube handle")
 
@@ -904,12 +1285,20 @@ def extract_named_entities(command: str) -> list[NamedEntity]:
                 etype = "media_title" if "called" in pat.pattern or "song" in pat.pattern else "youtube_channel"
                 _add(candidate, etype, "explicit creator/media phrase")
 
+    # 2b. Generalized recipient / target conversation entity (independent of platform)
+    masked_cmd, _ = mask_protected_spans(cmd)
+    masked_norm = _apply_typo_replacements(masked_cmd)
+    recipient = _extract_recipient_candidate(cmd, masked_norm, spans)
+    if recipient:
+        _add(recipient, "recipient", "target conversation/recipient")
+
     # 3. Services & URLs
     for pat, svc in _KNOWN_SERVICE_PATTERNS:
         if pat.search(cmd):
             _add(svc, "service", "target platform")
-    for m in re.finditer(r"https?://[^\s<>\"']+", cmd, re.IGNORECASE):
-        _add(m.group(0), "url", "explicit URL")
+    for sp in spans:
+        if sp["kind"] == "domain":
+            _add(sp["raw"], "service", "target domain service")
 
     # 4. Applications with disambiguation
     for key, canon in _KNOWN_BROWSER_NAMES.items():
@@ -945,6 +1334,96 @@ def extract_named_entities(command: str) -> list[NamedEntity]:
         _add("Microsoft Word", "application", "document context")
 
     return entities
+
+
+def _extract_recipient_candidate(raw: str, masked_norm: str, spans: list[dict[str, Any]]) -> str:
+    """Extract recipient/contact/chat name cleanly without matching payload literals or domain names."""
+    transparent = [sp for sp in spans if sp["kind"] not in ("quoted_text", "code_block", "inline_code")]
+    scan = restore_protected_spans(masked_norm, transparent)
+    # Keep quoted payloads as __ARIASPAN_i__ so we never pull words from inside the message body
+    pats = [
+        re.compile(
+            r"\b(?:chat|conversation|dm|thread|contact|person|user|channel|group)\s+"
+            r"(?:named|names|called|titled|with)\s+"
+            r"([A-Za-z0-9_@.\-]+(?:\s+[A-Za-z0-9_@.\-]+){0,3}?)"
+            r"(?=\s+(?:the\s+(?:message|text|reply|body|content)|saying|with\s+(?:the\s+)?(?:message|text)|that\b|on\b|to\b|but\b|and\b|__ARIASPAN|$)|[,.;:!?]|$)",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:message|dm|direct\s+message|text|email|reply\s+to|send\s+(?:a\s+|an\s+|the\s+)?(?:message|text|dm|email|reply)\s+to)\s+"
+            r"(?:to\s+)?(?:(?:a|the)\s+(?:chat|contact|user|person)\s+(?:named|names|called)\s+)?"
+            r"([A-Za-z0-9_@.\-]+(?:\s+[A-Za-z0-9_@.\-]+){0,3}?)"
+            r"(?=\s+(?:the\s+(?:message|text|reply|body|content)|saying|with\s+(?:the\s+)?(?:message|text)|on\b|via\b|but\b|__ARIASPAN)|[,.;:!?]|$)",
+            re.IGNORECASE,
+        ),
+    ]
+    noise = {"a", "an", "the", "chat", "message", "msg", "text", "someone", "user", "contact", "it", "this", "that"}
+    for pat in pats:
+        m = pat.search(scan)
+        if m:
+            cand = restore_protected_spans(m.group(1).strip(" ,.;:!?\"'"), spans)
+            if cand and cand.lower() not in noise and "__ARIASPAN" not in cand:
+                # Reject if candidate is purely the domain itself
+                if not any(sp["kind"] in ("domain", "url") and sp["raw"].lower() == cand.lower() for sp in spans):
+                    return cand[:80]
+    for sp in spans:
+        if sp["kind"] in ("handle", "email"):
+            return sp["raw"]
+    return ""
+
+
+def _extract_operation_details(
+    raw: str,
+    sem: dict[str, Any],
+    sig: dict[str, Any],
+    entities: list[NamedEntity],
+) -> dict[str, Any]:
+    """Extract structured objective-specific operation details (communication, file task, or generic target)."""
+    exclusions = set(sem.get("exclusions") or [])
+    spans = sem.get("protected_spans") or []
+    quoted_vals = [p["value"] for p in (sem.get("literal_payloads") or []) if p.get("value")]
+    url_ent = next((e.raw_text for e in entities if e.entity_type == "url"), "")
+    dom_ent = next((e.raw_text for e in entities if e.entity_type == "domain"), "")
+    svc_ent = next((e.raw_text for e in entities if e.entity_type == "service"), "")
+    app_ent = next((e.raw_text for e in entities if e.entity_type == "application"), "")
+    rec_ent = next((e.raw_text for e in entities if e.entity_type == "recipient"), "")
+
+    if sig.get("has_comm"):
+        msg_payload = quoted_vals[0] if quoted_vals else ""
+        if not msg_payload:
+            m_say = re.search(
+                r"\b(?:the\s+message\s+(?:will\s+be|should\s+be|is)|saying|with\s+(?:message|text)|message\s*:)\s+([^\n.;!?]+?)(?=\s*(?:\bbut\b|\band\s+don'?t\b|$))",
+                sem.get("affirmative_text") or raw,
+                re.IGNORECASE,
+            )
+            if m_say:
+                msg_payload = m_say.group(1).strip(" \"'")
+        transmit = not bool(exclusions & {"send_message", "submit_form"})
+        return {
+            "kind": "communication",
+            "service": url_ent or dom_ent or svc_ent or app_ent,
+            "recipient": rec_ent,
+            "message_payload": msg_payload,
+            "transmit_requested": transmit,
+        }
+
+    if sig.get("has_file_op"):
+        paths = [sp["raw"] for sp in spans if sp["kind"] in ("file_path", "filename")]
+        return {
+            "kind": "file_operation",
+            "source": paths[0] if paths else "",
+            "destination": paths[1] if len(paths) > 1 else "",
+            "overwrite_allowed": "do_not_overwrite" not in exclusions,
+            "delete_allowed": "do_not_delete" not in exclusions,
+        }
+
+    return {
+        "kind": "general_operation",
+        "target_url": url_ent or (f"https://{dom_ent}" if dom_ent and not dom_ent.startswith("http") else dom_ent),
+        "target_service": dom_ent or svc_ent,
+        "target_app": app_ent,
+        "payloads": quoted_vals,
+    }
 
 
 # ── Conversational Context Resolution & Output-Delivery Contracts ────────────
@@ -1120,6 +1599,21 @@ def resolve_contextual_topic(
         re.IGNORECASE,
     ):
         return ""
+
+    # 1b. Self-contained operational tasks (browser/domain/messaging/app/file/code) without anaphoric cues
+    #     must NEVER inherit an earlier unrelated educational or document topic.
+    if not _ANAPHORIC_REF_RE.search(cmd) and not _UNDERSPECIFIED_VISUAL_RE.match(cmd):
+        sem_iso = analyze_command_semantics(cmd, has_attachments=bool(attachments))
+        sig_iso = _assess_routing_signals(cmd, sem_iso, has_attachments=bool(attachments))
+        if (
+            sig_iso["domain_or_url_spans"]
+            or sig_iso["has_comm"]
+            or sig_iso["has_exec"]
+            or sig_iso["has_file_op"]
+            or sig_iso["has_app_control"]
+            or sig_iso["has_setting_op"]
+        ):
+            return ""
 
     anchors = list((context_bundle or {}).get("structured_anchors") or [])
     if not (context_text or "").strip() and not anchors:
@@ -2637,6 +3131,10 @@ def build_task_contract(
     if mode_hint not in ("auto", "quick", "explain", "create", "operate"):
         mode_hint = "auto"
     entities = extract_named_entities(raw)
+    sig = _assess_routing_signals(raw, sem, has_attachments=has_att, mode_hint=mode_hint)
+    op_details = _extract_operation_details(raw, sem, sig, entities)
+    literal_payloads = list(sem.get("literal_payloads") or [])
+    protected_spans = list(sem.get("protected_spans") or [])
     decision = classify_intent(raw, has_attachments=has_att)
     resolved_topic = resolve_contextual_topic(raw, context_text, attachments=eff_attachments, context_bundle=context_bundle)
     deliverables, code_requested, clean_topic, code_only_visual = classify_deliverables(raw, resolved_topic, attachments=eff_attachments)
@@ -2644,7 +3142,7 @@ def build_task_contract(
         code_requested = False
 
     # Preserve prior equation/parameters on anaphoric follow-ups when current turn lacks an explicit formula
-    if resolved_topic and context_bundle:
+    if resolved_topic and context_bundle and not (sig["has_comm"] or sig["has_domain_nav"] or sig["has_file_op"] or sig["has_app_control"]):
         anchors = list(context_bundle.get("structured_anchors") or [])
         for anc in reversed(anchors):
             if anc.get("is_bad"):
@@ -2846,6 +3344,7 @@ def build_task_contract(
         _has_explicit_office_creation_intent(aff_l, has_attachments=has_att, exclusions=excl_set)
         or bool(aff_l and re.search(r"\b(?:save\s+file|organize)\b", aff_l))
         or (bool(aff_l and re.search(r"\.xlsx\b", aff_l)) and not canvas_req and not has_att)
+        or bool(sig["has_domain_nav"] or sig["has_comm"] or sig["has_exec"] or sig["has_file_op"])
     )
     if (canvas_req or has_visual_deliverable) and not code_only_visual and not is_desktop_doc_or_file and not is_doc_solve_request:
         comp = (canvas_req or {}).get("component") or (((canvas_req or {}).get("components") or [{}])[0])
@@ -2931,13 +3430,25 @@ def build_task_contract(
         return ctr
 
     # 5. Pure Knowledge Explanation / Comparison / Tutorial / Educational Coding (Direct Streaming Chat, 0 external tools)
-    has_exec = bool(
-        aff
-        and "execute_code" not in excl_set
-        and (_EXPLICIT_CODE_EXEC_STRICT_RE.search(aff) or _EXPLICIT_CODE_EXEC_RE.search(aff))
-        and not (bool(_EDU_CODING_QA_RE.search(cmd)) and not bool(_EXPLICIT_CODE_EXEC_STRICT_RE.search(aff)))
+    has_exec = sig["has_exec"]
+    has_any_operational_signal = bool(
+        has_exec
+        or sig["has_comm"]
+        or sig["has_ui_op"]
+        or sig["has_domain_nav"]
+        or sig["has_web_media"]
+        or sig["has_file_op"]
+        or sig["has_office"]
+        or sig["has_app_control"]
+        or sig["has_setting_op"]
+        or sig["domain_or_url_spans"]
     )
-    if (decision.kind == "chat" or (code_only_visual and not has_exec)) and not has_exec and not has_att:
+    if (
+        (decision.kind == "chat" or (code_only_visual and not has_exec))
+        and not has_any_operational_signal
+        and not has_att
+        and mode_hint != "operate"
+    ):
         rmode = ResponseMode.DETAILED_EXPLANATION
         intent_cat = IntentCategory.KNOWLEDGE_EXPLANATION
         if code_only_visual or code_requested or _EDU_CODING_QA_RE.search(cmd) or any(w in cmd_l for w in ("write a python", "write a c", "write a java", "algorithm", "function in", "code example", "python code")):
@@ -2981,16 +3492,19 @@ def build_task_contract(
             normalized_command=cmd,
             intent=intent_cat,
             response_mode=rmode,
-            objective=f"Answer and explain concisely & clearly: {raw[:100]}",
+            objective=f"Answer and explain concisely & clearly: {raw}",
             topic=clean_topic,
             subject=clean_topic or raw[:80],
             requested_action="explain" if intent_cat != IntentCategory.CODE_GENERATION else "generate_code",
             action_mode="conversational" if intent_cat == IntentCategory.GENERAL_CONVERSATION else "explanatory",
             entities=entities,
+            literal_payloads=literal_payloads,
+            protected_spans=protected_spans,
             exclusions=exclusions,
             deliverables=deliverables,
             code_requested=code_requested,
             resolved_context_topic=resolved_topic,
+            route_confidence=RouteConfidence.HIGH_DETERMINISTIC,
             constraints={
                 "requested_mode": mode_hint,
                 "concise_quick_mode": mode_hint == "quick",
@@ -3018,46 +3532,66 @@ def build_task_contract(
         ctr.validate()
         return ctr
 
-    # 6. Code Execution & Compilation Tasks (only on affirmative execution clauses)
-    if has_exec and not _has_explicit_office_creation_intent(aff_l, has_attachments=has_att, exclusions=excl_set):
+    # 6. Code Execution & Compilation Tasks (single or compound e.g. create + compile + open result)
+    if has_exec and not _has_explicit_office_creation_intent(aff_l, has_attachments=has_att, exclusions=excl_set) and not sig["has_comm"] and not sig["has_domain_nav"]:
+        wants_open_res = bool(re.search(r"\b(?:open|launch|show|display)\s+(?:the\s+|its\s+)?(?:result|output|app|window|file|executable|program)\b", aff_l))
+        exec_tools = ["code_runner", "file_manager"] + (["desktop_automation"] if wants_open_res else [])
+        exec_outcomes = [
+            OutcomeRequirement("code_ran", "Code compiled/executed via code_runner"),
+            OutcomeRequirement("tests_passed", "Tests verified without errors"),
+        ]
+        if wants_open_res:
+            exec_outcomes.append(OutcomeRequirement("desktop_action_verified", "Result opened/verified"))
         ctr = TaskContract(
             raw_command=raw,
             normalized_command=cmd,
-            intent=IntentCategory.DEBUGGING if "debug" in aff_l or "fix " in aff_l else IntentCategory.CODE_EXECUTION,
+            intent=IntentCategory.COMBINED_WORKFLOW if wants_open_res else (IntentCategory.DEBUGGING if "debug" in aff_l or "fix " in aff_l else IntentCategory.CODE_EXECUTION),
             response_mode=ResponseMode.PROGRAMMING,
-            objective=f"Write, compile/execute, and verify code with tests: {raw[:100]}",
+            objective=raw,
             subject=clean_topic or "code execution",
             requested_action="execute_code",
             action_mode="executable",
             entities=entities,
+            literal_payloads=literal_payloads,
+            protected_spans=protected_spans,
+            operation_details=op_details,
             exclusions=exclusions,
             deliverables=[DeliverableSpec(type=DeliverableType.ACTION, required=True, detail="Verified compilation/execution output")] + deliverables,
             code_requested=True,
-            allowed_tools=["code_runner", "file_manager"],
-            forbidden_tools=["browser_control", "content_generator", "office_suite"],
-            required_outcomes=[
-                OutcomeRequirement("code_ran", "Code compiled/executed via code_runner"),
-                OutcomeRequirement("tests_passed", "Tests verified without errors"),
-            ],
+            route_confidence=RouteConfidence.HIGH_DETERMINISTIC if not wants_open_res else RouteConfidence.SEMANTIC_REQUIRED,
+            allowed_tools=exec_tools,
+            forbidden_tools=[t for t in ("browser_control", "content_generator", "office_suite", "visualizer") if t not in exec_tools],
+            required_outcomes=exec_outcomes,
             authorization_required=True,
         )
         ctr.validate()
         return ctr
 
-    # 7. File Management Tasks (only on affirmative filesystem clauses)
-    if aff_l and any(w in aff_l for w in ("organize", "duplicate", "zip ", "unzip ", "rename file", "downloads folder", "list files", "clean up")) and not _EXPLICIT_WEB_MEDIA_RE.search(aff):
+    # 7. Clear Standalone File Management Tasks (only when not mixed with browser/comm/office)
+    if (
+        aff_l
+        and any(w in aff_l for w in ("organize", "duplicate", "zip ", "unzip ", "rename file", "downloads folder", "list files", "clean up"))
+        and not _EXPLICIT_WEB_MEDIA_RE.search(aff)
+        and not sig["has_domain_nav"]
+        and not sig["has_comm"]
+        and not sig["has_office"]
+    ):
         ctr = TaskContract(
             raw_command=raw,
             normalized_command=cmd,
             intent=IntentCategory.FILE_MANAGEMENT,
             response_mode=ResponseMode.ACTION_RESULT,
-            objective=f"Safely inspect/organize files as requested: {raw[:100]}",
+            objective=raw,
             subject=clean_topic or "local files",
             requested_action="manage_files",
             action_mode="executable",
             entities=entities,
+            literal_payloads=literal_payloads,
+            protected_spans=protected_spans,
+            operation_details=op_details,
             exclusions=exclusions,
             deliverables=deliverables,
+            route_confidence=RouteConfidence.HIGH_DETERMINISTIC,
             allowed_tools=["file_manager"],
             forbidden_tools=["browser_control", "content_generator", "code_runner"],
             required_outcomes=[OutcomeRequirement("file_op", "File operation completed safely with approval where required")],
@@ -3066,23 +3600,24 @@ def build_task_contract(
         ctr.validate()
         return ctr
 
-    # 8. Browser Navigation / Web Research (ONLY explicit affirmative navigation/research/URL commands)
-    has_explicit_browser_action = bool(
+    # 8. Simple Web Research or Simple Browser Launch (non-communication, non-compound, non-form-fill)
+    has_simple_browser_or_research = bool(
         aff_l
         and "open_browser" not in excl_set
+        and not sig["has_comm"]
+        and not sig["is_compound"]
+        and not sig["quoted_spans"]
+        and not re.search(r"\b(?:fill|type|submit|post|publish|login|sign\s+in|click|select|message|reply|comment|delete|purchase|buy)\b", aff_l)
         and (
             _EXPLICIT_WEB_MEDIA_RE.search(aff)
             or re.search(
                 r"(?:\b(?:open|launch|start|close)\s+(?:the\s+|my\s+)?(?:chrome|google\s+chrome|edge|microsoft\s+edge|firefox|browser)\b"
-                r"|\b(?:browse|navigate|go)\s+to\s+(?:https?://|[a-z0-9\-]+\.(?:com|org|net|edu|io|gov))\b"
-                r"|\bvisit\s+(?:https?://|[a-z0-9\-]+\.(?:com|org|net|edu|io|gov)|the\s+website)\b"
-                r"|\b(?:search\s+(?:the\s+)?web|search\s+online|research\s+online|look\s+up\s+online)\b"
-                r"|https?://[^\s<>\"']+)",
+                r"|\b(?:search\s+(?:the\s+)?web|search\s+online|research\s+online|look\s+up\s+online)\b)",
                 aff_l,
             )
         )
     )
-    if has_explicit_browser_action:
+    if has_simple_browser_or_research:
         app = next((e.raw_text for e in entities if e.entity_type == "application"), "")
         svc = next((e.raw_text for e in entities if e.entity_type == "service"), "")
         is_research = any(w in aff_l for w in ("research", "find out", "look up", "summarize", "latest"))
@@ -3091,15 +3626,20 @@ def build_task_contract(
             normalized_command=cmd,
             intent=IntentCategory.WEB_RESEARCH if is_research else IntentCategory.BROWSER_OPERATION,
             response_mode=ResponseMode.RESEARCH_REPORT if is_research else ResponseMode.ACTION_RESULT,
-            objective=f"Execute browser operation / research: {raw[:110]}",
+            objective=raw,
             subject=svc or app or "web browser",
+            target_resource=svc or app or "web browser",
             requested_action="web_research" if is_research else "open_browser",
             action_mode="executable",
             application=app,
             service=svc,
             entities=entities,
+            literal_payloads=literal_payloads,
+            protected_spans=protected_spans,
+            operation_details=op_details,
             exclusions=exclusions,
             deliverables=deliverables,
+            route_confidence=RouteConfidence.HIGH_DETERMINISTIC,
             allowed_tools=["desktop_automation", "browser_control"] + (["content_generator", "office_suite"] if is_research and _has_explicit_office_creation_intent(aff_l, exclusions=excl_set) else []),
             forbidden_tools=["code_runner"] if is_research else ["content_generator", "office_suite", "code_runner"],
             required_outcomes=[
@@ -3111,8 +3651,14 @@ def build_task_contract(
         ctr.validate()
         return ctr
 
-    # 8b. Attached Document Analysis / Problem-Solving / Summarization (with Follow-Up Scope & Format Inheritance!)
-    if has_att and not _has_explicit_office_creation_intent(aff_l, has_attachments=True, exclusions=excl_set):
+    # 8b. Attached Document Analysis / Problem-Solving / Summarization (ONLY when not creating Office docs or running external browser/comm/code tools)
+    if (
+        has_att
+        and not _has_explicit_office_creation_intent(aff_l, has_attachments=True, exclusions=excl_set)
+        and not sig["has_domain_nav"]
+        and not sig["has_comm"]
+        and not sig["has_exec"]
+    ):
         att_sources: list[dict[str, Any]] = []
         for att in (eff_attachments or [])[:8]:
             ap = str(att.get("path") or "").strip()
@@ -3173,7 +3719,7 @@ def build_task_contract(
         eff_obj = (
             f"Analyze attached document(s) ({', '.join(target_sections)}) and solve readable questions"
             if (follow_up_merged and target_sections)
-            else (prior_obj if (follow_up_merged and prior_obj and len(raw.split()) <= 16) else f"Analyze attached document(s) and fulfill request accurately: {raw[:110]}")
+            else (prior_obj if (follow_up_merged and prior_obj and len(raw.split()) <= 16) else f"Analyze attached document(s) and fulfill request accurately: {raw}")
         )
         if partial_visible:
             eff_obj += " (readable/visible portion only)"
@@ -3189,10 +3735,13 @@ def build_task_contract(
             requested_action="solve_document" if has_math_solve else "analyze_document",
             action_mode="analytical",
             entities=entities,
+            literal_payloads=literal_payloads,
+            protected_spans=protected_spans,
             exclusions=exclusions,
             deliverables=doc_delivs,
             code_requested=code_requested,
             resolved_context_topic=resolved_topic,
+            route_confidence=RouteConfidence.HIGH_DETERMINISTIC,
             constraints={
                 "grounded_in_attachments": True,
                 "preserve_response_format": bool(formatting_pref),
@@ -3214,80 +3763,59 @@ def build_task_contract(
         ctr.validate()
         return ctr
 
-    # 9. PowerPoint / Excel / Document Creation (strict affirmative creation-intent check)
-    if _has_explicit_office_creation_intent(aff_l, has_attachments=has_att, exclusions=excl_set):
+    # 9. PowerPoint / Excel / Document Creation (including compound attached-PDF-to-presentation!)
+    if _has_explicit_office_creation_intent(aff_l, has_attachments=has_att, exclusions=excl_set) and not sig["has_domain_nav"] and not sig["has_comm"]:
+        att_sources = [
+            {
+                "kind": "attached_file",
+                "name": str(att.get("name") or Path(str(att.get("path") or "attachment")).name).strip(),
+                "path": str(att.get("path") or "").strip(),
+                "status": "pending_extraction",
+                "role": "input_source",
+            }
+            for att in (eff_attachments or [])[:8]
+        ] if has_att else []
+        req_outs = [OutcomeRequirement("file_verified", "Requested deliverable saved & verified on disk")]
+        if has_att:
+            req_outs.insert(0, OutcomeRequirement("source_accessed", "Attached input source extracted and grounded"))
+        explicit_vis_doc = bool(
+            re.search(
+                r"\b(?:chart|graph|plot|diagram|flowchart|visuali[sz]e|visualization|widget|histogram|scatter|pie\s+chart|bar\s+chart|line\s+chart)\b",
+                aff_l,
+            )
+        )
+        doc_deliverables = [
+            d for d in deliverables
+            if d.type != DeliverableType.DOCUMENT and (explicit_vis_doc or d.type not in VISUAL_DELIVERABLE_TYPES)
+        ] + [DeliverableSpec(type=DeliverableType.DOCUMENT, required=True, detail="Office/PDF file")]
         ctr = TaskContract(
             raw_command=raw,
             normalized_command=cmd,
             intent=IntentCategory.DOCUMENT_CREATION if not has_att else IntentCategory.COMBINED_WORKFLOW,
             response_mode=ResponseMode.ARTIFACT_RESULT,
-            objective=f"Create and verify requested deliverable: {raw[:110]}",
+            objective=raw,
             subject=clean_topic or raw[:80],
             requested_action="create_artifact",
             action_mode="creative",
             entities=entities,
+            literal_payloads=literal_payloads,
+            protected_spans=protected_spans,
+            operation_details=op_details,
             exclusions=exclusions,
-            deliverables=[d for d in deliverables if d.type != DeliverableType.DOCUMENT] + [DeliverableSpec(type=DeliverableType.DOCUMENT, required=True, detail="Office/PDF file")],
+            deliverables=doc_deliverables,
+            route_confidence=RouteConfidence.HIGH_DETERMINISTIC,
+            constraints={"grounded_in_attachments": has_att},
             allowed_tools=["content_generator", "office_suite", "file_manager", "desktop_automation"],
             forbidden_tools=["code_runner"],
-            required_outcomes=[OutcomeRequirement("file_verified", "Requested deliverable saved & verified on disk")],
+            required_outcomes=req_outs,
+            sources=att_sources,
+            relevant_sources=att_sources,
             authorization_required=True,
         )
         ctr.validate()
         return ctr
 
-    # 10. Least-Privilege Fallback + Single Compact LLM Semantic-Planning Pass for Genuinely Ambiguous Requests
-    has_ambiguous_action = bool(
-        has_att
-        or (aff and _CONSEQUENTIAL_FILE_OR_SYSTEM_RE.search(aff))
-        or (
-            aff_l
-            and re.search(r"\b(?:open|launch|close|check|inspect|manage|move|copy|rename|delete|clean|search|find)\b", aff_l)
-            and re.search(r"\b(?:downloads|documents|desktop|files?|folder|directory|app|window|browser)\b", aff_l)
-        )
-        or (mode_hint == "operate" and len(cmd.split()) > 1)
-    )
-    if not has_ambiguous_action:
-        ctr = TaskContract(
-            raw_command=raw,
-            normalized_command=cmd,
-            intent=IntentCategory.CODE_GENERATION if code_requested else IntentCategory.KNOWLEDGE_EXPLANATION,
-            response_mode=(
-                ResponseMode.SHORT_ANSWER if mode_hint == "quick"
-                else (ResponseMode.PROGRAMMING if code_requested else ResponseMode.DETAILED_EXPLANATION)
-            ),
-            objective=f"Answer concisely and clearly without external tools: {raw[:120]}",
-            topic=clean_topic,
-            subject=clean_topic or raw[:80],
-            requested_action="generate_code" if code_requested else "explain",
-            action_mode="explanatory",
-            entities=entities,
-            exclusions=exclusions,
-            deliverables=deliverables,
-            code_requested=code_requested,
-            resolved_context_topic=resolved_topic,
-            constraints={"requested_mode": mode_hint, "concise_quick_mode": mode_hint == "quick"},
-            allowed_tools=[],
-            forbidden_tools=["code_runner", "browser_control", "desktop_automation", "file_manager", "office_suite", "content_generator", "visualizer"],
-            required_outcomes=[OutcomeRequirement("answer_streamed", "Relevant direct explanation delivered")],
-        )
-        ctr.validate()
-        return ctr
-
-    _VALID_INTENT_TOOLS: dict[str, tuple[list[str], str]] = {
-        IntentCategory.GENERAL_CONVERSATION: ([], ResponseMode.SHORT_ANSWER),
-        IntentCategory.KNOWLEDGE_EXPLANATION: ([], ResponseMode.DETAILED_EXPLANATION),
-        IntentCategory.CODE_GENERATION: ([], ResponseMode.PROGRAMMING),
-        IntentCategory.VISUALIZATION: (["visualizer"], ResponseMode.MIXED_RICH),
-        IntentCategory.INTERACTIVE_EXPLANATION: (["visualizer"], ResponseMode.INTERACTIVE_EXPLANATION),
-        IntentCategory.FILE_MANAGEMENT: (["file_manager"], ResponseMode.ACTION_RESULT),
-        IntentCategory.DOCUMENT_CREATION: (["content_generator", "office_suite", "file_manager"], ResponseMode.ARTIFACT_RESULT),
-        IntentCategory.CODE_EXECUTION: (["code_runner", "file_manager"], ResponseMode.PROGRAMMING),
-        IntentCategory.BROWSER_OPERATION: (["browser_control", "desktop_automation"], ResponseMode.ACTION_RESULT),
-        IntentCategory.WEB_RESEARCH: (["browser_control", "desktop_automation"], ResponseMode.RESEARCH_REPORT),
-        IntentCategory.MEDIA_PLAYBACK: (["desktop_automation", "browser_control"], ResponseMode.ACTION_RESULT),
-        IntentCategory.DESKTOP_OPERATION: (["desktop_automation", "system_info"], ResponseMode.ACTION_RESULT),
-    }
+    # 10. Confidence-Aware Semantic Routing (Tier 2: Semantic Required | Tier 3: Genuine Ambiguity / Clarification)
     known_tools = {
         "visualizer",
         "file_manager",
@@ -3299,26 +3827,250 @@ def build_task_contract(
         "system_info",
     }
 
+    # Tier 3 early check: critical missing target/payload in an operational communication request
+    if sig["has_comm"] and not has_att:
+        missing_bits: list[str] = []
+        if not op_details.get("service") and not op_details.get("target_app"):
+            missing_bits.append("target application or website")
+        if not op_details.get("recipient"):
+            missing_bits.append("recipient or chat name")
+        if not op_details.get("message_payload"):
+            missing_bits.append("message content")
+        # Require clarification only when both target AND (recipient or payload) are missing
+        if len(missing_bits) >= 2 and not op_details.get("service"):
+            ctr = TaskContract(
+                raw_command=raw,
+                normalized_command=cmd,
+                intent=IntentCategory.COMMUNICATION,
+                response_mode=ResponseMode.CLARIFICATION,
+                objective=f"Clarify missing operational parameters before messaging: {raw}",
+                subject="messaging clarification",
+                requested_action="clarify_parameters",
+                action_mode="preparation",
+                entities=entities,
+                literal_payloads=literal_payloads,
+                protected_spans=protected_spans,
+                operation_details=op_details,
+                exclusions=exclusions,
+                ambiguities=missing_bits,
+                route_confidence=RouteConfidence.CLARIFICATION_OR_UNSUPPORTED,
+                allowed_tools=[],
+                forbidden_tools=sorted(known_tools),
+                required_outcomes=[OutcomeRequirement("clarification_requested", f"Ask user to specify {', '.join(missing_bits)}")],
+            )
+            ctr.validate()
+            return ctr
+
+    def _build_deterministic_operational_fallback(route_conf: str = RouteConfidence.SEMANTIC_REQUIRED) -> TaskContract:
+        """Build a generalized, verified, least-privilege operational contract without hardcoding sites or examples."""
+        tools_needed: list[str] = []
+        outcomes: list[OutcomeRequirement] = []
+        steps: list[PlanStepContract] = []
+        chosen_intent = IntentCategory.DESKTOP_OPERATION
+        chosen_mode = ResponseMode.ACTION_RESULT
+        action_mode = "preparation" if sem.get("preparation_only") else "executable"
+        app = next((e.raw_text for e in entities if e.entity_type == "application"), "")
+        svc = op_details.get("service") or next((e.raw_text for e in entities if e.entity_type in ("domain", "service", "url")), "")
+        target_res = str(svc or app or "")
+
+        if sig["has_comm"] or sig["has_domain_nav"] or sig["domain_or_url_spans"] or sig["has_web_media"]:
+            chosen_intent = IntentCategory.COMMUNICATION if sig["has_comm"] else IntentCategory.BROWSER_OPERATION
+            if sig["has_office"] or (sig["has_file_op"] and re.search(r"\b(?:save|write|export|download)\b", aff_l)):
+                chosen_intent = IntentCategory.COMBINED_WORKFLOW
+            if "open_browser" not in excl_set:
+                tools_needed.append("browser_control")
+            has_desktop_target = bool(app or (not sig["domain_or_url_spans"] and not svc) or sig["has_app_control"])
+            if has_desktop_target:
+                if "open_app" not in excl_set:
+                    tools_needed.append("desktop_automation")
+            if sig["has_office"] and "create_document" not in excl_set:
+                tools_needed.extend(["content_generator", "office_suite"])
+            if sig["has_file_op"] or has_att:
+                tools_needed.append("file_manager")
+            if sig["has_visual"] and not code_only_visual:
+                tools_needed.append("visualizer")
+
+            step_n = 1
+            if svc or sig["domain_or_url_spans"]:
+                outcomes.append(OutcomeRequirement("site_loaded", f"Verified target page/origin '{svc}' loaded"))
+                steps.append(PlanStepContract(step_n, f"Navigate to {svc}", tool="browser_control", purpose="Load target site and inspect state", expected_result=f"{svc} loaded cleanly"))
+                step_n += 1
+            if sig["has_comm"]:
+                rec = op_details.get("recipient") or "requested recipient"
+                outcomes.append(OutcomeRequirement("target_disambiguated", f"Verified target conversation/recipient '{rec}' selected"))
+                steps.append(PlanStepContract(step_n, f"Locate and disambiguate '{rec}'", tool=tools_needed[0] if tools_needed else "browser_control", purpose="Locate exact recipient", expected_result="Matching conversation open"))
+                step_n += 1
+                if op_details.get("message_payload") or literal_payloads:
+                    outcomes.append(OutcomeRequirement("message_prepared", "Exact user message prepared in composer"))
+                if op_details.get("transmit_requested", True) and not sem.get("preparation_only"):
+                    outcomes.append(OutcomeRequirement("message_sent", f"Authorized message sent and observed for '{rec}'"))
+                else:
+                    outcomes.append(OutcomeRequirement("no_prohibited_action", "Message not sent per user restriction"))
+            elif chosen_intent == IntentCategory.COMBINED_WORKFLOW:
+                if "office_suite" in tools_needed:
+                    outcomes.append(OutcomeRequirement("file_verified", "Saved output artifact verified on disk"))
+                if "file_manager" in tools_needed:
+                    outcomes.append(OutcomeRequirement("file_op", "Local file operation verified"))
+                outcomes.append(OutcomeRequirement("browser_action_verified", "Browser inspection/navigation verified"))
+            else:
+                outcomes.append(OutcomeRequirement("browser_action_verified", f"Requested browser operation verified on {svc or 'page'}"))
+
+        elif sig["has_file_op"] or has_att:
+            chosen_intent = IntentCategory.COMBINED_WORKFLOW if (sig["has_office"] or sig["has_exec"] or sig["has_visual"]) else IntentCategory.FILE_MANAGEMENT
+            tools_needed = ["file_manager"]
+            if sig["has_office"] and "create_document" not in excl_set:
+                tools_needed.extend(["content_generator", "office_suite"])
+            if sig["has_exec"] and "execute_code" not in excl_set:
+                tools_needed.append("code_runner")
+            if sig["has_visual"] and not code_only_visual:
+                tools_needed.append("visualizer")
+            outcomes.append(OutcomeRequirement("file_op" if not has_att else "source_accessed", "File operation or source grounding verified"))
+
+        elif sig["has_app_control"] or sig["has_setting_op"] or sig["has_ui_op"] or sig["operate_mode"]:
+            chosen_intent = IntentCategory.DESKTOP_OPERATION
+            tools_needed = ["desktop_automation", "system_info"]
+            if sig["has_ui_op"] and "open_browser" not in excl_set and not app:
+                tools_needed.append("browser_control")
+            outcomes.append(OutcomeRequirement("desktop_action_verified", "Requested desktop/UI operation verified"))
+
+        tools_needed = list(dict.fromkeys(t for t in tools_needed if t in known_tools))
+        if not tools_needed:
+            return TaskContract(
+                raw_command=raw,
+                normalized_command=cmd,
+                intent=IntentCategory.GENERAL_CONVERSATION,
+                response_mode=ResponseMode.CLARIFICATION,
+                objective=raw,
+                subject=clean_topic or raw[:80],
+                requested_action="clarify_or_report_limitation",
+                action_mode="preparation",
+                entities=entities,
+                literal_payloads=literal_payloads,
+                protected_spans=protected_spans,
+                operation_details=op_details,
+                exclusions=exclusions,
+                ambiguities=["Unable to identify a concrete authorized action or target from the request."],
+                route_confidence=RouteConfidence.CLARIFICATION_OR_UNSUPPORTED,
+                allowed_tools=[],
+                forbidden_tools=sorted(known_tools),
+                required_outcomes=[OutcomeRequirement("clarification_requested", "Clarify target or limitation honestly")],
+            )
+
+        ctr_fb = TaskContract(
+            raw_command=raw,
+            normalized_command=cmd,
+            intent=chosen_intent,
+            response_mode=chosen_mode,
+            objective=raw,
+            topic=clean_topic or target_res,
+            subject=target_res or clean_topic or raw[:80],
+            requested_action=op_details.get("kind") or chosen_intent,
+            action_mode=action_mode,
+            application=app,
+            service=str(svc),
+            target_resource=target_res,
+            entities=entities,
+            literal_payloads=literal_payloads,
+            protected_spans=protected_spans,
+            operation_details=op_details,
+            exclusions=exclusions,
+            deliverables=deliverables,
+            code_requested=code_requested,
+            resolved_context_topic=resolved_topic,
+            route_confidence=route_conf,
+            constraints={
+                "requested_mode": mode_hint,
+                "grounded_in_attachments": has_att,
+                "prepare_only": bool(sem.get("preparation_only")),
+                "do_not_send": "send_message" in excl_set,
+                "do_not_overwrite": "do_not_overwrite" in excl_set,
+            },
+            allowed_tools=tools_needed,
+            forbidden_tools=sorted(t for t in known_tools if t not in set(tools_needed)),
+            required_outcomes=outcomes,
+            plan_steps=steps,
+            authorization_required=True,
+        )
+        ctr_fb.validate()
+        return ctr_fb
+
+    _VALID_INTENT_TOOLS: dict[str, tuple[list[str], str]] = {
+        IntentCategory.GENERAL_CONVERSATION: ([], ResponseMode.SHORT_ANSWER),
+        IntentCategory.KNOWLEDGE_EXPLANATION: ([], ResponseMode.DETAILED_EXPLANATION),
+        IntentCategory.CODE_GENERATION: ([], ResponseMode.PROGRAMMING),
+        IntentCategory.VISUALIZATION: (["visualizer"], ResponseMode.MIXED_RICH),
+        IntentCategory.INTERACTIVE_EXPLANATION: (["visualizer"], ResponseMode.INTERACTIVE_EXPLANATION),
+        IntentCategory.FILE_MANAGEMENT: (["file_manager"], ResponseMode.ACTION_RESULT),
+        IntentCategory.DOCUMENT_CREATION: (["content_generator", "office_suite", "file_manager"], ResponseMode.ARTIFACT_RESULT),
+        IntentCategory.DOCUMENT_MODIFICATION: (["office_suite", "file_manager", "desktop_automation"], ResponseMode.ARTIFACT_RESULT),
+        IntentCategory.CODE_EXECUTION: (["code_runner", "file_manager"], ResponseMode.PROGRAMMING),
+        IntentCategory.BROWSER_OPERATION: (["browser_control", "desktop_automation"], ResponseMode.ACTION_RESULT),
+        IntentCategory.COMMUNICATION: (["browser_control", "desktop_automation"], ResponseMode.ACTION_RESULT),
+        IntentCategory.WEB_RESEARCH: (["browser_control", "desktop_automation"], ResponseMode.RESEARCH_REPORT),
+        IntentCategory.MEDIA_PLAYBACK: (["desktop_automation", "browser_control"], ResponseMode.ACTION_RESULT),
+        IntentCategory.DESKTOP_OPERATION: (["desktop_automation", "system_info"], ResponseMode.ACTION_RESULT),
+        IntentCategory.COMBINED_WORKFLOW: (["browser_control", "desktop_automation", "file_manager", "office_suite", "content_generator", "code_runner", "visualizer"], ResponseMode.ACTION_RESULT),
+    }
+
+    # Fast Tier-1 deterministic path when ALL critical operational communication slots are explicitly supplied without conflicts
+    if (
+        sig["has_comm"]
+        and (sig["domain_or_url_spans"] or op_details.get("service"))
+        and op_details.get("recipient")
+        and op_details.get("message_payload")
+        and not sig["has_office"]
+        and not sig["has_exec"]
+        and not sig["has_visual"]
+        and not sig["has_file_op"]
+        and (not sem.get("explanatory_text", "").strip() or bool(sem.get("preparation_only")))
+    ):
+        return _build_deterministic_operational_fallback(RouteConfidence.HIGH_DETERMINISTIC)
+
     if inference_manager is not None:
         try:
             from models.base_client import parse_llm_json_response
 
+            cap_summary = (
+                "Tools: browser_control(navigate,get_state,click,fill,press,search_and_select,media_control,download_file,extract_page,search_extract); "
+                "desktop_automation(open_app,close_app,list_windows,focus_window,arrange_window,inspect_controls,click_control,type_text,shortcut,capture_and_read,whatsapp_message); "
+                "file_manager(list,read,read_pdf,create,write,copy,move,rename,delete,organize_preview,organize_apply,archive_*); "
+                "office_suite(docx,xlsx,pptx,pdf); content_generator; code_runner(python,c,cpp); visualizer; system_info."
+            )
             prompt = (
-                "Resolve the user's semantic intent into a compact plan without inventing facts or overriding negations.\n"
+                "Resolve the user's semantic intent into a structured operational plan without altering protected literals or overriding negations.\n"
                 f"Request: {raw}\n"
+                f"Protected Literals: domains/urls={[sp['raw'] for sp in protected_spans if sp['kind'] in ('domain','url')]}, "
+                f"paths={[sp['raw'] for sp in protected_spans if sp['kind'] in ('file_path','filename')]}, "
+                f"payloads={[p['value'] for p in literal_payloads]}\n"
+                f"Extracted Operation Hints: {op_details}\n"
                 f"Detected Exclusions: {exclusions}\n"
-                f"Entities: {[e.raw_text for e in entities]}\n"
-                'JSON schema: {"intent":"general_conversation|knowledge_explanation|code_generation|file_management|document_creation|code_execution|browser_operation|web_research|desktop_operation|visualization","action_mode":"conversational|explanatory|analytical|creative|executable","subject":"...","objective":"...","exclusions":[],"allowed_tools":["tool1"],"deliverables":["markdown|file|source_code|mathematical_graph"]}'
+                f"{cap_summary}\n"
+                'JSON schema: {"intent":"general_conversation|knowledge_explanation|code_generation|file_management|document_creation|document_modification|code_execution|browser_operation|communication|web_research|desktop_operation|combined_workflow|visualization","action_mode":"conversational|explanatory|analytical|creative|executable|preparation","target_resource":"...","subject":"...","objective":"...","exclusions":[],"allowed_tools":["tool1"],"deliverables":["markdown|file|source_code|action|mathematical_graph"],"required_outcomes":[{"key":"site_loaded|target_disambiguated|message_prepared|message_sent|browser_action_verified|desktop_action_verified|file_op|file_verified|code_ran|visual_rendered|source_accessed|no_prohibited_action","name":"..."}],"ambiguities":[]}'
             )
             jr_raw = inference_manager.generate_json(
                 prompt=prompt,
-                system_prompt="Classify user intent semantically: distinguish talking about an action from authorizing execution, honor negations/exclusions, and preserve proper nouns.",
-                max_tokens=220,
+                system_prompt=(
+                    "Classify user intent semantically: distinguish explaining how to do something from asking to execute it; "
+                    "honor negations/exclusions (e.g. 'don't send it' => preparation mode + exclusion send_message); "
+                    "preserve domains, recipients, paths, and quoted payloads verbatim; never mark executable tasks complete on prose alone."
+                ),
+                max_tokens=320,
             )
+            if isinstance(jr_raw, str):
+                from models.base_client import LLMResponse
+                jr_raw = LLMResponse(text=jr_raw, model="json", provider="local", success=True)
             jr = parse_llm_json_response(jr_raw)
             parsed = jr.parsed if (jr.success and isinstance(jr.parsed, dict)) else None
             if parsed:
                 c_intent = str(parsed.get("intent") or "").strip().lower()
+                # Deterministic override: planner cannot downgrade an explicit operational request into tool-free explanation!
+                explicit_op_evidence = bool(
+                    sig["has_comm"] or sig["has_domain_nav"] or sig["domain_or_url_spans"]
+                    or sig["has_file_op"] or sig["has_exec"] or sig["has_office"]
+                )
+                if c_intent in (IntentCategory.GENERAL_CONVERSATION, IntentCategory.KNOWLEDGE_EXPLANATION, IntentCategory.CODE_GENERATION) and explicit_op_evidence:
+                    return _build_deterministic_operational_fallback()
+
                 if c_intent in _VALID_INTENT_TOOLS:
                     default_tools, c_mode = _VALID_INTENT_TOOLS[c_intent]
                     raw_tools = parsed.get("allowed_tools")
@@ -3336,6 +4088,15 @@ def build_task_contract(
                         c_allowed = [t for t in req_t if t in scoped_pool] or list(default_tools)
                     else:
                         c_allowed = list(default_tools)
+
+                    # Ensure compound or domain/comm signals retain required tools deterministically
+                    if (sig["has_comm"] or sig["domain_or_url_spans"]) and "open_browser" not in merged_excl and "browser_control" not in c_allowed and c_intent != IntentCategory.FILE_MANAGEMENT:
+                        c_allowed.append("browser_control")
+                    if sig["has_comm"] and not sig["domain_or_url_spans"] and "desktop_automation" not in c_allowed and "open_app" not in merged_excl:
+                        c_allowed.append("desktop_automation")
+                    # Strip unnecessary desktop_automation when explicit web URL/domain handles communication cleanly
+                    if sig["has_comm"] and sig["domain_or_url_spans"] and not app and not sig["has_app_control"]:
+                        c_allowed = [t for t in c_allowed if t != "desktop_automation"] or ["browser_control"]
 
                     c_delivs = list(deliverables)
                     raw_delivs = parsed.get("deliverables")
@@ -3371,20 +4132,65 @@ def build_task_contract(
                             c_delivs = mapped_delivs
 
                     c_forbidden = sorted(t for t in known_tools if t not in set(c_allowed))
-                    c_obj = str(parsed.get("objective") or raw[:160])[:180]
-                    c_subj = str(parsed.get("subject") or clean_topic or raw[:80])[:100]
-                    c_amode = str(parsed.get("action_mode") or ("explanatory" if not c_allowed else "executable")).lower()
+                    # Preserve full immutable objective if planner returned a shortened summary
+                    p_obj = str(parsed.get("objective") or "").strip()
+                    c_obj = raw if (not p_obj or len(p_obj) < len(raw) * 0.65) else p_obj
+                    c_subj = str(parsed.get("subject") or op_details.get("service") or clean_topic or raw[:80])[:100]
+                    c_target_res = str(parsed.get("target_resource") or op_details.get("service") or next((e.raw_text for e in entities if e.entity_type in ("domain", "url", "application")), "")).strip()
+                    c_amode = str(parsed.get("action_mode") or ("preparation" if sem.get("preparation_only") else ("explanatory" if not c_allowed else "executable"))).lower()
+                    if sem.get("preparation_only"):
+                        c_amode = "preparation"
+
+                    # Deterministic validation of planner-proposed outcomes (NEVER accept explanation_delivered alone for executable tasks!)
                     c_outcomes: list[OutcomeRequirement] = []
-                    if any(d.required and d.type in VISUAL_DELIVERABLE_TYPES for d in c_delivs):
+                    seen_okeys: set[str] = set()
+                    raw_p_outs = parsed.get("required_outcomes")
+                    if isinstance(raw_p_outs, list):
+                        for item in raw_p_outs:
+                            if isinstance(item, dict) and item.get("key"):
+                                ok_k = str(item["key"]).strip().lower()
+                                if ok_k in ("answer_streamed", "explanation_delivered") and c_allowed:
+                                    continue
+                                if ok_k not in seen_okeys:
+                                    seen_okeys.add(ok_k)
+                                    c_outcomes.append(OutcomeRequirement(ok_k, str(item.get("name") or ok_k)))
+
+                    if any(d.required and d.type in VISUAL_DELIVERABLE_TYPES for d in c_delivs) and "visual_rendered" not in seen_okeys:
                         c_outcomes.append(OutcomeRequirement("visual_rendered", "Validated visual component rendered cleanly in ARIA Canvas"))
-                    if any(d.required and d.type == DeliverableType.DOCUMENT for d in c_delivs) or "office_suite" in c_allowed:
+                        seen_okeys.add("visual_rendered")
+                    if (any(d.required and d.type == DeliverableType.DOCUMENT for d in c_delivs) or "office_suite" in c_allowed) and "file_verified" not in seen_okeys:
                         c_outcomes.append(OutcomeRequirement("file_verified", "Requested output artifact saved and verified on disk"))
-                    if has_att or "file_manager" in c_allowed:
-                        c_outcomes.append(OutcomeRequirement("source_accessed", "Input source content inspected/grounded"))
-                    if "code_runner" in c_allowed:
+                        seen_okeys.add("file_verified")
+                    if (has_att or "file_manager" in c_allowed) and "source_accessed" not in seen_okeys and "file_op" not in seen_okeys:
+                        key_fm = "source_accessed" if has_att else "file_op"
+                        c_outcomes.append(OutcomeRequirement(key_fm, "File operation or source grounding verified"))
+                        seen_okeys.add(key_fm)
+                    if "code_runner" in c_allowed and "code_ran" not in seen_okeys:
                         c_outcomes.append(OutcomeRequirement("code_ran", "Code compiled/executed cleanly"))
+                        seen_okeys.add("code_ran")
+                    if sig["has_comm"]:
+                        if (c_target_res or sig["domain_or_url_spans"]) and "site_loaded" not in seen_okeys:
+                            c_outcomes.append(OutcomeRequirement("site_loaded", f"Target site '{c_target_res}' loaded"))
+                            seen_okeys.add("site_loaded")
+                        if op_details.get("recipient") and "target_disambiguated" not in seen_okeys:
+                            c_outcomes.append(OutcomeRequirement("target_disambiguated", f"Target '{op_details['recipient']}' identified"))
+                            seen_okeys.add("target_disambiguated")
+                        if (op_details.get("message_payload") or literal_payloads) and "message_prepared" not in seen_okeys:
+                            c_outcomes.append(OutcomeRequirement("message_prepared", "Exact message payload prepared"))
+                            seen_okeys.add("message_prepared")
+                        if op_details.get("transmit_requested", True) and not ("send_message" in merged_excl) and "message_sent" not in seen_okeys:
+                            c_outcomes.append(OutcomeRequirement("message_sent", "Outgoing message sent and observed"))
+                            seen_okeys.add("message_sent")
                     if not c_outcomes:
-                        c_outcomes.append(OutcomeRequirement("answer_streamed" if not c_allowed else "explanation_delivered", "Relevant formatted response delivered"))
+                        if not c_allowed:
+                            c_outcomes.append(OutcomeRequirement("answer_streamed", "Relevant formatted response delivered"))
+                        elif "browser_control" in c_allowed:
+                            c_outcomes.append(OutcomeRequirement("browser_action_verified", "Requested browser outcome verified"))
+                        elif "desktop_automation" in c_allowed:
+                            c_outcomes.append(OutcomeRequirement("desktop_action_verified", "Requested desktop outcome verified"))
+                        else:
+                            c_outcomes.append(OutcomeRequirement("operation_verified", "Requested operational outcome verified"))
+
                     primary_c_dv = next((d for d in c_delivs if d.required and d.type in VISUAL_DELIVERABLE_TYPES), None)
                     c_vis = (
                         {
@@ -3400,6 +4206,8 @@ def build_task_contract(
                         if primary_c_dv
                         else {}
                     )
+                    app_ent = next((e.raw_text for e in entities if e.entity_type == "application"), "")
+                    svc_ent = str(op_details.get("service") or c_target_res or "")
                     ctr = TaskContract(
                         raw_command=raw,
                         normalized_command=cmd,
@@ -3408,66 +4216,37 @@ def build_task_contract(
                         objective=c_obj,
                         topic=clean_topic or c_subj,
                         subject=c_subj,
-                        requested_action=c_intent,
+                        application=app_ent,
+                        service=svc_ent,
+                        target_resource=c_target_res,
+                        requested_action=op_details.get("kind") or c_intent,
                         action_mode=c_amode,
                         entities=entities,
+                        literal_payloads=literal_payloads,
+                        protected_spans=protected_spans,
+                        operation_details=op_details,
                         exclusions=merged_excl,
                         deliverables=c_delivs,
                         code_requested=(code_requested or (c_intent == IntentCategory.CODE_GENERATION)) and ("source_code" not in merged_excl),
                         resolved_context_topic=resolved_topic,
+                        route_confidence=route_conf,
                         constraints={
                             "requested_mode": mode_hint,
                             "grounded_in_attachments": has_att,
+                            "prepare_only": bool(sem.get("preparation_only") or "send_message" in merged_excl),
+                            "do_not_send": "send_message" in merged_excl,
+                            "do_not_overwrite": "do_not_overwrite" in merged_excl,
                         },
                         allowed_tools=c_allowed,
                         forbidden_tools=c_forbidden,
                         required_outcomes=c_outcomes,
                         visualization=c_vis,
                         formatting=extract_formatting_preference(raw),
+                        authorization_required=bool(c_allowed),
                     )
                     ctr.validate()
                     return ctr
         except Exception:
             pass
 
-    # Deterministic least-privilege minimal subset when offline/unclassified (NEVER all 8 tools!)
-    minimal_tools: list[str] = []
-    if aff_l and re.search(r"\b(?:downloads|documents|files?|folder|directory)\b", aff_l):
-        minimal_tools = ["file_manager"]
-        fallback_intent = IntentCategory.FILE_MANAGEMENT
-        fallback_mode = ResponseMode.ACTION_RESULT
-    elif has_att:
-        minimal_tools = ["file_manager"]
-        fallback_intent = IntentCategory.FILE_MANAGEMENT
-        fallback_mode = ResponseMode.ACTION_RESULT
-    else:
-        fallback_intent = IntentCategory.GENERAL_CONVERSATION
-        fallback_mode = ResponseMode.CLARIFICATION
-
-    ctr = TaskContract(
-        raw_command=raw,
-        normalized_command=cmd,
-        intent=fallback_intent,
-        response_mode=fallback_mode,
-        objective=raw[:160],
-        topic=clean_topic,
-        subject=clean_topic or raw[:80],
-        requested_action=fallback_intent,
-        action_mode="executable" if minimal_tools else "conversational",
-        entities=entities,
-        exclusions=exclusions,
-        deliverables=deliverables,
-        code_requested=code_requested,
-        resolved_context_topic=resolved_topic,
-        constraints={"requested_mode": mode_hint, "grounded_in_attachments": has_att},
-        allowed_tools=minimal_tools,
-        forbidden_tools=sorted(t for t in known_tools if t not in set(minimal_tools)),
-        required_outcomes=[
-            OutcomeRequirement(
-                "file_op" if minimal_tools == ["file_manager"] and not has_att else ("source_accessed" if has_att else "clarification_or_direct"),
-                f"Accomplish safely or clarify: {raw[:90]}",
-            )
-        ],
-    )
-    ctr.validate()
-    return ctr
+    return _build_deterministic_operational_fallback()

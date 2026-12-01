@@ -790,9 +790,32 @@
       if (ver) {
         const st = String(ver.overall_status || "").toLowerCase();
         const basis = String(ver.verified_basis || "").toLowerCase();
+        const hasOpOutcome = (ver.outcomes || []).some((o) =>
+          [
+            "file_verified",
+            "code_ran",
+            "document_covered",
+            "site_loaded",
+            "target_disambiguated",
+            "message_prepared",
+            "message_sent",
+            "form_submitted",
+            "browser_action_verified",
+            "desktop_action_verified",
+            "setting_changed",
+            "operation_verified",
+            "file_op",
+          ].includes(o.key)
+        );
         if (ver.frontend_render_error || (compCount > 0 && ver.frontend_rendered === false)) {
           badgeLabel = "Render Failed";
           badgeTone = "failed";
+        } else if (ver.auth_required) {
+          badgeLabel = "Auth Required";
+          badgeTone = "partial";
+        } else if (st === "unverified") {
+          badgeLabel = "Unverified Outcome";
+          badgeTone = "partial";
         } else if (st === "partial" || st === "partially_completed") {
           badgeLabel = "Partially Completed";
           badgeTone = "partial";
@@ -802,15 +825,15 @@
         } else if (compCount > 0 && ver.frontend_rendered !== true) {
           badgeLabel = "Awaiting Render";
           badgeTone = "pending";
-        } else if (ver.verified === true && basis === "response_delivered" && compCount === 0 && !(ver.outcomes || []).some((o) => o.key === "file_verified" || o.key === "code_ran" || o.key === "document_covered")) {
+        } else if (ver.verified === true && basis === "response_delivered" && compCount === 0 && !hasOpOutcome) {
           badgeLabel = "Response Delivered";
           badgeTone = "neutral";
         } else if (ver.verified === true) {
           badgeLabel = "Verified Output";
           badgeTone = "verified";
         } else if (st === "completed") {
-          badgeLabel = "Response Delivered";
-          badgeTone = "neutral";
+          badgeLabel = hasOpOutcome ? "Unverified Outcome" : "Response Delivered";
+          badgeTone = hasOpOutcome ? "partial" : "neutral";
         }
       } else if (compCount > 0) {
         badgeLabel = "Awaiting Render";

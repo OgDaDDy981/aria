@@ -586,7 +586,15 @@ def api_chat():
             elif etype == "task_stage":
                 cur_op = str(evt.get("message") or "")
                 st_name = str(evt.get("stage") or "").lower()
-                if st_name == "verifying":
+                if st_name == "understanding":
+                    new_state = TaskState.UNDERSTANDING
+                elif st_name == "inspecting":
+                    new_state = TaskState.INSPECTING
+                elif st_name == "awaiting_approval":
+                    new_state = TaskState.AWAITING_APPROVAL
+                elif st_name == "awaiting_auth":
+                    new_state = TaskState.AWAITING_AUTH
+                elif st_name == "verifying":
                     new_state = TaskState.VERIFYING
                 elif st_name in ("generating", "rendering", "executing", "tool", "opening"):
                     new_state = TaskState.EXECUTING
@@ -646,13 +654,20 @@ def api_chat():
             task.artifacts = list(res.artifacts or [])
             task.components = list(res.components or [])
             merged_ver = dict(res.verification or {})
+            is_op_contract = isinstance(res.contract, dict) and (
+                str(res.contract.get("action_mode") or "") in ("executable", "preparation")
+                or bool(res.contract.get("allowed_tools"))
+            )
             if "verified_basis" not in merged_ver:
                 if merged_ver.get("verified"):
-                    merged_ver["verified_basis"] = "objective_verified" if (task.artifacts or task.components) else "response_delivered"
+                    merged_ver["verified_basis"] = "objective_verified" if (task.artifacts or task.components or is_op_contract) else "response_delivered"
                 elif merged_ver.get("overall_status") == "failed":
                     merged_ver["verified_basis"] = "failed"
                 else:
                     merged_ver["verified_basis"] = "unverified"
+            elif is_op_contract and merged_ver.get("verified_basis") == "response_delivered":
+                merged_ver["verified_basis"] = "unverified"
+                merged_ver["verified"] = False
             if early_ack and task.components:
                 ack_ok = bool(early_ack.get("rendered")) and not bool(early_ack.get("failed_components"))
                 ack_cnt = int(early_ack.get("rendered_count", 0) or 0)
@@ -679,6 +694,8 @@ def api_chat():
                 final_state = TaskState.CANCELLED
             elif merged_ver.get("verified") is False and merged_ver.get("overall_status") == "failed" and early_ack:
                 final_state = TaskState.FAILED
+            elif merged_ver.get("verified") is False and merged_ver.get("overall_status") == "unverified":
+                final_state = TaskState.UNVERIFIED
             elif merged_ver.get("verified") is False and merged_ver.get("overall_status") == "partial":
                 final_state = TaskState.PARTIALLY_COMPLETED
             elif res.success:

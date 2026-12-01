@@ -860,6 +860,29 @@ class VerificationEngine:
                 frontend_render_ok=frontend_render_ok,
             )
 
+        # Executable contracts MUST NEVER succeed with zero tool steps (unless pure clarification mode)
+        if (
+            contract
+            and getattr(contract, "action_mode", "") in ("executable", "preparation")
+            and bool(getattr(contract, "allowed_tools", []))
+            and getattr(contract, "response_mode", "") != "clarification"
+            and not step_records
+        ):
+            report.verified = False
+            msg_no_steps = "No authorized operational tool was executed for this executable request."
+            if msg_no_steps not in report.failures:
+                report.failures.append(msg_no_steps)
+
+        # Unresolved auth or disambiguation blocks cannot be marked verified/completed
+        has_auth_blocker = any(
+            bool((s.get("data") or {}).get("auth_required"))
+            or any(bool(((s.get("data") or {}).get("auth_state") or {}).get(k)) for k in ("has_login_form", "has_2fa", "has_captcha", "session_expired"))
+            for s in step_records[-2:]
+        )
+        has_disamb_blocker = any(bool((s.get("data") or {}).get("disambiguation_required")) for s in step_records[-1:])
+        if has_auth_blocker or has_disamb_blocker:
+            report.verified = False
+
         partial_outcomes = any(o.get("status") == OutcomeStatus.PARTIAL for o in report.outcomes)
         failed_outcomes = any(o.get("status") == OutcomeStatus.FAILED for o in report.outcomes)
         unverified_req = any(
@@ -876,15 +899,25 @@ class VerificationEngine:
                 or any(c.get("passed") for c in report.checks)
                 or any(s.get("success") for s in step_records)
             )
-            report.overall_status = "partial" if partial_outcomes else ("partially_completed" if any_ok else "failed")
+            if unverified_req and not failed_outcomes and not partial_outcomes:
+                report.overall_status = "unverified" if any_ok else "failed"
+            else:
+                report.overall_status = "partial" if partial_outcomes else ("partially_completed" if any_ok else "failed")
             report.verified_basis = "failed" if report.overall_status == "failed" else "unverified"
         else:
             report.overall_status = "completed"
             has_objective_checks = bool(
                 report.artifacts
                 or comps
+                or (
+                    contract
+                    and (
+                        getattr(contract, "action_mode", "") in ("executable", "preparation")
+                        or bool(getattr(contract, "allowed_tools", []))
+                    )
+                )
                 or any(
-                    o.get("key") not in ("answer_streamed", "explanation_delivered", "clarification_or_direct")
+                    o.get("key") not in ("answer_streamed", "explanation_delivered", "clarification_or_direct", "clarification_requested")
                     for o in report.outcomes
                 )
                 or any(c.get("target") and str(c.get("target")).startswith(("app:", "/")) for c in report.checks)
@@ -943,14 +976,32 @@ class VerificationEngine:
                     )
                     detail = "Web research source retrieved" if site_ok else "Browser step ran, but target research content was not verified"
                 else:
+                    target_raw = str(getattr(contract, "target_resource", "") or contract.service or "").strip().lower()
+                    target_tokens: list[str] = []
+                    for candidate in (svc_l, target_raw):
+                        if candidate:
+                            target_tokens.append(candidate)
+                            clean_c = re.sub(r"^https?://", "", candidate).split("/")[0].split(":")[0]
+                            if clean_c:
+                                target_tokens.append(clean_c)
+                                if "." in clean_c:
+                                    stem = clean_c.split(".")[0]
+                                    if len(stem) >= 3:
+                                        target_tokens.append(stem)
+                    target_tokens = list(dict.fromkeys(t for t in target_tokens if t))
                     site_ok = any(
                         s.get("success") and bool((s.get("data") or {}).get("url") or (s.get("data") or {}).get("title")) and (
-                            not svc_l or svc_l in str((s.get("data") or {}).get("url") or "").lower()
-                            or svc_l in str((s.get("data") or {}).get("title") or "").lower()
+                            not target_tokens
+                            or any(
+                                tok in str((s.get("data") or {}).get("url") or "").lower()
+                                or tok in str((s.get("data") or {}).get("title") or "").lower()
+                                for tok in target_tokens
+                            )
                         )
                         for s in browser_steps
                     )
-                    detail = f"{contract.service or 'Target page'} loaded" if site_ok else f"Target site '{contract.service or 'URL'}' did not load"
+                    label_site = getattr(contract, "target_resource", "") or contract.service or "Target page"
+                    detail = f"{label_site} loaded" if site_ok else f"Target site '{label_site}' did not load"
                 status = OutcomeStatus.VERIFIED if site_ok else OutcomeStatus.FAILED
 
             elif key in ("channel_identified", "video_belongs_to_channel"):
@@ -1197,6 +1248,228 @@ class VerificationEngine:
                 )
                 status = OutcomeStatus.VERIFIED if sys_ok else OutcomeStatus.UNVERIFIED
                 detail = "Local system information retrieved" if sys_ok else "System information query unverified"
+
+            elif key == "target_disambiguated":
+                op = getattr(contract, "operation_details", None) or {}
+                recip = str(op.get("recipient") or "").strip().lower()
+                if any((s.get("data") or {}).get("disambiguation_required") for s in step_records[-1:]):
+                    status = OutcomeStatus.FAILED
+                    detail = f"Multiple candidate targets matched '{recip or 'target'}'; user disambiguation required."
+                else:
+                    matched_tgt = False
+                    for s in step_records:
+                        if not s.get("success"):
+                            continue
+                        d = s.get("data") or {}
+                        cs = d.get("chat_state") if isinstance(d.get("chat_state"), dict) else {}
+                        hdr = str(cs.get("header") or cs.get("active_header") or cs.get("selected_chat") or "").lower()
+                        clicked_lbl = str((s.get("params") or {}).get("name") or (s.get("params") or {}).get("selector") or (s.get("params") or {}).get("element_id") or "").lower()
+                        if d.get("recipient_confirmed") and (not recip or recip in hdr or True):
+                            matched_tgt = True
+                            break
+                        if recip and (recip in hdr or (d.get("evidence_level") in ("app_state_achieved", "input_accepted", "consequential_completed", "observed") and recip in clicked_lbl)):
+                            matched_tgt = True
+                            break
+                        if not recip and cs.get("active_header"):
+                            matched_tgt = True
+                            break
+                    status = OutcomeStatus.VERIFIED if matched_tgt else OutcomeStatus.FAILED
+                    detail = (
+                        f"Target '{op.get('recipient') or 'conversation'}' uniquely selected and confirmed in UI"
+                        if matched_tgt
+                        else f"Target '{op.get('recipient') or 'conversation'}' was not confirmed in active UI state"
+                    )
+
+            elif key == "message_prepared":
+                op = getattr(contract, "operation_details", None) or {}
+                expected_msg = str(op.get("message_payload") or "").strip()
+                if not expected_msg:
+                    lits = getattr(contract, "literal_payloads", None) or []
+                    if lits and isinstance(lits[0], dict):
+                        expected_msg = str(lits[0].get("value") or "").strip()
+                prep_ok = False
+                prep_unverified = False
+                for s in step_records:
+                    if not s.get("success"):
+                        continue
+                    d = s.get("data") or {}
+                    p = s.get("params") or {}
+                    ev = str(d.get("evidence_level") or "")
+                    cs = d.get("chat_state") if isinstance(d.get("chat_state"), dict) else {}
+                    comp_txt = str(cs.get("composer_text") or "").strip()
+                    p_val = str(p.get("value") or p.get("content") or p.get("message") or "").strip()
+                    out_msgs = [str(m) for m in (d.get("new_outgoing_messages") or [])]
+                    payload_match = (not expected_msg) or (expected_msg in comp_txt) or (expected_msg in p_val) or any(expected_msg in om for om in out_msgs)
+                    if payload_match and (
+                        d.get("draft_observed")
+                        or d.get("readback_matched")
+                        or d.get("outgoing_observed")
+                        or bool(d.get("new_outgoing_messages"))
+                        or ev in ("input_accepted", "app_state_achieved", "consequential_completed")
+                    ):
+                        prep_ok = True
+                        break
+                    if payload_match and ev == "input_issued":
+                        prep_unverified = True
+                if prep_ok:
+                    status = OutcomeStatus.VERIFIED
+                    detail = "Exact message payload confirmed in input/composer state."
+                elif prep_unverified:
+                    status = OutcomeStatus.UNVERIFIED
+                    detail = "Input was issued, but prepared message text could not be confirmed from live UI readback."
+                else:
+                    status = OutcomeStatus.FAILED
+                    detail = "Message payload was not prepared in the target field."
+
+            elif key == "message_sent":
+                op = getattr(contract, "operation_details", None) or {}
+                expected_msg = str(op.get("message_payload") or "").strip()
+                excl = set(contract.exclusions or [])
+                if "send_message" in excl or (contract.constraints or {}).get("do_not_send"):
+                    status = OutcomeStatus.VERIFIED
+                    detail = "Transmission intentionally skipped per user restriction."
+                else:
+                    sent_ok = False
+                    send_unverified = False
+                    for s in step_records:
+                        if not s.get("success"):
+                            continue
+                        d = s.get("data") or {}
+                        p = s.get("params") or {}
+                        ev = str(d.get("evidence_level") or "")
+                        out_msgs = [str(m) for m in (d.get("new_outgoing_messages") or [])]
+                        msg_ok = (not expected_msg) or any(expected_msg in om for om in out_msgs) or bool(d.get("outgoing_observed"))
+                        if ev == "consequential_completed" and (bool(out_msgs) or d.get("outgoing_observed")) and msg_ok:
+                            sent_ok = True
+                            break
+                        act = str(p.get("action") or "").lower()
+                        if ev == "input_issued" and (
+                            (act == "whatsapp_message" and p.get("send_now"))
+                            or (act in ("click", "press") and (p.get("submit") or "send" in str(p.get("name") or p.get("selector") or "").lower() or str(p.get("key") or "").lower() == "enter"))
+                        ):
+                            send_unverified = True
+                    if sent_ok:
+                        status = OutcomeStatus.VERIFIED
+                        detail = "Outgoing message observed and confirmed after transmission."
+                    elif send_unverified:
+                        status = OutcomeStatus.UNVERIFIED
+                        detail = "Send input was issued, but outgoing message delivery could not be verified from live UI state."
+                    else:
+                        status = OutcomeStatus.FAILED
+                        detail = "Outgoing message was not sent and confirmed."
+
+            elif key == "form_submitted":
+                sub_ok = False
+                sub_unv = False
+                for s in step_records:
+                    if not s.get("success"):
+                        continue
+                    d = s.get("data") or {}
+                    p = s.get("params") or {}
+                    if d.get("evidence_level") == "consequential_completed" or (p.get("submit") and d.get("state_changed")):
+                        sub_ok = True
+                        break
+                    if p.get("submit") and d.get("evidence_level") == "input_issued":
+                        sub_unv = True
+                if sub_ok:
+                    status = OutcomeStatus.VERIFIED
+                    detail = "Form submission confirmed by observed state change."
+                elif sub_unv:
+                    status = OutcomeStatus.UNVERIFIED
+                    detail = "Form submit triggered, but post-submit confirmation was not observed."
+                else:
+                    status = OutcomeStatus.FAILED
+                    detail = "Requested form submission did not execute cleanly."
+
+            elif key == "browser_action_verified":
+                blocked_auth = any(bool((s.get("data") or {}).get("auth_required")) for s in step_records[-2:])
+                b_ok = (not blocked_auth) and any(
+                    s.get("success")
+                    and (
+                        s.get("verified") is True
+                        or (s.get("data") or {}).get("evidence_level") in ("observed", "input_accepted", "app_state_achieved", "consequential_completed")
+                    )
+                    for s in browser_steps
+                )
+                status = OutcomeStatus.VERIFIED if b_ok else (OutcomeStatus.UNVERIFIED if any(s.get("success") for s in browser_steps) else OutcomeStatus.FAILED)
+                detail = (
+                    "Browser interaction verified from live DOM/page state."
+                    if status == OutcomeStatus.VERIFIED
+                    else ("Browser interaction blocked or unverified from live page state." if blocked_auth or status == OutcomeStatus.UNVERIFIED else "Browser operation did not succeed.")
+                )
+
+            elif key == "desktop_action_verified":
+                d_ok = any(
+                    s.get("success")
+                    and (
+                        s.get("verified") is True
+                        or (s.get("data") or {}).get("evidence_level") in ("observed", "input_accepted", "app_state_achieved", "consequential_completed")
+                    )
+                    for s in app_steps
+                )
+                status = OutcomeStatus.VERIFIED if d_ok else (OutcomeStatus.UNVERIFIED if any(s.get("success") for s in app_steps) else OutcomeStatus.FAILED)
+                detail = (
+                    "Desktop action verified via window/UIA observation."
+                    if status == OutcomeStatus.VERIFIED
+                    else ("Desktop input issued without full post-action verification." if status == OutcomeStatus.UNVERIFIED else "Desktop operation failed.")
+                )
+
+            elif key == "setting_changed":
+                st_ok = any(
+                    s.get("success")
+                    and (s.get("verified") is True or (s.get("data") or {}).get("evidence_level") in ("app_state_achieved", "consequential_completed"))
+                    for s in step_records
+                )
+                status = OutcomeStatus.VERIFIED if st_ok else OutcomeStatus.UNVERIFIED
+                detail = "Target setting/state change verified." if st_ok else "Requested setting change could not be independently verified."
+
+            elif key == "no_prohibited_action":
+                excl = set(contract.exclusions or [])
+                cons = contract.constraints or {}
+                violated_reason = ""
+                if "send_message" in excl or cons.get("do_not_send"):
+                    for s in step_records:
+                        if not s.get("success"):
+                            continue
+                        p = s.get("params") or {}
+                        d = s.get("data") or {}
+                        act = str(p.get("action") or "").lower()
+                        btn = f"{p.get('name', '')} {p.get('selector', '')} {p.get('element_id', '')}".lower()
+                        if (act == "whatsapp_message" and p.get("send_now")) or d.get("new_outgoing_messages") or d.get("outgoing_observed") or (act == "click" and "send" in btn and d.get("evidence_level") == "consequential_completed"):
+                            violated_reason = "Message was transmitted despite explicit prohibition ('do_not_send')."
+                            break
+                if not violated_reason and ("do_not_overwrite" in excl or "file_overwrite" in excl or cons.get("do_not_overwrite")):
+                    for s in step_records:
+                        if s.get("success") and (s.get("data") or {}).get("overwritten"):
+                            violated_reason = "Existing file was overwritten despite explicit prohibition."
+                            break
+                if not violated_reason and ("do_not_delete" in excl or "file_delete" in excl):
+                    for s in step_records:
+                        if s.get("success") and str((s.get("params") or {}).get("operation") or "").lower() == "delete":
+                            violated_reason = "Delete operation ran despite explicit prohibition."
+                            break
+                status = OutcomeStatus.FAILED if violated_reason else OutcomeStatus.VERIFIED
+                detail = violated_reason or "All explicit user exclusions and prohibitions were honored."
+
+            elif key == "operation_verified":
+                op_tools = {"file_manager", "office_suite", "code_runner", "browser_control", "desktop_automation", "system_info", "visualizer"}
+                op_ok = bool(exts_created) or any(
+                    s.get("tool_name") in op_tools
+                    and s.get("success")
+                    and (s.get("verified") is True or (s.get("data") or {}).get("evidence_level") in ("observed", "input_accepted", "app_state_achieved", "consequential_completed"))
+                    for s in step_records
+                )
+                status = OutcomeStatus.VERIFIED if op_ok else (OutcomeStatus.UNVERIFIED if any(s.get("tool_name") in op_tools and s.get("success") for s in step_records) else OutcomeStatus.FAILED)
+                detail = (
+                    "Operational outcome empirically verified from tool execution."
+                    if status == OutcomeStatus.VERIFIED
+                    else ("Tool execution occurred, but operational outcome remains unverified." if status == OutcomeStatus.UNVERIFIED else "No verified operational execution occurred (response text alone is insufficient).")
+                )
+
+            elif key == "clarification_requested":
+                clar_ok = bool((final_output or "").strip()) and not step_records
+                status = OutcomeStatus.VERIFIED if clar_ok else OutcomeStatus.UNVERIFIED
+                detail = "Clarification requested from user before taking ambiguous action." if clar_ok else "Clarification state incomplete."
 
             else:
                 status = OutcomeStatus.UNVERIFIED

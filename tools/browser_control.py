@@ -8,12 +8,13 @@ with an isolated ARIA automation profile (no duplicate Chromium download).
 from __future__ import annotations
 
 import os
+import queue
 import re
 import threading
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from config import BROWSER_PROFILE_DIR, DOWNLOADS_DIR, SCREENSHOT_TEMP_DIR
 from memory.logger import logger
@@ -24,17 +25,39 @@ from tools.registry import ToolResult
 
 class BrowserControlTool:
     DESCRIPTION = (
-        "Search the web (search_extract), fetch and extract readable page text with URLs (extract_page), "
-        "or drive a real browser via Playwright semantic locators (navigate, get_state, click, fill, press, "
-        "search_and_select, media_control, download_file, close)."
+        "Drive an interactive Playwright browser session (ALWAYS start with action='navigate' to open a URL and inspect/click/fill controls) "
+        "or search the web (search_extract, extract_page). Actions: navigate, get_state, click, fill, press, select_option, "
+        "scroll, wait_for, switch_tab, search_and_select, media_control, download_file, screenshot, close. "
+        "Only use open_url when the user solely wants an external desktop browser tab opened without automation."
     )
     CAPABILITIES = [
-        "web_search", "page_extract", "navigate", "dom_inspect", "click", "fill",
-        "search_and_select", "media_control", "download_file", "screenshot",
+        "web_search", "page_extract", "navigate", "dom_inspect", "click", "fill", "press",
+        "select_option", "scroll", "wait_for", "switch_tab", "search_and_select",
+        "media_control", "download_file", "screenshot",
     ]
-    SIDE_EFFECTS = "browser_navigation_and_media_playback"
-    VERIFICATION_CAPABILITIES = ["http_status", "url_title", "dom_state", "media_playback_time_advance", "file_size"]
-    SAFE_TO_RETRY = True
+    SIDE_EFFECTS = "browser_navigation_interaction_and_external_submissions"
+    VERIFICATION_CAPABILITIES = ["http_status", "url_title", "structured_dom_state", "field_value_match", "outgoing_message_dom", "media_playback_time_advance", "file_size"]
+    SAFE_TO_RETRY = False
+    ACTION_SPECS = {
+        "search_extract": {"summary": "Web search via DuckDuckGo", "required_params": ["query"], "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "extract_page": {"summary": "HTTP fetch and extract text", "required_params": ["url"], "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "open_url": {"summary": "Open URL in default browser", "required_params": ["url"], "side_effects": "browser_navigation", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "search_site": {"summary": "Open site search URL", "required_params": ["query"], "side_effects": "browser_navigation", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "navigate": {"summary": "Navigate Playwright browser to URL and inspect page", "required_params": ["url"], "side_effects": "browser_navigation", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "get_state": {"summary": "Inspect structured DOM, controls, dialogs, auth state, and tabs", "required_params": [], "preconditions": ["active_page"], "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "click": {"summary": "Click disambiguated UI control and re-observe", "any_of_params": [["element_id", "name", "selector", "role"]], "preconditions": ["active_page"], "side_effects": "ui_click_or_submit", "risk_level": "medium", "permission_level": "context", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
+        "fill": {"summary": "Fill input/textarea/contenteditable target and verify text", "any_of_params": [["element_id", "name", "selector", "role"]], "required_params": ["value"], "preconditions": ["active_page"], "side_effects": "ui_input", "risk_level": "low", "permission_level": "auto", "safe_to_retry": False, "idempotency": "pre_commit_only"},
+        "press": {"summary": "Press keyboard key in active page/element", "required_params": ["key"], "preconditions": ["active_page"], "side_effects": "ui_key_or_submit", "risk_level": "medium", "permission_level": "context", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
+        "select_option": {"summary": "Select dropdown option", "any_of_params": [["element_id", "name", "selector"]], "required_params": ["value"], "preconditions": ["active_page"], "side_effects": "ui_input", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "scroll": {"summary": "Scroll active page", "required_params": [], "preconditions": ["active_page"], "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "wait_for": {"summary": "Wait briefly for selector or text to appear", "any_of_params": [["name", "selector"]], "preconditions": ["active_page"], "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "switch_tab": {"summary": "Switch active browser tab by index", "required_params": [], "preconditions": ["active_page"], "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "search_and_select": {"summary": "Search site and select exact matching entity", "required_params": ["query"], "side_effects": "browser_navigation", "risk_level": "low", "permission_level": "auto", "safe_to_retry": False, "idempotency": "pre_commit_only"},
+        "media_control": {"summary": "Control and verify HTML5 media playback", "required_params": [], "preconditions": ["active_page"], "side_effects": "media_playback", "risk_level": "low", "permission_level": "auto", "safe_to_retry": False, "idempotency": "pre_commit_only"},
+        "download_file": {"summary": "Download file to sandbox", "required_params": ["url"], "side_effects": "local_file_write", "risk_level": "medium", "permission_level": "ask", "safe_to_retry": False, "idempotency": "pre_commit_only"},
+        "screenshot": {"summary": "Capture temporary page screenshot", "required_params": [], "preconditions": ["active_page"], "side_effects": "temp_file", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "close": {"summary": "Close Playwright browser session", "required_params": [], "side_effects": "session_close", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+    }
 
     PARAMETERS_SCHEMA = {
         "type": "object",
@@ -43,19 +66,21 @@ class BrowserControlTool:
             "action": {
                 "type": "string",
                 "enum": [
-                    "search_extract", "extract_page", "open_url", "search_site",
                     "navigate", "get_state", "click", "fill", "press",
+                    "select_option", "scroll", "wait_for", "switch_tab",
                     "search_and_select", "media_control", "download_file", "screenshot", "close",
+                    "search_extract", "extract_page", "open_url", "search_site",
                 ],
-                "description": "Browser action to perform.",
+                "description": "Browser action. Use 'navigate' (NOT 'open_url') whenever inspecting, clicking, typing, or verifying a webpage.",
             },
             "query": {"type": "string", "description": "Exact search query or channel/creator name to preserve."},
             "url": {"type": "string", "description": "Target webpage or download URL."},
             "site": {"type": "string", "description": "Site name for search_site (e.g. github, youtube, wikipedia)."},
-            "target_kind": {"type": "string", "enum": ["channel_video", "video", "link"], "description": "Entity selection target for search_and_select."},
+            "target_kind": {"type": "string", "enum": ["channel_video", "video", "link", "conversation"], "description": "Entity selection target for search_and_select."},
             "media_action": {"type": "string", "enum": ["play", "pause", "resume", "mute", "unmute", "inspect"], "description": "Action for media_control."},
             "expected_channel": {"type": "string", "description": "Expected channel/publisher string to verify during media playback."},
             "browser_channel": {"type": "string", "description": "Preferred Chromium channel (chrome, msedge)."},
+            "element_id": {"type": "string", "description": "Element identifier from get_state (e.g. 'el-3'). Preferred for unambiguous targeting."},
             "locator_type": {
                 "type": "string",
                 "enum": ["role", "text", "label", "placeholder", "selector"],
@@ -63,10 +88,15 @@ class BrowserControlTool:
             },
             "role": {"type": "string", "description": "ARIA role when locator_type='role' (e.g. button, link, textbox)."},
             "name": {"type": "string", "description": "Accessible name, label, text, or CSS selector."},
-            "value": {"type": "string", "description": "Text value to fill."},
-            "key": {"type": "string", "description": "Key to press (e.g. Enter)."},
-            "submit": {"type": "boolean", "description": "Whether action submits external data (requires approval)."},
-            "headless": {"type": "boolean", "description": "Run Playwright headless (default true)."},
+            "selector": {"type": "string", "description": "Explicit CSS selector if semantic locator is unavailable."},
+            "context_hint": {"type": "string", "description": "Optional surrounding context or container clue for disambiguation."},
+            "value": {"type": "string", "description": "Text value to fill or option to select."},
+            "key": {"type": "string", "description": "Key to press (e.g. Enter, Tab, Escape)."},
+            "direction": {"type": "string", "enum": ["down", "up", "top", "bottom"], "description": "Scroll direction."},
+            "tab_index": {"type": "integer", "description": "Zero-based tab index for switch_tab."},
+            "press_enter": {"type": "boolean", "description": "Press Enter after filling (only safe for search/filter boxes; requires approval if submitting)."},
+            "submit": {"type": "boolean", "description": "Whether action submits/transmits external data (requires approval)."},
+            "headless": {"type": "boolean", "description": "Run Playwright headless (default false for interactive computer tasks when unspecified)."},
             "max_results": {"type": "integer", "description": "Max search results (default 6)."},
         },
     }
@@ -79,6 +109,49 @@ class BrowserControlTool:
         self._page = None
         self._current_headless: bool | None = None
         self._current_channel: str = ""
+        self._pw_queue: queue.Queue | None = None
+        self._pw_thread: threading.Thread | None = None
+
+    def has_active_page(self) -> bool:
+        return self._page is not None
+
+    def _ensure_worker(self) -> None:
+        with self._lock:
+            if self._pw_thread is not None and self._pw_thread.is_alive() and self._pw_queue is not None:
+                return
+            self._pw_queue = queue.Queue()
+
+            def _worker_loop() -> None:
+                q = self._pw_queue
+                while q is not None:
+                    item = q.get()
+                    if item is None:
+                        break
+                    fn, res_ev, box = item
+                    try:
+                        box["val"] = fn()
+                    except Exception as exc:
+                        box["err"] = exc
+                    finally:
+                        res_ev.set()
+
+            self._pw_thread = threading.Thread(target=_worker_loop, daemon=True, name="ARIA-Playwright-Worker")
+            self._pw_thread.start()
+
+    def _run_pw(self, fn: Callable[[], Any], timeout: float = 45.0) -> Any:
+        """Execute Playwright sync API work strictly on its owning worker thread."""
+        if threading.current_thread() is self._pw_thread:
+            return fn()
+        self._ensure_worker()
+        ev = threading.Event()
+        box: dict[str, Any] = {}
+        assert self._pw_queue is not None
+        self._pw_queue.put((fn, ev, box))
+        if not ev.wait(timeout=timeout):
+            raise TimeoutError("Playwright operation timed out on browser worker thread.")
+        if "err" in box:
+            raise box["err"]
+        return box.get("val")
 
     def execute(self, params: dict[str, Any]) -> ToolResult:
         action = str(params.get("action") or "search_extract").lower().strip()
@@ -92,6 +165,10 @@ class BrowserControlTool:
             "click": self._click,
             "fill": self._fill,
             "press": self._press,
+            "select_option": self._select_option,
+            "scroll": self._scroll,
+            "wait_for": self._wait_for,
+            "switch_tab": self._switch_tab,
             "search_and_select": self._search_and_select,
             "media_control": self._media_control,
             "download_file": self._download_file,
@@ -208,69 +285,412 @@ class BrowserControlTool:
             return "msedge"
         return ""
 
-    def _ensure_page(self, headless: bool = True, browser_channel: str = ""):
+    def _ensure_page_on_worker(self, headless: bool = True, browser_channel: str = ""):
         pref = self._normalize_channel(browser_channel)
-        with self._lock:
-            if self._page is not None:
-                # Relaunch if caller requested a different visibility or explicit browser channel
-                mismatch_mode = (self._current_headless is not None and self._current_headless != headless)
-                mismatch_ch = bool(pref and self._current_channel and self._current_channel != pref)
-                if not mismatch_mode and not mismatch_ch:
-                    return self._page
-                for obj_name in ("_page", "_context", "_playwright"):
-                    obj = getattr(self, obj_name, None)
-                    if obj is not None:
-                        try:
-                            if obj_name == "_playwright":
-                                obj.stop()
-                            else:
-                                obj.close()
-                        except Exception:
-                            pass
-                        setattr(self, obj_name, None)
+        if self._page is not None:
+            try:
+                is_dead = self._page.is_closed()
+            except Exception:
+                is_dead = True
+            mismatch_mode = (self._current_headless is not None and self._current_headless != headless)
+            mismatch_ch = bool(pref and self._current_channel and self._current_channel != pref)
+            if not is_dead and not mismatch_mode and not mismatch_ch:
+                return self._page
+            self._close_browser_on_worker()
 
-            from playwright.sync_api import sync_playwright
+        from playwright.sync_api import sync_playwright
 
-            self._playwright = sync_playwright().start()
-            BROWSER_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-            channels = ["chrome", "msedge", None] if pref == "chrome" else ["msedge", "chrome", None]
-            last_err = None
-            for ch in channels:
+        self._playwright = sync_playwright().start()
+        BROWSER_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+        channels = ["chrome", "msedge", None] if pref == "chrome" else ["msedge", "chrome", None]
+        last_err = None
+        for ch in channels:
+            try:
+                profile_sub = BROWSER_PROFILE_DIR / (ch or "default")
+                profile_sub.mkdir(parents=True, exist_ok=True)
+                kwargs: dict[str, Any] = {
+                    "user_data_dir": str(profile_sub),
+                    "headless": headless,
+                    "accept_downloads": True,
+                }
+                if ch:
+                    kwargs["channel"] = ch
+                self._context = self._playwright.chromium.launch_persistent_context(**kwargs)
+
+                def _on_new_page(new_p) -> None:
+                    try:
+                        new_p.set_default_timeout(12000)
+                        self._page = new_p
+                    except Exception:
+                        pass
+
                 try:
-                    profile_sub = BROWSER_PROFILE_DIR / (ch or "default")
-                    profile_sub.mkdir(parents=True, exist_ok=True)
-                    kwargs: dict[str, Any] = {
-                        "user_data_dir": str(profile_sub),
-                        "headless": headless,
-                        "accept_downloads": True,
-                    }
-                    if ch:
-                        kwargs["channel"] = ch
-                    self._context = self._playwright.chromium.launch_persistent_context(**kwargs)
-                    self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
-                    self._page.set_default_timeout(12000)
-                    self._current_headless = headless
-                    self._current_channel = ch or "bundled"
-                    logger.info(f"Playwright started using channel={self._current_channel} (headless={headless})", "BROWSER")
-                    return self._page
-                except Exception as e:
-                    last_err = e
-                    continue
-            raise RuntimeError(f"Could not start Playwright browser: {last_err}")
+                    self._context.on("page", _on_new_page)
+                except Exception:
+                    pass
+                self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
+                self._page.set_default_timeout(12000)
+                self._current_headless = headless
+                self._current_channel = ch or "bundled"
+                logger.info(f"Playwright started using channel={self._current_channel} (headless={headless})", "BROWSER")
+                return self._page
+            except Exception as e:
+                last_err = e
+                continue
+        raise RuntimeError(f"Could not start Playwright browser: {last_err}")
 
-    def _resolve_locator(self, page, params: dict[str, Any]):
-        ltype = str(params.get("locator_type") or "selector").lower()
+    def _effective_headless(self, params: dict[str, Any]) -> bool:
+        if "headless" in params and params["headless"] is not None:
+            return bool(params["headless"])
+        tmeta = params.get("_trusted_meta") or {}
+        if "default_headless" in tmeta and tmeta["default_headless"] is not None:
+            return bool(tmeta["default_headless"])
+        if self._current_headless is not None:
+            return self._current_headless
+        return True
+
+    def _collect_structured_observation(self, page) -> dict[str, Any]:
+        """Collect compact, prioritized, security-aware structured DOM/a11y/auth observation."""
+        tabs: list[dict[str, Any]] = []
+        active_idx = 0
+        try:
+            all_pages = list(self._context.pages) if self._context is not None else [page]
+            for i, pg in enumerate(all_pages):
+                if pg is page:
+                    active_idx = i
+                try:
+                    tabs.append({"index": i, "url": pg.url, "title": (pg.title() or "")[:80]})
+                except Exception:
+                    tabs.append({"index": i, "url": "", "title": ""})
+        except Exception:
+            pass
+
+        obs = page.evaluate(
+            """() => {
+                const isVis = (el) => {
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 1 && r.height > 1;
+                };
+                const clean = (s, n = 120) => String(s || '').replace(/\\s+/g, ' ').trim().slice(0, n);
+                const roleOf = (el) => {
+                    const r = el.getAttribute('role');
+                    if (r) return r.toLowerCase();
+                    const tag = el.tagName.toLowerCase();
+                    if (tag === 'a') return 'link';
+                    if (tag === 'button') return 'button';
+                    if (tag === 'textarea') return 'textbox';
+                    if (tag === 'select') return 'combobox';
+                    if (tag === 'input') {
+                        const t = (el.getAttribute('type') || 'text').toLowerCase();
+                        if (t === 'submit' || t === 'button') return 'button';
+                        if (t === 'checkbox') return 'checkbox';
+                        if (t === 'radio') return 'radio';
+                        if (t === 'search') return 'searchbox';
+                        return 'textbox';
+                    }
+                    if (el.isContentEditable) return 'textbox';
+                    return tag;
+                };
+                const labelFor = (el) => {
+                    const aria = el.getAttribute('aria-label');
+                    if (aria) return clean(aria, 100);
+                    const lblId = el.getAttribute('aria-labelledby');
+                    if (lblId) {
+                        const t = lblId.split(/\\s+/).map(id => document.getElementById(id)?.innerText || '').join(' ');
+                        if (t.trim()) return clean(t, 100);
+                    }
+                    if (el.id) {
+                        const lab = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+                        if (lab) return clean(lab.innerText, 100);
+                    }
+                    const wrapLab = el.closest('label');
+                    if (wrapLab) return clean(wrapLab.innerText, 100);
+                    return clean(el.getAttribute('placeholder') || el.getAttribute('title') || el.innerText || el.value || '', 100);
+                };
+
+                const interactive = [];
+                const seenEls = new Set();
+                const q = 'button, a[href], input:not([type="hidden"]), textarea, select, [contenteditable="true"], [role="button"], [role="link"], [role="textbox"], [role="searchbox"], [role="option"], [role="listitem"], [role="menuitem"], [role="tab"]';
+                let seq = 1;
+                document.querySelectorAll(q).forEach((el) => {
+                    if (interactive.length >= 45 || seenEls.has(el) || !isVis(el)) return;
+                    seenEls.add(el);
+                    const aid = 'el-' + (seq++);
+                    el.setAttribute('data-aria-id', aid);
+                    const tag = el.tagName.toLowerCase();
+                    const typeAttr = (el.getAttribute('type') || '').toLowerCase();
+                    const isPass = typeAttr === 'password';
+                    const editable = tag === 'textarea' || el.isContentEditable || (tag === 'input' && !['button','submit','checkbox','radio'].includes(typeAttr));
+                    let val = '';
+                    if (isPass) val = el.value ? '***' : '';
+                    else if (tag === 'input' || tag === 'textarea' || tag === 'select') val = clean(el.value || '', 120);
+                    else if (el.isContentEditable) val = clean(el.innerText || '', 120);
+                    const container = el.closest('[role="dialog"], [role="listitem"], [role="main"], form, section, nav, header');
+                    const ctxTxt = container ? clean(container.getAttribute('aria-label') || '', 60) : '';
+                    interactive.push({
+                        id: aid,
+                        tag,
+                        role: roleOf(el),
+                        name: labelFor(el),
+                        type: typeAttr,
+                        value: val,
+                        enabled: !el.disabled && el.getAttribute('aria-disabled') !== 'true',
+                        editable,
+                        focused: document.activeElement === el,
+                        in_dialog: Boolean(el.closest('[role="dialog"], dialog[open], [aria-modal="true"]')),
+                        context: ctxTxt,
+                    });
+                });
+
+                const dialogs = [];
+                document.querySelectorAll('[role="dialog"], dialog[open], [aria-modal="true"]').forEach((d) => {
+                    if (dialogs.length >= 4 || !isVis(d)) return;
+                    dialogs.push(clean(d.innerText || '', 300));
+                });
+
+                const pwdVisible = Array.from(document.querySelectorAll('input[type="password"]')).some(isVis);
+                const otpVisible = Array.from(document.querySelectorAll('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="code" i]')).some(isVis);
+                const bodyRaw = clean(document.body ? document.body.innerText : '', 2500);
+                const bodyLow = bodyRaw.toLowerCase();
+                const captchaFound = Boolean(document.querySelector('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], [class*="captcha" i], [id*="captcha" i]'))
+                    || /verify you are human|complete the captcha|i am not a robot/.test(bodyLow);
+                const sessionExpired = /session expired|please log in again|signed out|authentication required/.test(bodyLow);
+                const loginCue = pwdVisible || (/\\b(log in|sign in|create an account)\\b/.test(bodyLow) && !interactive.some(e => e.editable && /message|chat|search/i.test(e.name)));
+
+                let auth_required = false;
+                let auth_kind = 'none';
+                let auth_detail = '';
+                if (captchaFound) {
+                    auth_required = true; auth_kind = 'captcha'; auth_detail = 'CAPTCHA / human verification challenge detected.';
+                } else if (otpVisible) {
+                    auth_required = true; auth_kind = '2fa'; auth_detail = 'Two-factor / verification code input detected.';
+                } else if (sessionExpired) {
+                    auth_required = true; auth_kind = 'session_expired'; auth_detail = 'Session expired; login required.';
+                } else if (loginCue) {
+                    auth_required = true; auth_kind = 'login'; auth_detail = 'Login/authentication form detected.';
+                }
+
+                // Active chat/thread header & visible message list for messaging verification
+                const hdrEl = document.querySelector('[data-chat-header], #chat-header, [id*="chat-header" i], [role="main"] header, [aria-label*="conversation" i] h1, [aria-label*="conversation" i] h2, header h1, header h2, main h1, main h2, main h3');
+                const msgNodes = Array.from(document.querySelectorAll('[role="log"] [data-message], [role="log"] > div, [role="log"] > li, [data-message-item], .message-outgoing, .message-sent, .msg.outgoing, .sent-message, [data-outgoing="true"], #messages > div, [id*="message-list"] > div'))
+                    .filter(isVis)
+                    .slice(-10)
+                    .map(n => ({
+                        text: clean(n.innerText || '', 240),
+                        outgoing: n.matches('.message-outgoing, .message-sent, .msg.outgoing, .sent-message, [data-outgoing="true"]') || (n.getAttribute('data-sender') || '').toLowerCase() === 'self',
+                        incoming: n.matches('.incoming, .msg.incoming, .message-incoming, [data-incoming="true"]') || ((n.getAttribute('data-sender') || '').toLowerCase() && (n.getAttribute('data-sender') || '').toLowerCase() !== 'self'),
+                    }))
+                    .filter(m => m.text);
+
+                const ae = document.activeElement;
+                const focused = ae ? {
+                    id: ae.getAttribute('data-aria-id') || '',
+                    tag: ae.tagName.toLowerCase(),
+                    role: roleOf(ae),
+                    name: labelFor(ae),
+                    is_editable: Boolean(ae.isContentEditable || ae.tagName.toLowerCase() === 'textarea' || (ae.tagName.toLowerCase() === 'input' && !['button','submit','checkbox','radio'].includes((ae.getAttribute('type') || '').toLowerCase()))),
+                    is_search: roleOf(ae) === 'searchbox' || /search/i.test(labelFor(ae)),
+                } : {};
+
+                let origin = '';
+                try { origin = location.origin || ''; } catch(e) {}
+                const hdrTxt = hdrEl ? clean(hdrEl.innerText || '', 120) : '';
+                return {
+                    url: location.href,
+                    origin,
+                    title: document.title || '',
+                    ready_state: document.readyState || '',
+                    interactive_elements: interactive,
+                    dialogs,
+                    auth_state: {
+                        auth_required,
+                        auth_kind,
+                        has_login_form: Boolean(auth_required && auth_kind === 'login'),
+                        has_2fa: Boolean(auth_required && auth_kind === '2fa'),
+                        has_captcha: Boolean(auth_required && auth_kind === 'captcha'),
+                        session_expired: Boolean(auth_required && auth_kind === 'session_expired'),
+                        detail: auth_detail,
+                    },
+                    chat_state: {
+                        header: hdrTxt,
+                        active_header: hdrTxt,
+                        messages: msgNodes,
+                    },
+                    focused,
+                    visible_excerpt: bodyRaw.slice(0, 1800),
+                };
+            }"""
+        )
+        obs["tabs"] = tabs
+        obs["tab_count"] = len(tabs) or 1
+        obs["active_tab_index"] = active_idx
+        return obs
+
+    @staticmethod
+    def _extract_new_outgoing_messages(before_obs: dict[str, Any], after_obs: dict[str, Any]) -> list[str]:
+        """Return only newly observed outgoing messages (never incoming thread loads on chat switch)."""
+        before_chat = before_obs.get("chat_state") or {}
+        after_chat = after_obs.get("chat_state") or {}
+        if str(before_chat.get("header") or "") != str(after_chat.get("header") or ""):
+            return []
+        if str(before_obs.get("url") or "") != str(after_obs.get("url") or ""):
+            # URL change to a different conversation loads existing history; only keep explicitly outgoing bubbles
+            prev_texts = {m.get("text", "") for m in (before_chat.get("messages") or [])}
+            return [
+                str(m.get("text") or "")
+                for m in (after_chat.get("messages") or [])
+                if m.get("text") and m.get("text") not in prev_texts and m.get("outgoing")
+            ]
+        prev_texts = {m.get("text", "") for m in (before_chat.get("messages") or [])}
+        before_edits = [
+            str(el.get("value") or "")
+            for el in (before_obs.get("interactive_elements") or [])
+            if el.get("editable") and el.get("value")
+        ]
+        after_edits = [
+            str(el.get("value") or "")
+            for el in (after_obs.get("interactive_elements") or [])
+            if el.get("editable") and el.get("value")
+        ]
+        composer_cleared = bool(before_edits) and len("".join(after_edits)) < len("".join(before_edits))
+        out: list[str] = []
+        for m in (after_chat.get("messages") or []):
+            txt = str(m.get("text") or "")
+            if not txt or txt in prev_texts:
+                continue
+            if m.get("outgoing") or (composer_cleared and not m.get("incoming")):
+                out.append(txt)
+        return out
+
+    @staticmethod
+    def _format_observation_text(obs: dict[str, Any]) -> tuple[str, list[str]]:
+        url = str(obs.get("url") or "")
+        title = str(obs.get("title") or "")
+        auth = obs.get("auth_state") or {}
+        lines = [
+            f"URL: {url} | Origin: {obs.get('origin', '')} | Title: {title} | Ready: {obs.get('ready_state', '')} | Tabs: {obs.get('tab_count', 1)} (active #{obs.get('active_tab_index', 0)})",
+        ]
+        if auth.get("auth_required"):
+            lines.append(f"AUTH_GATE [{auth.get('auth_kind')}]: {auth.get('detail')}")
+        if obs.get("dialogs"):
+            lines.append("Visible Dialogs: " + " | ".join(str(d)[:160] for d in obs["dialogs"][:2]))
+        chat = obs.get("chat_state") or {}
+        if chat.get("header") or chat.get("messages"):
+            lines.append(f"Chat Thread Header: {chat.get('header', '')}")
+            if chat.get("messages"):
+                msgs_str = " | ".join(
+                    f"{'[OUT]' if m.get('outgoing') else '[MSG]'} {m.get('text', '')[:80]}"
+                    for m in chat["messages"][-5:]
+                )
+                lines.append(f"Recent Thread Messages: {msgs_str}")
+        elems = obs.get("interactive_elements") or []
+        if elems:
+            lines.append("Interactive Elements:")
+            for el in elems[:32]:
+                val_s = f" val={el['value']!r}" if el.get("value") else ""
+                dis_s = " [DISABLED]" if not el.get("enabled", True) else ""
+                foc_s = " [FOCUSED]" if el.get("focused") else ""
+                dlg_s = " [DIALOG]" if el.get("in_dialog") else ""
+                lines.append(f"  {el['id']} ({el['role']}): {el['name']!r}{val_s}{dis_s}{foc_s}{dlg_s}")
+        if obs.get("visible_excerpt"):
+            lines.append("Visible Excerpt:\n" + str(obs["visible_excerpt"])[:1200])
+        wrapped, flags = wrap_untrusted_content(url or "browser", "\n".join(lines))
+        return wrapped, flags
+
+    def _resolve_locator_safe(self, page, params: dict[str, Any], *, consequential: bool = False):
+        """
+        Resolve target element WITHOUT blind .first selection on ambiguous multi-matches.
+        Returns (locator_or_None, error_str, disambig_candidates).
+        """
+        elem_id = str(params.get("element_id") or "").strip()
+        if elem_id:
+            loc = page.locator(f'[data-aria-id="{elem_id}"]')
+            if loc.count() == 1:
+                return loc.first, "", []
+            if loc.count() == 0:
+                return None, f"Element id '{elem_id}' no longer exists on page; call get_state to refresh.", []
+
+        ltype = str(params.get("locator_type") or ("selector" if params.get("selector") else "role")).lower()
         name = str(params.get("name") or params.get("selector") or "").strip()
         role = str(params.get("role") or "button").strip()
+        context_hint = str(params.get("context_hint") or "").strip().lower()
+
         if ltype == "role":
-            return page.get_by_role(role, name=name) if name else page.get_by_role(role)
-        if ltype == "text":
-            return page.get_by_text(name)
-        if ltype == "label":
-            return page.get_by_label(name)
-        if ltype == "placeholder":
-            return page.get_by_placeholder(name)
-        return page.locator(name)
+            base_loc = page.get_by_role(role, name=name) if name else page.get_by_role(role)
+        elif ltype == "text":
+            base_loc = page.get_by_text(name)
+        elif ltype == "label":
+            base_loc = page.get_by_label(name)
+        elif ltype == "placeholder":
+            base_loc = page.get_by_placeholder(name)
+        else:
+            sel = str(params.get("selector") or name).strip()
+            if not sel:
+                return None, "No target selector or name provided.", []
+            base_loc = page.locator(sel)
+
+        try:
+            total = min(base_loc.count(), 25)
+        except Exception as e:
+            return None, f"Invalid locator: {e}", []
+
+        visible_matches: list[dict[str, Any]] = []
+        for idx in range(total):
+            cand = base_loc.nth(idx)
+            try:
+                if not cand.is_visible(timeout=250):
+                    continue
+                info = cand.evaluate(
+                    """el => ({
+                        id: el.getAttribute('data-aria-id') || '',
+                        text: (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.innerText || el.value || '').replace(/\\s+/g, ' ').trim().slice(0, 100),
+                        tag: el.tagName.toLowerCase(),
+                        role: el.getAttribute('role') || el.tagName.toLowerCase(),
+                        disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
+                        ctx: (el.closest('[role="listitem"], [role="dialog"], form, section')?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 100),
+                    })"""
+                )
+                visible_matches.append({"idx": idx, "loc": cand, **info})
+            except Exception:
+                continue
+
+        if not visible_matches:
+            return None, f"No visible element matched ({ltype}: {name or role}). Call get_state to inspect current elements.", []
+
+        if len(visible_matches) == 1:
+            return visible_matches[0]["loc"], "", []
+
+        # Narrow by exact accessible text/name match when multiple partial matches occurred
+        target_low = name.lower()
+        exact = [m for m in visible_matches if target_low and m["text"].lower() == target_low]
+        if len(exact) == 1:
+            return exact[0]["loc"], "", []
+        pool = exact or visible_matches
+
+        if context_hint:
+            ctx_filtered = [m for m in pool if context_hint in (m["ctx"] + " " + m["text"]).lower()]
+            if len(ctx_filtered) == 1:
+                return ctx_filtered[0]["loc"], "", []
+            if ctx_filtered:
+                pool = ctx_filtered
+
+        # Check if all remaining visible matches are genuinely distinct candidates
+        distinct_sigs = {(m["text"].lower(), m["ctx"][:40].lower()) for m in pool}
+        if consequential or len(distinct_sigs) > 1:
+            cands_out = [
+                {"id": m["id"], "text": m["text"], "role": m["role"], "context": m["ctx"][:80]}
+                for m in pool[:8]
+            ]
+            return (
+                None,
+                f"Ambiguous target: {len(pool)} matching visible elements for '{name or role}'. Disambiguation required; specify exact element_id or context_hint, or ask the user.",
+                cands_out,
+            )
+
+        return pool[0]["loc"], "", []
 
     def _navigate(self, params: dict[str, Any]) -> ToolResult:
         url = str(params.get("url") or "").strip()
@@ -278,29 +698,53 @@ class BrowserControlTool:
             return ToolResult(success=False, error="URL is required.")
         if not url.startswith(("http://", "https://")):
             url = "https://" + url
-        try:
-            page = self._ensure_page(
-                headless=bool(params.get("headless", True)),
-                browser_channel=str(params.get("browser_channel") or ""),
-            )
+        headless = self._effective_headless(params)
+        browser_channel = str(params.get("browser_channel") or "")
+
+        def _do():
+            page = self._ensure_page_on_worker(headless=headless, browser_channel=browser_channel)
             resp = page.goto(url, wait_until="domcontentloaded", timeout=20000)
+            try:
+                page.wait_for_load_state("networkidle", timeout=2500)
+            except Exception:
+                pass
             status = resp.status if resp else 200
-            title = page.title()
-            body_text = (page.inner_text("body") or "")[:6000]
-            wrapped, flags = wrap_untrusted_content(page.url, body_text)
+            obs = self._collect_structured_observation(page)
+            wrapped, flags = self._format_observation_text(obs)
             ok = status < 400
+            auth = obs.get("auth_state") or {}
             return ToolResult(
                 success=ok,
-                output=f"Navigated to {page.url} (HTTP {status}, title='{title}')\n\n{wrapped}",
-                error="" if ok else f"HTTP {status} loading {page.url}",
+                output=f"Navigated to {obs['url']} (HTTP {status}, title='{obs['title']}')\n\n{wrapped}",
+                error="" if ok else f"HTTP {status} loading {obs['url']}",
                 data={
-                    "url": page.url, "title": title, "status": status,
-                    "browser_channel": self._current_channel, "injection_flags": flags,
+                    "url": obs["url"],
+                    "origin": obs["origin"],
+                    "title": obs["title"],
+                    "status": status,
+                    "browser_channel": self._current_channel,
+                    "headless": self._current_headless,
+                    "auth_required": bool(auth.get("auth_required")),
+                    "auth_state": auth,
+                    "interactive_elements": obs["interactive_elements"],
+                    "dialogs": obs["dialogs"],
+                    "tab_count": obs["tab_count"],
+                    "chat_state": obs["chat_state"],
+                    "injection_flags": flags,
+                    "evidence_level": "app_state_achieved" if ok else "unverified",
                 },
-                context_updates={"current_url": page.url, "page_state": title},
+                context_updates={
+                    "current_url": obs["url"],
+                    "origin": obs["origin"],
+                    "page_state": obs["title"],
+                    "auth_required": bool(auth.get("auth_required")),
+                },
                 verified=ok,
-                verification_summary=f"Verified browser URL={page.url} (HTTP {status}).",
+                verification_summary=f"Verified browser URL={obs['url']} (HTTP {status}).",
             )
+
+        try:
+            return self._run_pw(_do, timeout=35.0)
         except Exception as e:
             return ToolResult(success=False, error=f"Playwright navigation failed: {e}")
 
@@ -351,22 +795,21 @@ class BrowserControlTool:
     def _search_and_select(self, params: dict[str, Any]) -> ToolResult:
         """
         Generalized DOM search & entity-preserving selection on websites/media platforms.
-        Extracts channels/videos/links from rendered DOM and matches the exact entity before clicking.
+        Extracts channels/videos/links/conversations from rendered DOM and disambiguates before clicking.
         """
         query = str(params.get("query") or "").strip()
         if not query:
             return ToolResult(success=False, error="Exact query/entity is required for search_and_select.")
         target_kind = str(params.get("target_kind") or "channel_video").lower()
         url_param = str(params.get("url") or "").strip()
-        headless = bool(params.get("headless", True))
+        headless = self._effective_headless(params)
         browser_channel = str(params.get("browser_channel") or "")
 
-        try:
-            page = self._ensure_page(headless=headless, browser_channel=browser_channel)
+        def _do() -> ToolResult:
+            page = self._ensure_page_on_worker(headless=headless, browser_channel=browser_channel)
             if url_param:
-                if not url_param.startswith(("http://", "https://")):
-                    url_param = "https://" + url_param
-                page.goto(url_param, wait_until="domcontentloaded", timeout=20000)
+                u = url_param if url_param.startswith(("http://", "https://")) else "https://" + url_param
+                page.goto(u, wait_until="domcontentloaded", timeout=20000)
             self._dismiss_common_banners(page)
 
             cur_url = page.url.lower()
@@ -380,20 +823,18 @@ class BrowserControlTool:
                 except Exception:
                     pass
             else:
-                # Generic site search input if present
                 try:
-                    sb = page.locator("input[type='search'], input[name='search_query'], input[name='q'], [role='searchbox']").first
-                    if sb.is_visible(timeout=1200):
-                        sb.fill(query)
-                        sb.press("Enter")
+                    sb = page.locator("input[type='search'], input[name='search_query'], input[name='q'], [role='searchbox']")
+                    if sb.count() == 1 and sb.first.is_visible(timeout=1200):
+                        sb.first.fill(query)
+                        sb.first.press("Enter")
                         page.wait_for_load_state("domcontentloaded", timeout=6000)
                 except Exception:
                     pass
 
-            # Extract rendered channel, video, and link candidates from DOM
             dom_data = page.evaluate(
                 """() => {
-                    const out = { channels: [], videos: [], links: [], title: document.title || '' };
+                    const out = { channels: [], videos: [], links: [], items: [], title: document.title || '' };
                     document.querySelectorAll('ytd-channel-renderer, [data-aria-channel]').forEach((el) => {
                         const a = el.querySelector('a#main-link, a[href*="/@"], a[href*="/channel/"], a');
                         const t = el.querySelector('#channel-title, yt-formatted-string#text, [data-channel-name], h3') || a;
@@ -419,10 +860,17 @@ class BrowserControlTool:
                         }
                     });
                     if (!out.channels.length && !out.videos.length) {
-                        document.querySelectorAll('a[href]').forEach((a) => {
-                            const txt = (a.textContent || '').trim();
-                            if (txt.length >= 2 && a.href && !a.href.startsWith('javascript:')) {
-                                out.links.push({ title: txt.slice(0, 120), href: a.href });
+                        let seq = 1;
+                        document.querySelectorAll('a[href], [role="listitem"], [role="option"], [data-chat-item]').forEach((el) => {
+                            const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                            if (txt.length >= 2) {
+                                const sid = el.getAttribute('data-aria-sel') || ('sel-' + (seq++));
+                                el.setAttribute('data-aria-sel', sid);
+                                out.links.push({
+                                    title: txt.slice(0, 140),
+                                    href: el.tagName.toLowerCase() === 'a' && el.href && !el.href.startsWith('javascript:') ? el.href : '',
+                                    sel_id: sid,
+                                });
                             }
                         });
                     }
@@ -434,7 +882,6 @@ class BrowserControlTool:
             videos = dom_data.get("videos") or []
             links = dom_data.get("links") or []
 
-            # 1. Rank videos whose owner matches requested channel, or matching channels
             best_video = None
             best_v_score = 0
             for v in videos[:15]:
@@ -453,7 +900,6 @@ class BrowserControlTool:
                     best_c_score = sc
                     best_channel = c
 
-            # Prefer explicit channel -> videos tab if channel matched strongly in channel_video mode
             selected_channel_name = ""
             if target_kind == "channel_video" and best_channel and (not best_video or not best_video.get("owner_matched")):
                 ch_href = best_channel["href"]
@@ -506,21 +952,56 @@ class BrowserControlTool:
                     verification_summary=f"Selected video '{best_video['title']}' from '{selected_channel_name}'.",
                 )
 
-            # Generic site fallback: find best matching link
-            for lk in links[:30]:
+            # Generalized link / conversation item matching WITH disambiguation on ties
+            scored_links: list[tuple[int, dict[str, Any]]] = []
+            for lk in links[:40]:
                 ok, sc = self._entity_matches_candidate(query, lk.get("title", ""))
                 if ok and sc >= 85:
-                    page.goto(lk["href"], wait_until="domcontentloaded", timeout=20000)
-                    return ToolResult(
-                        success=True,
-                        output=f"Selected matching result '{lk['title']}' -> {page.url}",
-                        data={"url": page.url, "title": lk["title"], "channel_matched": True, "browser_channel": self._current_channel},
-                        verified=True,
-                    )
+                    scored_links.append((sc, lk))
+            if scored_links:
+                scored_links.sort(key=lambda x: x[0], reverse=True)
+                top_sc = scored_links[0][0]
+                top_cands = [lk for sc, lk in scored_links if sc == top_sc]
+                distinct_titles = {c["title"].strip().lower() for c in top_cands}
+                if target_kind == "conversation" and len(top_cands) > 1 and len(distinct_titles) >= 1:
+                    # Distinct matching conversations (e.g. multiple people with similar name) -> require disambiguation!
+                    if len(top_cands) > 1:
+                        return ToolResult(
+                            success=False,
+                            error=f"Ambiguous conversation match for '{query}': {len(top_cands)} candidates found. Disambiguation required.",
+                            data={
+                                "url": page.url,
+                                "disambiguation_required": True,
+                                "candidates": [c["title"] for c in top_cands[:6]],
+                                "browser_channel": self._current_channel,
+                            },
+                        )
+                chosen = top_cands[0]
+                if chosen.get("href"):
+                    page.goto(chosen["href"], wait_until="domcontentloaded", timeout=20000)
+                else:
+                    page.locator(f'[data-aria-sel="{chosen["sel_id"]}"]').first.click()
+                    page.wait_for_load_state("domcontentloaded", timeout=5000)
+                obs = self._collect_structured_observation(page)
+                return ToolResult(
+                    success=True,
+                    output=f"Selected matching result '{chosen['title']}' -> {obs['url']}",
+                    data={
+                        "url": obs["url"],
+                        "title": obs["title"] or chosen["title"],
+                        "matched_entity": chosen["title"],
+                        "channel_matched": True,
+                        "chat_state": obs["chat_state"],
+                        "interactive_elements": obs["interactive_elements"],
+                        "browser_channel": self._current_channel,
+                    },
+                    context_updates={"current_url": obs["url"], "verified_target": chosen["title"]},
+                    verified=True,
+                )
 
             return ToolResult(
                 success=False,
-                error=f"Could not find a matching channel or media item for '{query}' on {page.url}.",
+                error=f"Could not find a matching item for '{query}' on {page.url}.",
                 data={
                     "url": page.url,
                     "channel_matched": False,
@@ -528,49 +1009,52 @@ class BrowserControlTool:
                     "browser_channel": self._current_channel,
                 },
             )
+
+        try:
+            return self._run_pw(_do, timeout=35.0)
         except Exception as e:
             return ToolResult(success=False, error=f"Browser search_and_select failed: {e}")
 
     def _media_control(self, params: dict[str, Any]) -> ToolResult:
-        """
-        Control and independently verify HTML5 <video>/<audio> playback on the active page.
-        Checks ad overlays, invokes play/pause/mute cleanly, samples currentTime twice
-        across a 1.1s interval to confirm real playback progress, and checks channel ownership.
-        """
+        """Control and independently verify HTML5 <video>/<audio> playback on the active page."""
         if self._page is None:
             return ToolResult(success=False, error="No active browser page for media_control.")
         media_action = str(params.get("media_action") or "play").lower().strip()
         expected_channel = str(params.get("expected_channel") or "").strip()
 
-        def _probe() -> dict[str, Any]:
-            return self._page.evaluate(
-                """() => {
-                    const m = document.querySelector('video, audio');
-                    const adEl = document.querySelector('.ad-showing, .ytp-ad-player-overlay');
-                    const skipBtn = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button-modern, [aria-label*="Skip Ad"]');
-                    const chEl = document.querySelector('#owner #channel-name a, #upload-info ytd-channel-name a, yt-page-header-view-model h1, ytd-channel-name #text, [data-channel-owner], meta[itemprop="author"], meta[itemprop="name"]');
-                    const titleEl = document.querySelector('h1.ytd-watch-metadata yt-formatted-string, h1[data-media-title], h1');
-                    return {
-                        has_media: Boolean(m),
-                        tag: m ? m.tagName.toLowerCase() : '',
-                        paused: m ? Boolean(m.paused) : true,
-                        ended: m ? Boolean(m.ended) : false,
-                        muted: m ? Boolean(m.muted) : false,
-                        current_time: m ? Number(m.currentTime || 0) : 0,
-                        duration: m && isFinite(m.duration) ? Number(m.duration) : 0,
-                        ready_state: m ? Number(m.readyState || 0) : 0,
-                        ad_showing: Boolean(adEl),
-                        ad_skippable: Boolean(skipBtn && skipBtn.offsetParent !== null),
-                        channel_name: chEl ? (chEl.textContent || chEl.getAttribute('content') || '').trim() : '',
-                        media_title: (titleEl?.textContent || document.title || '').trim(),
-                        url: location.href,
-                    };
-                }"""
-            )
+        def _do() -> ToolResult:
+            page = self._page
+            if page is None or page.is_closed():
+                return ToolResult(success=False, error="No active browser page for media_control.")
 
-        try:
+            def _probe() -> dict[str, Any]:
+                return page.evaluate(
+                    """() => {
+                        const m = document.querySelector('video, audio');
+                        const adEl = document.querySelector('.ad-showing, .ytp-ad-player-overlay');
+                        const skipBtn = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button-modern, [aria-label*="Skip Ad"]');
+                        const chEl = document.querySelector('#owner #channel-name a, #upload-info ytd-channel-name a, yt-page-header-view-model h1, ytd-channel-name #text, [data-channel-owner], meta[itemprop="author"], meta[itemprop="name"]');
+                        const titleEl = document.querySelector('h1.ytd-watch-metadata yt-formatted-string, h1[data-media-title], h1');
+                        return {
+                            has_media: Boolean(m),
+                            tag: m ? m.tagName.toLowerCase() : '',
+                            paused: m ? Boolean(m.paused) : true,
+                            ended: m ? Boolean(m.ended) : false,
+                            muted: m ? Boolean(m.muted) : false,
+                            current_time: m ? Number(m.currentTime || 0) : 0,
+                            duration: m && isFinite(m.duration) ? Number(m.duration) : 0,
+                            ready_state: m ? Number(m.readyState || 0) : 0,
+                            ad_showing: Boolean(adEl),
+                            ad_skippable: Boolean(skipBtn && skipBtn.offsetParent !== null),
+                            channel_name: chEl ? (chEl.textContent || chEl.getAttribute('content') || '').trim() : '',
+                            media_title: (titleEl?.textContent || document.title || '').trim(),
+                            url: location.href,
+                        };
+                    }"""
+                )
+
             try:
-                self._page.wait_for_selector("video, audio", timeout=6000)
+                page.wait_for_selector("video, audio", timeout=6000)
             except Exception:
                 pass
 
@@ -578,13 +1062,13 @@ class BrowserControlTool:
             if not s1.get("has_media"):
                 return ToolResult(
                     success=False,
-                    error=f"No playable audio/video player found on {self._page.url}.",
+                    error=f"No playable audio/video player found on {page.url}.",
                     data={**s1, "playing_advancing": False, "channel_matched": False},
                 )
 
             if s1.get("ad_skippable"):
                 try:
-                    self._page.locator(".ytp-skip-ad-button, .ytp-ad-skip-button-modern").first.click(timeout=1500)
+                    page.locator(".ytp-skip-ad-button, .ytp-ad-skip-button-modern").first.click(timeout=1500)
                     time.sleep(0.4)
                     s1 = _probe()
                 except Exception:
@@ -592,18 +1076,17 @@ class BrowserControlTool:
 
             action_err = ""
             if media_action in ("play", "resume") and s1.get("paused"):
-                # Prefer semantic Play button, fallback to HTMLMediaElement.play()
                 clicked_btn = False
                 for btn_sel in ("button.ytp-play-button", "button[aria-label*='Play']", "[data-media-play]"):
                     try:
-                        loc = self._page.locator(btn_sel).first
+                        loc = page.locator(btn_sel).first
                         if loc.is_visible(timeout=600):
                             loc.click(timeout=1500)
                             clicked_btn = True
                             break
                     except Exception:
                         pass
-                res_play = self._page.evaluate(
+                res_play = page.evaluate(
                     """async (alreadyClicked) => {
                         const m = document.querySelector('video, audio');
                         if (!m) return 'no_media';
@@ -619,11 +1102,11 @@ class BrowserControlTool:
                 if isinstance(res_play, str) and res_play.startswith("play_blocked:"):
                     action_err = res_play
             elif media_action == "pause" and not s1.get("paused"):
-                self._page.evaluate("() => { const m = document.querySelector('video, audio'); if (m) m.pause(); }")
+                page.evaluate("() => { const m = document.querySelector('video, audio'); if (m) m.pause(); }")
             elif media_action == "mute":
-                self._page.evaluate("() => { const m = document.querySelector('video, audio'); if (m) m.muted = true; }")
+                page.evaluate("() => { const m = document.querySelector('video, audio'); if (m) m.muted = true; }")
             elif media_action == "unmute":
-                self._page.evaluate("() => { const m = document.querySelector('video, audio'); if (m) m.muted = false; }")
+                page.evaluate("() => { const m = document.querySelector('video, audio'); if (m) m.muted = false; }")
 
             time.sleep(1.1)
             s2 = _probe()
@@ -681,57 +1164,193 @@ class BrowserControlTool:
                 verified=ok,
                 verification_summary=msg,
             )
+
+        try:
+            return self._run_pw(_do, timeout=30.0)
         except Exception as e:
             return ToolResult(success=False, error=f"Media control inspection failed: {e}")
 
     def _get_state(self, params: dict[str, Any]) -> ToolResult:
         if self._page is None:
             return ToolResult(success=False, error="No active Playwright page. Call 'navigate' first.")
-        try:
-            url = self._page.url
-            title = self._page.title()
-            body_text = (self._page.inner_text("body") or "")[:8000]
-            wrapped, flags = wrap_untrusted_content(url, body_text)
+
+        def _do() -> ToolResult:
+            if self._page is None or self._page.is_closed():
+                return ToolResult(success=False, error="No active Playwright page. Call 'navigate' first.")
+            obs = self._collect_structured_observation(self._page)
+            wrapped, flags = self._format_observation_text(obs)
+            auth = obs.get("auth_state") or {}
             return ToolResult(
                 success=True,
-                output=f"URL: {url}\nTitle: {title}\n\n{wrapped}",
-                data={"url": url, "title": title, "injection_flags": flags},
+                output=wrapped,
+                data={
+                    "url": obs["url"],
+                    "origin": obs["origin"],
+                    "title": obs["title"],
+                    "auth_required": bool(auth.get("auth_required")),
+                    "auth_state": auth,
+                    "interactive_elements": obs["interactive_elements"],
+                    "dialogs": obs["dialogs"],
+                    "tab_count": obs["tab_count"],
+                    "tabs": obs["tabs"],
+                    "chat_state": obs["chat_state"],
+                    "focused": obs["focused"],
+                    "injection_flags": flags,
+                    "evidence_level": "app_state_achieved",
+                },
+                context_updates={
+                    "current_url": obs["url"],
+                    "origin": obs["origin"],
+                    "page_state": obs["title"],
+                    "auth_required": bool(auth.get("auth_required")),
+                },
                 verified=True,
             )
+
+        try:
+            return self._run_pw(_do, timeout=20.0)
         except Exception as e:
             return ToolResult(success=False, error=f"Could not read page state: {e}")
 
     def _click(self, params: dict[str, Any]) -> ToolResult:
         if self._page is None:
             return ToolResult(success=False, error="No active Playwright page. Call 'navigate' first.")
-        try:
-            loc = self._resolve_locator(self._page, params)
-            loc.first.click()
-            self._page.wait_for_load_state("domcontentloaded", timeout=6000)
+
+        def _do() -> ToolResult:
+            page = self._page
+            if page is None or page.is_closed():
+                return ToolResult(success=False, error="No active Playwright page. Call 'navigate' first.")
+            target_desc = " ".join(str(params.get(k) or "") for k in ("name", "selector", "element_id", "role")).lower()
+            conseq = bool(params.get("submit")) or any(
+                w in target_desc for w in ("send", "submit", "delete", "remove", "post", "publish", "confirm", "buy", "pay", "chat", "message")
+            )
+            loc, err, cands = self._resolve_locator_safe(page, params, consequential=conseq)
+            if loc is None:
+                return ToolResult(
+                    success=False,
+                    error=err,
+                    data={
+                        "url": page.url,
+                        "disambiguation_required": bool(cands),
+                        "candidates": cands,
+                    },
+                )
+            before_obs = self._collect_structured_observation(page)
+            loc.click(timeout=8000)
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=3500)
+            except Exception:
+                pass
+            time.sleep(0.25)
+            cur_page = self._page or page
+            after_obs = self._collect_structured_observation(cur_page)
+            wrapped, flags = self._format_observation_text(after_obs)
+            new_msgs = self._extract_new_outgoing_messages(before_obs, after_obs)
+            state_changed = (
+                after_obs["url"] != before_obs["url"]
+                or after_obs["title"] != before_obs["title"]
+                or len(after_obs.get("dialogs") or []) != len(before_obs.get("dialogs") or [])
+                or bool(new_msgs)
+                or (after_obs.get("chat_state") or {}).get("header") != (before_obs.get("chat_state") or {}).get("header")
+            )
+            auth = after_obs.get("auth_state") or {}
+            ev_level = "consequential_completed" if new_msgs else ("app_state_achieved" if state_changed else "input_accepted")
             return ToolResult(
                 success=True,
-                output=f"Clicked element ({params.get('name') or params.get('role')}); current URL: {self._page.url}",
-                data={"url": self._page.url, "title": self._page.title()},
-                context_updates={"current_url": self._page.url},
+                output=f"Clicked target ({params.get('element_id') or params.get('name') or params.get('role')}); state={ev_level}\n\n{wrapped}",
+                data={
+                    "url": after_obs["url"],
+                    "origin": after_obs["origin"],
+                    "title": after_obs["title"],
+                    "auth_required": bool(auth.get("auth_required")),
+                    "auth_state": auth,
+                    "interactive_elements": after_obs["interactive_elements"],
+                    "dialogs": after_obs["dialogs"],
+                    "chat_state": after_obs["chat_state"],
+                    "new_outgoing_messages": new_msgs,
+                    "state_changed": state_changed,
+                    "evidence_level": ev_level,
+                    "injection_flags": flags,
+                },
+                context_updates={
+                    "current_url": after_obs["url"],
+                    "origin": after_obs["origin"],
+                    "page_state": after_obs["title"],
+                    "auth_required": bool(auth.get("auth_required")),
+                },
                 verified=True,
             )
+
+        try:
+            return self._run_pw(_do, timeout=25.0)
         except Exception as e:
             return ToolResult(success=False, error=f"Click failed: {e}")
 
     def _fill(self, params: dict[str, Any]) -> ToolResult:
         if self._page is None:
             return ToolResult(success=False, error="No active Playwright page. Call 'navigate' first.")
-        value = str(params.get("value") or "")
-        try:
-            loc = self._resolve_locator(self._page, params)
-            loc.first.fill(value)
-            actual = loc.first.input_value()
+        value = str(params.get("value") if params.get("value") is not None else "")
+
+        def _do() -> ToolResult:
+            page = self._page
+            if page is None or page.is_closed():
+                return ToolResult(success=False, error="No active Playwright page. Call 'navigate' first.")
+            loc, err, cands = self._resolve_locator_safe(page, params, consequential=True)
+            if loc is None:
+                return ToolResult(
+                    success=False,
+                    error=err,
+                    data={
+                        "url": page.url,
+                        "disambiguation_required": bool(cands),
+                        "candidates": cands,
+                    },
+                )
+            is_native_input = loc.evaluate("el => ['input','textarea'].includes(el.tagName.toLowerCase())")
+            if is_native_input:
+                loc.fill(value)
+                actual = loc.input_value()
+            else:
+                loc.click(timeout=4000)
+                try:
+                    loc.fill(value)
+                except Exception:
+                    page.keyboard.press("Control+a")
+                    page.keyboard.press("Backspace")
+                    page.keyboard.insert_text(value)
+                actual = (loc.inner_text() or loc.text_content() or "").strip()
+
+            matched = actual == value
+            if params.get("press_enter") and matched:
+                loc.press("Enter")
+                time.sleep(0.25)
+            obs = self._collect_structured_observation(page)
+            wrapped, _ = self._format_observation_text(obs)
             return ToolResult(
-                success=actual == value,
-                output=f"Filled '{params.get('name')}' with {len(value)} chars.",
-                data={"url": self._page.url, "verified_value": actual == value},
-                verified=actual == value,
+                success=matched,
+                output=(
+                    f"Filled '{params.get('element_id') or params.get('name')}' with {len(value)} chars (verified_value={matched}).\n\n{wrapped}"
+                    if matched
+                    else f"Filled value mismatch: expected {value!r}, observed {actual!r}"
+                ),
+                error="" if matched else f"Filled field value {actual!r} did not match requested {value!r}.",
+                data={
+                    "url": obs["url"],
+                    "origin": obs["origin"],
+                    "verified_value": matched,
+                    "actual_value": actual,
+                    "expected_value": value,
+                    "evidence_level": "input_accepted" if matched else "input_issued",
+                    "interactive_elements": obs["interactive_elements"],
+                    "chat_state": obs["chat_state"],
+                    "focused": obs["focused"],
+                },
+                context_updates={"current_url": obs["url"], "staged_payload": value if matched else ""},
+                verified=matched,
             )
+
+        try:
+            return self._run_pw(_do, timeout=25.0)
         except Exception as e:
             return ToolResult(success=False, error=f"Fill failed: {e}")
 
@@ -739,11 +1358,120 @@ class BrowserControlTool:
         if self._page is None:
             return ToolResult(success=False, error="No active Playwright page.")
         key = str(params.get("key") or "Enter")
+
+        def _do() -> ToolResult:
+            page = self._page
+            if page is None or page.is_closed():
+                return ToolResult(success=False, error="No active Playwright page.")
+            before_obs = self._collect_structured_observation(page)
+            page.keyboard.press(key)
+            time.sleep(0.35)
+            after_obs = self._collect_structured_observation(page)
+            wrapped, flags = self._format_observation_text(after_obs)
+            new_msgs = self._extract_new_outgoing_messages(before_obs, after_obs)
+            ev_level = "consequential_completed" if new_msgs else "input_issued"
+            return ToolResult(
+                success=True,
+                output=f"Pressed '{key}' on {after_obs['url']} (evidence_level={ev_level})\n\n{wrapped}",
+                data={
+                    "url": after_obs["url"],
+                    "origin": after_obs["origin"],
+                    "key": key,
+                    "new_outgoing_messages": new_msgs,
+                    "chat_state": after_obs["chat_state"],
+                    "interactive_elements": after_obs["interactive_elements"],
+                    "dialogs": after_obs["dialogs"],
+                    "evidence_level": ev_level,
+                    "injection_flags": flags,
+                },
+                verified=True,
+            )
+
         try:
-            self._page.keyboard.press(key)
-            return ToolResult(success=True, output=f"Pressed '{key}' on {self._page.url}", verified=True)
+            return self._run_pw(_do, timeout=20.0)
         except Exception as e:
             return ToolResult(success=False, error=f"Key press failed: {e}")
+
+    def _select_option(self, params: dict[str, Any]) -> ToolResult:
+        if self._page is None:
+            return ToolResult(success=False, error="No active Playwright page.")
+        value = str(params.get("value") or "")
+
+        def _do() -> ToolResult:
+            loc, err, cands = self._resolve_locator_safe(self._page, params, consequential=False)
+            if loc is None:
+                return ToolResult(success=False, error=err, data={"disambiguation_required": bool(cands), "candidates": cands})
+            loc.select_option(value)
+            obs = self._collect_structured_observation(self._page)
+            return ToolResult(success=True, output=f"Selected option '{value}'.", data={"url": obs["url"], "evidence_level": "input_accepted"}, verified=True)
+
+        try:
+            return self._run_pw(_do, timeout=20.0)
+        except Exception as e:
+            return ToolResult(success=False, error=f"Select option failed: {e}")
+
+    def _scroll(self, params: dict[str, Any]) -> ToolResult:
+        if self._page is None:
+            return ToolResult(success=False, error="No active Playwright page.")
+        direction = str(params.get("direction") or "down").lower()
+
+        def _do() -> ToolResult:
+            if direction == "top":
+                self._page.evaluate("window.scrollTo(0, 0)")
+            elif direction == "bottom":
+                self._page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            elif direction == "up":
+                self._page.evaluate("window.scrollBy(0, -600)")
+            else:
+                self._page.evaluate("window.scrollBy(0, 600)")
+            obs = self._collect_structured_observation(self._page)
+            wrapped, _ = self._format_observation_text(obs)
+            return ToolResult(success=True, output=f"Scrolled {direction}.\n\n{wrapped}", data={"url": obs["url"], "interactive_elements": obs["interactive_elements"]}, verified=True)
+
+        try:
+            return self._run_pw(_do, timeout=15.0)
+        except Exception as e:
+            return ToolResult(success=False, error=f"Scroll failed: {e}")
+
+    def _wait_for(self, params: dict[str, Any]) -> ToolResult:
+        if self._page is None:
+            return ToolResult(success=False, error="No active Playwright page.")
+        sel = str(params.get("selector") or "").strip()
+        txt = str(params.get("name") or "").strip()
+
+        def _do() -> ToolResult:
+            if sel:
+                self._page.wait_for_selector(sel, timeout=8000)
+            elif txt:
+                self._page.get_by_text(txt).first.wait_for(timeout=8000)
+            obs = self._collect_structured_observation(self._page)
+            wrapped, _ = self._format_observation_text(obs)
+            return ToolResult(success=True, output=f"Target appeared.\n\n{wrapped}", data={"url": obs["url"], "interactive_elements": obs["interactive_elements"]}, verified=True)
+
+        try:
+            return self._run_pw(_do, timeout=15.0)
+        except Exception as e:
+            return ToolResult(success=False, error=f"Wait failed: {e}")
+
+    def _switch_tab(self, params: dict[str, Any]) -> ToolResult:
+        if self._context is None:
+            return ToolResult(success=False, error="No active browser context.")
+        tab_index = int(params.get("tab_index") or 0)
+
+        def _do() -> ToolResult:
+            pages = list(self._context.pages)
+            if tab_index < 0 or tab_index >= len(pages):
+                return ToolResult(success=False, error=f"Tab index {tab_index} out of range (0..{len(pages)-1}).")
+            self._page = pages[tab_index]
+            self._page.bring_to_front()
+            obs = self._collect_structured_observation(self._page)
+            wrapped, _ = self._format_observation_text(obs)
+            return ToolResult(success=True, output=f"Switched to tab #{tab_index}: {obs['url']}\n\n{wrapped}", data={"url": obs["url"], "tabs": obs["tabs"]}, verified=True)
+
+        try:
+            return self._run_pw(_do, timeout=15.0)
+        except Exception as e:
+            return ToolResult(success=False, error=f"Switch tab failed: {e}")
 
     def _download_file(self, params: dict[str, Any]) -> ToolResult:
         url = str(params.get("url") or "").strip()
@@ -775,36 +1503,53 @@ class BrowserControlTool:
     def _screenshot(self, params: dict[str, Any]) -> ToolResult:
         if self._page is None:
             return ToolResult(success=False, error="No active Playwright page.")
-        SCREENSHOT_TEMP_DIR.mkdir(parents=True, exist_ok=True)
-        out_path = SCREENSHOT_TEMP_DIR / "browser_temp.png"
-        self._page.screenshot(path=str(out_path))
-        return ToolResult(
-            success=out_path.exists(),
-            output=f"Captured temporary browser screenshot at {out_path}",
-            data={"file_path": str(out_path), "temporary": True, "source_role": "temp_file"},
-            verified=out_path.exists(),
-            source_role="temp_file",
-        )
+
+        def _do() -> ToolResult:
+            SCREENSHOT_TEMP_DIR.mkdir(parents=True, exist_ok=True)
+            out_path = SCREENSHOT_TEMP_DIR / "browser_temp.png"
+            self._page.screenshot(path=str(out_path))
+            return ToolResult(
+                success=out_path.exists(),
+                output=f"Captured temporary browser screenshot at {out_path}",
+                data={"file_path": str(out_path), "temporary": True, "source_role": "temp_file"},
+                verified=out_path.exists(),
+                source_role="temp_file",
+            )
+
+        try:
+            return self._run_pw(_do, timeout=20.0)
+        except Exception as e:
+            return ToolResult(success=False, error=f"Screenshot failed: {e}")
+
+    def _close_browser_on_worker(self) -> None:
+        for obj_name in ("_page", "_context", "_playwright"):
+            obj = getattr(self, obj_name, None)
+            if obj is not None:
+                try:
+                    if obj_name == "_playwright":
+                        obj.stop()
+                    else:
+                        obj.close()
+                except Exception:
+                    pass
+                setattr(self, obj_name, None)
+        self._current_headless = None
+        self._current_channel = ""
 
     def _close_browser(self, params: dict[str, Any] | None = None) -> ToolResult:
-        with self._lock:
-            for obj_name in ("_page", "_context", "_playwright"):
-                obj = getattr(self, obj_name, None)
-                if obj is not None:
-                    try:
-                        if obj_name == "_playwright":
-                            obj.stop()
-                        else:
-                            obj.close()
-                    except Exception:
-                        pass
-                    setattr(self, obj_name, None)
-            self._current_headless = None
-            self._current_channel = ""
+        try:
+            if self._pw_thread is not None and self._pw_thread.is_alive():
+                self._run_pw(self._close_browser_on_worker, timeout=10.0)
+            else:
+                self._close_browser_on_worker()
+        except Exception:
+            self._close_browser_on_worker()
         return ToolResult(success=True, output="Browser context closed cleanly.", verified=True)
 
     def __del__(self) -> None:
         try:
-            self._close_browser()
+            if self._pw_queue is not None:
+                self._close_browser()
+                self._pw_queue.put(None)
         except Exception:
             pass

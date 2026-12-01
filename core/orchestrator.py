@@ -10,6 +10,7 @@ accurate technical diagnostics.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
@@ -35,6 +36,7 @@ from core.contracts import (
     IntentCategory,
     OutcomeStatus,
     ResponseMode,
+    RouteConfidence,
     TaskContract,
     VISUAL_DELIVERABLE_TYPES,
     VisualizationFamily,
@@ -61,7 +63,7 @@ from core.task_manager import TaskState
 from core.verifier import VerificationEngine, VerificationReport
 from memory.database import db
 from memory.logger import logger
-from safety.security import PermissionLevel, SecurityEngine
+from safety.security import AuthorizationLedger, PermissionLevel, SecurityEngine
 from tools.registry import ToolRegistry, ToolResult
 
 CHAT_SYSTEM_PROMPT = build_chat_system_prompt(ResponseMode.DETAILED_EXPLANATION)
@@ -106,6 +108,14 @@ class _ExecutionContext:
     contract: TaskContract | None = None
     components: list[dict[str, Any]] = field(default_factory=list)
     activity: list[dict[str, Any]] = field(default_factory=list)
+    browser_headless: Optional[bool] = None
+    auth_ledger: AuthorizationLedger = field(default_factory=AuthorizationLedger)
+    action_ledger: dict[str, dict[str, Any]] = field(default_factory=dict)
+    op_context: dict[str, Any] = field(default_factory=dict)
+    paused_for_auth: bool = False
+    auth_block_reason: str = ""
+    paused_for_disambiguation: bool = False
+    disambiguation_data: dict[str, Any] = field(default_factory=dict)
 
 
 def _friendly_error_summary(raw_error: str, doc_type: str = "document") -> str:
@@ -277,13 +287,16 @@ class Orchestrator:
         effective_cancel = cancel_event or self._legacy_cancel
         effective_pause = pause_event or self._legacy_pause
 
+        effective_task_id = task_id or f"anon-{int(t0 * 1000)}"
         ctx = _ExecutionContext(
-            task_id=task_id or f"anon-{int(t0 * 1000)}",
+            task_id=effective_task_id,
             conversation_id=conversation_id,
             cancel_event=effective_cancel,
             pause_event=effective_pause,
             started_at=t0,
             last_progress_at=t0,
+            browser_headless=browser_headless,
+            auth_ledger=AuthorizationLedger(task_id=effective_task_id),
         )
         rec_engine = RecoveryEngine(self.inference)
 
@@ -302,10 +315,12 @@ class Orchestrator:
             # Handle clarification continuation ONLY when reply actually answers the pending clarification;
             # clear/ignore stale clarification on new greetings, questions, or topic shifts.
             effective_command = (command or "").strip()
+            clarification_consumed = False
             if pending_clarification and pending_clarification.get("original_command"):
                 orig = str(pending_clarification["original_command"]).strip()
                 choices = [str(c).strip() for c in (pending_clarification.get("choices") or []) if str(c).strip()]
                 if self._should_consume_clarification(effective_command, choices):
+                    clarification_consumed = True
                     reply_clean = effective_command
                     if reply_clean.isdigit() and 1 <= int(reply_clean) <= len(choices):
                         reply_clean = choices[int(reply_clean) - 1]
@@ -327,18 +342,11 @@ class Orchestrator:
                 conversation_id=conversation_id,
                 exclude_message_id=current_message_id,
             )
-            history_messages = [
-                {"role": m["role"], "content": m["content"]}
-                for m in (context_bundle.get("history_messages") or [])
-            ]
-            ctx_snippet = db.get_selective_prompt_context(
-                effective_command,
-                conversation_id=conversation_id,
-                exclude_message_id=current_message_id,
-            )
+            prelim_ctx_snippet = self._render_context_snippet_from_bundle(context_bundle)
             # Resolve explicit current attachments OR validated persistent document follow-ups from this conversation
             prior_doc = context_bundle.get("prior_document_context") if isinstance(context_bundle, dict) else None
             effective_attachments = list(attachments or [])
+            attachments_inherited = False
             if not effective_attachments:
                 is_doc_fu = is_document_followup(effective_command, prior_doc, has_attachments=False)
                 active_atts = context_bundle.get("active_attachments") or []
@@ -353,11 +361,12 @@ class Orchestrator:
                     for prev_att in src_atts or []:
                         if isinstance(prev_att, dict) and prev_att.get("path"):
                             effective_attachments.append({"name": prev_att.get("name", ""), "path": prev_att["path"]})
+                    attachments_inherited = bool(effective_attachments)
 
             clean_extra = str(extra_context or "").strip()
-            prelim_context = "\n\n".join(p for p in (ctx_snippet, clean_extra[:2000]) if p)
+            prelim_context = "\n\n".join(p for p in (prelim_ctx_snippet, clean_extra[:2000]) if p)
 
-            # Build authoritative TaskContract before document extraction / tool selection so follow-up scope & formatting flow down cleanly
+            # Build authoritative TaskContract before document extraction / context isolation so scope & intent govern both
             contract = build_task_contract(
                 effective_command,
                 context_text=prelim_context,
@@ -384,8 +393,19 @@ class Orchestrator:
             if att_bundle.get("manifest"):
                 contract.coverage = dict(att_bundle["manifest"])
 
+            # Isolate active history, memories, and artifacts strictly for the active contract (preventing cross-topic leakage)
+            isolated_bundle, history_messages, context_refs = self._isolate_context_for_contract(
+                effective_command,
+                contract,
+                context_bundle,
+                attachments_inherited=attachments_inherited,
+                clarification_consumed=clarification_consumed,
+            )
+            contract.context_references = list(context_refs)
+            isolated_snippet = self._render_context_snippet_from_bundle(isolated_bundle)
+
             att_ctx = str(att_bundle.get("context_text") or "")
-            reference_context = self._format_non_authoritative_context(context_bundle, att_ctx)
+            reference_context = self._format_non_authoritative_context(isolated_bundle, att_ctx)
             if clean_extra:
                 reference_context = (
                     f"{reference_context}\n\n"
@@ -393,7 +413,7 @@ class Orchestrator:
                     f"{clean_extra[:4500]}\n"
                     f"[USER-SELECTED WORKSPACE / VAULT CONTEXT END]"
                 ).strip()
-            combined_context = "\n\n".join(p for p in (ctx_snippet, att_ctx, clean_extra[:2000]) if p)
+            combined_context = "\n\n".join(p for p in (isolated_snippet, att_ctx, clean_extra[:2000]) if p)
             if isinstance(pending_clarification, dict) and pending_clarification.get("constraints"):
                 for ck, cv in (pending_clarification.get("constraints") or {}).items():
                     contract.constraints.setdefault(ck, cv)
@@ -405,7 +425,7 @@ class Orchestrator:
             if (att_bundle.get("manifest") or {}).get("expected_items"):
                 contract.coverage = dict(att_bundle["manifest"])
             ctx.contract = contract
-            logger.info(f"Contract [{contract.intent}] for: {effective_command[:70]}", "ORCHESTRATOR")
+            logger.info(f"Contract [{contract.intent}/{contract.route_confidence}] for: {effective_command[:70]}", "ORCHESTRATOR")
             self._write_diagnostic_trace(
                 {
                     "task_id": task_id,
@@ -413,13 +433,51 @@ class Orchestrator:
                     "stage": "contract_built",
                     "command": effective_command,
                     "intent": contract.intent,
+                    "action_mode": contract.action_mode,
+                    "route_confidence": contract.route_confidence,
                     "response_mode": contract.response_mode,
                     "allowed_tools": list(contract.allowed_tools),
                     "resolved_topic": contract.resolved_context_topic,
+                    "context_references": list(contract.context_references),
                     "deliverables": [d.type for d in (contract.deliverables or [])],
                     "context_chars": len(combined_context),
                 }
             )
+
+            # ── Focused Clarification / Unsupported Gate (never fabricate/explain away missing operational target) ──
+            if (
+                contract.route_confidence == RouteConfidence.CLARIFICATION_OR_UNSUPPORTED
+                or contract.response_mode == ResponseMode.CLARIFICATION
+            ):
+                missing_items = [str(a).strip() for a in (contract.ambiguities or []) if str(a).strip()]
+                clar_q = (
+                    "Before I proceed, please clarify the missing details: "
+                    + ", ".join(missing_items)
+                    + "."
+                    if missing_items
+                    else (contract.objective or "Please clarify the target or missing parameters so I can proceed safely.")
+                )
+                emit({"type": "final_answer", "content": clar_q})
+                dur = int((time.perf_counter() - t0) * 1000)
+                return ExecutionResult(
+                    command=effective_command,
+                    success=True,
+                    summary="Requested focused operational clarification.",
+                    final_output=clar_q,
+                    needs_clarification=True,
+                    pending_clarification={
+                        "original_command": effective_command,
+                        "choices": [],
+                        "missing": missing_items,
+                        "attachments": effective_attachments,
+                        "formatting": contract.formatting,
+                        "constraints": dict(contract.constraints or {}),
+                    },
+                    total_duration_ms=dur,
+                    timings={"total_ms": dur, "inference_calls": 0},
+                    contract=contract.to_dict(),
+                    response_mode=ResponseMode.CLARIFICATION,
+                )
 
             # ── Fast Deterministic Paths (Zero LLM overhead) ──────────────────
             if contract.fast_path.get("kind") in ("deterministic_time", "deterministic_math"):
@@ -462,15 +520,22 @@ class Orchestrator:
                 app_name = contract.fast_path["app_name"]
                 emit({"type": "task_stage", "stage": "opening", "message": f"Opening {app_name}..."})
                 self._push_activity(ctx, emit, f"Opening {app_name}", "running")
-                emit({"type": "tool_call", "step": 1, "tool": "desktop_automation", "params": {"action": "open_app", "app_name": app_name}})
-                sec = self.security.validate_tool_call("desktop_automation", {"action": "open_app", "app_name": app_name})
-                if not sec.allowed:
-                    self._push_activity(ctx, emit, f"Blocked launching {app_name}", "failed", sec.reason)
-                    return ExecutionResult(command=effective_command, success=False, error=sec.reason, final_output=sec.reason, total_duration_ms=int((time.perf_counter() - t0) * 1000), activity=list(ctx.activity), contract=contract.to_dict())
-                res = self.tools.execute("desktop_automation", {"action": "open_app", "app_name": app_name})
-                emit({"type": "tool_result", "step": 1, "tool": "desktop_automation", "success": res.success, "output": res.output, "error": res.error})
+                actual_tool, res, gate_status, exec_params, dur_step = self._execute_validated_tool(
+                    ctx=ctx,
+                    step_num=1,
+                    tool_name="desktop_automation",
+                    raw_args={"action": "open_app", "app_name": app_name},
+                    emit=emit,
+                    iteration=1,
+                    rec_engine=None,
+                    check_contract=False,
+                    skip_duplicate_check=True,
+                )
+                if gate_status in ("security_blocked", "permission_denied"):
+                    self._push_activity(ctx, emit, f"Blocked launching {app_name}", "failed", res.error)
+                    return ExecutionResult(command=effective_command, success=False, error=res.error, final_output=res.error, total_duration_ms=int((time.perf_counter() - t0) * 1000), activity=list(ctx.activity), contract=contract.to_dict())
                 self._push_activity(ctx, emit, f"Opened {app_name}" if res.success else f"Could not open {app_name}", "completed" if res.success else "failed")
-                step_rec = [{"step_number": 1, "tool_name": "desktop_automation", "params": {"action": "open_app", "app_name": app_name}, "success": res.success, "output": res.output, "error": res.error, "data": res.data, "verified": res.verified}]
+                step_rec = [{"step_number": 1, "tool_name": actual_tool, "params": exec_params, "success": res.success, "output": res.output, "error": res.error, "duration_ms": dur_step, "data": res.data, "verified": res.verified}]
                 vrep = self.verifier.verify_task(effective_command, step_rec, task_id=task_id, conversation_id=conversation_id, contract=contract)
                 emit({"type": "verification_result", "verified": vrep.verified, "summary": vrep.summary, "checks": vrep.checks, "outcomes": vrep.outcomes, "overall_status": vrep.overall_status, "verified_basis": vrep.verified_basis, "delivery_stage": vrep.delivery_stage})
                 ans = res.output if res.success else f"Could not launch {app_name}: {res.error}"
@@ -483,7 +548,7 @@ class Orchestrator:
                     summary=ans,
                     final_output=ans,
                     error=res.error,
-                    verification={"verified": vrep.verified, "summary": vrep.summary, "checks": vrep.checks, "outcomes": vrep.outcomes},
+                    verification={"verified": vrep.verified, "summary": vrep.summary, "checks": vrep.checks, "outcomes": vrep.outcomes, "overall_status": vrep.overall_status, "verified_basis": vrep.verified_basis, "delivery_stage": vrep.delivery_stage},
                     total_duration_ms=dur,
                     timings={"total_ms": dur, "inference_calls": 0},
                     activity=list(ctx.activity),
@@ -502,9 +567,13 @@ class Orchestrator:
                 )
 
             # ── Visual / Interactive ARIA Canvas + Explanation Pipeline ───────
-            if contract.fast_path.get("kind") != "direct_document" and (
+            if contract.fast_path.get("kind") != "direct_document" and contract.intent not in (
+                IntentCategory.COMBINED_WORKFLOW,
+                IntentCategory.DOCUMENT_CREATION,
+                IntentCategory.DOCUMENT_MODIFICATION,
+            ) and (
                 contract.intent in (IntentCategory.VISUALIZATION, IntentCategory.INTERACTIVE_EXPLANATION)
-                or bool(contract.required_visual_deliverables())
+                or (bool(contract.required_visual_deliverables()) and "visualizer" in (contract.allowed_tools or []))
                 or bool(contract.canvas_hint)
             ):
                 return self._execute_visual_response_pipeline(
@@ -522,7 +591,7 @@ class Orchestrator:
                 if contract.fast_path.get("kind") == "direct_document"
                 else None
             )
-            if doc_spec is not None:
+            if doc_spec is not None and contract.intent != IntentCategory.COMBINED_WORKFLOW:
                 is_ambig, resolved_domain, clar_q = detect_domain_ambiguity(effective_command, combined_context)
                 if is_ambig:
                     choices = []
@@ -919,9 +988,11 @@ class Orchestrator:
             all_lbls = [_human_lbl(iid) for iid in expected_items]
             all_prompts = "\n\n".join(item_texts[iid] for iid in expected_items if iid in item_texts)
             b1_tok = min(max_safe_out, max(820, tok_per_item * max(2, len(expected_items))))
+            hdr_hint = ", ".join(f"'### {lbl}'" for lbl in all_lbls)
             p1 = (
                 f"{obj_hdr}\n{command}\n\n"
-                f"Solve items {', '.join(all_lbls)} cleanly and substantively (use headings for {', '.join(all_lbls)}):\n{all_prompts}"
+                f"Start directly with the Markdown heading {hdr_hint} (do NOT replace the question number heading with a generic title) "
+                f"and solve cleanly and substantively:\n{all_prompts}"
             )
             b_res = _stream_doc_prompt(p1, include_full_doc=False, max_tok=b1_tok)
         else:
@@ -975,8 +1046,8 @@ class Orchestrator:
             emit({"type": "answer_delta", "message_id": msg_id, "delta": "\n\n"})
             p_cont = (
                 f"{obj_hdr}\n"
-                f"Continue and write complete, substantive solutions ONLY for: {', '.join(rem_lbls)} "
-                f"(use headings matching '{rem_lbls[0]}') for: {command}\n"
+                f"Begin directly with heading '### {rem_lbls[0]}' and write complete, substantive solutions ONLY for: {', '.join(rem_lbls)} "
+                f"for: {command}\n"
                 f"Do NOT repeat items already solved completely, and NEVER write placeholders.\n\n{rem_prompts}"
             )
             b_cont = _stream_doc_prompt(p_cont, include_full_doc=False, max_tok=rem_tok)
@@ -1243,6 +1314,531 @@ class Orchestrator:
             parts.append(att_ctx)
         return "\n\n".join(parts)
 
+    @staticmethod
+    def _render_context_snippet_from_bundle(bundle: dict[str, Any] | None) -> str:
+        """Render clean reference snippet from an already-fetched context bundle without re-querying DB."""
+        if not isinstance(bundle, dict):
+            return ""
+        parts: list[str] = []
+        relevant = bundle.get("memories") or []
+        if relevant:
+            mem_lines = [f"- [{m.get('category', 'note')}] {m.get('key', '')}: {str(m.get('content', ''))[:240]}" for m in relevant]
+            parts.append("SAVED PERSONAL MEMORY:\n" + "\n".join(mem_lines))
+        refs = bundle.get("referenced_artifacts") or []
+        if refs:
+            ref_lines = [
+                f"- [{r.get('kind', 'artifact')}] {r.get('title') or r.get('name') or r.get('type', '')}"
+                + (f" ({r['type']})" if r.get("type") else "")
+                for r in refs
+            ]
+            parts.append("REFERENCED CONVERSATION ARTIFACTS:\n" + "\n".join(ref_lines))
+        hist = bundle.get("history_messages") or []
+        if hist:
+            msg_lines = []
+            for m in hist:
+                t_hint = f" [Topic: {m['topic']}]" if m.get("topic") else ""
+                msg_lines.append(f"{str(m.get('role', 'user')).upper()}{t_hint}: {m.get('content', '')}")
+            parts.append("THREAD HISTORY:\n" + "\n".join(msg_lines))
+        return "\n\n".join(parts)
+
+    @staticmethod
+    def _isolate_context_for_contract(
+        command: str,
+        contract: TaskContract,
+        context_bundle: dict[str, Any] | None,
+        *,
+        attachments_inherited: bool = False,
+        clarification_consumed: bool = False,
+    ) -> tuple[dict[str, Any], list[dict[str, str]], list[dict[str, Any]]]:
+        """
+        Separate persistent conversation history from the active task's relevant context.
+        Returns (isolated_bundle, scoped_history_messages, context_references).
+        Never deletes persistent history; prevents cross-topic leakage (e.g. math explanation into browser automation).
+        """
+        bundle = dict(context_bundle or {})
+        raw_hist = list(bundle.get("history_messages") or [])
+        raw_refs = list(bundle.get("referenced_artifacts") or [])
+        raw_mems = list(bundle.get("memories") or [])
+        prior_doc = bundle.get("prior_document_context") if isinstance(bundle.get("prior_document_context"), dict) else {}
+
+        cmd = (command or "").strip()
+        cmd_l = cmd.lower()
+
+        is_troubleshooting = bool(
+            re.search(
+                r"\b(?:retry|try\s+again|why\s+did\s+(?:that|it|the\s+task|that\s+previous\s+task)\s+fail|"
+                r"what\s+went\s+wrong|fix\s+(?:the\s+)?(?:error|failure|crash)|"
+                r"debug\s+(?:previous|last|earlier)|troubleshoot)\b",
+                cmd_l,
+            )
+        )
+        references_prior = bool(
+            contract.resolved_context_topic
+            or clarification_consumed
+            or re.search(
+                r"\b(?:above|previous|prior|earlier|that\s+(?:graph|chart|plot|diagram|file|document|doc|pdf|script|code|message|chat|tab|window)|last\s+(?:response|output|file|pdf|chart|message)|same\s+(?:topic|file|chat|chart))\b",
+                cmd_l,
+            )
+        )
+
+        op_stopwords = {
+            "the", "and", "for", "with", "that", "this", "from", "into", "onto", "about", "what", "how", "why",
+            "when", "where", "which", "please", "can", "you", "could", "would", "open", "launch", "start",
+            "send", "msg", "message", "chat", "named", "names", "called", "will", "here", "make", "create",
+            "write", "type", "click", "press", "save", "read", "run", "compile", "tell", "give", "show",
+            "explain", "file", "app", "site", "web", "browser", "desktop", "window", "tab", "aria", "then",
+            "dont", "don't", "not", "only", "prepare", "type", "draft", "now", "just",
+        }
+
+        def _extract_tokens(text: str) -> set[str]:
+            toks = set()
+            for t in re.findall(r"[A-Za-z0-9][A-Za-z0-9_.\-]{2,}", (text or "").lower()):
+                if t not in op_stopwords:
+                    toks.add(t)
+                    if "." in t:
+                        for part in t.split("."):
+                            if len(part) >= 3 and part not in op_stopwords:
+                                toks.add(part)
+            return toks
+
+        is_operational = (
+            contract.action_mode in ("executable", "preparation")
+            or contract.intent in (
+                IntentCategory.COMMUNICATION,
+                IntentCategory.BROWSER_OPERATION,
+                IntentCategory.DESKTOP_OPERATION,
+                IntentCategory.FILE_MANAGEMENT,
+                IntentCategory.CODE_EXECUTION,
+                IntentCategory.MEDIA_PLAYBACK,
+                IntentCategory.WEB_RESEARCH,
+                IntentCategory.COMBINED_WORKFLOW,
+            )
+        )
+
+        refs_recorded: list[dict[str, Any]] = []
+
+        # Case 1: Inherited PDF / document follow-up after intervening unrelated tasks
+        if attachments_inherited and prior_doc and not references_prior:
+            p_tid = str(prior_doc.get("task_id") or "")
+            doc_tokens = _extract_tokens(
+                " ".join(
+                    [str(prior_doc.get("command") or ""), str(prior_doc.get("topic") or "")]
+                    + [str(a.get("name") or "") for a in (prior_doc.get("attachments") or [])]
+                )
+            )
+            kept_hist = []
+            for m in raw_hist:
+                mtok = _extract_tokens(f"{m.get('topic', '')} {m.get('content', '')}")
+                same_doc_task = bool(p_tid and str(m.get("task_id") or "") == p_tid)
+                same_att = bool(m.get("attachments"))
+                if same_doc_task or same_att or len(mtok & doc_tokens) >= 2:
+                    kept_hist.append(m)
+            kept_refs = [r for r in raw_refs if (_extract_tokens(f"{r.get('title', '')} {r.get('name', '')}") & doc_tokens)]
+            kept_mems = [m for m in raw_mems if (_extract_tokens(f"{m.get('key', '')} {m.get('content', '')}") & doc_tokens)]
+            bundle["history_messages"] = kept_hist
+            bundle["referenced_artifacts"] = kept_refs
+            bundle["memories"] = kept_mems
+            refs_recorded.append({
+                "kind": "document_continuity",
+                "task_id": p_tid,
+                "kept_turns": len(kept_hist),
+                "dropped_turns": max(0, len(raw_hist) - len(kept_hist)),
+            })
+            return bundle, [{"role": m["role"], "content": m["content"]} for m in kept_hist], refs_recorded
+
+        # Case 2: Standalone operational task without anaphoric/troubleshooting references -> strict target isolation
+        if is_operational and not references_prior and not is_troubleshooting:
+            from urllib.parse import urlparse
+            target_tokens: set[str] = set()
+            exact_targets: set[str] = set()
+            structured_vals = [
+                str(contract.target_resource or ""),
+                str(contract.service or ""),
+                str(contract.application or ""),
+            ] + [
+                str(e.raw_text or "")
+                for e in (contract.entities or [])
+                if e.entity_type in ("domain", "url", "service", "application", "recipient", "file_path", "filename")
+            ]
+            for val in structured_vals:
+                v_clean = val.strip().lower()
+                if not v_clean:
+                    continue
+                exact_targets.add(v_clean)
+                if v_clean.startswith(("http://", "https://")):
+                    p = urlparse(v_clean)
+                    if p.netloc:
+                        exact_targets.add(p.netloc)
+                    for seg in (p.path or "").split("/"):
+                        if len(seg) >= 3 and seg not in op_stopwords:
+                            target_tokens.add(seg)
+                else:
+                    target_tokens |= {t for t in _extract_tokens(v_clean) if t not in {"http", "https", "www", "127"}}
+
+            kept_hist = []
+            for m in raw_hist:
+                hdr_txt = " ".join(
+                    [str(m.get("topic") or "")]
+                    + [str(a.get("name") or "") for a in (m.get("attachments") or []) if isinstance(a, dict)]
+                )
+                content_l = str(m.get("content") or "").lower()
+                # Direct match ONLY if exact URL/domain/target appears OR topic/attachment shares structured operational target
+                exact_hit = any(len(et) >= 4 and et in content_l for et in exact_targets)
+                hdr_toks = _extract_tokens(hdr_txt)
+                if exact_hit or (target_tokens and (hdr_toks & target_tokens)):
+                    kept_hist.append(m)
+            kept_refs = [
+                r for r in raw_refs
+                if (target_tokens or exact_targets)
+                and (
+                    (_extract_tokens(f"{r.get('title', '')} {r.get('name', '')} {r.get('topic', '')}") & target_tokens)
+                    or any(et in f"{r.get('title', '')} {r.get('name', '')}".lower() for et in exact_targets if len(et) >= 4)
+                )
+            ]
+            kept_mems = [
+                m for m in raw_mems
+                if (target_tokens or exact_targets)
+                and (
+                    (_extract_tokens(f"{m.get('key', '')} {m.get('content', '')}") & target_tokens)
+                    or any(et in f"{m.get('key', '')} {m.get('content', '')}".lower() for et in exact_targets if len(et) >= 4)
+                )
+            ]
+            bundle["history_messages"] = kept_hist
+            bundle["referenced_artifacts"] = kept_refs
+            bundle["memories"] = kept_mems
+            refs_recorded.append({
+                "kind": "operational_topic_isolated",
+                "kept_turns": len(kept_hist),
+                "dropped_turns": max(0, len(raw_hist) - len(kept_hist)),
+            })
+            return bundle, [{"role": m["role"], "content": m["content"]} for m in kept_hist], refs_recorded
+
+        # Case 3: Pure conversational / knowledge / visual topic switch
+        if not references_prior and not is_troubleshooting and raw_hist:
+            cmd_tokens = _extract_tokens(f"{contract.topic} {contract.subject} {cmd}")
+            last_topic = str(bundle.get("last_valid_topic") or "").strip()
+            last_tokens = _extract_tokens(last_topic)
+            topic_switched = bool(
+                cmd_tokens and last_tokens and not (cmd_tokens & last_tokens) and len(cmd.split()) >= 4
+            )
+            if topic_switched:
+                kept_hist = [
+                    m for m in raw_hist[-6:]
+                    if (_extract_tokens(f"{m.get('topic', '')} {m.get('content', '')}") & cmd_tokens)
+                ]
+                kept_refs = [
+                    r for r in raw_refs
+                    if (_extract_tokens(f"{r.get('title', '')} {r.get('name', '')} {r.get('topic', '')}") & cmd_tokens)
+                ]
+                bundle["history_messages"] = kept_hist
+                bundle["referenced_artifacts"] = kept_refs
+                refs_recorded.append({
+                    "kind": "chat_topic_switched",
+                    "kept_turns": len(kept_hist),
+                    "dropped_turns": max(0, len(raw_hist) - len(kept_hist)),
+                })
+                return bundle, [{"role": m["role"], "content": m["content"]} for m in kept_hist], refs_recorded
+
+        refs_recorded.append({
+            "kind": "thread_retained",
+            "kept_turns": len(raw_hist),
+            "dropped_turns": 0,
+        })
+        return bundle, [{"role": m["role"], "content": m["content"]} for m in raw_hist], refs_recorded
+
+    @staticmethod
+    def _update_op_context(ctx: _ExecutionContext, tool_name: str, params: dict[str, Any], res: ToolResult) -> None:
+        """Update structured runtime observation state from latest tool output cleanly."""
+        data = res.data if isinstance(res.data, dict) else {}
+        ctx_upd = res.context_updates if isinstance(res.context_updates, dict) else {}
+        for k in ("current_url", "page_state", "url", "origin", "title"):
+            v = data.get(k) or ctx_upd.get(k)
+            if v:
+                if k in ("current_url", "url"):
+                    ctx.op_context["url"] = str(v)
+                    ctx.op_context["current_url"] = str(v)
+                    try:
+                        from urllib.parse import urlparse
+                        parsed = urlparse(str(v))
+                        if parsed.scheme and parsed.netloc:
+                            ctx.op_context["origin"] = f"{parsed.scheme}://{parsed.netloc}".lower()
+                    except Exception:
+                        pass
+                else:
+                    ctx.op_context[k] = v
+        if tool_name == "desktop_automation":
+            if params.get("app_name"):
+                ctx.op_context["app_name"] = str(params["app_name"])
+            if data.get("window_title"):
+                ctx.op_context["window_title"] = str(data["window_title"])
+            if params.get("recipient"):
+                ctx.op_context["recipient"] = str(params["recipient"])
+        if data.get("chat_state") and isinstance(data["chat_state"], dict):
+            cs = data["chat_state"]
+            hdr = cs.get("active_header") or cs.get("header")
+            if hdr:
+                ctx.op_context["active_chat_header"] = str(hdr)
+                ctx.op_context["verified_target"] = str(hdr)
+                ctx.op_context["page_is_messaging_or_form"] = True
+            if cs.get("selected_chat"):
+                ctx.op_context["recipient"] = str(cs["selected_chat"])
+        if isinstance(data.get("interactive_elements"), list):
+            el_map: dict[str, dict[str, Any]] = {}
+            has_send_or_submit = False
+            has_textbox = False
+            for el in data["interactive_elements"]:
+                if isinstance(el, dict) and el.get("id"):
+                    eid = str(el["id"])
+                    el_map[eid] = el
+                    ename = str(el.get("name") or "").lower()
+                    erole = str(el.get("role") or "").lower()
+                    if any(w in ename for w in ("send", "submit", "post", "publish", "reply")):
+                        has_send_or_submit = True
+                    if erole == "textbox" or el.get("editable"):
+                        has_textbox = True
+            ctx.op_context["interactive_elements"] = el_map
+            if has_send_or_submit and has_textbox:
+                ctx.op_context["page_is_messaging_or_form"] = True
+        if tool_name == "browser_control" and str(params.get("action") or "").lower() == "fill" and params.get("value"):
+            ctx.op_context["staged_payload"] = str(params["value"])
+            if data.get("readback_matched") or data.get("evidence_level") == "input_accepted":
+                ctx.op_context["message_prepared"] = True
+        if data.get("auth_required") or (isinstance(data.get("auth_state"), dict) and any(data["auth_state"].get(k) for k in ("has_login_form", "has_2fa", "has_captcha", "session_expired"))):
+            ctx.op_context["auth_state"] = dict(data.get("auth_state") or {})
+            ctx.op_context["auth_required"] = True
+        elif res.success and data.get("auth_state") and not any((data["auth_state"] or {}).get(k) for k in ("has_login_form", "has_2fa", "has_captcha", "session_expired")):
+            ctx.op_context["auth_required"] = False
+            ctx.op_context["auth_state"] = dict(data.get("auth_state") or {})
+
+    def _execute_validated_tool(
+        self,
+        *,
+        ctx: _ExecutionContext,
+        step_num: int,
+        tool_name: str,
+        raw_args: dict[str, Any],
+        emit: Callable[[dict[str, Any]], None],
+        iteration: int = 1,
+        rec_engine: RecoveryEngine | None = None,
+        check_contract: bool = True,
+        skip_duplicate_check: bool = False,
+    ) -> tuple[str, ToolResult, str, dict[str, Any], int]:
+        """
+        Single authoritative validation, security/HITL, idempotency, execution, and recovery gateway.
+        Returns: (actual_tool, ToolResult, status_code, actual_params, duration_ms)
+        """
+        contract = ctx.contract
+        if check_contract and contract is not None:
+            rel_ok, rel_err = self.tools.check_contract_relevance(tool_name, contract)
+            if not rel_ok:
+                logger.warning(f"Rejected off-contract tool '{tool_name}': {rel_err}", "ORCHESTRATOR")
+                return tool_name, ToolResult(success=False, error=f"REJECTED (objective drift): {rel_err}"), "rejected_off_contract", dict(raw_args or {}), 0
+
+        schema_ok, schema_err, validated_args = self.tools.validate_params(tool_name, raw_args, allow_internal_runtime=False)
+        if not schema_ok:
+            return tool_name, ToolResult(success=False, error=f"SCHEMA ERROR: {schema_err}"), "schema_error", dict(validated_args or {}), 0
+
+        # Contract protected invariant enforcement: exclusions (e.g. do_not_send) override model parameter guesses
+        if contract is not None:
+            excl = set(contract.exclusions or [])
+            if (contract.constraints.get("do_not_send") or "send_message" in excl) and tool_name == "desktop_automation":
+                if str(validated_args.get("action") or "").lower() == "whatsapp_message" and bool(validated_args.get("send_now")):
+                    err = "BLOCKED by user restriction (do_not_send): preparation-only requested."
+                    return tool_name, ToolResult(success=False, error=err), "security_blocked", validated_args, 0
+
+        # Attach live cancel/pause/progress handles safely onto tool instance
+        tool_inst = self.tools.get_tool(tool_name)
+        if tool_inst is not None:
+            if hasattr(tool_inst, "_cancel_event"):
+                tool_inst._cancel_event = ctx.cancel_event
+            if hasattr(tool_inst, "_pause_event"):
+                tool_inst._pause_event = ctx.pause_event
+            if hasattr(tool_inst, "_progress_callback"):
+                tool_inst._progress_callback = lambda msg, t=tool_name, it=iteration: emit({
+                    "type": "step_progress", "tool": t, "message": msg, "iteration": it,
+                })
+
+        # Security / effect-boundary validation before emission of approval or execution
+        sec = self.security.validate_tool_call(
+            tool_name,
+            validated_args,
+            context=ctx.op_context,
+            contract=contract,
+            auth_ledger=ctx.auth_ledger,
+        )
+
+        # Action-level idempotency ledger: never duplicate an already-succeeded consequential send/submit/delete
+        action_name = str(validated_args.get("action") or validated_args.get("operation") or "").strip().lower()
+        target_id = str(
+            ctx.op_context.get("recipient")
+            or ctx.op_context.get("active_chat_header")
+            or validated_args.get("recipient")
+            or validated_args.get("element_id")
+            or validated_args.get("selector")
+            or validated_args.get("control_name")
+            or validated_args.get("file_path")
+            or validated_args.get("filename")
+            or ""
+        ).strip().lower()
+        payload_txt = str(validated_args.get("message") or validated_args.get("value") or validated_args.get("content") or "").strip()
+        payload_dig = hashlib.sha256(payload_txt.encode("utf-8", errors="ignore")).hexdigest()[:16] if payload_txt else ""
+        origin_app = str(ctx.op_context.get("origin") or validated_args.get("app_name") or ctx.op_context.get("app_name") or "").strip().lower()
+        is_conseq_effect = (
+            getattr(sec, "effect_type", "") in ("send_or_submit", "desktop_message", "destructive_filesystem")
+            or (tool_name == "desktop_automation" and action_name == "whatsapp_message" and bool(validated_args.get("send_now")))
+        )
+        ledger_key = ""
+        if not skip_duplicate_check and is_conseq_effect and not self.tools.is_action_safe_to_retry(tool_name, validated_args):
+            ledger_key = f"{tool_name}|{action_name}|{origin_app}|{target_id}|{payload_dig}"
+            if ledger_key in ctx.action_ledger:
+                dup_err = "Duplicate non-idempotent consequential action suppressed (already completed for this target & payload in current task)."
+                return tool_name, ToolResult(success=False, error=dup_err, data={"duplicate_suppressed": True}), "duplicate_blocked", validated_args, 0
+
+        safe_emit_params = {k: v for k, v in validated_args.items() if k != "content" or len(str(v)) <= 300}
+        emit({"type": "tool_started", "step": step_num, "tool": tool_name, "params": safe_emit_params, "iteration": iteration})
+        emit({"type": "tool_call", "step": step_num, "tool": tool_name, "params": safe_emit_params, "iteration": iteration})
+
+        if not sec.allowed:
+            db.log_audit("SECURITY", tool_name, sec.risk_level, "BLOCKED", sec.reason)
+            err_msg = f"BLOCKED by security policy: {sec.reason}"
+            emit({"type": "tool_result", "step": step_num, "tool": tool_name, "success": False, "error": err_msg})
+            return tool_name, ToolResult(success=False, error=err_msg), "security_blocked", validated_args, 0
+
+        if sec.permission == PermissionLevel.ASK:
+            emit({"type": "task_stage", "stage": "awaiting_approval", "message": sec.reason})
+            approved = False
+            if self._ask_permission_cb:
+                approved = self._ask_permission_cb(
+                    f"Approve {tool_name}",
+                    f"{sec.reason}\n\nParameters: {json.dumps(validated_args, default=str)[:400]}",
+                    sec.risk_level,
+                )
+            db.log_audit("HITL", tool_name, sec.risk_level, "APPROVED" if approved else "DENIED", sec.reason)
+            if not approved:
+                emit({"type": "tool_result", "step": step_num, "tool": tool_name, "success": False, "error": "Denied by user"})
+                return tool_name, ToolResult(success=False, error="Denied by user"), "permission_denied", validated_args, 0
+            if getattr(sec, "effect_fingerprint", ""):
+                ctx.auth_ledger.record_grant(
+                    sec.effect_fingerprint,
+                    origin_or_app=origin_app,
+                    target_identity=getattr(sec, "bound_target", "") or target_id,
+                    effect_type=getattr(sec, "effect_type", ""),
+                    reason=sec.reason,
+                )
+
+        if ctx.cancel_event.is_set() or not self._wait_if_paused(ctx, emit):
+            return tool_name, ToolResult(success=False, error="Cancelled"), "cancelled", validated_args, 0
+
+        # Build trusted runtime metadata ONLY from orchestrator/context (never model params)
+        default_hl: Optional[bool] = ctx.browser_headless
+        if default_hl is None and contract is not None:
+            if contract.intent in (
+                IntentCategory.COMMUNICATION,
+                IntentCategory.BROWSER_OPERATION,
+                IntentCategory.MEDIA_PLAYBACK,
+                IntentCategory.COMBINED_WORKFLOW,
+            ):
+                default_hl = False
+        trusted_meta = {
+            "task_id": ctx.task_id,
+            "origin": ctx.op_context.get("origin", ""),
+            "url": ctx.op_context.get("url", ""),
+            "default_headless": default_hl,
+        }
+
+        st = time.perf_counter()
+        t_res = self.tools.execute(tool_name, validated_args, trusted_meta=trusted_meta)
+        dur_ms = int((time.perf_counter() - st) * 1000)
+
+        if tool_name == "content_generator":
+            cg_t = (t_res.data or {}).get("timings") or {}
+            ctx.inference_calls += int(cg_t.get("inference_calls", 0))
+            ctx.total_tokens += int((t_res.data or {}).get("tokens_used", 0) or 0)
+
+        self._update_op_context(ctx, tool_name, validated_args, t_res)
+
+        if t_res.success:
+            if ledger_key and ((t_res.data or {}).get("evidence_level") == "consequential_completed" or t_res.verified or is_conseq_effect):
+                ctx.action_ledger[ledger_key] = {"step": step_num, "tool": tool_name, "time": time.time()}
+            return tool_name, t_res, "ok", validated_args, dur_ms
+
+        # Failure handling + validated recovery path (never bypasses schema/security/contract!)
+        if rec_engine is not None and not ctx.cancel_event.is_set():
+            aspec = self.tools.get_action_spec(tool_name, validated_args)
+            should_retry, alt_tool, new_params, note = rec_engine.attempt_recovery(
+                tool_name,
+                tool_name,
+                validated_args,
+                t_res.error,
+                action_spec=aspec,
+                contract=contract,
+            )
+            if isinstance(note, str) and note.startswith("REOBSERVE_REQUIRED:"):
+                # Safe read-only re-observation before risking duplicate side effects
+                if tool_name == "browser_control":
+                    bc_inst = self.tools.get_tool("browser_control")
+                    if bc_inst and hasattr(bc_inst, "has_active_page") and bc_inst.has_active_page():
+                        obs_res = self.tools.execute("browser_control", {"action": "get_state"}, trusted_meta=trusted_meta)
+                        self._update_op_context(ctx, "browser_control", {"action": "get_state"}, obs_res)
+                        combined_msg = f"Action failed ({t_res.error}); live state re-observed:\n{obs_res.output or obs_res.error}"
+                        return tool_name, ToolResult(success=False, error=t_res.error, output=combined_msg, data={**(obs_res.data or {}), "reobserved": True, "original_error": t_res.error}), "reobserve_required", validated_args, dur_ms
+                elif tool_name == "desktop_automation" and validated_args.get("app_name"):
+                    obs_res = self.tools.execute("desktop_automation", {"action": "inspect_controls", "app_name": validated_args["app_name"]}, trusted_meta=trusted_meta)
+                    self._update_op_context(ctx, "desktop_automation", {"action": "inspect_controls", "app_name": validated_args["app_name"]}, obs_res)
+                    combined_msg = f"Action failed ({t_res.error}); desktop controls re-observed:\n{obs_res.output or obs_res.error}"
+                    return tool_name, ToolResult(success=False, error=t_res.error, output=combined_msg, data={**(obs_res.data or {}), "reobserved": True, "original_error": t_res.error}), "reobserve_required", validated_args, dur_ms
+
+            if should_retry and alt_tool:
+                # Re-validate recovered tool/params through exact same contract + schema + security gate
+                if check_contract and contract is not None:
+                    r_ok, r_err = self.tools.check_contract_relevance(alt_tool, contract)
+                    if not r_ok:
+                        return tool_name, ToolResult(success=False, error=f"{t_res.error} | Recovery blocked: {r_err}"), "failed", validated_args, dur_ms
+                s_ok, s_err, alt_clean = self.tools.validate_params(alt_tool, new_params, allow_internal_runtime=False)
+                if not s_ok:
+                    return tool_name, ToolResult(success=False, error=f"{t_res.error} | Recovery schema error: {s_err}"), "failed", validated_args, dur_ms
+                sec2 = self.security.validate_tool_call(
+                    alt_tool,
+                    alt_clean,
+                    context=ctx.op_context,
+                    contract=contract,
+                    auth_ledger=ctx.auth_ledger,
+                )
+                if not sec2.allowed:
+                    db.log_audit("SECURITY", alt_tool, sec2.risk_level, "BLOCKED", sec2.reason)
+                    return tool_name, ToolResult(success=False, error=f"{t_res.error} | Recovery blocked: {sec2.reason}"), "failed", validated_args, dur_ms
+                if sec2.permission == PermissionLevel.ASK:
+                    emit({"type": "task_stage", "stage": "awaiting_approval", "message": sec2.reason})
+                    approved2 = bool(
+                        self._ask_permission_cb
+                        and self._ask_permission_cb(
+                            f"Approve recovery {alt_tool}",
+                            f"{sec2.reason}\n\nParameters: {json.dumps(alt_clean, default=str)[:400]}",
+                            sec2.risk_level,
+                        )
+                    )
+                    db.log_audit("HITL", alt_tool, sec2.risk_level, "APPROVED" if approved2 else "DENIED", sec2.reason)
+                    if not approved2:
+                        return tool_name, ToolResult(success=False, error="Denied by user"), "permission_denied", alt_clean, dur_ms
+                    if getattr(sec2, "effect_fingerprint", ""):
+                        ctx.auth_ledger.record_grant(
+                            sec2.effect_fingerprint,
+                            origin_or_app=origin_app,
+                            target_identity=getattr(sec2, "bound_target", "") or target_id,
+                            effect_type=getattr(sec2, "effect_type", ""),
+                            reason=sec2.reason,
+                        )
+
+                emit({"type": "recovery_attempt", "step": step_num, "tool": alt_tool, "note": note})
+                rec_res = self.tools.execute(alt_tool, alt_clean, trusted_meta=trusted_meta)
+                dur_ms = int((time.perf_counter() - st) * 1000)
+                self._update_op_context(ctx, alt_tool, alt_clean, rec_res)
+                if rec_res.success and ledger_key:
+                    ctx.action_ledger[ledger_key] = {"step": step_num, "tool": alt_tool, "time": time.time()}
+                return alt_tool, rec_res, "ok" if rec_res.success else "failed", alt_clean, dur_ms
+
+        return tool_name, t_res, "failed", validated_args, dur_ms
+
     def _call_structured_chat(
         self,
         *,
@@ -1500,7 +2096,11 @@ class Orchestrator:
             eq_str = json.dumps(eq_or_data, ensure_ascii=False) if isinstance(eq_or_data, (dict, list)) else str(eq_or_data)
             ground_lines.append(f"SUPPLIED EQUATION / DATA TO PRESERVE EXACTLY: {eq_str[:600]}")
         if labels_units:
-            ground_lines.append(f"REQUIRED LABELS / UNITS: {', '.join(str(x) for x in labels_units[:10])}")
+            if isinstance(labels_units, dict):
+                lu_items = [f"{k}={v}" for k, v in list(labels_units.items())[:10]]
+            else:
+                lu_items = [str(x) for x in list(labels_units)[:10]]
+            ground_lines.append(f"REQUIRED LABELS / UNITS: {', '.join(lu_items)}")
         req_cons = dict(getattr(contract, "constraints", {}) or {})
         rank_crit = str(req_cons.get("ranking_criterion") or "").strip()
         plot_qty = str(req_cons.get("plotted_quantity") or "").strip()
@@ -2904,15 +3504,21 @@ class Orchestrator:
         def _exec_browser_step(step_num: int, label: str, b_params: dict[str, Any]) -> ToolResult:
             emit({"type": "task_stage", "stage": "executing", "message": f"{label}..."})
             self._push_activity(ctx, emit, label, "running")
-            safe_p = {k: v for k, v in b_params.items() if not str(k).startswith("_")}
-            emit({"type": "tool_started", "step": step_num, "tool": "browser_control", "params": safe_p})
-            emit({"type": "tool_call", "step": step_num, "tool": "browser_control", "params": safe_p})
-            st_s = time.perf_counter()
-            res: ToolResult = self.tools.execute("browser_control", b_params)
-            dur_s = int((time.perf_counter() - st_s) * 1000)
+            actual_tool, res, gate_status, exec_params, dur_s = self._execute_validated_tool(
+                ctx=ctx,
+                step_num=step_num,
+                tool_name="browser_control",
+                raw_args=b_params,
+                emit=emit,
+                iteration=step_num,
+                rec_engine=None,
+                check_contract=False,
+                skip_duplicate_check=True,
+            )
+            safe_p = {k: v for k, v in exec_params.items() if not str(k).startswith("_")}
             step_records.append({
                 "step_number": step_num,
-                "tool_name": "browser_control",
+                "tool_name": actual_tool,
                 "params": safe_p,
                 "success": res.success,
                 "output": res.output or "",
@@ -2921,20 +3527,23 @@ class Orchestrator:
                 "data": res.data or {},
                 "verified": res.verified,
             })
-            if ctx.task_id:
+            if ctx.task_id and gate_status not in ("security_blocked", "permission_denied"):
                 db.save_task_step(
-                    task_id=ctx.task_id, step_num=step_num, tool_name="browser_control",
+                    task_id=ctx.task_id, step_num=step_num, tool_name=actual_tool,
                     params=safe_p, success=res.success, output=res.output or "",
                     error=res.error or "", duration_ms=dur_s,
                     verification={"verified": res.verified, "summary": res.verification_summary},
                 )
-            emit({"type": "tool_completed" if res.success else "tool_failed", "step": step_num, "tool": "browser_control", "success": res.success, "output": (res.output or "")[:400], "error": res.error or "", "duration_ms": dur_s})
-            emit({"type": "tool_result", "step": step_num, "tool": "browser_control", "success": res.success, "output": (res.output or "")[:400], "error": res.error or "", "duration_ms": dur_s, "verified": res.verified})
+            emit({"type": "tool_completed" if res.success else "tool_failed", "step": step_num, "tool": actual_tool, "success": res.success, "output": (res.output or "")[:400], "error": res.error or "", "duration_ms": dur_s})
+            if gate_status not in ("security_blocked", "permission_denied"):
+                emit({"type": "tool_result", "step": step_num, "tool": actual_tool, "success": res.success, "output": (res.output or "")[:400], "error": res.error or "", "duration_ms": dur_s, "verified": res.verified})
             self._push_activity(ctx, emit, label if res.success else f"{label} — failed", "completed" if res.success else "failed", res.error)
             return res
 
         # Step 1: Open target browser & navigate to service (skip navigation if only pausing/resuming already-open page)
-        if action in ("play", "search") or self.tools.get_tool("browser_control")._page is None:
+        bc_tool = self.tools.get_tool("browser_control")
+        has_active_pg = bool(bc_tool and hasattr(bc_tool, "has_active_page") and bc_tool.has_active_page())
+        if action in ("play", "search") or not has_active_pg:
             r1 = _exec_browser_step(
                 1,
                 f"Opened {app_req or 'browser'} on {svc or target_url}",
@@ -3178,37 +3787,29 @@ class Orchestrator:
             "open_app": spec.open_app,
             "mode": "edit_active_word" if spec.edit_active_word else "create",
         }
-        emit({"type": "tool_call", "step": 2, "tool": "office_suite", "params": {k: v for k, v in off_params.items() if k != "content"}})
-
-        sec = self.security.validate_tool_call("office_suite", off_params)
-        if not sec.allowed:
-            return self._finalize_result(command, ctx, [step1_rec], sec.reason, emit=emit, explicit_error=sec.reason)
-        if sec.permission == PermissionLevel.ASK:
-            approved = False
-            if self._ask_permission_cb:
-                approved = self._ask_permission_cb(
-                    "Approve Document Overwrite",
-                    f"{sec.reason}\n\nFile: {filename}",
-                    sec.risk_level,
-                )
-            db.log_audit("HITL", "office_suite", sec.risk_level, "APPROVED" if approved else "DENIED", sec.reason)
-            if not approved:
-                msg = "Document write declined by user."
-                return self._finalize_result(command, ctx, [step1_rec], msg, emit=emit, explicit_error=msg)
-
-        st2 = time.perf_counter()
-        off_res: ToolResult = self.tools.execute("office_suite", off_params)
-        if not off_res.success and not ctx.cancel_event.is_set():
-            should_retry, alt_tool, upd_params, note = rec_engine.attempt_recovery("office_suite", "office_suite", off_params, off_res.error)
-            if should_retry:
-                emit({"type": "recovery_attempt", "step": 2, "tool": alt_tool, "note": note})
-                off_res = self.tools.execute(alt_tool, upd_params)
-        dur2 = int((time.perf_counter() - st2) * 1000)
+        actual_off_tool, off_res, gate_status, exec_off_params, dur2 = self._execute_validated_tool(
+            ctx=ctx,
+            step_num=2,
+            tool_name="office_suite",
+            raw_args=off_params,
+            emit=emit,
+            iteration=2,
+            rec_engine=rec_engine,
+            check_contract=False,
+            skip_duplicate_check=True,
+        )
+        if gate_status == "security_blocked":
+            return self._finalize_result(command, ctx, [step1_rec], off_res.error, emit=emit, explicit_error=off_res.error)
+        if gate_status == "permission_denied":
+            msg = "Document write declined by user."
+            return self._finalize_result(command, ctx, [step1_rec], msg, emit=emit, explicit_error=msg)
+        if gate_status == "cancelled":
+            return self._finalize_result(command, ctx, [step1_rec], "", cancelled=True, emit=emit)
 
         step2_rec = {
             "step_number": 2,
-            "tool_name": "office_suite",
-            "params": {k: v for k, v in off_params.items() if k != "content"},
+            "tool_name": actual_off_tool,
+            "params": {k: v for k, v in exec_off_params.items() if k != "content"},
             "success": off_res.success,
             "output": off_res.output or "",
             "error": off_res.error or "",
@@ -3220,7 +3821,7 @@ class Orchestrator:
             db.save_task_step(
                 task_id=ctx.task_id,
                 step_num=2,
-                tool_name="office_suite",
+                tool_name=actual_off_tool,
                 params=step2_rec["params"],
                 success=off_res.success,
                 output=off_res.output or "",
@@ -3231,7 +3832,7 @@ class Orchestrator:
         emit({
             "type": "tool_result",
             "step": 2,
-            "tool": "office_suite",
+            "tool": actual_off_tool,
             "success": off_res.success,
             "output": off_res.output or "",
             "error": off_res.error or "",
@@ -3283,6 +3884,8 @@ class Orchestrator:
         history_messages: list[dict[str, str]] | None = None,
     ) -> ExecutionResult:
         t0 = ctx.started_at
+        if ctx.contract is None and contract is not None:
+            ctx.contract = contract
         attach_note = ""
         if attachments:
             attach_note = "\nATTACHED FILES:\n" + "\n".join(f"- {a.get('name', 'file')}: {a.get('path', '')}" for a in attachments)
@@ -3296,11 +3899,11 @@ class Orchestrator:
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": sys_prompt},
             *[
-                {"role": m["role"], "content": m["content"]}
+                {"role": m["role"], "content": m["content"], "_truncatable": True}
                 for m in (history_messages or [])
                 if m.get("role") in ("user", "assistant") and m.get("content")
             ],
-            {"role": "user", "content": user_prompt},
+            {"role": "user", "content": user_prompt, "_protected": True},
         ]
         scoped_names = (
             None
@@ -3319,12 +3922,38 @@ class Orchestrator:
         step_records: list[dict[str, Any]] = []
         last_generated_content = ""
         consecutive_errors = 0
+        missing_tool_recoveries = 0
+        user_denied_action = False
         final_answer = ""
         last_call_sig = ""
         repeat_count = 0
         tool_fail_counts: dict[str, int] = {}
         tool_last_error_class: dict[str, str] = {}
         blocked_tools: set[str] = set()
+
+        def _has_unsatisfied_consequential_outcome() -> bool:
+            if not contract:
+                return False
+            conseq_keys = {"message_sent", "message_prepared", "file_verified", "code_ran", "form_submitted", "browser_action_verified", "desktop_action_verified", "operation_verified", "file_op"}
+            req_keys = {o.key for o in (contract.required_outcomes or []) if o.required and o.key in conseq_keys}
+            if not req_keys:
+                return False
+            ok_steps = [s for s in step_records if s.get("success")]
+            if not ok_steps:
+                return True
+            if "message_sent" in req_keys:
+                if not any(
+                    ((s.get("data") or {}).get("evidence_level") == "consequential_completed" or (s.get("data") or {}).get("outgoing_observed") or (s.get("data") or {}).get("new_outgoing_messages"))
+                    for s in ok_steps
+                ):
+                    return True
+            if "file_verified" in req_keys:
+                if not any(s.get("tool_name") in ("office_suite", "file_manager") for s in ok_steps):
+                    return True
+            if "code_ran" in req_keys:
+                if not any(s.get("tool_name") == "code_runner" for s in ok_steps):
+                    return True
+            return False
 
         for iteration in range(1, REACT_MAX_ITERATIONS + 1):
             elapsed = time.perf_counter() - t0
@@ -3339,7 +3968,8 @@ class Orchestrator:
             emit({"type": "task_stage", "stage": "executing", "message": f"Planning next action (step {iteration})..." if iteration > 1 else "Analyzing task and selecting tools..."})
             _loop_cfg = self._inference_profile_dict()
             _loop_budget = max(1024, int(_loop_cfg.get("num_ctx") or 4096) - min(2048, int(_loop_cfg.get("num_predict") or _loop_cfg.get("max_tokens") or 1200)) - 250)
-            trimmed_messages = self._trim_messages(messages, token_budget=_loop_budget)
+            compacted_msgs = self._compact_tool_history(messages, keep_last=2)
+            trimmed_messages = self._trim_messages(compacted_msgs, token_budget=_loop_budget)
 
             ctx.inference_calls += 1
             resp = self.inference.chat_with_tools(
@@ -3370,7 +4000,46 @@ class Orchestrator:
                     tool_calls = [{"function": {"name": parsed["tool_name"], "arguments": parsed["tool_params"]}}]
 
             if not tool_calls:
-                final_answer = resp.text.strip()
+                cand_txt = resp.text.strip()
+                is_op_contract = bool(
+                    contract is not None
+                    and scoped_names
+                    and getattr(contract, "action_mode", "executable") in ("executable", "preparation")
+                )
+                premature_refusal = bool(
+                    cand_txt
+                    and re.search(
+                        r"\b(?:cannot\s+(?:access|open|browse|send|control|perform|interact)|don'?t\s+have\s+(?:access|ability|permission)|unable\s+to\s+(?:access|browse|send|open)|as\s+an\s+ai|you\s+can\s+manually|here(?:'s|\s+is)\s+how\s+to)\b",
+                        cand_txt,
+                        re.IGNORECASE,
+                    )
+                )
+                needs_tool_steer = bool(
+                    is_op_contract
+                    and not user_denied_action
+                    and not ctx.paused_for_auth
+                    and not ctx.paused_for_disambiguation
+                    and not blocked_tools
+                    and missing_tool_recoveries < 2
+                    and (not any(s.get("success") for s in step_records) or premature_refusal or _has_unsatisfied_consequential_outcome())
+                )
+                if needs_tool_steer:
+                    missing_tool_recoveries += 1
+                    if cand_txt:
+                        messages.append({"role": "assistant", "content": cand_txt})
+                    avail_str = ", ".join(scoped_names or [])
+                    excl_note = f" Honor exclusions: {contract.exclusions}." if contract and contract.exclusions else ""
+                    pay_note = f" Preserve literal payloads: {contract.literal_payloads}." if contract and getattr(contract, "literal_payloads", None) else ""
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            f"SYSTEM REMINDER: Do NOT refuse or give hypothetical instructions. "
+                            f"You have authorized local tools ({avail_str}) to execute: {contract.objective}.{pay_note}{excl_note} "
+                            f"Call the appropriate tool now."
+                        ),
+                    })
+                    continue
+                final_answer = cand_txt
                 if final_answer:
                     messages.append({"role": "assistant", "content": final_answer})
                 break
@@ -3378,6 +4047,7 @@ class Orchestrator:
             messages.append({"role": "assistant", "content": resp.text or "", "tool_calls": tool_calls})
 
             halted_by_circuit_breaker = False
+            halt_loop_now = False
             for tc in tool_calls:
                 if ctx.cancel_event.is_set() or not self._wait_if_paused(ctx, emit):
                     return self._finalize_result(command, ctx, step_records, "", cancelled=True, emit=emit)
@@ -3399,20 +4069,6 @@ class Orchestrator:
                     halted_by_circuit_breaker = True
                     continue
 
-                # Objective-drift prevention: reject tools forbidden or irrelevant to active TaskContract
-                rel_ok, rel_err = self.tools.check_contract_relevance(tool_name, contract)
-                if not rel_ok:
-                    logger.warning(f"Rejected off-contract tool '{tool_name}': {rel_err}", "ORCHESTRATOR")
-                    messages.append({"role": "tool", "content": f"REJECTED (objective drift): {rel_err} Stay focused on: {contract.objective}"})
-                    continue
-
-                # Pre-execution schema validation before running or billing step
-                schema_ok, schema_err, validated_args = self.tools.validate_params(tool_name, raw_args)
-                if not schema_ok:
-                    messages.append({"role": "tool", "content": f"SCHEMA ERROR: {schema_err}. Provide all required arguments accurately."})
-                    continue
-                raw_args = validated_args
-
                 sig = f"{tool_name}:{json.dumps(raw_args, sort_keys=True, default=str)}"
                 if sig == last_call_sig:
                     repeat_count += 1
@@ -3432,88 +4088,73 @@ class Orchestrator:
                     if (not cand or is_ph or (gen_wc >= 80 and cand_wc < 40)) and not raw_args.get("rows") and not raw_args.get("slides"):
                         raw_args["content"] = last_generated_content
 
-                tool_inst = self.tools.get_tool(tool_name)
-                if tool_inst is not None:
-                    if hasattr(tool_inst, "_cancel_event"):
-                        tool_inst._cancel_event = ctx.cancel_event
-                    if hasattr(tool_inst, "_pause_event"):
-                        tool_inst._pause_event = ctx.pause_event
-                    if hasattr(tool_inst, "_progress_callback"):
-                        tool_inst._progress_callback = lambda msg, t=tool_name, it=iteration: emit({
-                            "type": "step_progress", "tool": t, "message": msg, "iteration": it,
-                        })
-
                 step_num = len(step_records) + 1
                 lbl_friendly = self._friendly_step_label(tool_name, raw_args)
                 self._push_activity(ctx, emit, lbl_friendly, "running")
                 emit({"type": "task_stage", "stage": "tool", "message": lbl_friendly})
-                emit({"type": "tool_started", "step": step_num, "tool": tool_name, "params": raw_args, "iteration": iteration})
-                emit({"type": "tool_call", "step": step_num, "tool": tool_name, "params": raw_args, "iteration": iteration})
 
-                sec = self.security.validate_tool_call(tool_name, raw_args)
-                if not sec.allowed:
-                    db.log_audit("SECURITY", tool_name, sec.risk_level, "BLOCKED", sec.reason)
-                    err_msg = f"BLOCKED by security policy: {sec.reason}"
-                    emit({"type": "tool_result", "step": step_num, "tool": tool_name, "success": False, "error": err_msg})
-                    messages.append({"role": "tool", "content": err_msg})
-                    step_records.append({"step_number": step_num, "tool_name": tool_name, "params": raw_args, "success": False, "output": "", "error": err_msg, "data": {}})
+                actual_tool, t_res, status_code, exec_params, dur_ms = self._execute_validated_tool(
+                    ctx=ctx,
+                    step_num=step_num,
+                    tool_name=tool_name,
+                    raw_args=raw_args,
+                    emit=emit,
+                    iteration=iteration,
+                    rec_engine=rec_engine,
+                    check_contract=True,
+                )
+
+                if status_code == "cancelled":
+                    return self._finalize_result(command, ctx, step_records, "", cancelled=True, emit=emit)
+
+                if status_code in ("rejected_off_contract", "schema_error", "duplicate_blocked"):
+                    self._push_activity(ctx, emit, lbl_friendly, "failed", t_res.error)
+                    messages.append({"role": "tool", "content": t_res.error})
                     continue
 
-                if sec.permission == PermissionLevel.ASK:
-                    approved = False
-                    if self._ask_permission_cb:
-                        approved = self._ask_permission_cb(
-                            f"Approve {tool_name}",
-                            f"{sec.reason}\n\nParameters: {json.dumps(raw_args, default=str)[:400]}",
-                            sec.risk_level,
-                        )
-                    db.log_audit("HITL", tool_name, sec.risk_level, "APPROVED" if approved else "DENIED", sec.reason)
-                    if not approved:
-                        denial = f"USER DENIED PERMISSION for {tool_name}: {sec.reason}. Do not retry without consent."
-                        emit({"type": "tool_result", "step": step_num, "tool": tool_name, "success": False, "error": "Denied by user"})
-                        messages.append({"role": "tool", "content": denial})
-                        step_records.append({"step_number": step_num, "tool_name": tool_name, "params": raw_args, "success": False, "output": "", "error": "Denied by user", "skipped": True, "data": {}})
-                        continue
+                if status_code == "security_blocked":
+                    self._push_activity(ctx, emit, lbl_friendly, "failed", t_res.error)
+                    messages.append({"role": "tool", "content": t_res.error})
+                    step_records.append({"step_number": step_num, "tool_name": actual_tool, "params": exec_params, "success": False, "output": "", "error": t_res.error, "data": t_res.data or {}, "verified": False})
+                    continue
 
-                st = time.perf_counter()
-                t_res: ToolResult = self.tools.execute(tool_name, raw_args)
-                dur_ms = int((time.perf_counter() - st) * 1000)
+                if status_code == "permission_denied":
+                    user_denied_action = True
+                    self._push_activity(ctx, emit, lbl_friendly, "failed", "Denied by user")
+                    denial = f"USER DENIED PERMISSION for {actual_tool}: {t_res.error}. Do not retry without consent; report cleanly what is prepared or stopped."
+                    messages.append({"role": "tool", "content": denial})
+                    step_records.append({"step_number": step_num, "tool_name": actual_tool, "params": exec_params, "success": False, "output": "", "error": "Denied by user", "skipped": True, "data": {}})
+                    continue
 
-                if tool_name == "content_generator":
-                    cg_t = (t_res.data or {}).get("timings") or {}
-                    ctx.inference_calls += int(cg_t.get("inference_calls", 0))
-                    ctx.total_tokens += int((t_res.data or {}).get("tokens_used", 0) or 0)
+                if status_code == "reobserve_required":
+                    self._push_activity(ctx, emit, f"Re-observed live state after {actual_tool} failure", "completed")
+                    obs_txt = t_res.output or t_res.error
+                    emit({"type": "tool_result", "step": step_num, "tool": actual_tool, "success": False, "output": obs_txt[:600], "error": t_res.error or "", "duration_ms": dur_ms, "verified": False})
+                    step_records.append({"step_number": step_num, "tool_name": actual_tool, "params": exec_params, "success": False, "output": obs_txt, "error": t_res.error or "", "duration_ms": dur_ms, "data": t_res.data or {}, "verified": False})
+                    messages.append({"role": "tool", "content": obs_txt[:5000]})
+                    continue
 
-                if not t_res.success and not ctx.cancel_event.is_set():
-                    should_retry, alt_tool, new_params, note = rec_engine.attempt_recovery(
-                        tool_name, tool_name, raw_args, t_res.error
-                    )
-                    if should_retry:
-                        emit({"type": "recovery_attempt", "step": step_num, "tool": alt_tool, "note": note})
-                        t_res = self.tools.execute(alt_tool, new_params)
-                        dur_ms = int((time.perf_counter() - st) * 1000)
-
-                if tool_name == "content_generator" and t_res.success and t_res.output:
+                if actual_tool == "content_generator" and t_res.success and t_res.output:
                     last_generated_content = t_res.output
-                elif tool_name == "visualizer" and t_res.success:
+                elif actual_tool == "visualizer" and t_res.success:
                     comps = (t_res.data or {}).get("components") or ([t_res.data["component"]] if (t_res.data or {}).get("component") else [])
                     for comp in comps:
                         self._attach_and_emit_component(ctx, comp, f"msg-{ctx.task_id}", emit)
 
                 if not t_res.success:
                     fclass = classify_failure(t_res.error)
-                    tool_fail_counts[tool_name] = tool_fail_counts.get(tool_name, 0) + 1
-                    same_class_repeat = (tool_last_error_class.get(tool_name) == fclass and fclass in ("validation_failure", "schema_error", "unsupported", "service_offline"))
-                    tool_last_error_class[tool_name] = fclass
-                    if same_class_repeat or tool_fail_counts[tool_name] >= 3:
-                        blocked_tools.add(tool_name)
+                    tool_fail_counts[actual_tool] = tool_fail_counts.get(actual_tool, 0) + 1
+                    same_class_repeat = (tool_last_error_class.get(actual_tool) == fclass and fclass in ("validation_failure", "schema_error", "unsupported", "service_offline"))
+                    tool_last_error_class[actual_tool] = fclass
+                    if same_class_repeat or tool_fail_counts[actual_tool] >= 3:
+                        blocked_tools.add(actual_tool)
                         halted_by_circuit_breaker = True
                         final_answer = _friendly_error_summary(t_res.error)
 
                 rec = {
                     "step_number": step_num,
-                    "tool_name": tool_name,
-                    "params": raw_args,
+                    "tool_name": actual_tool,
+                    "params": exec_params,
                     "success": t_res.success,
                     "output": t_res.output or "",
                     "error": t_res.error or "",
@@ -3526,8 +4167,8 @@ class Orchestrator:
                     db.save_task_step(
                         task_id=ctx.task_id,
                         step_num=step_num,
-                        tool_name=tool_name,
-                        params=raw_args,
+                        tool_name=actual_tool,
+                        params=exec_params,
                         success=t_res.success,
                         output=t_res.output or "",
                         error=t_res.error or "",
@@ -3538,11 +4179,11 @@ class Orchestrator:
                 self._push_activity(
                     ctx, emit, lbl_friendly, "completed" if t_res.success else "failed", t_res.error
                 )
-                emit({"type": "tool_completed" if t_res.success else "tool_failed", "step": step_num, "tool": tool_name, "success": t_res.success, "output": (t_res.output or "")[:600], "error": t_res.error or "", "duration_ms": dur_ms})
+                emit({"type": "tool_completed" if t_res.success else "tool_failed", "step": step_num, "tool": actual_tool, "success": t_res.success, "output": (t_res.output or "")[:600], "error": t_res.error or "", "duration_ms": dur_ms})
                 emit({
                     "type": "tool_result",
                     "step": step_num,
-                    "tool": tool_name,
+                    "tool": actual_tool,
                     "success": t_res.success,
                     "output": (t_res.output or "")[:600],
                     "error": t_res.error or "",
@@ -3550,13 +4191,63 @@ class Orchestrator:
                     "verified": t_res.verified,
                 })
 
+                t_data = t_res.data if isinstance(t_res.data, dict) else {}
+                # Ambiguous multiple targets -> stop immediately and request focused disambiguation
+                if t_data.get("disambiguation_required"):
+                    cands = list(t_data.get("candidates") or [])
+                    choices = [str(c.get("text") or c.get("name") or c.get("selector") or "").strip() for c in cands if isinstance(c, dict)]
+                    choices = [c for c in choices if c][:8]
+                    ctx.paused_for_disambiguation = True
+                    ctx.disambiguation_data = {
+                        "original_command": command,
+                        "choices": choices,
+                        "candidates": cands[:8],
+                        "attachments": attachments,
+                    }
+                    cand_lines = "\n".join(f"{idx}. {ch}" for idx, ch in enumerate(choices, 1))
+                    final_answer = (
+                        f"Multiple matching targets were found ({t_res.error or 'ambiguous match'}). "
+                        f"Please clarify which one you want:\n\n{cand_lines}"
+                        if cand_lines
+                        else (t_res.error or "Multiple matching targets found; please clarify which one to select.")
+                    )
+                    halt_loop_now = True
+                    break
+
+                # Login / 2FA / CAPTCHA gate -> pause/stop cleanly without bypassing or guessing credentials
+                auth_st = t_data.get("auth_state") if isinstance(t_data.get("auth_state"), dict) else {}
+                has_gate = bool(t_data.get("auth_required")) or any(
+                    bool(auth_st.get(k)) for k in ("has_login_form", "has_2fa", "has_captcha", "session_expired")
+                )
+                if has_gate:
+                    reasons = []
+                    if auth_st.get("has_captcha"):
+                        reasons.append("CAPTCHA / bot verification challenge")
+                    if auth_st.get("has_2fa"):
+                        reasons.append("two-factor authentication (2FA)")
+                    if auth_st.get("has_login_form") or auth_st.get("session_expired"):
+                        reasons.append("account login / session sign-in")
+                    gate_desc = ", ".join(reasons) or "authentication requirement"
+                    cur_u = t_data.get("url") or ctx.op_context.get("url") or (contract.target_resource if contract else "") or "target site"
+                    emit({"type": "task_stage", "stage": "awaiting_auth", "message": f"Blocked on {gate_desc} at {cur_u}", "auth_state": auth_st})
+                    ctx.paused_for_auth = True
+                    ctx.auth_block_reason = (
+                        f"Blocked by {gate_desc} at {cur_u}. ARIA does not bypass logins, 2FA, or CAPTCHAs; "
+                        f"please complete authentication directly in the browser and retry."
+                    )
+                    final_answer = ctx.auth_block_reason
+                    halt_loop_now = True
+                    break
+
                 obs = t_res.output if t_res.success else f"ERROR: {t_res.error}"
-                if tool_name == "content_generator" and len(obs) > 700:
+                if actual_tool == "content_generator" and len(obs) > 700:
                     obs = obs[:700] + f"\n[Full {len(t_res.output)} chars cached for office_suite auto-injection.]"
-                elif len(obs) > 5000:
-                    obs = obs[:5000] + "\n[... truncated ...]"
+                elif len(obs) > 4800:
+                    obs = obs[:4800] + "\n[... truncated ...]"
                 messages.append({"role": "tool", "content": obs})
 
+            if halt_loop_now:
+                break
             if halted_by_circuit_breaker and all(not s.get("success") for s in step_records[-2:]):
                 break
 
@@ -3603,6 +4294,29 @@ class Orchestrator:
                 response_mode=ctx.contract.response_mode if ctx.contract else "",
             )
 
+        if ctx.paused_for_disambiguation:
+            out_d = sanitize_model_output(final_answer or "Multiple matching targets found; please choose one to continue.")
+            emit({"type": "final_answer", "content": out_d, "verified": False, "activity": list(ctx.activity)})
+            return ExecutionResult(
+                command=command,
+                success=True,
+                steps=step_records,
+                summary="Waiting for user disambiguation.",
+                final_output=out_d,
+                needs_clarification=True,
+                pending_clarification=dict(ctx.disambiguation_data or {}),
+                verification={"verified": False, "overall_status": "awaiting_clarification", "verified_basis": "disambiguation_required"},
+                total_duration_ms=total_ms,
+                timings=final_timings,
+                activity=list(ctx.activity),
+                components=list(ctx.components),
+                contract=ctx.contract.to_dict() if ctx.contract else {},
+                response_mode=ResponseMode.CLARIFICATION,
+            )
+
+        if ctx.paused_for_auth and not explicit_error:
+            explicit_error = ctx.auth_block_reason or "Authentication or CAPTCHA gate encountered."
+
         out_text_clean = sanitize_model_output(final_answer or "")
         emit({"type": "task_stage", "stage": "verifying", "message": "Checking generated results..."})
         vrep: VerificationReport = self.verifier.verify_task(
@@ -3622,7 +4336,11 @@ class Orchestrator:
         all_steps_ok = bool(step_records) and all(s.get("success") for s in step_records)
         partial_success = False
 
-        if explicit_error and not any_step_ok:
+        if ctx.paused_for_auth:
+            overall_ok = False
+            partial_success = any_step_ok
+            out_text = final_answer or ctx.auth_block_reason
+        elif explicit_error and not any_step_ok:
             overall_ok = False
             out_text = final_answer or _friendly_error_summary(explicit_error)
         elif not step_records and not final_answer:
@@ -3631,7 +4349,7 @@ class Orchestrator:
         elif not vrep.verified:
             overall_ok = False
             partial_success = any_step_ok or bool(vrep.artifacts)
-            if final_answer and ("couldn't finish" in final_answer.lower() or "could not" in final_answer.lower()):
+            if final_answer and ("couldn't finish" in final_answer.lower() or "could not" in final_answer.lower() or "blocked" in final_answer.lower()):
                 out_text = final_answer
             else:
                 out_text = (
@@ -3679,9 +4397,11 @@ class Orchestrator:
                 "overall_status": vrep.overall_status,
                 "verified_basis": vrep.verified_basis,
                 "delivery_stage": vrep.delivery_stage,
+                "auth_required": bool(ctx.paused_for_auth),
+                "auth_state": dict(ctx.op_context.get("auth_state") or {}) if ctx.paused_for_auth else {},
                 "sources": list(ctx.contract.sources or []) if ctx.contract else [],
                 "coverage": dict(ctx.contract.coverage or {}) if ctx.contract else {},
-                "failure_category": "" if vrep.verified else "verify",
+                "failure_category": ("auth_required" if ctx.paused_for_auth else ("" if vrep.verified else "verify")),
                 "trace_id": ctx.task_id,
             },
             artifacts=vrep.artifacts,
@@ -3734,6 +4454,27 @@ class Orchestrator:
         if not steps:
             steps.append({"step": 1, "title": "Execute requested desktop tools", "tool": "orchestrator"})
         return steps
+
+    @staticmethod
+    def _compact_tool_history(messages: list[dict[str, Any]], keep_last: int = 2) -> list[dict[str, Any]]:
+        """Compress intermediate tool observations older than the last `keep_last` tool messages."""
+        if not messages:
+            return []
+        tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+        if len(tool_indices) <= keep_last:
+            return [dict(m) for m in messages]
+        compact_indices = set(tool_indices[:-keep_last])
+        out: list[dict[str, Any]] = []
+        for idx, m in enumerate(messages):
+            mc = dict(m)
+            if idx in compact_indices:
+                txt = str(mc.get("content") or "")
+                if len(txt) > 220:
+                    lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+                    head = " | ".join(lines[:2])[:180]
+                    mc["content"] = f"[Earlier tool observation compressed] {head}"
+            out.append(mc)
+        return out
 
     @staticmethod
     def _trim_messages(messages: list[dict[str, Any]], token_budget: int = 3400) -> list[dict[str, Any]]:

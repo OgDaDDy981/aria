@@ -20,6 +20,7 @@ class IntentCategory:
     WEB_RESEARCH = "web_research"
     DESKTOP_OPERATION = "desktop_operation"
     BROWSER_OPERATION = "browser_operation"
+    COMMUNICATION = "communication"
     MEDIA_PLAYBACK = "media_playback"
     FILE_MANAGEMENT = "file_management"
     DOCUMENT_CREATION = "document_creation"
@@ -31,6 +32,12 @@ class IntentCategory:
     VISUALIZATION = "visualization"
     INTERACTIVE_EXPLANATION = "interactive_explanation"
     COMBINED_WORKFLOW = "combined_workflow"
+
+
+class RouteConfidence:
+    HIGH_DETERMINISTIC = "high_deterministic"
+    SEMANTIC_REQUIRED = "semantic_required"
+    CLARIFICATION_OR_UNSUPPORTED = "clarification_or_unsupported"
 
 
 class ResponseMode:
@@ -262,7 +269,7 @@ class PlanStepContract:
 
 @dataclass
 class TaskContract:
-    """Authoritative contract locking user objective, entities, tools, and required outcomes."""
+    """Authoritative contract locking user objective, entities, payloads, tools, and required outcomes."""
 
     raw_command: str
     normalized_command: str
@@ -272,7 +279,10 @@ class TaskContract:
     response_mode: str = ResponseMode.SHORT_ANSWER
     application: str = ""
     service: str = ""
+    target_resource: str = ""
     entities: list[NamedEntity] = field(default_factory=list)
+    literal_payloads: list[dict[str, Any]] = field(default_factory=list)
+    protected_spans: list[dict[str, Any]] = field(default_factory=list)
     deliverables: list[DeliverableSpec] = field(default_factory=list)
     code_requested: bool = False
     resolved_context_topic: str = ""
@@ -289,9 +299,16 @@ class TaskContract:
     coverage: dict[str, Any] = field(default_factory=dict)
     formatting: str = ""
     authorization_required: bool = False
+    authorization_scope: dict[str, Any] = field(default_factory=dict)
+    dependencies: list[str] = field(default_factory=list)
+    completion_evidence: list[dict[str, Any]] = field(default_factory=list)
+    context_references: list[dict[str, Any]] = field(default_factory=list)
+    failure_recovery_conditions: dict[str, Any] = field(default_factory=dict)
+    operation_details: dict[str, Any] = field(default_factory=dict)
+    route_confidence: str = RouteConfidence.HIGH_DETERMINISTIC
     subject: str = ""
     requested_action: str = ""
-    action_mode: str = "explanatory"  # conversational | explanatory | analytical | creative | executable
+    action_mode: str = "explanatory"  # conversational | explanatory | analytical | creative | executable | preparation | retrieval | inspect
     relevant_sources: list[dict[str, Any]] = field(default_factory=list)
     referenced_messages: list[int] = field(default_factory=list)
     referenced_artifacts: list[dict[str, Any]] = field(default_factory=list)
@@ -311,11 +328,13 @@ class TaskContract:
         if not (self.raw_command or "").strip():
             issues.append("TaskContract has empty raw_command.")
         if not (self.objective or "").strip():
-            self.objective = (self.normalized_command or self.raw_command or "Complete user request")[:180]
+            self.objective = (self.normalized_command or self.raw_command or "Complete user request").strip()
         if self.subject and not self.topic:
             self.topic = self.subject
         elif self.topic and not self.subject:
             self.subject = self.topic
+        if not self.target_resource:
+            self.target_resource = self.service or self.application or ""
         if self.relevant_sources and not self.sources:
             self.sources = list(self.relevant_sources)
         elif self.sources and not self.relevant_sources:
@@ -364,6 +383,21 @@ class TaskContract:
         if excl_set & {"source_code", "code", "python_code"}:
             self.code_requested = False
 
+        if excl_set & {"send_message", "do_not_send", "submit_form", "do_not_submit"}:
+            self.constraints["prepare_only"] = True
+            self.constraints["do_not_send"] = True
+            if isinstance(self.operation_details, dict):
+                self.operation_details["transmit_requested"] = False
+            self.required_outcomes = [
+                o for o in (self.required_outcomes or [])
+                if o.key not in ("message_sent", "form_submitted")
+            ]
+
+        if excl_set & {"do_not_overwrite", "no_overwrite"}:
+            self.constraints["do_not_overwrite"] = True
+            if isinstance(self.operation_details, dict):
+                self.operation_details["overwrite_allowed"] = False
+
         overlap = sorted(allowed_set & forbidden_set)
         if overlap:
             issues.append(f"Tools listed as both allowed and forbidden: {overlap}")
@@ -388,19 +422,62 @@ class TaskContract:
             IntentCategory.INFORMATION_RETRIEVAL,
             IntentCategory.MATHEMATICAL_COMPUTATION,
         )
+        executable_intents = {
+            IntentCategory.DESKTOP_OPERATION,
+            IntentCategory.BROWSER_OPERATION,
+            IntentCategory.COMMUNICATION,
+            IntentCategory.MEDIA_PLAYBACK,
+            IntentCategory.FILE_MANAGEMENT,
+            IntentCategory.DOCUMENT_CREATION,
+            IntentCategory.DOCUMENT_MODIFICATION,
+            IntentCategory.CODE_EXECUTION,
+            IntentCategory.DEBUGGING,
+            IntentCategory.COMBINED_WORKFLOW,
+        }
         if not read_only_only and (set(self.allowed_tools) & consequential_tools):
-            if self.intent in (
-                IntentCategory.DESKTOP_OPERATION,
-                IntentCategory.BROWSER_OPERATION,
-                IntentCategory.MEDIA_PLAYBACK,
-                IntentCategory.FILE_MANAGEMENT,
-                IntentCategory.DOCUMENT_CREATION,
-                IntentCategory.DOCUMENT_MODIFICATION,
-                IntentCategory.CODE_EXECUTION,
-                IntentCategory.DEBUGGING,
-                IntentCategory.COMBINED_WORKFLOW,
-            ):
+            if self.intent in executable_intents or self.action_mode in ("executable", "preparation"):
                 self.authorization_required = True
+
+        # Ensure executable tasks NEVER rely solely on explanation/prose delivery
+        is_executable_task = (
+            self.action_mode in ("executable", "preparation")
+            or self.intent in executable_intents
+            or bool(set(self.allowed_tools) & consequential_tools and not read_only_only)
+        )
+        if is_executable_task:
+            non_prose_outcomes = [
+                o for o in (self.required_outcomes or [])
+                if o.key not in ("answer_streamed", "explanation_delivered", "clarification_or_direct")
+            ]
+            if len(non_prose_outcomes) != len(self.required_outcomes or []):
+                self.required_outcomes = non_prose_outcomes
+            if not self.required_outcomes:
+                if self.constraints.get("do_not_send"):
+                    self.required_outcomes.append(
+                        OutcomeRequirement("message_prepared", "Target field/message prepared without transmission")
+                    )
+                elif self.intent == IntentCategory.COMMUNICATION or (
+                    isinstance(self.operation_details, dict) and self.operation_details.get("kind") == "communication"
+                ):
+                    self.required_outcomes.append(
+                        OutcomeRequirement("message_sent", "Target recipient confirmed and outgoing message verified")
+                    )
+                elif self.intent == IntentCategory.BROWSER_OPERATION:
+                    self.required_outcomes.append(
+                        OutcomeRequirement("browser_action_verified", "Requested browser state/outcome verified from DOM")
+                    )
+                elif self.intent == IntentCategory.DESKTOP_OPERATION:
+                    self.required_outcomes.append(
+                        OutcomeRequirement("desktop_action_verified", "Requested desktop application state/outcome verified")
+                    )
+                elif self.intent == IntentCategory.FILE_MANAGEMENT:
+                    self.required_outcomes.append(
+                        OutcomeRequirement("file_op", "File operation completed safely and verified on disk")
+                    )
+                else:
+                    self.required_outcomes.append(
+                        OutcomeRequirement("operation_verified", "Requested operation verified by environment evidence")
+                    )
 
         # Ensure required visual deliverables have matching visual_rendered outcome
         existing_keys = {o.key for o in (self.required_outcomes or [])}
@@ -425,6 +502,24 @@ class TaskContract:
             self.required_outcomes.append(
                 OutcomeRequirement("source_accessed", "Attached document(s) extracted and grounded")
             )
+            existing_keys.add("source_accessed")
+
+        # Enforce explicit behavioral exclusions as verifiable outcomes
+        if (excl_set & {"send_message", "do_not_send", "submit_form", "do_not_submit", "do_not_overwrite", "no_overwrite"}) and "no_prohibited_action" not in existing_keys:
+            self.required_outcomes.append(
+                OutcomeRequirement("no_prohibited_action", "Explicitly prohibited action was not executed")
+            )
+            existing_keys.add("no_prohibited_action")
+
+        if not self.authorization_scope and self.authorization_required:
+            self.authorization_scope = {
+                "target_resource": self.target_resource or self.service or self.application,
+                "prepare_only": bool(self.constraints.get("prepare_only", False)),
+                "do_not_send": bool(self.constraints.get("do_not_send", False)),
+                "do_not_overwrite": bool(self.constraints.get("do_not_overwrite", False)),
+                "permitted_tools": list(self.allowed_tools),
+                "exclusions": list(self.exclusions),
+            }
 
         if not self.verification_requirements and self.required_outcomes:
             self.verification_requirements = [o.name for o in self.required_outcomes if o.required]
@@ -463,28 +558,44 @@ class TaskContract:
         return True, "OK"
 
     def summary_prompt_block(self) -> str:
-        """Compact contract block anchoring LLM planning without wasting context tokens."""
+        """Compact contract block anchoring LLM planning without wasting context tokens or losing exact payloads."""
         lines = [
-            f"TASK CONTRACT [{self.intent} | mode={self.action_mode}]: {self.objective}",
+            f"TASK CONTRACT [{self.intent} | mode={self.action_mode} | confidence={self.route_confidence}]: {self.objective}",
         ]
         if self.topic or self.subject:
             lines.append(f"Resolved Subject: {self.subject or self.topic}")
         if self.requested_action:
             lines.append(f"Requested Action: {self.requested_action}")
-        if self.exclusions:
-            lines.append(f"Explicit Exclusions (MUST NOT DO): {', '.join(self.exclusions)}")
-        if self.scope:
-            lines.append(f"Explicit Scope: {self.scope}")
-        if self.formatting:
-            lines.append(f"Formatting: {self.formatting}")
+        if self.target_resource:
+            lines.append(f"Target Resource: {self.target_resource}")
         if self.application:
             lines.append(f"Requested Application: {self.application}")
         if self.service:
             lines.append(f"Target Service: {self.service}")
+        if self.operation_details:
+            op_parts = [f"{k}={v!r}" for k, v in self.operation_details.items() if v not in (None, "", [], {})]
+            if op_parts:
+                lines.append(f"Operation Details (EXACT): {', '.join(op_parts)}")
+        if self.literal_payloads:
+            pay_parts = [
+                f"{p.get('role', 'payload')}={p.get('value')!r}"
+                for p in self.literal_payloads
+                if p.get("value") is not None
+            ]
+            if pay_parts:
+                lines.append(f"Literal User Payloads (VERBATIM — NEVER ALTER): {'; '.join(pay_parts)}")
+        if self.exclusions:
+            lines.append(f"Explicit Exclusions (MUST NOT DO): {', '.join(self.exclusions)}")
+        if self.constraints.get("prepare_only") or self.constraints.get("do_not_send"):
+            lines.append("CRITICAL PROHIBITION: Prepare/type only — DO NOT send, submit, or transmit.")
+        if self.scope:
+            lines.append(f"Explicit Scope: {self.scope}")
+        if self.formatting:
+            lines.append(f"Formatting: {self.formatting}")
         if self.entities:
             ent_str = ", ".join(
                 f"{e.raw_text!r} ({e.entity_type}{', EXACT-PRESERVE' if e.preserve_exact else ''})"
-                for e in self.entities[:6]
+                for e in self.entities[:8]
             )
             lines.append(f"Preserved Entities (NEVER expand or rename): {ent_str}")
         if self.deliverables:
@@ -500,7 +611,10 @@ class TaskContract:
     def to_dict(self) -> dict[str, Any]:
         return {
             "contract_id": self.contract_id,
+            "raw_command": self.raw_command,
+            "normalized_command": self.normalized_command,
             "intent": self.intent,
+            "route_confidence": self.route_confidence,
             "topic": self.topic,
             "resolved_context_topic": self.resolved_context_topic,
             "deliverables": [d.to_dict() for d in self.deliverables],
@@ -509,7 +623,10 @@ class TaskContract:
             "objective": self.objective,
             "application": self.application,
             "service": self.service,
+            "target_resource": self.target_resource,
             "entities": [e.to_dict() for e in self.entities],
+            "literal_payloads": [dict(p) for p in self.literal_payloads],
+            "protected_spans": [dict(s) for s in self.protected_spans],
             "constraints": dict(self.constraints),
             "allowed_tools": list(self.allowed_tools),
             "forbidden_tools": list(self.forbidden_tools),
@@ -522,6 +639,12 @@ class TaskContract:
             "coverage": dict(self.coverage or {}),
             "formatting": self.formatting,
             "authorization_required": bool(self.authorization_required),
+            "authorization_scope": dict(self.authorization_scope or {}),
+            "dependencies": list(self.dependencies or []),
+            "completion_evidence": [dict(e) for e in (self.completion_evidence or [])],
+            "context_references": [dict(r) for r in (self.context_references or [])],
+            "failure_recovery_conditions": dict(self.failure_recovery_conditions or {}),
+            "operation_details": dict(self.operation_details or {}),
             "subject": self.subject or self.topic,
             "requested_action": self.requested_action,
             "action_mode": self.action_mode,

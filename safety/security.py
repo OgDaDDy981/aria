@@ -6,10 +6,12 @@ Enforces least-privilege access control independently of the language model.
 from __future__ import annotations
 
 import ast
+import hashlib
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from config import (
     ALLOWED_COMMANDS,
@@ -39,6 +41,77 @@ class ValidationResult:
     permission: str
     reason: str = ""
     risk_level: str = "low"
+    effect_type: str = "read"
+    effect_fingerprint: str = ""
+    bound_target: str = ""
+
+
+_CONSEQUENTIAL_CONTROL_RE = re.compile(
+    r"\b(?:send|submit|post|publish|tweet|comment|share|reply|forward|dispatch|dm|"
+    r"buy|purchase|order|checkout|pay|confirm|delete|remove|erase|deactivate|"
+    r"unsubscribe|disconnect|transfer|grant|revoke|save\s+changes|update\s+profile|"
+    r"change\s+password|sign\s+out|log\s+out|apply|accept\s+and\s+submit)\b",
+    re.IGNORECASE,
+)
+
+_SAFE_INSPECT_CONTROL_RE = re.compile(
+    r"\b(?:search|filter|next|prev|previous|back|close|cancel|dismiss|expand|collapse|"
+    r"menu|tab|home|profile|messages|inbox|chats|notifications|settings|play|pause|mute|skip)\b",
+    re.IGNORECASE,
+)
+
+_DESTRUCTIVE_SHORTCUT_RE = re.compile(
+    r"^(?:del|delete|shift\+del|shift\+delete|alt\+f4|ctrl\+w)$",
+    re.IGNORECASE,
+)
+
+_SUBMIT_KEY_RE = re.compile(
+    r"^(?:enter|return|ctrl\+enter|control\+enter|space)$",
+    re.IGNORECASE,
+)
+
+
+class AuthorizationLedger:
+    """Task-scoped bound authorization grants keyed by (task_id, origin/app, target, payload, effect)."""
+
+    def __init__(self, task_id: str = "") -> None:
+        self.task_id = task_id
+        self._grants: dict[str, dict[str, Any]] = {}
+
+    @staticmethod
+    def build_fingerprint(
+        *,
+        task_id: str,
+        origin_or_app: str,
+        target_identity: str,
+        payload: str,
+        effect_type: str,
+    ) -> str:
+        payload_hash = hashlib.sha256((payload or "").encode("utf-8", errors="replace")).hexdigest()[:16]
+        raw = f"{task_id}|{origin_or_app.lower()}|{target_identity.lower()}|{payload_hash}|{effect_type.lower()}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+    def record_grant(
+        self,
+        fingerprint: str,
+        *,
+        origin_or_app: str = "",
+        target_identity: str = "",
+        effect_type: str = "",
+        approved: bool = True,
+        reason: str = "",
+    ) -> None:
+        if fingerprint and approved:
+            self._grants[fingerprint] = {
+                "origin_or_app": origin_or_app,
+                "target_identity": target_identity,
+                "effect_type": effect_type,
+                "approved": True,
+                "reason": reason,
+            }
+
+    def is_approved(self, fingerprint: str) -> bool:
+        return bool(fingerprint and self._grants.get(fingerprint, {}).get("approved"))
 
 
 # Patterns indicating potential prompt injection in untrusted web/PDF/OCR text
@@ -307,10 +380,70 @@ class SecurityEngine:
                 )
         return ValidationResult(True, PermissionLevel.AUTO, "C/C++ static check passed", risk_level="low")
 
-    def validate_tool_call(self, tool_name: str, params: dict[str, Any]) -> ValidationResult:
-        """Central gatekeeper called before ANY tool executes."""
+    @staticmethod
+    def _origin_from_url(url: str) -> str:
+        raw = (url or "").strip()
+        if not raw:
+            return ""
+        if not raw.startswith(("http://", "https://")):
+            raw = "https://" + raw
+        try:
+            p = urlparse(raw)
+            return f"{p.scheme}://{p.netloc}".lower() if p.netloc else raw.lower()
+        except Exception:
+            return raw.lower()
+
+    def validate_tool_call(
+        self,
+        tool_name: str,
+        params: dict[str, Any],
+        *,
+        context: dict[str, Any] | None = None,
+        contract: Any = None,
+        auth_ledger: AuthorizationLedger | None = None,
+    ) -> ValidationResult:
+        """Central effect-boundary gatekeeper called before ANY tool executes (initial, recovered, or specialized)."""
         if not isinstance(params, dict):
             return ValidationResult(False, PermissionLevel.BLOCK, "Tool parameters must be an object.", risk_level="high")
+
+        ctx = dict(context or {})
+        exclusions = {str(x).strip().lower() for x in (getattr(contract, "exclusions", []) or []) if str(x).strip()}
+        constraints = dict(getattr(contract, "constraints", {}) or {}) if contract is not None else {}
+        task_id = str(ctx.get("task_id") or getattr(contract, "contract_id", "") or "")
+        do_not_send = bool(exclusions & {"send_message", "do_not_send", "submit_form", "do_not_submit"} or constraints.get("do_not_send") or constraints.get("prepare_only"))
+        do_not_overwrite = bool(exclusions & {"do_not_overwrite", "no_overwrite"} or constraints.get("do_not_overwrite"))
+
+        def _finalize_ask(
+            reason: str,
+            risk_level: str,
+            effect_type: str,
+            origin_or_app: str,
+            bound_target: str,
+            payload: str = "",
+        ) -> ValidationResult:
+            fp = AuthorizationLedger.build_fingerprint(
+                task_id=task_id,
+                origin_or_app=origin_or_app,
+                target_identity=bound_target,
+                payload=payload,
+                effect_type=effect_type,
+            )
+            if auth_ledger is not None and auth_ledger.is_approved(fp):
+                return ValidationResult(
+                    True, PermissionLevel.AUTO,
+                    f"Authorized by bound task grant ({effect_type})",
+                    risk_level=risk_level,
+                    effect_type=effect_type,
+                    effect_fingerprint=fp,
+                    bound_target=bound_target,
+                )
+            return ValidationResult(
+                True, PermissionLevel.ASK, reason,
+                risk_level=risk_level,
+                effect_type=effect_type,
+                effect_fingerprint=fp,
+                bound_target=bound_target,
+            )
 
         if tool_name == "file_manager":
             op = str(params.get("operation", "list")).lower()
@@ -320,22 +453,38 @@ class SecurityEngine:
                     ok, reason = self.sandbox.validate_path(str(self.sandbox.resolve_safe_path(target)), op)
                     if not ok:
                         return ValidationResult(False, PermissionLevel.BLOCK, reason, risk_level="critical")
-                return ValidationResult(True, PermissionLevel.AUTO, "Read/inspect operation", risk_level="low")
-            return self.validate_file_operation(op, target)
+                return ValidationResult(True, PermissionLevel.AUTO, "Read/inspect operation", risk_level="low", effect_type="read")
+            if do_not_overwrite and op in ("create", "write", "move", "rename", "copy"):
+                chk_path = self.sandbox.resolve_safe_path(str(params.get("destination") or target))
+                if chk_path.exists() and chk_path.is_file() and chk_path.stat().st_size > 0:
+                    return ValidationResult(False, PermissionLevel.BLOCK, f"Blocked by exclusion: overwriting existing file '{chk_path.name}' is prohibited.", risk_level="high")
+            if exclusions & {"do_not_delete"} and op in ("delete", "remove", "unlink", "rmdir"):
+                return ValidationResult(False, PermissionLevel.BLOCK, "Blocked by exclusion: file deletion is prohibited.", risk_level="high")
+            vr = self.validate_file_operation(op, target)
+            if vr.permission == PermissionLevel.ASK:
+                return _finalize_ask(vr.reason, vr.risk_level, f"file:{op}", "filesystem", target, str(params.get("content") or ""))
+            return vr
 
         if tool_name == "office_suite":
             fn = str(params.get("filename", "document.docx"))
-            return self.validate_file_operation("create", fn)
+            mode = str(params.get("mode") or "create").lower()
+            if do_not_overwrite and mode == "create":
+                chk_path = self.sandbox.resolve_safe_path(fn)
+                if chk_path.exists() and chk_path.is_file() and chk_path.stat().st_size > 0:
+                    return ValidationResult(False, PermissionLevel.BLOCK, f"Blocked by exclusion: overwriting '{chk_path.name}' is prohibited.", risk_level="high")
+            vr = self.validate_file_operation("create" if mode == "create" else "write", fn)
+            if vr.permission == PermissionLevel.ASK:
+                return _finalize_ask(vr.reason, vr.risk_level, f"office:{mode}", "office_suite", fn)
+            return vr
 
         if tool_name == "code_runner":
             lang = str(params.get("language", "python")).lower()
             code = str(params.get("code", ""))
             packages = params.get("packages") or []
             if packages:
-                return ValidationResult(
-                    True, PermissionLevel.ASK,
+                return _finalize_ask(
                     f"Install Python packages: {', '.join(str(p) for p in packages)}",
-                    risk_level="high",
+                    "high", "install_packages", "code_runner", ",".join(str(p) for p in packages),
                 )
             if lang in ("c", "cpp", "c++"):
                 return self.validate_c_code(code)
@@ -343,39 +492,142 @@ class SecurityEngine:
 
         if tool_name == "app_launcher" or tool_name == "desktop_automation":
             action = str(params.get("action", "open_app")).lower()
-            if action in ("whatsapp_message", "send_whatsapp") and params.get("send_now", False):
-                return ValidationResult(
-                    True, PermissionLevel.ASK,
-                    f"Send external WhatsApp message to '{params.get('recipient', 'contact')}'",
-                    risk_level="high",
-                )
+            app = str(params.get("app_name") or ctx.get("active_window") or "").strip()
+            ctrl = str(params.get("control_name") or "").strip()
+            sc = str(params.get("shortcut") or "").strip().lower()
+            if action in ("whatsapp_message", "send_whatsapp"):
+                if params.get("send_now", False):
+                    if do_not_send:
+                        return ValidationResult(False, PermissionLevel.BLOCK, "Blocked by user exclusion: sending message is prohibited (prepare/draft only).", risk_level="high")
+                    rec = str(params.get("recipient") or "contact")
+                    msg = str(params.get("message") or "")
+                    return _finalize_ask(
+                        f"Send external WhatsApp message to '{rec}'",
+                        "high", "send_message", "whatsapp", rec, msg,
+                    )
+                return ValidationResult(True, PermissionLevel.AUTO, "Stage draft without sending", risk_level="low", effect_type="prepare")
             if action in ("close_app", "kill_app"):
-                return ValidationResult(
-                    True, PermissionLevel.ASK,
-                    f"Close running application '{params.get('app_name', '')}'",
-                    risk_level="medium",
-                )
+                return _finalize_ask(f"Close running application '{app}'", "medium", "close_app", app, app)
             if action == "open_app":
-                return self.validate_app_launch(str(params.get("app_name", "")))
-            return ValidationResult(True, PermissionLevel.AUTO, "UI inspection/interaction", risk_level="low")
+                return self.validate_app_launch(app)
+            if action == "click_control" and _CONSEQUENTIAL_CONTROL_RE.search(ctrl):
+                if do_not_send and re.search(r"\b(?:send|submit|post|publish|reply)\b", ctrl, re.IGNORECASE):
+                    return ValidationResult(False, PermissionLevel.BLOCK, f"Blocked by user exclusion: clicking '{ctrl}' would transmit/submit.", risk_level="high")
+                return _finalize_ask(
+                    f"Click consequential desktop control '{ctrl}' in '{app or 'active window'}'",
+                    "high", "desktop_consequential_click", app or "desktop", ctrl,
+                )
+            if action == "shortcut":
+                if do_not_send and _SUBMIT_KEY_RE.match(sc) and ctx.get("is_messaging_or_form"):
+                    return ValidationResult(False, PermissionLevel.BLOCK, f"Blocked by user exclusion: shortcut '{sc}' would transmit/submit.", risk_level="high")
+                if _DESTRUCTIVE_SHORTCUT_RE.match(sc) or (_SUBMIT_KEY_RE.match(sc) and ctx.get("is_messaging_or_form")):
+                    return _finalize_ask(
+                        f"Send consequential keyboard shortcut '{sc}' to '{app or 'active window'}'",
+                        "high", "desktop_shortcut", app or "desktop", sc,
+                    )
+            return ValidationResult(True, PermissionLevel.AUTO, "UI inspection/interaction", risk_level="low", effect_type="ui_interact")
 
         if tool_name == "browser_control":
-            action = str(params.get("action", "")).lower()
-            if action in ("submit_form", "click_submit") or params.get("submit", False):
-                return ValidationResult(
-                    True, PermissionLevel.ASK,
-                    f"Submit external web form on {params.get('url', 'current page')}",
-                    risk_level="high",
+            action = str(params.get("action", "")).lower().strip()
+            cur_url = str(params.get("url") or ctx.get("origin") or ctx.get("current_url") or ctx.get("url") or "")
+            origin = self._origin_from_url(cur_url) or "current_page"
+            el_id = str(params.get("element_id") or "").strip()
+            el_meta = (ctx.get("interactive_elements") or {}).get(el_id) if (el_id and isinstance(ctx.get("interactive_elements"), dict)) else {}
+            el_meta_name = str((el_meta or {}).get("name") or "")
+            el_meta_role = str((el_meta or {}).get("role") or "")
+            el_meta_type = str((el_meta or {}).get("type") or "")
+            target_desc = " ".join(
+                str(x or "")
+                for x in (
+                    params.get("name"),
+                    el_meta_name,
+                    params.get("selector"),
+                    el_id,
+                    params.get("role") or el_meta_role,
+                    el_meta_type,
+                    ctx.get("target_label"),
+                    ctx.get("effect_hint"),
                 )
-            if action == "download_file":
-                return ValidationResult(
-                    True, PermissionLevel.ASK,
-                    f"Download file from {params.get('url', '')}",
-                    risk_level="medium",
-                )
-            return ValidationResult(True, PermissionLevel.AUTO, "Browser read/navigation", risk_level="low")
+            ).strip()
+            op_details = dict(getattr(contract, "operation_details", {}) or {}) if contract is not None else {}
+            payload_text = str(params.get("value") or op_details.get("message_payload") or ctx.get("staged_payload") or "")
 
-        return ValidationResult(True, PermissionLevel.AUTO, "Standard safe tool", risk_level="low")
+            if action in ("send_message", "submit_form", "click_submit"):
+                if do_not_send:
+                    return ValidationResult(False, PermissionLevel.BLOCK, "Blocked by user exclusion: sending/submitting is prohibited.", risk_level="high")
+                rec = str(op_details.get("recipient") or ctx.get("verified_target") or target_desc or origin)
+                return _finalize_ask(
+                    f"Perform consequential web '{action}' on {origin} (target: {rec})",
+                    "high", action, origin, rec, payload_text,
+                )
+
+            if action == "click":
+                is_conseq = bool(params.get("submit")) or bool(_CONSEQUENTIAL_CONTROL_RE.search(target_desc))
+                is_unclassified_btn = bool(
+                    not is_conseq
+                    and (
+                        ctx.get("ambiguous_effect")
+                        or (
+                            str(params.get("locator_type") or "selector").lower() == "selector"
+                            and not params.get("name")
+                            and not _SAFE_INSPECT_CONTROL_RE.search(target_desc)
+                            and bool(ctx.get("page_is_interactive_auth"))
+                        )
+                    )
+                )
+                if is_conseq or is_unclassified_btn:
+                    if do_not_send and re.search(r"\b(?:send|submit|post|publish|reply|dispatch)\b", target_desc, re.IGNORECASE):
+                        return ValidationResult(False, PermissionLevel.BLOCK, f"Blocked by user exclusion: clicking '{target_desc}' would send/submit.", risk_level="high")
+                    rec = str(op_details.get("recipient") or ctx.get("verified_target") or target_desc or "control")
+                    reason = (
+                        f"Click consequential control '{target_desc or params.get('element_id')}' on {origin}"
+                        if is_conseq
+                        else f"Confirm unclassified browser click '{target_desc or params.get('element_id')}' on {origin}"
+                    )
+                    return _finalize_ask(reason, "high", "browser_consequential_click", origin, rec, payload_text)
+
+            if action == "press":
+                key = str(params.get("key") or "").strip()
+                in_submit_ctx = bool(
+                    params.get("submit")
+                    or ctx.get("focused_is_composer")
+                    or ctx.get("focused_is_form")
+                    or ctx.get("page_is_messaging_or_form")
+                    or (op_details.get("kind") == "communication" and ctx.get("message_prepared"))
+                ) and not bool(ctx.get("focused_is_search"))
+                if _SUBMIT_KEY_RE.match(key) and in_submit_ctx:
+                    if do_not_send:
+                        return ValidationResult(False, PermissionLevel.BLOCK, f"Blocked by user exclusion: pressing '{key}' in composer/form would submit/send.", risk_level="high")
+                    rec = str(op_details.get("recipient") or ctx.get("verified_target") or origin)
+                    return _finalize_ask(
+                        f"Press '{key}' in active composer/form on {origin} (target: {rec})",
+                        "high", "browser_key_submit", origin, rec, payload_text,
+                    )
+
+            if action == "fill" and (params.get("submit", False) or params.get("press_enter", False)):
+                if do_not_send and not ctx.get("focused_is_search"):
+                    return ValidationResult(False, PermissionLevel.BLOCK, "Blocked by user exclusion: fill+submit is prohibited.", risk_level="high")
+                return _finalize_ask(
+                    f"Fill and submit '{target_desc or 'field'}' on {origin}",
+                    "high", "fill_and_submit", origin, target_desc or origin, str(params.get("value") or ""),
+                )
+
+            if params.get("submit", False):
+                if do_not_send:
+                    return ValidationResult(False, PermissionLevel.BLOCK, "Blocked by user exclusion: form submission is prohibited.", risk_level="high")
+                return _finalize_ask(
+                    f"Submit external web form on {origin}",
+                    "high", "submit_form", origin, target_desc or origin, payload_text,
+                )
+
+            if action == "download_file":
+                return _finalize_ask(
+                    f"Download file from {params.get('url', '')}",
+                    "medium", "download_file", origin, str(params.get("url") or ""),
+                )
+            return ValidationResult(True, PermissionLevel.AUTO, "Browser read/navigation", risk_level="low", effect_type="browser_inspect_or_nav")
+
+        return ValidationResult(True, PermissionLevel.AUTO, "Standard safe tool", risk_level="low", effect_type="standard")
 
 
 # Backward-compatible export aliases for legacy callers/tests

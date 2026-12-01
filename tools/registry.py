@@ -30,6 +30,29 @@ class ToolResult:
         return f"[OK] {self.output}" if self.success else f"[ERR] {self.error}"
 
 
+_PRIVILEGED_FORGED_KEYS = frozenset({
+    "approved",
+    "is_approved",
+    "verified",
+    "is_verified",
+    "authorization_token",
+    "auth_token",
+    "skip_confirmation",
+    "bypass_security",
+    "bypass_auth",
+    "admin_override",
+    "force_send",
+})
+
+_TRUSTED_INTERNAL_KEYS = frozenset({
+    "_cancel_event",
+    "_pause_event",
+    "_progress_callback",
+    "_context_note",
+    "_trusted_meta",
+})
+
+
 @dataclass
 class ToolSpec:
     name: str
@@ -42,10 +65,11 @@ class ToolSpec:
     side_effects: str = "none"
     verification_capabilities: list[str] = field(default_factory=list)
     safe_to_retry: bool = True
+    action_specs: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 class ToolRegistry:
-    """Central typed registry with JSON schema export, capability metadata, and contract validation."""
+    """Central typed registry with JSON schema export, action-level capability metadata, and strict validation."""
 
     def __init__(self) -> None:
         self._tools: dict[str, ToolSpec] = {}
@@ -65,6 +89,12 @@ class ToolRegistry:
         side = str(getattr(tool_instance, "SIDE_EFFECTS", "none"))
         ver_caps = list(getattr(tool_instance, "VERIFICATION_CAPABILITIES", []) or [])
         retry_ok = bool(getattr(tool_instance, "SAFE_TO_RETRY", True))
+        raw_action_specs = getattr(tool_instance, "ACTION_SPECS", {}) or {}
+        action_specs = {
+            str(k).lower().strip(): dict(v)
+            for k, v in raw_action_specs.items()
+            if isinstance(v, dict)
+        }
         self._tools[name] = ToolSpec(
             name=name,
             description=desc,
@@ -76,6 +106,7 @@ class ToolRegistry:
             side_effects=side,
             verification_capabilities=ver_caps,
             safe_to_retry=retry_ok,
+            action_specs=action_specs,
         )
         logger.info(f"Registered tool: {name}", "TOOLS")
 
@@ -85,6 +116,58 @@ class ToolRegistry:
 
     def get_tool_spec(self, name: str) -> ToolSpec | None:
         return self._tools.get(name)
+
+    def get_action_spec(self, tool_name: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Return action-level capability, risk, precondition, retry, and evidence metadata."""
+        spec = self._tools.get(tool_name)
+        if not spec:
+            return {}
+        p = params or {}
+        action = str(p.get("action") or p.get("operation") or p.get("mode") or "").lower().strip()
+        if action and action in spec.action_specs:
+            return dict(spec.action_specs[action])
+        return {
+            "summary": spec.description,
+            "preconditions": list(spec.preconditions),
+            "side_effects": spec.side_effects,
+            "risk_level": "medium" if spec.permission_level == "ask" else "low",
+            "permission_level": spec.permission_level,
+            "safe_to_retry": spec.safe_to_retry,
+            "idempotency": "safe_idempotent" if spec.safe_to_retry else "non_idempotent",
+            "verification_evidence": list(spec.verification_capabilities),
+        }
+
+    def is_action_safe_to_retry(self, tool_name: str, params: dict[str, Any] | None = None) -> bool:
+        """Action-level retry safety (distinguishes read/navigate from submit/send/delete)."""
+        aspec = self.get_action_spec(tool_name, params)
+        if not aspec:
+            return False
+        if tool_name == "desktop_automation" and str((params or {}).get("action", "")).lower() == "whatsapp_message":
+            if bool((params or {}).get("send_now", False)):
+                return False
+        if tool_name == "browser_control" and bool((params or {}).get("submit", False)):
+            return False
+        return bool(aspec.get("safe_to_retry", False))
+
+    def get_compact_capabilities_summary(self, names: list[str] | None = None) -> str:
+        """Expose compact capability + risk + verification summary to planning/execution prompts."""
+        selected = names if names is not None else list(self._tools.keys())
+        lines: list[str] = []
+        for n in selected:
+            spec = self._tools.get(n)
+            if not spec:
+                continue
+            if spec.action_specs:
+                act_bits: list[str] = []
+                for act_name, meta in spec.action_specs.items():
+                    risk = meta.get("risk_level", "low")
+                    req = meta.get("required_params") or []
+                    req_str = f" req={','.join(req)}" if req else ""
+                    act_bits.append(f"{act_name}[{risk}{req_str}]")
+                lines.append(f"- {n}: {', '.join(act_bits)}")
+            else:
+                lines.append(f"- {n}: {', '.join(spec.capabilities) or spec.description[:80]}")
+        return "\n".join(lines)
 
     def check_contract_relevance(self, tool_name: str, contract: Any) -> tuple[bool, str]:
         """Reject tools disallowed by the active TaskContract to prevent objective drift."""
@@ -110,8 +193,25 @@ class ToolRegistry:
             })
         return schemas
 
-    def validate_params(self, tool_name: str, params: Any) -> tuple[bool, str, dict[str, Any]]:
-        """Validate parameter types and required properties against the tool's JSON schema."""
+    @staticmethod
+    def strip_untrusted_metadata(params: dict[str, Any]) -> dict[str, Any]:
+        """Remove any model-supplied underscore or privileged pseudo-authorization keys."""
+        if not isinstance(params, dict):
+            return {}
+        return {
+            k: v
+            for k, v in params.items()
+            if not str(k).startswith("_") and str(k).lower().strip() not in _PRIVILEGED_FORGED_KEYS
+        }
+
+    def validate_params(
+        self,
+        tool_name: str,
+        params: Any,
+        *,
+        allow_internal_runtime: bool = False,
+    ) -> tuple[bool, str, dict[str, Any]]:
+        """Validate parameter types, unknown fields, privileged-key isolation, and action-specific rules."""
         spec = self._tools.get(tool_name)
         if not spec:
             return False, f"Unknown tool '{tool_name}'. Available: {list(self._tools.keys())}", {}
@@ -124,7 +224,21 @@ class ToolRegistry:
         required = schema.get("required", [])
         props = schema.get("properties", {})
 
+        # Reject model-forged privileged authorization/verification parameters
+        for k in list(params.keys()):
+            kl = str(k).lower().strip()
+            if kl in _PRIVILEGED_FORGED_KEYS and kl not in props:
+                return False, f"Disallowed privileged parameter '{k}' for tool '{tool_name}'.", {}
+            if str(k).startswith("_") and not (allow_internal_runtime and k in _TRUSTED_INTERNAL_KEYS):
+                return False, f"Disallowed internal metadata parameter '{k}' for tool '{tool_name}'.", {}
+
         cleaned = dict(params)
+        # Reject unknown fields on real tools that define explicit parameter properties
+        if props:
+            unknown = [k for k in cleaned if not str(k).startswith("_") and k not in props]
+            if unknown:
+                return False, f"Unknown parameter(s) {unknown} for tool '{tool_name}'. Allowed: {sorted(props.keys())}", cleaned
+
         for req in required:
             if req not in cleaned or cleaned[req] in (None, ""):
                 return False, f"Missing required parameter '{req}' for tool '{tool_name}'.", cleaned
@@ -144,17 +258,17 @@ class ToolRegistry:
                 expected = props[key].get("type")
                 if expected == "boolean" and isinstance(val, str):
                     cleaned[key] = val.strip().lower() in ("true", "1", "yes")
-                    continue
-                if expected == "integer" and isinstance(val, str) and val.strip().lstrip("-").isdigit():
+                    val = cleaned[key]
+                elif expected == "integer" and isinstance(val, str) and val.strip().lstrip("-").isdigit():
                     cleaned[key] = int(val.strip())
-                    continue
-                if expected == "number" and isinstance(val, str):
+                    val = cleaned[key]
+                elif expected == "number" and isinstance(val, str):
                     try:
                         cleaned[key] = float(val.strip())
-                        continue
+                        val = cleaned[key]
                     except ValueError:
                         pass
-                if expected in ("array", "object") and isinstance(val, str):
+                elif expected in ("array", "object") and isinstance(val, str):
                     stripped = val.strip()
                     if (expected == "array" and stripped.startswith("[")) or (expected == "object" and stripped.startswith("{")):
                         try:
@@ -172,9 +286,35 @@ class ToolRegistry:
                 if enum and cleaned[key] not in enum:
                     return False, f"Parameter '{key}' must be one of {enum}, got {cleaned[key]!r}.", cleaned
 
+        # Action-specific parameter requirements (independent of top-level loose schema)
+        action = str(cleaned.get("action") or cleaned.get("operation") or cleaned.get("mode") or "").lower().strip()
+        aspec = spec.action_specs.get(action, {})
+        for req_p in aspec.get("required_params") or []:
+            v = cleaned.get(req_p)
+            if v is None or (isinstance(v, str) and not v.strip()):
+                return False, f"Action '{action}' on '{tool_name}' requires non-empty '{req_p}'.", cleaned
+        for any_group in aspec.get("any_of_params") or []:
+            if not any(
+                cleaned.get(p) is not None and (not isinstance(cleaned.get(p), str) or bool(str(cleaned.get(p)).strip()))
+                for p in any_group
+            ):
+                return False, f"Action '{action}' on '{tool_name}' requires at least one of {list(any_group)}.", cleaned
+
+        # Reject dangerous URL schemes in browser/url parameters
+        if "url" in cleaned and cleaned["url"] is not None:
+            u_str = str(cleaned["url"]).strip().lower()
+            if u_str.startswith(("javascript:", "data:", "vbscript:", "file:")):
+                return False, f"Disallowed URL scheme in parameter 'url': {cleaned['url']!r}", cleaned
+
         return True, "OK", cleaned
 
-    def execute(self, tool_name: str, params: dict[str, Any]) -> ToolResult:
+    def execute(
+        self,
+        tool_name: str,
+        params: dict[str, Any],
+        *,
+        trusted_meta: dict[str, Any] | None = None,
+    ) -> ToolResult:
         spec = self._tools.get(tool_name)
         if not spec:
             return ToolResult(
@@ -182,10 +322,18 @@ class ToolRegistry:
                 error=f"Unknown tool: '{tool_name}'. Available: {list(self._tools.keys())}",
             )
 
-        ok, reason, cleaned = self.validate_params(tool_name, params)
+        has_trusted_keys = any(str(k) in _TRUSTED_INTERNAL_KEYS for k in (params or {}))
+        ok, reason, cleaned = self.validate_params(
+            tool_name,
+            params,
+            allow_internal_runtime=has_trusted_keys,
+        )
         if not ok:
             logger.warning(f"Tool validation rejected {tool_name}: {reason}", "TOOLS")
             return ToolResult(success=False, error=reason)
+
+        if trusted_meta:
+            cleaned["_trusted_meta"] = dict(trusted_meta)
 
         try:
             logger.tool(tool_name, f"Executing: {_safe_params(cleaned)}")

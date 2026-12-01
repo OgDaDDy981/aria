@@ -99,7 +99,28 @@ class FileManagerTool:
     ]
     SIDE_EFFECTS = "filesystem_mutations_within_sandbox"
     VERIFICATION_CAPABILITIES = ["sha256_hash", "byte_size", "exists_check"]
-    SAFE_TO_RETRY = True
+    SAFE_TO_RETRY = False
+    ACTION_SPECS = {
+        "read": {"summary": "Read text file", "required_params": ["filename"], "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "read_pdf": {"summary": "Extract text from PDF", "required_params": ["filename"], "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "list": {"summary": "List directory", "required_params": [], "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "search": {"summary": "Search files", "required_params": [], "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "find": {"summary": "Find files", "required_params": [], "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "exists": {"summary": "Check path exists", "any_of_params": [["filename", "directory"]], "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "inspect": {"summary": "Inspect file metadata", "any_of_params": [["filename", "directory"]], "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "duplicates": {"summary": "Find duplicate files by SHA-256", "required_params": [], "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "organize_preview": {"summary": "Preview file organization plan", "required_params": [], "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "create": {"summary": "Create or overwrite text file", "required_params": ["filename"], "side_effects": "local_file_write", "risk_level": "medium", "permission_level": "auto", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
+        "write": {"summary": "Write text file", "required_params": ["filename"], "side_effects": "local_file_write", "risk_level": "medium", "permission_level": "auto", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
+        "copy": {"summary": "Copy file", "required_params": ["filename", "destination"], "side_effects": "local_file_write", "risk_level": "medium", "permission_level": "auto", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
+        "move": {"summary": "Move file", "required_params": ["filename", "destination"], "side_effects": "local_file_move", "risk_level": "medium", "permission_level": "auto", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
+        "rename": {"summary": "Rename file", "required_params": ["filename", "destination"], "side_effects": "local_file_move", "risk_level": "medium", "permission_level": "auto", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
+        "delete": {"summary": "Delete file", "required_params": ["filename"], "side_effects": "local_file_delete", "risk_level": "high", "permission_level": "ask", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
+        "mkdir": {"summary": "Create directory", "any_of_params": [["directory", "filename"]], "side_effects": "local_dir_create", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "archive_create": {"summary": "Create zip archive", "any_of_params": [["directory", "filename"]], "required_params": ["destination"], "side_effects": "local_file_write", "risk_level": "medium", "permission_level": "auto", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
+        "archive_extract": {"summary": "Extract zip archive", "required_params": ["filename"], "side_effects": "local_file_write", "risk_level": "medium", "permission_level": "auto", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
+        "organize_apply": {"summary": "Apply file organization moves", "required_params": [], "side_effects": "local_file_move", "risk_level": "medium", "permission_level": "ask", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
+    }
     PARAMETERS_SCHEMA = {
         "type": "object",
         "required": ["operation"],

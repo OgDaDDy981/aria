@@ -36,8 +36,22 @@ class DesktopAutomationTool:
     )
     CAPABILITIES = ["open_app", "close_app", "window_management", "uia_controls", "keyboard_mouse_fallback"]
     SIDE_EFFECTS = "desktop_ui_and_process_control"
-    VERIFICATION_CAPABILITIES = ["window_title_match", "process_active"]
-    SAFE_TO_RETRY = True
+    VERIFICATION_CAPABILITIES = ["window_title_match", "process_active", "uia_tree_inspection"]
+    SAFE_TO_RETRY = False
+    ACTION_SPECS = {
+        "list_windows": {"read_only": True, "safe_to_retry": True, "idempotent": True},
+        "inspect_controls": {"read_only": True, "safe_to_retry": True, "idempotent": True, "required_params": ["app_name"]},
+        "capture_and_read": {"read_only": True, "safe_to_retry": True, "idempotent": True},
+        "open_app": {"read_only": False, "safe_to_retry": True, "idempotent": True, "required_params": ["app_name"]},
+        "focus_window": {"read_only": False, "safe_to_retry": True, "idempotent": True, "required_params": ["app_name"]},
+        "arrange_window": {"read_only": False, "safe_to_retry": True, "idempotent": True, "required_params": ["app_name"]},
+        "close_app": {"read_only": False, "safe_to_retry": False, "idempotent": False, "required_params": ["app_name"]},
+        "click_control": {"read_only": False, "safe_to_retry": False, "idempotent": False, "required_params": ["app_name", "control_name"]},
+        "type_text": {"read_only": False, "safe_to_retry": False, "idempotent": False, "required_params": ["content"]},
+        "shortcut": {"read_only": False, "safe_to_retry": False, "idempotent": False, "required_params": ["shortcut"]},
+        "dismiss_dialog": {"read_only": False, "safe_to_retry": False, "idempotent": False},
+        "whatsapp_message": {"read_only": False, "safe_to_retry": False, "idempotent": False, "required_params": ["recipient", "message"]},
+    }
     PARAMETERS_SCHEMA = {
         "type": "object",
         "required": ["action"],
@@ -312,6 +326,70 @@ class DesktopAutomationTool:
 
     # ── Priority 4: Windows UI Automation (pywinauto UIA) ─────────────────────
 
+    @staticmethod
+    def _verify_foreground_window(gw_win: Any, *, timeout: float = 1.2) -> bool:
+        """Confirm that gw_win actually holds Win32 keyboard focus before issuing UI input."""
+        if gw_win is None:
+            return False
+        target_hwnd = getattr(gw_win, "_hWnd", None)
+        if not target_hwnd:
+            return bool(getattr(gw_win, "isActive", False))
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            deadline = time.monotonic() + max(0.2, timeout)
+            while time.monotonic() < deadline:
+                if int(user32.GetForegroundWindow() or 0) == int(target_hwnd):
+                    return True
+                try:
+                    force_activate_window(gw_win)
+                except Exception:
+                    pass
+                time.sleep(0.12)
+            return int(user32.GetForegroundWindow() or 0) == int(target_hwnd)
+        except Exception:
+            return bool(getattr(gw_win, "isActive", False))
+
+    @staticmethod
+    def _safe_uia_text(elem: Any) -> str:
+        try:
+            return (elem.window_text() or "").strip()
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _safe_uia_value(elem: Any) -> str:
+        try:
+            info = getattr(elem, "element_info", None)
+            if info and getattr(info, "is_password", False):
+                return ""
+        except Exception:
+            pass
+        for attr in ("get_value", "window_text"):
+            try:
+                fn = getattr(elem, attr, None)
+                if callable(fn):
+                    val = fn()
+                    if isinstance(val, str):
+                        return val
+            except Exception:
+                continue
+        return ""
+
+    @staticmethod
+    def _is_uia_visible_enabled(elem: Any) -> bool:
+        try:
+            info = elem.element_info
+            if getattr(info, "visible", True) is False:
+                return False
+            if hasattr(elem, "is_visible") and not elem.is_visible():
+                return False
+            if hasattr(elem, "is_enabled") and not elem.is_enabled():
+                return False
+        except Exception:
+            pass
+        return True
+
     def _connect_uia_window(self, app_name: str):
         from pywinauto import Application
         w = find_window_by_pattern(app_name)
@@ -329,19 +407,32 @@ class DesktopAutomationTool:
             if not uia_win:
                 return ToolResult(success=False, error=f"Window '{app_name}' not found.")
             controls = []
-            for child in uia_win.descendants()[:60]:
+            elements = []
+            for child in uia_win.descendants()[:90]:
                 try:
+                    info = child.element_info
                     name = (child.window_text() or "").strip()
-                    ctype = child.element_info.control_type or ""
-                    if name and ctype in ("Button", "Edit", "MenuItem", "TabItem", "CheckBox", "ComboBox", "ListItem", "Text"):
-                        controls.append(f"[{ctype}] {name}")
+                    ctype = getattr(info, "control_type", "") or ""
+                    if ctype in ("Button", "Edit", "Document", "MenuItem", "TabItem", "CheckBox", "ComboBox", "ListItem", "Text"):
+                        is_pw = bool(getattr(info, "is_password", False))
+                        val = "<REDACTED_PASSWORD>" if is_pw else (self._safe_uia_value(child)[:80] if ctype in ("Edit", "Document") else "")
+                        label = name or (f"({ctype})" if ctype in ("Edit", "Document") else "")
+                        if label:
+                            entry = f"[{ctype}] {label}" + (f" value={val!r}" if val and val != label else "")
+                            controls.append(entry)
+                            elements.append({"control_type": ctype, "name": label, "value_preview": val})
                 except Exception:
                     continue
-            unique = list(dict.fromkeys(controls))[:40]
+            unique = list(dict.fromkeys(controls))[:45]
             return ToolResult(
                 success=True,
                 output=f"Controls in '{gw_win.title}':\n" + ("\n".join(unique) or "(no named controls found)"),
-                data={"window_title": gw_win.title, "controls": unique},
+                data={
+                    "window_title": gw_win.title,
+                    "controls": unique,
+                    "elements": elements[:45],
+                    "evidence_level": "observed",
+                },
                 verified=True,
             )
         except Exception as e:
@@ -354,24 +445,102 @@ class DesktopAutomationTool:
             return ToolResult(success=False, error="Both app_name and control_name are required.")
         try:
             import re
-            uia_win, _ = self._connect_uia_window(app_name)
-            if not uia_win:
+            uia_win, gw_win = self._connect_uia_window(app_name)
+            if not uia_win or not gw_win:
                 return ToolResult(success=False, error=f"Window '{app_name}' not found.")
-            for ctype in ("Button", "MenuItem", "TabItem", "ListItem", "Hyperlink", "CheckBox", None):
+            if not self._verify_foreground_window(gw_win):
+                return ToolResult(
+                    success=False,
+                    error=f"Could not verify foreground focus on '{gw_win.title}'; refusing blind UI click.",
+                    data={"evidence_level": "none"},
+                )
+
+            pattern = re.compile(re.escape(ctrl), re.IGNORECASE)
+            allowed_types = ("Button", "MenuItem", "TabItem", "ListItem", "Hyperlink", "CheckBox", "RadioButton")
+            exact_matches = []
+            partial_matches = []
+            for child in uia_win.descendants()[:140]:
                 try:
-                    kwargs: dict[str, Any] = {"title_re": f"(?i).*{re.escape(ctrl)}.*", "found_index": 0}
-                    if ctype:
-                        kwargs["control_type"] = ctype
-                    elem = uia_win.child_window(**kwargs)
-                    if elem.exists(timeout=0.4):
-                        try:
-                            elem.wrapper_object().invoke()
-                        except Exception:
-                            elem.click_input()
-                        return ToolResult(success=True, output=f"Clicked '{ctrl}' in {app_name} via UIA.", verified=True)
+                    ctype = getattr(child.element_info, "control_type", "") or ""
+                    if ctype not in allowed_types:
+                        continue
+                    if not self._is_uia_visible_enabled(child):
+                        continue
+                    text = self._safe_uia_text(child)
+                    if not text or not pattern.search(text):
+                        continue
+                    if text.casefold() == ctrl.casefold():
+                        exact_matches.append((child, ctype, text))
+                    else:
+                        partial_matches.append((child, ctype, text))
                 except Exception:
                     continue
-            return ToolResult(success=False, error=f"Control '{ctrl}' not found in '{app_name}'.")
+
+            matches = exact_matches if exact_matches else partial_matches
+            if not matches:
+                for ctype in ("Button", "MenuItem", "TabItem", "ListItem", "Hyperlink", "CheckBox", None):
+                    try:
+                        kwargs: dict[str, Any] = {"title_re": f"(?i).*{re.escape(ctrl)}.*", "found_index": 0}
+                        if ctype:
+                            kwargs["control_type"] = ctype
+                        elem = uia_win.child_window(**kwargs)
+                        if elem.exists(timeout=0.35):
+                            matches = [(elem.wrapper_object(), ctype or "Control", self._safe_uia_text(elem) or ctrl)]
+                            break
+                    except Exception:
+                        continue
+
+            if not matches:
+                return ToolResult(success=False, error=f"Control '{ctrl}' not found in '{app_name}'.")
+
+            if len(matches) > 1:
+                candidates = [
+                    {"control_type": ctype, "name": text[:100]}
+                    for _, ctype, text in matches[:8]
+                ]
+                return ToolResult(
+                    success=False,
+                    error=f"Multiple controls ({len(matches)}) matched '{ctrl}' in '{app_name}'. Please disambiguate which control to click.",
+                    data={
+                        "disambiguation_required": True,
+                        "candidates": candidates,
+                        "evidence_level": "none",
+                    },
+                )
+
+            elem, ctype, matched_name = matches[0]
+            before_title = getattr(gw_win, "title", "")
+            before_names = set(self._safe_uia_text(c) for c in uia_win.descendants()[:50])
+            used_invoke = False
+            try:
+                elem.invoke()
+                used_invoke = True
+            except Exception:
+                if not self._verify_foreground_window(gw_win):
+                    return ToolResult(
+                        success=False,
+                        error=f"Lost foreground focus on '{gw_win.title}' before clicking '{matched_name}'.",
+                        data={"evidence_level": "none"},
+                    )
+                elem.click_input()
+            time.sleep(0.2)
+            after_title = getattr(find_window_by_pattern(app_name) or gw_win, "title", before_title)
+            try:
+                after_names = set(self._safe_uia_text(c) for c in uia_win.descendants()[:50])
+            except Exception:
+                after_names = before_names
+            state_changed = (after_title != before_title) or (after_names != before_names)
+            return ToolResult(
+                success=True,
+                output=f"Clicked [{ctype}] '{matched_name}' in {app_name} via UIA.",
+                data={
+                    "control_type": ctype,
+                    "control_name": matched_name,
+                    "state_changed": state_changed,
+                    "evidence_level": "app_state_achieved" if (state_changed or used_invoke) else "input_issued",
+                },
+                verified=bool(state_changed or used_invoke),
+            )
         except Exception as e:
             return ToolResult(success=False, error=f"UIA click failed: {e}")
 
@@ -382,10 +551,13 @@ class DesktopAutomationTool:
                 for label in ("Cancel", "Close", "Don't Save", "No", "OK"):
                     res = self._click_control({"app_name": app_name, "control_name": label})
                     if res.success:
-                        return ToolResult(success=True, output=f"Dismissed dialog via '{label}' button.", verified=True)
+                        return ToolResult(success=True, output=f"Dismissed dialog via '{label}' button.", data={"evidence_level": "app_state_achieved"}, verified=True)
+                w = find_window_by_pattern(app_name)
+                if w and not self._verify_foreground_window(w):
+                    return ToolResult(success=False, error=f"Could not verify foreground focus on '{app_name}' to dismiss dialog.")
             import pyautogui
             pyautogui.press("escape")
-            return ToolResult(success=True, output="Sent Escape to dismiss active dialog.", verified=True)
+            return ToolResult(success=True, output="Sent Escape to dismiss active dialog.", data={"evidence_level": "input_issued"}, verified=False)
         except Exception as e:
             return ToolResult(success=False, error=f"Dialog dismissal failed: {e}")
 
@@ -429,22 +601,93 @@ class DesktopAutomationTool:
 
     def _type_text(self, params: dict[str, Any]) -> ToolResult:
         app_name = str(params.get("app_name") or "").strip()
+        control_name = str(params.get("control_name") or "").strip()
         text = str(params.get("content") or "")
         if not text:
             return ToolResult(success=False, error="No content provided to type.")
 
-        # Prefer UIA Edit control when available (works reliably without clipboard side effects)
+        # Prefer UIA Edit/Document control when available (never blind found_index=0 across ambiguous edits)
+        uia_win = None
+        gw_win = None
         if app_name:
             try:
                 uia_win, gw_win = self._connect_uia_window(app_name)
-                if gw_win:
-                    force_activate_window(gw_win)
-                    time.sleep(0.2)
+                if not gw_win:
+                    return ToolResult(success=False, error=f"Target window '{app_name}' is not open; refusing blind keystrokes.")
+                if not self._verify_foreground_window(gw_win):
+                    return ToolResult(
+                        success=False,
+                        error=f"Could not verify foreground focus on '{gw_win.title}'; refusing blind typing.",
+                        data={"evidence_level": "none"},
+                    )
                 if uia_win:
-                    edit = uia_win.child_window(control_type="Edit", found_index=0)
-                    if edit.exists(timeout=0.6):
-                        edit.set_edit_text(text)
-                        return ToolResult(success=True, output=f"Inserted {len(text)} chars via UIA Edit control in '{app_name}'.", verified=True)
+                    import re
+                    edits = []
+                    for child in uia_win.descendants()[:120]:
+                        try:
+                            ctype = getattr(child.element_info, "control_type", "") or ""
+                            if ctype not in ("Edit", "Document"):
+                                continue
+                            if not self._is_uia_visible_enabled(child):
+                                continue
+                            label = self._safe_uia_text(child) or f"({ctype})"
+                            has_focus = False
+                            try:
+                                has_focus = bool(child.has_keyboard_focus())
+                            except Exception:
+                                pass
+                            edits.append((child, ctype, label, has_focus))
+                        except Exception:
+                            continue
+
+                    target_edit = None
+                    if control_name:
+                        rx = re.compile(re.escape(control_name), re.IGNORECASE)
+                        matched = [item for item in edits if rx.search(item[2])]
+                        exact = [item for item in matched if item[2].casefold() == control_name.casefold()]
+                        chosen = exact if exact else matched
+                        if len(chosen) > 1:
+                            return ToolResult(
+                                success=False,
+                                error=f"Multiple input controls matched '{control_name}' in '{app_name}'.",
+                                data={
+                                    "disambiguation_required": True,
+                                    "candidates": [{"control_type": c, "name": lbl[:80]} for _, c, lbl, _ in chosen[:8]],
+                                    "evidence_level": "none",
+                                },
+                            )
+                        if len(chosen) == 1:
+                            target_edit = chosen[0][0]
+                    else:
+                        focused = [item for item in edits if item[3]]
+                        if len(edits) == 1:
+                            target_edit = edits[0][0]
+                        elif len(focused) == 1:
+                            target_edit = focused[0][0]
+                        elif len(edits) > 1:
+                            return ToolResult(
+                                success=False,
+                                error=f"Multiple editable fields ({len(edits)}) found in '{app_name}' and none was uniquely focused/specified via control_name.",
+                                data={
+                                    "disambiguation_required": True,
+                                    "candidates": [{"control_type": c, "name": lbl[:80], "focused": f} for _, c, lbl, f in edits[:8]],
+                                    "evidence_level": "none",
+                                },
+                            )
+
+                    if target_edit is not None:
+                        target_edit.set_edit_text(text)
+                        readback = self._safe_uia_value(target_edit)
+                        accepted = (text in readback) or (text.strip() in readback and bool(readback))
+                        return ToolResult(
+                            success=True,
+                            output=f"Inserted {len(text)} chars via UIA Edit control in '{app_name}'.",
+                            data={
+                                "evidence_level": "input_accepted" if accepted else "input_issued",
+                                "readback_matched": accepted,
+                            },
+                            verified=bool(accepted),
+                        )
             except Exception:
                 pass
 
@@ -454,18 +697,53 @@ class DesktopAutomationTool:
             import pyperclip
 
             if app_name:
-                w = find_window_by_pattern(app_name)
+                w = gw_win or find_window_by_pattern(app_name)
                 if not w:
                     return ToolResult(success=False, error=f"Target window '{app_name}' is not open; refusing blind keystrokes.")
-                force_activate_window(w)
-                time.sleep(0.25)
+                if not self._verify_foreground_window(w):
+                    return ToolResult(
+                        success=False,
+                        error=f"Foreground verification failed for '{app_name}'; refusing blind paste.",
+                        data={"evidence_level": "none"},
+                    )
+            else:
+                # Without app_name, still check foreground window is not ARIA itself
+                try:
+                    import ctypes
+                    hwnd = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+                    if not hwnd:
+                        return ToolResult(success=False, error="No active foreground window detected; specify app_name.")
+                except Exception:
+                    pass
 
             pyperclip.copy(text)
             time.sleep(0.1)
             pyautogui.hotkey("ctrl", "v")
             time.sleep(0.25)
             pyperclip.copy("")
-            return ToolResult(success=True, output=f"Pasted {len(text)} chars into '{app_name or 'active window'}'.", verified=True)
+
+            readback_ok = False
+            if uia_win:
+                try:
+                    for child in uia_win.descendants()[:120]:
+                        ctype = getattr(child.element_info, "control_type", "") or ""
+                        if ctype in ("Edit", "Document") and child.has_keyboard_focus():
+                            val = self._safe_uia_value(child)
+                            if text.strip() and text.strip() in val:
+                                readback_ok = True
+                                break
+                except Exception:
+                    pass
+
+            return ToolResult(
+                success=True,
+                output=f"Pasted {len(text)} chars into '{app_name or 'active window'}'" + ("" if readback_ok else " (UIA read-back unavailable; unverified)"),
+                data={
+                    "evidence_level": "input_accepted" if readback_ok else "input_issued",
+                    "readback_matched": readback_ok,
+                },
+                verified=bool(readback_ok),
+            )
         except Exception as e:
             return ToolResult(success=False, error=f"Type failed: {e}")
 
@@ -476,15 +754,34 @@ class DesktopAutomationTool:
             return ToolResult(success=False, error="shortcut is required.")
         try:
             import pyautogui
+            before_title = ""
             if app_name:
                 w = find_window_by_pattern(app_name)
                 if not w:
                     return ToolResult(success=False, error=f"Target window '{app_name}' not found.")
-                force_activate_window(w)
-                time.sleep(0.2)
+                before_title = getattr(w, "title", "")
+                if not self._verify_foreground_window(w):
+                    return ToolResult(
+                        success=False,
+                        error=f"Foreground verification failed for '{app_name}'; refusing blind shortcut.",
+                        data={"evidence_level": "none"},
+                    )
             keys = [k.strip() for k in shortcut.split("+") if k.strip()]
             pyautogui.hotkey(*keys)
-            return ToolResult(success=True, output=f"Sent shortcut {'+'.join(keys)}.", verified=True)
+            time.sleep(0.2)
+            after_title = getattr(find_window_by_pattern(app_name), "title", before_title) if app_name else ""
+            title_changed = bool(app_name and after_title and after_title != before_title)
+            return ToolResult(
+                success=True,
+                output=f"Sent shortcut {'+'.join(keys)}" + (f" to '{app_name}'" if app_name else "") + ".",
+                data={
+                    "shortcut": "+".join(keys),
+                    "app_name": app_name,
+                    "title_changed": title_changed,
+                    "evidence_level": "app_state_achieved" if title_changed else "input_issued",
+                },
+                verified=bool(title_changed),
+            )
         except Exception as e:
             return ToolResult(success=False, error=f"Shortcut failed: {e}")
 
@@ -510,30 +807,170 @@ class DesktopAutomationTool:
         if not w:
             webbrowser.open("https://web.whatsapp.com/")
             time.sleep(2.5)
-            w = find_window_by_pattern("browser")
-        if w:
-            force_activate_window(w)
-            time.sleep(0.4)
+            w = find_window_by_pattern("whatsapp") or find_window_by_pattern("browser")
+        if not w or not self._verify_foreground_window(w, timeout=2.0):
+            return ToolResult(
+                success=False,
+                error="Could not focus an active WhatsApp window; refusing blind chat search/keystrokes.",
+                data={"evidence_level": "none"},
+            )
 
+        # Search recipient via Ctrl+F then verify chat results via UIA instead of blind Enter
         pyautogui.hotkey("ctrl", "f")
         time.sleep(0.3)
         pyperclip.copy(recipient)
         pyautogui.hotkey("ctrl", "v")
-        time.sleep(0.6)
-        pyautogui.press("enter")
+        time.sleep(0.8)
+        pyperclip.copy("")
+
+        recipient_cf = recipient.casefold()
+        uia_win = None
+        try:
+            uia_win, _ = self._connect_uia_window("whatsapp")
+            if not uia_win:
+                uia_win, _ = self._connect_uia_window("browser")
+        except Exception:
+            uia_win = None
+
+        matched_items = []
+        if uia_win:
+            try:
+                import re
+                rx = re.compile(re.escape(recipient), re.IGNORECASE)
+                for child in uia_win.descendants()[:140]:
+                    ctype = getattr(child.element_info, "control_type", "") or ""
+                    if ctype not in ("ListItem", "Button", "Text"):
+                        continue
+                    txt = self._safe_uia_text(child)
+                    if txt and rx.search(txt):
+                        matched_items.append((child, txt))
+            except Exception:
+                pass
+
+        exact_items = [item for item in matched_items if item[1].casefold() == recipient_cf]
+        if len(matched_items) > 1 and not exact_items:
+            candidates = [{"name": t[:100]} for _, t in matched_items[:8]]
+            return ToolResult(
+                success=False,
+                error=f"Multiple WhatsApp chats matched '{recipient}'. Please clarify which contact/chat to select.",
+                data={"disambiguation_required": True, "candidates": candidates, "evidence_level": "none"},
+            )
+
+        if exact_items:
+            try:
+                exact_items[0][0].click_input()
+            except Exception:
+                pyautogui.press("enter")
+        elif len(matched_items) == 1:
+            try:
+                matched_items[0][0].click_input()
+            except Exception:
+                pyautogui.press("enter")
+        else:
+            return ToolResult(
+                success=False,
+                error=f"Could not observe a WhatsApp chat matching '{recipient}' after searching; aborting before typing message.",
+                data={"evidence_level": "input_issued", "recipient_confirmed": False},
+            )
+
         time.sleep(0.5)
+        if not self._verify_foreground_window(w):
+            return ToolResult(
+                success=False,
+                error="Lost foreground focus on WhatsApp window before composing message.",
+                data={"evidence_level": "none"},
+            )
+
+        # Verify active chat header/text contains recipient
+        recipient_confirmed = False
+        if uia_win:
+            try:
+                header_texts = [
+                    self._safe_uia_text(c).casefold()
+                    for c in uia_win.descendants()[:100]
+                ]
+                recipient_confirmed = any(recipient_cf in ht for ht in header_texts if ht)
+            except Exception:
+                recipient_confirmed = False
+        if not recipient_confirmed:
+            return ToolResult(
+                success=False,
+                error=f"Active WhatsApp chat header could not be confirmed for '{recipient}'; refusing to compose message blindly.",
+                data={"evidence_level": "input_issued", "recipient_confirmed": False},
+            )
+
         pyperclip.copy(message)
         pyautogui.hotkey("ctrl", "v")
         time.sleep(0.3)
-
-        if send_now:
-            pyautogui.press("enter")
-            pyperclip.copy("")
-            return ToolResult(success=True, output=f"Sent WhatsApp message to '{recipient}'.", data={"status": "sent"}, verified=True)
         pyperclip.copy("")
+
+        draft_observed = False
+        if uia_win:
+            try:
+                for child in uia_win.descendants()[:120]:
+                    ctype = getattr(child.element_info, "control_type", "") or ""
+                    if ctype in ("Edit", "Document"):
+                        val = self._safe_uia_value(child)
+                        if message in val:
+                            draft_observed = True
+                            break
+            except Exception:
+                pass
+
+        if not send_now:
+            return ToolResult(
+                success=True,
+                output=(
+                    f"Staged WhatsApp draft for '{recipient}' (awaiting explicit confirmation to send)."
+                    + ("" if draft_observed else " [Draft text not readable via UIA]")
+                ),
+                data={
+                    "status": "staged",
+                    "requires_approval": True,
+                    "recipient_confirmed": True,
+                    "draft_observed": draft_observed,
+                    "evidence_level": "app_state_achieved" if draft_observed else "input_issued",
+                },
+                verified=bool(draft_observed),
+            )
+
+        if not self._verify_foreground_window(w):
+            return ToolResult(
+                success=False,
+                error="Lost foreground focus on WhatsApp window before sending.",
+                data={"evidence_level": "none"},
+            )
+        pyautogui.press("enter")
+        time.sleep(0.7)
+
+        outgoing_observed = False
+        if uia_win:
+            try:
+                msg_cf = message.casefold()
+                for child in uia_win.descendants()[:180]:
+                    ctype = getattr(child.element_info, "control_type", "") or ""
+                    if ctype in ("Edit", "Document"):
+                        continue
+                    txt = self._safe_uia_text(child).casefold()
+                    if msg_cf in txt:
+                        outgoing_observed = True
+                        break
+            except Exception:
+                pass
+
         return ToolResult(
             success=True,
-            output=f"Staged WhatsApp draft for '{recipient}' (awaiting explicit confirmation to send).",
-            data={"status": "staged", "requires_approval": True},
-            verified=True,
+            output=(
+                f"Sent WhatsApp message to '{recipient}' and observed it in chat."
+                if outgoing_observed
+                else f"Pressed Enter to send WhatsApp message to '{recipient}', but outgoing message was NOT confirmed via UIA."
+            ),
+            data={
+                "status": "sent" if outgoing_observed else "unverified",
+                "recipient": recipient,
+                "recipient_confirmed": True,
+                "outgoing_observed": outgoing_observed,
+                "evidence_level": "consequential_completed" if outgoing_observed else "input_issued",
+            },
+            verified=bool(outgoing_observed),
         )
