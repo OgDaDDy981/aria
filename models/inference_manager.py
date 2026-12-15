@@ -324,9 +324,16 @@ class InferenceManager:
         max_tokens: Optional[int] = None,
         on_token: Optional[Callable[[str, int], None]] = None,
         cancel_event: Optional[threading.Event] = None,
+        think: Optional[bool] = None,
     ) -> LLMResponse:
         def _run(client: OllamaClient, cfg: dict[str, Any]) -> LLMResponse:
-            use_think = bool(cfg.get("complex_think", False)) if complex_reasoning else bool(cfg.get("think", False))
+            if think is not None:
+                use_think = bool(think)
+            elif self._profile_name in ("eco", "balanced"):
+                # Deterministic non-thinking execution in Eco/Balanced (prevents latency spikes & KV breaks)
+                use_think = bool(cfg.get("think", False))
+            else:
+                use_think = bool(cfg.get("complex_think", False)) if complex_reasoning else bool(cfg.get("think", False))
             return client.chat(
                 messages=messages,
                 tools=tools,

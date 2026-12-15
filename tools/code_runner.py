@@ -17,33 +17,27 @@ from typing import Any
 
 from config import SCRIPT_TIMEOUT_SECONDS, WORKSPACE_DIR
 from memory.logger import logger
-from safety.security import Sandbox, SecurityEngine
+from safety.security import Sandbox, SecurityEngine, SideEffectCategory
 from tools.registry import ToolResult
 
 
 class CodeRunnerTool:
-    DESCRIPTION = (
-        "Write, compile (for C/C++ via gcc/g++), execute, and run test cases for Python, C, or C++ programs."
-    )
+    DESCRIPTION = "Write, compile (C/C++), run, and test Python, C, or C++ code in the sandbox workspace."
     CAPABILITIES = ["write_code", "compile_c_cpp", "execute_python", "run_test_cases"]
     SIDE_EFFECTS = "writes_code_and_runs_local_binary"
     VERIFICATION_CAPABILITIES = ["compiler_exit_code", "test_case_stdout_assertions"]
     SAFE_TO_RETRY = True
     ACTION_SPECS = {
-        "": {"summary": "Write, compile, and run code in sandbox workspace", "required_params": ["code"], "side_effects": "local_code_exec", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "": {"summary": "Write, compile, and run code in sandbox workspace", "required_params": ["code"], "effect_category": SideEffectCategory.CODE_EXEC, "side_effects": "local_code_exec", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
     }
     PARAMETERS_SCHEMA = {
         "type": "object",
         "required": ["code"],
         "properties": {
-            "language": {
-                "type": "string",
-                "enum": ["python", "c", "cpp"],
-                "description": "Programming language (default python).",
-            },
-            "code": {"type": "string", "description": "Complete source code to write and test."},
-            "script_name": {"type": "string", "description": "Filename inside workspace (e.g. insertion_sort.c or script.py)."},
-            "description": {"type": "string", "description": "Short task description."},
+            "language": {"type": "string", "enum": ["python", "c", "cpp"]},
+            "code": {"type": "string", "description": "Source code to run."},
+            "script_name": {"type": "string", "description": "Workspace filename (e.g. script.py)."},
+            "description": {"type": "string"},
             "test_cases": {
                 "type": "array",
                 "items": {
@@ -54,10 +48,9 @@ class CodeRunnerTool:
                         "args": {"type": "array", "items": {"type": "string"}},
                     },
                 },
-                "description": "Optional list of test cases [{stdin, expected_stdout, args}].",
             },
-            "stdin": {"type": "string", "description": "Optional standard input for a single run."},
-            "args": {"type": "array", "items": {"type": "string"}, "description": "Optional CLI arguments."},
+            "stdin": {"type": "string"},
+            "args": {"type": "array", "items": {"type": "string"}},
         },
     }
 

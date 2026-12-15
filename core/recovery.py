@@ -17,6 +17,7 @@ from typing import Any
 
 from config import MAX_RETRIES
 from memory.logger import logger
+from safety.security import SideEffectCategory, classify_action_effect
 
 
 def classify_failure(error: str) -> str:
@@ -90,14 +91,21 @@ class RecoveryEngine:
         params: dict[str, Any],
         error: str,
         action_spec: dict[str, Any] | None = None,
+        context: dict[str, Any] | None = None,
     ) -> bool:
         """True when retrying blindly could duplicate a consequential side effect (send/submit/delete/move)."""
         fclass = classify_failure(error)
         # Confirmed pre-commit failures (missing target before clicking, schema mismatch, offline service)
-        if fclass in ("locator_or_target_missing", "schema_error", "service_offline", "ambiguous_target"):
+        if fclass in ("locator_or_target_missing", "schema_error", "service_offline", "ambiguous_target", "permission", "authentication_required", "cancelled"):
             return False
 
-        act = str(params.get("action") or params.get("operation") or params.get("mode") or "").lower().strip()
+        effect_cat = str(
+            (action_spec or {}).get("effect_category")
+            or classify_action_effect(tool_name, params, context=context, action_spec=action_spec)
+        )
+        if effect_cat in SideEffectCategory.CONSEQUENTIAL_LEDGER_EFFECTS:
+            return True
+
         if action_spec is not None:
             idem = str(action_spec.get("idempotency") or "")
             if idem == "safe_idempotent":
@@ -105,19 +113,8 @@ class RecoveryEngine:
             if idem == "non_idempotent_observe_first":
                 return True
 
-        if tool_name == "browser_control":
-            if act in ("send_message", "submit_form", "click_submit") or params.get("submit"):
-                return True
-            if act in ("click", "press"):
-                target_txt = f"{params.get('name', '')} {params.get('selector', '')} {params.get('key', '')}".lower()
-                if any(w in target_txt for w in ("send", "submit", "post", "publish", "confirm", "delete", "pay", "buy", "enter")):
-                    return True
-        if tool_name == "desktop_automation":
-            if act in ("whatsapp_message", "send_whatsapp") and params.get("send_now"):
-                return True
-            if act in ("shortcut", "click_control", "type_text"):
-                return True
-        if tool_name == "file_manager" and act in ("delete", "move", "rename", "organize_apply"):
+        act = str(params.get("action") or params.get("operation") or params.get("mode") or "").lower().strip()
+        if tool_name == "desktop_automation" and act in ("shortcut", "click_control", "type_text"):
             return True
         return False
 

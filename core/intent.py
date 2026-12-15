@@ -691,7 +691,8 @@ def _assess_routing_signals(
         and bool(re.search(
             r"\b(?:open|launch|start|close|kill|minimize|maximize|focus|arrange)\s+(?:the\s+|my\s+)?"
             r"(?!https?://|localhost\b|\d+\.\d+\.|[a-z0-9\-]+\.(?:com|org|net|io|ai|co|dev|app|in|edu|gov|local|test|example)\b)"
-            r"(?!website\b|site\b|webpage\b|url\b|page\b|chat\b|conversation\b|message\b|panel\b|controls\b|display\b)[A-Za-z0-9_.\-]+",
+            r"(?!website\b|site\b|webpage\b|url\b|page\b|chat\b|conversation\b|message\b|panel\b|controls\b|display\b|"
+            r"settings\b|preferences\b|menu\b|modal\b|dialog\b|popup\b|dropdown\b|section\b|tab\b)[A-Za-z0-9_.\-]+",
             scan_low,
         ))
     )
@@ -850,6 +851,119 @@ def classify_intent(command: str, has_attachments: bool = False) -> IntentDecisi
                     kind="deterministic_app",
                     payload={"app_name": canonical, "route_confidence": RouteConfidence.HIGH_DETERMINISTIC},
                 )
+
+    # 4b. Deterministic Single-URL/Domain Navigation (zero AI loop overhead)
+    url_dom_spans = [sp for sp in (sem.get("protected_spans") or []) if sp["kind"] in ("url", "domain") and sp["raw"] in aff]
+    if (
+        not has_attachments
+        and len(url_dom_spans) == 1
+        and "open_browser" not in exclusions
+        and not sem["explanatory_text"]
+        and not sem["literal_payloads"]
+        and not re.search(
+            r"\b(?:click|tap|fill|type|enter|press|select|choose|toggle|submit|post|publish|"
+            r"send|msg|message|reply|dm|play|watch|stream|pause|resume|search|research|"
+            r"download|save|extract|summarize|scroll|login|sign\s+in|log\s+in|and|then)\b|,",
+            aff.lower(),
+        )
+        and re.match(
+            r"^(?:please\s+)?(?:open|launch|go\s+to|visit|navigate\s+(?:to\s+)?|browse\s+(?:to\s+)?)\s+(?:the\s+)?",
+            _strip_polite_openers(aff),
+            re.IGNORECASE,
+        )
+    ):
+        target_u = str(url_dom_spans[0]["raw"]).strip()
+        return IntentDecision(
+            kind="deterministic_navigate",
+            payload={"url": target_u, "route_confidence": RouteConfidence.HIGH_DETERMINISTIC},
+        )
+
+    # 4c. Deterministic Single-Step Desktop Window/App Control (zero AI)
+    if (
+        not has_attachments
+        and aff
+        and not sem["explanatory_text"]
+        and not sem["literal_payloads"]
+        and not any(sp["kind"] in ("url", "domain", "email", "file_path", "filename") for sp in (sem.get("protected_spans") or []))
+        and not re.search(r"\b(?:and|then)\b|,", aff.lower())
+    ):
+        aff_core = _strip_polite_openers(aff).strip(" .!?")
+        if re.fullmatch(r"(?:list|show)\s+(?:all\s+)?(?:open\s+)?windows", aff_core, re.IGNORECASE):
+            return IntentDecision(
+                kind="deterministic_desktop_action",
+                payload={"action": "list_windows", "route_confidence": RouteConfidence.HIGH_DETERMINISTIC},
+            )
+        m_act_win = re.fullmatch(
+            r"(?P<verb>maximize|minimize|restore)\s+(?:(?:the|this|current)\s+)?(?:active\s+|current\s+)?window",
+            aff_core,
+            re.IGNORECASE,
+        )
+        if m_act_win:
+            return IntentDecision(
+                kind="deterministic_desktop_action",
+                payload={"action": "arrange_window", "arrangement": m_act_win.group("verb").lower(), "route_confidence": RouteConfidence.HIGH_DETERMINISTIC},
+            )
+        m_win = re.fullmatch(
+            r"(?P<verb>close|quit|exit|focus|switch\s+to|activate|maximize|minimize|restore)\s+(?:the\s+)?(?P<app>[a-zA-Z0-9 ._\-]+?)(?:\s+app|\s+window)?",
+            aff_core,
+            re.IGNORECASE,
+        )
+        if m_win:
+            verb = m_win.group("verb").lower().strip()
+            app_c = m_win.group("app").lower().strip()
+            if app_c in _KNOWN_SIMPLE_APPS:
+                canonical = app_c.replace("microsoft ", "").replace("google ", "")
+                if verb in ("close", "quit", "exit"):
+                    act_p = {"action": "close_app", "app_name": canonical}
+                elif verb in ("focus", "switch to", "activate"):
+                    act_p = {"action": "focus_window", "app_name": canonical}
+                else:
+                    act_p = {"action": "arrange_window", "app_name": canonical, "arrangement": verb}
+                return IntentDecision(
+                    kind="deterministic_desktop_action",
+                    payload={**act_p, "route_confidence": RouteConfidence.HIGH_DETERMINISTIC},
+                )
+
+    # 4d. Deterministic Single-Step File List / Exists / Search (zero AI)
+    if (
+        not has_attachments
+        and aff
+        and not sem["explanatory_text"]
+        and not any(sp["kind"] in ("url", "domain", "email") for sp in (sem.get("protected_spans") or []))
+        and not re.search(r"\b(?:organize|delete|remove|move|rename|copy|create|write|edit|summarize|read|and|then)\b|,", aff.lower())
+    ):
+        aff_core = _strip_polite_openers(aff).strip(" .!?")
+        m_list = re.fullmatch(
+            r"(?:list|show)\s+(?:all\s+)?files(?:\s+(?:in|inside|under)\s+(?:the\s+|my\s+)?(?P<dir>downloads|documents|desktop|workspace|artifacts)(?:\s+folder|\s+directory)?)?",
+            aff_core,
+            re.IGNORECASE,
+        )
+        if m_list:
+            dir_arg = (m_list.group("dir") or "workspace").strip().title()
+            return IntentDecision(
+                kind="deterministic_file_action",
+                payload={"operation": "list", "directory": dir_arg, "route_confidence": RouteConfidence.HIGH_DETERMINISTIC},
+            )
+        m_exists = re.fullmatch(
+            r"(?:check\s+if|does)\s+(?P<fn>[A-Za-z0-9_.\-/\\:]+)\s+exists?",
+            aff_core,
+            re.IGNORECASE,
+        )
+        if m_exists:
+            return IntentDecision(
+                kind="deterministic_file_action",
+                payload={"operation": "exists", "filename": m_exists.group("fn"), "route_confidence": RouteConfidence.HIGH_DETERMINISTIC},
+            )
+        m_find = re.fullmatch(
+            r"(?:find|search(?:\s+for)?)\s+(?:files\s+(?:matching|named|with)\s+)?(?P<q>[A-Za-z0-9_.\-*]+)\s+(?:in|inside)\s+(?:the\s+|my\s+)?(?P<dir>downloads|documents|desktop|workspace|artifacts)(?:\s+folder|\s+directory)?",
+            aff_core,
+            re.IGNORECASE,
+        )
+        if m_find:
+            return IntentDecision(
+                kind="deterministic_file_action",
+                payload={"operation": "search", "query": m_find.group("q"), "directory": m_find.group("dir").title(), "route_confidence": RouteConfidence.HIGH_DETERMINISTIC},
+            )
 
     # 5. Pure Conversational Q&A / Knowledge Explanation / Educational Coding (NO external action signals)
     if not has_attachments and (sem["is_pure_explanatory"] or not aff):
@@ -3233,6 +3347,79 @@ def build_task_contract(
         )
         ctr.validate()
         return ctr
+    if decision.kind == "deterministic_navigate":
+        url_t = decision.payload["url"]
+        ctr = TaskContract(
+            raw_command=raw,
+            normalized_command=cmd,
+            intent=IntentCategory.BROWSER_OPERATION,
+            response_mode=ResponseMode.ACTION_RESULT,
+            objective=f"Navigate browser to {url_t}",
+            subject=url_t,
+            target_resource=url_t,
+            service=url_t,
+            requested_action="navigate",
+            action_mode="executable",
+            entities=entities,
+            protected_spans=protected_spans,
+            exclusions=exclusions,
+            allowed_tools=["browser_control"],
+            forbidden_tools=["desktop_automation", "content_generator", "office_suite", "code_runner", "file_manager", "system_info", "visualizer"],
+            required_outcomes=[OutcomeRequirement("site_loaded", f"Target page '{url_t}' loaded and verified")],
+            plan_steps=[
+                PlanStepContract(1, f"Navigate to {url_t}", tool="browser_control", purpose="Load target URL", expected_result=f"{url_t} loaded cleanly", required_params=["action", "url"]),
+            ],
+            fast_path={"kind": "deterministic_navigate", **decision.payload},
+            authorization_required=True,
+        )
+        ctr.validate()
+        return ctr
+    if decision.kind == "deterministic_desktop_action":
+        act = decision.payload["action"]
+        app_n = str(decision.payload.get("app_name") or "")
+        ctr = TaskContract(
+            raw_command=raw,
+            normalized_command=cmd,
+            intent=IntentCategory.DESKTOP_OPERATION,
+            response_mode=ResponseMode.ACTION_RESULT,
+            objective=raw,
+            subject=app_n or "desktop windows",
+            application=app_n,
+            requested_action=act,
+            action_mode="executable",
+            entities=entities,
+            exclusions=exclusions,
+            allowed_tools=["desktop_automation"],
+            forbidden_tools=["browser_control", "content_generator", "office_suite", "code_runner", "file_manager", "system_info", "visualizer"],
+            required_outcomes=[OutcomeRequirement("desktop_action_verified", f"Desktop action '{act}' verified")],
+            fast_path={"kind": "deterministic_desktop_action", **decision.payload},
+            authorization_required=True,
+        )
+        ctr.validate()
+        return ctr
+    if decision.kind == "deterministic_file_action":
+        op_f = decision.payload["operation"]
+        tgt_f = str(decision.payload.get("filename") or decision.payload.get("directory") or "")
+        ctr = TaskContract(
+            raw_command=raw,
+            normalized_command=cmd,
+            intent=IntentCategory.FILE_MANAGEMENT,
+            response_mode=ResponseMode.ACTION_RESULT,
+            objective=raw,
+            subject=tgt_f or "local files",
+            requested_action=op_f,
+            action_mode="executable",
+            entities=entities,
+            protected_spans=protected_spans,
+            exclusions=exclusions,
+            allowed_tools=["file_manager"],
+            forbidden_tools=["browser_control", "desktop_automation", "content_generator", "office_suite", "code_runner", "system_info", "visualizer"],
+            required_outcomes=[OutcomeRequirement("file_op", f"File operation '{op_f}' verified")],
+            fast_path={"kind": "deterministic_file_action", **decision.payload},
+            authorization_required=True,
+        )
+        ctr.validate()
+        return ctr
 
     # 2. Media Playback & Combined Browser-Media Operations (only on affirmative non-explanatory clauses!)
     is_media_action = bool(
@@ -3291,8 +3478,8 @@ def build_task_contract(
             entities=entities,
             exclusions=exclusions,
             constraints={"use_requested_application": bool(app), "preserve_exact_entities": True, "action": action_verb, "target": target_label},
-            allowed_tools=["desktop_automation", "browser_control"],
-            forbidden_tools=["content_generator", "office_suite", "code_runner", "file_manager"],
+            allowed_tools=(["desktop_automation", "browser_control"] if app else ["browser_control"]),
+            forbidden_tools=([] if app else ["desktop_automation"]) + ["content_generator", "office_suite", "code_runner", "file_manager"],
             required_outcomes=outcomes,
             plan_steps=plan,
             fast_path={"kind": "direct_media", "action": action_verb, "app": app, "service": svc, "channel": channel_ent.raw_text if channel_ent else "", "query": target_label},
@@ -3535,7 +3722,7 @@ def build_task_contract(
     # 6. Code Execution & Compilation Tasks (single or compound e.g. create + compile + open result)
     if has_exec and not _has_explicit_office_creation_intent(aff_l, has_attachments=has_att, exclusions=excl_set) and not sig["has_comm"] and not sig["has_domain_nav"]:
         wants_open_res = bool(re.search(r"\b(?:open|launch|show|display)\s+(?:the\s+|its\s+)?(?:result|output|app|window|file|executable|program)\b", aff_l))
-        exec_tools = ["code_runner", "file_manager"] + (["desktop_automation"] if wants_open_res else [])
+        exec_tools = ["code_runner"] + (["file_manager"] if (sig["has_file_op"] or has_att) else []) + (["desktop_automation"] if wants_open_res else [])
         exec_outcomes = [
             OutcomeRequirement("code_ran", "Code compiled/executed via code_runner"),
             OutcomeRequirement("tests_passed", "Tests verified without errors"),
@@ -3640,8 +3827,8 @@ def build_task_contract(
             exclusions=exclusions,
             deliverables=deliverables,
             route_confidence=RouteConfidence.HIGH_DETERMINISTIC,
-            allowed_tools=["desktop_automation", "browser_control"] + (["content_generator", "office_suite"] if is_research and _has_explicit_office_creation_intent(aff_l, exclusions=excl_set) else []),
-            forbidden_tools=["code_runner"] if is_research else ["content_generator", "office_suite", "code_runner"],
+            allowed_tools=["browser_control"] + (["desktop_automation"] if app else []) + (["content_generator", "office_suite"] if is_research and _has_explicit_office_creation_intent(aff_l, exclusions=excl_set) else []),
+            forbidden_tools=(["code_runner"] + ([] if app else ["desktop_automation"])) if is_research else (["content_generator", "office_suite", "code_runner"] + ([] if app else ["desktop_automation"])),
             required_outcomes=[
                 *([] if not app else [OutcomeRequirement("app_open", f"{app} opened")]),
                 OutcomeRequirement("browser_verified", "Target page loaded or research retrieved"),
@@ -3879,7 +4066,7 @@ def build_task_contract(
                 chosen_intent = IntentCategory.COMBINED_WORKFLOW
             if "open_browser" not in excl_set:
                 tools_needed.append("browser_control")
-            has_desktop_target = bool(app or (not sig["domain_or_url_spans"] and not svc) or sig["has_app_control"])
+            has_desktop_target = bool(app or (not sig["domain_or_url_spans"] and not svc))
             if has_desktop_target:
                 if "open_app" not in excl_set:
                     tools_needed.append("desktop_automation")
@@ -3928,8 +4115,9 @@ def build_task_contract(
 
         elif sig["has_app_control"] or sig["has_setting_op"] or sig["has_ui_op"] or sig["operate_mode"]:
             chosen_intent = IntentCategory.DESKTOP_OPERATION
-            tools_needed = ["desktop_automation", "system_info"]
-            if sig["has_ui_op"] and "open_browser" not in excl_set and not app:
+            needs_sys = bool(re.search(r"\b(?:cpu|ram|gpu|vram|disk|storage|battery|hardware|specs|diagnostics)\b", aff_l))
+            tools_needed = ["desktop_automation"] + (["system_info"] if needs_sys else [])
+            if sig["has_ui_op"] and "open_browser" not in excl_set and not app and sig["domain_or_url_spans"]:
                 tools_needed.append("browser_control")
             outcomes.append(OutcomeRequirement("desktop_action_verified", "Requested desktop/UI operation verified"))
 
@@ -4003,12 +4191,12 @@ def build_task_contract(
         IntentCategory.FILE_MANAGEMENT: (["file_manager"], ResponseMode.ACTION_RESULT),
         IntentCategory.DOCUMENT_CREATION: (["content_generator", "office_suite", "file_manager"], ResponseMode.ARTIFACT_RESULT),
         IntentCategory.DOCUMENT_MODIFICATION: (["office_suite", "file_manager", "desktop_automation"], ResponseMode.ARTIFACT_RESULT),
-        IntentCategory.CODE_EXECUTION: (["code_runner", "file_manager"], ResponseMode.PROGRAMMING),
-        IntentCategory.BROWSER_OPERATION: (["browser_control", "desktop_automation"], ResponseMode.ACTION_RESULT),
+        IntentCategory.CODE_EXECUTION: (["code_runner"], ResponseMode.PROGRAMMING),
+        IntentCategory.BROWSER_OPERATION: (["browser_control"], ResponseMode.ACTION_RESULT),
         IntentCategory.COMMUNICATION: (["browser_control", "desktop_automation"], ResponseMode.ACTION_RESULT),
-        IntentCategory.WEB_RESEARCH: (["browser_control", "desktop_automation"], ResponseMode.RESEARCH_REPORT),
-        IntentCategory.MEDIA_PLAYBACK: (["desktop_automation", "browser_control"], ResponseMode.ACTION_RESULT),
-        IntentCategory.DESKTOP_OPERATION: (["desktop_automation", "system_info"], ResponseMode.ACTION_RESULT),
+        IntentCategory.WEB_RESEARCH: (["browser_control"], ResponseMode.RESEARCH_REPORT),
+        IntentCategory.MEDIA_PLAYBACK: (["browser_control"], ResponseMode.ACTION_RESULT),
+        IntentCategory.DESKTOP_OPERATION: (["desktop_automation"], ResponseMode.ACTION_RESULT),
         IntentCategory.COMBINED_WORKFLOW: (["browser_control", "desktop_automation", "file_manager", "office_suite", "content_generator", "code_runner", "visualizer"], ResponseMode.ACTION_RESULT),
     }
 
@@ -4023,6 +4211,21 @@ def build_task_contract(
         and not sig["has_visual"]
         and not sig["has_file_op"]
         and (not sem.get("explanatory_text", "").strip() or bool(sem.get("preparation_only")))
+    ):
+        return _build_deterministic_operational_fallback(RouteConfidence.HIGH_DETERMINISTIC)
+
+    # Fast Tier-1 path for unambiguous single-domain browser UI sequences with explicit URL/domain
+    if (
+        sig["domain_or_url_spans"]
+        and sig["has_ui_op"]
+        and not sig["has_setting_op"]
+        and not sig["has_office"]
+        and not sig["has_exec"]
+        and not sig["has_visual"]
+        and not sig["has_file_op"]
+        and not sig["has_app_control"]
+        and not re.search(r"\b(?:stuff|things?|whatever|something|figure\s+out)\b", aff_l)
+        and not sem.get("explanatory_text", "").strip()
     ):
         return _build_deterministic_operational_fallback(RouteConfidence.HIGH_DETERMINISTIC)
 
@@ -4094,9 +4297,12 @@ def build_task_contract(
                         c_allowed.append("browser_control")
                     if sig["has_comm"] and not sig["domain_or_url_spans"] and "desktop_automation" not in c_allowed and "open_app" not in merged_excl:
                         c_allowed.append("desktop_automation")
-                    # Strip unnecessary desktop_automation when explicit web URL/domain handles communication cleanly
-                    if sig["has_comm"] and sig["domain_or_url_spans"] and not app and not sig["has_app_control"]:
+                    # Strip redundant desktop_automation when explicit web URL/domain handles web/communication cleanly
+                    app_ent_chk = next((e.raw_text for e in entities if e.entity_type == "application"), "")
+                    if (sig["domain_or_url_spans"] or c_intent in (IntentCategory.BROWSER_OPERATION, IntentCategory.WEB_RESEARCH)) and not app_ent_chk:
                         c_allowed = [t for t in c_allowed if t != "desktop_automation"] or ["browser_control"]
+                    if c_intent == IntentCategory.DESKTOP_OPERATION and not re.search(r"\b(?:cpu|ram|gpu|vram|disk|storage|battery|hardware|specs|diagnostics)\b", aff_l):
+                        c_allowed = [t for t in c_allowed if t != "system_info"] or ["desktop_automation"]
 
                     c_delivs = list(deliverables)
                     raw_delivs = parsed.get("deliverables")

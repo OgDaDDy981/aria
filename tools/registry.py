@@ -6,11 +6,16 @@ model-generated arguments before execution.
 
 from __future__ import annotations
 
+import copy
 import json
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from memory.logger import logger
+from safety.security import SideEffectCategory, classify_action_effect
+
+DEFAULT_TOOL_BUDGET = 8
+MAX_TOOL_BUDGET = 10
 
 
 @dataclass
@@ -118,15 +123,17 @@ class ToolRegistry:
         return self._tools.get(name)
 
     def get_action_spec(self, tool_name: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Return action-level capability, risk, precondition, retry, and evidence metadata."""
+        """Return action-level capability, risk, precondition, retry, effect_category, and evidence metadata."""
         spec = self._tools.get(tool_name)
         if not spec:
             return {}
         p = params or {}
         action = str(p.get("action") or p.get("operation") or p.get("mode") or "").lower().strip()
         if action and action in spec.action_specs:
-            return dict(spec.action_specs[action])
-        return {
+            out = dict(spec.action_specs[action])
+            out.setdefault("effect_category", classify_action_effect(tool_name, p, action_spec=out))
+            return out
+        fallback = {
             "summary": spec.description,
             "preconditions": list(spec.preconditions),
             "side_effects": spec.side_effects,
@@ -136,6 +143,8 @@ class ToolRegistry:
             "idempotency": "safe_idempotent" if spec.safe_to_retry else "non_idempotent",
             "verification_evidence": list(spec.verification_capabilities),
         }
+        fallback["effect_category"] = classify_action_effect(tool_name, p, action_spec=fallback)
+        return fallback
 
     def is_action_safe_to_retry(self, tool_name: str, params: dict[str, Any] | None = None) -> bool:
         """Action-level retry safety (distinguishes read/navigate from submit/send/delete)."""
@@ -146,6 +155,8 @@ class ToolRegistry:
             if bool((params or {}).get("send_now", False)):
                 return False
         if tool_name == "browser_control" and bool((params or {}).get("submit", False)):
+            return False
+        if str(aspec.get("effect_category") or "") in SideEffectCategory.NON_IDEMPOTENT_EFFECTS:
             return False
         return bool(aspec.get("safe_to_retry", False))
 
@@ -175,11 +186,95 @@ class ToolRegistry:
             return True, "OK"
         return contract.is_tool_allowed(tool_name)
 
-    def get_ollama_tools(self, names: list[str] | None = None) -> list[dict[str, Any]]:
-        """Return compact Ollama function tool schemas without duplicating long prose."""
-        selected = names if names is not None else list(self._tools.keys())
+    @staticmethod
+    def _project_schema_for_contract(spec: ToolSpec, contract: Any) -> dict[str, Any]:
+        """Return deterministic, contract-scoped parameter schema copy eliminating irrelevant sub-actions."""
+        schema = copy.deepcopy(spec.parameters or {"type": "object", "properties": {}})
+        if contract is None:
+            return schema
+        intent = str(getattr(contract, "intent", "") or "").lower()
+        obj_low = str(getattr(contract, "objective", "") or getattr(contract, "raw_command", "") or "").lower()
+        props = schema.get("properties")
+        if not isinstance(props, dict):
+            return schema
+
+        def _prune_props(*drop_keys: str) -> None:
+            for k in drop_keys:
+                props.pop(k, None)
+
+        def _prune_actions(field: str, keep: set[str] | None = None, drop: set[str] | None = None) -> None:
+            fspec = props.get(field)
+            if not isinstance(fspec, dict) or not isinstance(fspec.get("enum"), list):
+                return
+            if keep is not None:
+                fspec["enum"] = [a for a in fspec["enum"] if a in keep]
+            elif drop is not None:
+                fspec["enum"] = [a for a in fspec["enum"] if a not in drop]
+
+        if spec.name == "browser_control":
+            if intent == "web_research":
+                _prune_actions("action", keep={"search_extract", "extract_page", "navigate", "get_state", "click", "scroll", "wait_for", "close"})
+                _prune_props("site", "target_kind", "media_action", "expected_channel", "browser_channel", "value", "key", "tab_index", "press_enter", "submit", "headless", "context_hint")
+            elif intent == "media_playback":
+                _prune_actions("action", keep={"navigate", "search_and_select", "media_control", "get_state", "click", "scroll", "wait_for", "close"})
+                _prune_props("site", "browser_channel", "headless", "max_results", "tab_index", "direction", "press_enter", "submit", "context_hint")
+            elif intent in ("browser_operation", "communication", "combined_workflow"):
+                drop_acts = {"open_url", "search_site"}
+                if not any(w in obj_low for w in ("video", "youtube", "spotify", "audio", "music", "play", "pause", "media")):
+                    drop_acts.add("media_control")
+                    _prune_props("media_action", "expected_channel")
+                if intent == "communication":
+                    drop_acts.update({"search_extract", "extract_page"})
+                    _prune_props("max_results")
+                _prune_actions("action", drop=drop_acts)
+                _prune_props("site", "browser_channel", "headless")
+
+        elif spec.name == "desktop_automation":
+            if intent != "communication":
+                _prune_actions("action", drop={"whatsapp_message"})
+                _prune_props("recipient", "message", "send_now")
+
+        elif spec.name == "office_suite":
+            wants_xlsx = any(k in obj_low for k in (".xlsx", "excel", "spreadsheet", "workbook"))
+            wants_pptx = any(k in obj_low for k in (".pptx", "powerpoint", "presentation", "slide"))
+            if wants_xlsx and not wants_pptx:
+                _prune_props("slide_count", "slides")
+            elif wants_pptx and not wants_xlsx:
+                _prune_props("rows", "chart")
+            elif not wants_xlsx and not wants_pptx:
+                _prune_props("slide_count", "slides", "rows", "chart")
+
+        return schema
+
+    def get_ollama_tools(
+        self,
+        names: list[str] | None = None,
+        *,
+        contract: Any = None,
+        max_tools: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return compact, contract-budgeted Ollama function tool schemas (capped <= 10)."""
+        if names is not None and len(names) == 0:
+            return []
+        if names is not None:
+            selected = list(dict.fromkeys(names))
+        elif contract is not None and not getattr(contract, "allow_unscoped_tools", False):
+            selected = list(dict.fromkeys(getattr(contract, "allowed_tools", []) or []))
+        else:
+            selected = list(self._tools.keys())
+
+        if contract is not None:
+            forbidden = set(getattr(contract, "forbidden_tools", []) or [])
+            selected = [n for n in selected if n not in forbidden]
+            budget_raw = max_tools if max_tools is not None else getattr(contract, "tool_budget", DEFAULT_TOOL_BUDGET)
+        else:
+            budget_raw = max_tools if max_tools is not None else MAX_TOOL_BUDGET
+        cap = min(max(1, int(budget_raw or DEFAULT_TOOL_BUDGET)), MAX_TOOL_BUDGET)
+
         schemas: list[dict[str, Any]] = []
         for n in selected:
+            if len(schemas) >= cap:
+                break
             spec = self._tools.get(n)
             if not spec:
                 continue
@@ -188,7 +283,7 @@ class ToolRegistry:
                 "function": {
                     "name": spec.name,
                     "description": spec.description,
-                    "parameters": spec.parameters,
+                    "parameters": self._project_schema_for_contract(spec, contract),
                 },
             })
         return schemas

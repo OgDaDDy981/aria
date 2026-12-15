@@ -18,17 +18,15 @@ from typing import Any, Callable
 
 from config import BROWSER_PROFILE_DIR, DOWNLOADS_DIR, SCREENSHOT_TEMP_DIR
 from memory.logger import logger
-from safety.security import Sandbox, wrap_untrusted_content
+from safety.security import Sandbox, SideEffectCategory, wrap_untrusted_content
 from tools.search_patterns import get_search_url
 from tools.registry import ToolResult
 
 
 class BrowserControlTool:
     DESCRIPTION = (
-        "Drive an interactive Playwright browser session (ALWAYS start with action='navigate' to open a URL and inspect/click/fill controls) "
-        "or search the web (search_extract, extract_page). Actions: navigate, get_state, click, fill, press, select_option, "
-        "scroll, wait_for, switch_tab, search_and_select, media_control, download_file, screenshot, close. "
-        "Only use open_url when the user solely wants an external desktop browser tab opened without automation."
+        "Automate Playwright browser pages (start with 'navigate') or search/read web pages. "
+        "Observations return compact element refs (el-N) and post-action diffs; use 'screenshot' only when DOM/a11y is insufficient."
     )
     CAPABILITIES = [
         "web_search", "page_extract", "navigate", "dom_inspect", "click", "fill", "press",
@@ -39,24 +37,24 @@ class BrowserControlTool:
     VERIFICATION_CAPABILITIES = ["http_status", "url_title", "structured_dom_state", "field_value_match", "outgoing_message_dom", "media_playback_time_advance", "file_size"]
     SAFE_TO_RETRY = False
     ACTION_SPECS = {
-        "search_extract": {"summary": "Web search via DuckDuckGo", "required_params": ["query"], "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
-        "extract_page": {"summary": "HTTP fetch and extract text", "required_params": ["url"], "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
-        "open_url": {"summary": "Open URL in default browser", "required_params": ["url"], "side_effects": "browser_navigation", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
-        "search_site": {"summary": "Open site search URL", "required_params": ["query"], "side_effects": "browser_navigation", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
-        "navigate": {"summary": "Navigate Playwright browser to URL and inspect page", "required_params": ["url"], "side_effects": "browser_navigation", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
-        "get_state": {"summary": "Inspect structured DOM, controls, dialogs, auth state, and tabs", "required_params": [], "preconditions": ["active_page"], "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
-        "click": {"summary": "Click disambiguated UI control and re-observe", "any_of_params": [["element_id", "name", "selector", "role"]], "preconditions": ["active_page"], "side_effects": "ui_click_or_submit", "risk_level": "medium", "permission_level": "context", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
-        "fill": {"summary": "Fill input/textarea/contenteditable target and verify text", "any_of_params": [["element_id", "name", "selector", "role"]], "required_params": ["value"], "preconditions": ["active_page"], "side_effects": "ui_input", "risk_level": "low", "permission_level": "auto", "safe_to_retry": False, "idempotency": "pre_commit_only"},
-        "press": {"summary": "Press keyboard key in active page/element", "required_params": ["key"], "preconditions": ["active_page"], "side_effects": "ui_key_or_submit", "risk_level": "medium", "permission_level": "context", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
-        "select_option": {"summary": "Select dropdown option", "any_of_params": [["element_id", "name", "selector"]], "required_params": ["value"], "preconditions": ["active_page"], "side_effects": "ui_input", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
-        "scroll": {"summary": "Scroll active page", "required_params": [], "preconditions": ["active_page"], "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
-        "wait_for": {"summary": "Wait briefly for selector or text to appear", "any_of_params": [["name", "selector"]], "preconditions": ["active_page"], "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
-        "switch_tab": {"summary": "Switch active browser tab by index", "required_params": [], "preconditions": ["active_page"], "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
-        "search_and_select": {"summary": "Search site and select exact matching entity", "required_params": ["query"], "side_effects": "browser_navigation", "risk_level": "low", "permission_level": "auto", "safe_to_retry": False, "idempotency": "pre_commit_only"},
-        "media_control": {"summary": "Control and verify HTML5 media playback", "required_params": [], "preconditions": ["active_page"], "side_effects": "media_playback", "risk_level": "low", "permission_level": "auto", "safe_to_retry": False, "idempotency": "pre_commit_only"},
-        "download_file": {"summary": "Download file to sandbox", "required_params": ["url"], "side_effects": "local_file_write", "risk_level": "medium", "permission_level": "ask", "safe_to_retry": False, "idempotency": "pre_commit_only"},
-        "screenshot": {"summary": "Capture temporary page screenshot", "required_params": [], "preconditions": ["active_page"], "side_effects": "temp_file", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
-        "close": {"summary": "Close Playwright browser session", "required_params": [], "side_effects": "session_close", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "search_extract": {"summary": "Web search via DuckDuckGo", "required_params": ["query"], "effect_category": SideEffectCategory.READ_ONLY, "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "extract_page": {"summary": "HTTP fetch and extract text", "required_params": ["url"], "effect_category": SideEffectCategory.READ_ONLY, "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "open_url": {"summary": "Open URL in default browser", "required_params": ["url"], "effect_category": SideEffectCategory.NAVIGATION, "side_effects": "browser_navigation", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "search_site": {"summary": "Open site search URL", "required_params": ["query"], "effect_category": SideEffectCategory.NAVIGATION, "side_effects": "browser_navigation", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "navigate": {"summary": "Navigate Playwright browser to URL and inspect page", "required_params": ["url"], "effect_category": SideEffectCategory.NAVIGATION, "side_effects": "browser_navigation", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "get_state": {"summary": "Inspect structured DOM, controls, dialogs, auth state, and tabs", "required_params": [], "preconditions": ["active_page"], "effect_category": SideEffectCategory.READ_ONLY, "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "click": {"summary": "Click disambiguated UI control and return state diff", "any_of_params": [["element_id", "name", "selector", "role"]], "preconditions": ["active_page"], "effect_category": SideEffectCategory.AMBIGUOUS_INTERACTIVE, "side_effects": "ui_click_or_submit", "risk_level": "medium", "permission_level": "context", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
+        "fill": {"summary": "Fill input/textarea/contenteditable target and verify value", "any_of_params": [["element_id", "name", "selector", "role"]], "required_params": ["value"], "preconditions": ["active_page"], "effect_category": SideEffectCategory.UI_INPUT, "side_effects": "ui_input", "risk_level": "low", "permission_level": "auto", "safe_to_retry": False, "idempotency": "pre_commit_only"},
+        "press": {"summary": "Press keyboard key in active page/element", "required_params": ["key"], "preconditions": ["active_page"], "effect_category": SideEffectCategory.UI_INPUT, "side_effects": "ui_key_or_submit", "risk_level": "medium", "permission_level": "context", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
+        "select_option": {"summary": "Select dropdown option and verify value", "any_of_params": [["element_id", "name", "selector"]], "required_params": ["value"], "preconditions": ["active_page"], "effect_category": SideEffectCategory.UI_INPUT, "side_effects": "ui_input", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "scroll": {"summary": "Scroll active page", "required_params": [], "preconditions": ["active_page"], "effect_category": SideEffectCategory.NAVIGATION, "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "wait_for": {"summary": "Wait briefly for selector or text to appear", "any_of_params": [["name", "selector"]], "preconditions": ["active_page"], "effect_category": SideEffectCategory.NAVIGATION, "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "switch_tab": {"summary": "Switch active browser tab by index", "required_params": [], "preconditions": ["active_page"], "effect_category": SideEffectCategory.NAVIGATION, "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "search_and_select": {"summary": "Search site and select exact matching entity", "required_params": ["query"], "effect_category": SideEffectCategory.NAVIGATION, "side_effects": "browser_navigation", "risk_level": "low", "permission_level": "auto", "safe_to_retry": False, "idempotency": "pre_commit_only"},
+        "media_control": {"summary": "Control and verify HTML5 media playback", "required_params": [], "preconditions": ["active_page"], "effect_category": SideEffectCategory.MEDIA_CONTROL, "side_effects": "media_playback", "risk_level": "low", "permission_level": "auto", "safe_to_retry": False, "idempotency": "pre_commit_only"},
+        "download_file": {"summary": "Download file to sandbox", "required_params": ["url"], "effect_category": SideEffectCategory.FILE_WRITE, "side_effects": "local_file_write", "risk_level": "medium", "permission_level": "ask", "safe_to_retry": False, "idempotency": "pre_commit_only"},
+        "screenshot": {"summary": "Capture temporary page screenshot on demand", "required_params": [], "preconditions": ["active_page"], "effect_category": SideEffectCategory.READ_ONLY, "side_effects": "temp_file", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "close": {"summary": "Close Playwright browser session", "required_params": [], "effect_category": SideEffectCategory.NAVIGATION, "side_effects": "session_close", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
     }
 
     PARAMETERS_SCHEMA = {
@@ -71,33 +69,29 @@ class BrowserControlTool:
                     "search_and_select", "media_control", "download_file", "screenshot", "close",
                     "search_extract", "extract_page", "open_url", "search_site",
                 ],
-                "description": "Browser action. Use 'navigate' (NOT 'open_url') whenever inspecting, clicking, typing, or verifying a webpage.",
+                "description": "Browser action ('navigate' for interactive pages).",
             },
-            "query": {"type": "string", "description": "Exact search query or channel/creator name to preserve."},
-            "url": {"type": "string", "description": "Target webpage or download URL."},
-            "site": {"type": "string", "description": "Site name for search_site (e.g. github, youtube, wikipedia)."},
-            "target_kind": {"type": "string", "enum": ["channel_video", "video", "link", "conversation"], "description": "Entity selection target for search_and_select."},
-            "media_action": {"type": "string", "enum": ["play", "pause", "resume", "mute", "unmute", "inspect"], "description": "Action for media_control."},
-            "expected_channel": {"type": "string", "description": "Expected channel/publisher string to verify during media playback."},
-            "browser_channel": {"type": "string", "description": "Preferred Chromium channel (chrome, msedge)."},
-            "element_id": {"type": "string", "description": "Element identifier from get_state (e.g. 'el-3'). Preferred for unambiguous targeting."},
-            "locator_type": {
-                "type": "string",
-                "enum": ["role", "text", "label", "placeholder", "selector"],
-                "description": "Playwright semantic locator strategy.",
-            },
-            "role": {"type": "string", "description": "ARIA role when locator_type='role' (e.g. button, link, textbox)."},
-            "name": {"type": "string", "description": "Accessible name, label, text, or CSS selector."},
-            "selector": {"type": "string", "description": "Explicit CSS selector if semantic locator is unavailable."},
-            "context_hint": {"type": "string", "description": "Optional surrounding context or container clue for disambiguation."},
-            "value": {"type": "string", "description": "Text value to fill or option to select."},
-            "key": {"type": "string", "description": "Key to press (e.g. Enter, Tab, Escape)."},
-            "direction": {"type": "string", "enum": ["down", "up", "top", "bottom"], "description": "Scroll direction."},
-            "tab_index": {"type": "integer", "description": "Zero-based tab index for switch_tab."},
-            "press_enter": {"type": "boolean", "description": "Press Enter after filling (only safe for search/filter boxes; requires approval if submitting)."},
-            "submit": {"type": "boolean", "description": "Whether action submits/transmits external data (requires approval)."},
-            "headless": {"type": "boolean", "description": "Run Playwright headless (default false for interactive computer tasks when unspecified)."},
-            "max_results": {"type": "integer", "description": "Max search results (default 6)."},
+            "query": {"type": "string", "description": "Search query or exact entity."},
+            "url": {"type": "string", "description": "Target URL."},
+            "site": {"type": "string", "description": "Site name for search_site."},
+            "target_kind": {"type": "string", "enum": ["channel_video", "video", "link", "conversation"], "description": "Target type for search_and_select."},
+            "media_action": {"type": "string", "enum": ["play", "pause", "resume", "mute", "unmute", "inspect"]},
+            "expected_channel": {"type": "string", "description": "Expected channel/owner to verify."},
+            "browser_channel": {"type": "string", "description": "Browser channel (chrome, msedge)."},
+            "element_id": {"type": "string", "description": "Stable ref from observation (e.g. 'el-3')."},
+            "locator_type": {"type": "string", "enum": ["role", "text", "label", "placeholder", "selector"]},
+            "role": {"type": "string", "description": "ARIA role (button, link, textbox, combobox)."},
+            "name": {"type": "string", "description": "Accessible label or text."},
+            "selector": {"type": "string", "description": "CSS selector fallback."},
+            "context_hint": {"type": "string", "description": "Container hint for disambiguation."},
+            "value": {"type": "string", "description": "Input text or option value."},
+            "key": {"type": "string", "description": "Key name (Enter, Tab, Escape)."},
+            "direction": {"type": "string", "enum": ["down", "up", "top", "bottom"]},
+            "tab_index": {"type": "integer"},
+            "press_enter": {"type": "boolean", "description": "Press Enter after fill (search/filter only)."},
+            "submit": {"type": "boolean", "description": "True if action submits/sends."},
+            "headless": {"type": "boolean"},
+            "max_results": {"type": "integer"},
         },
     }
 
@@ -111,6 +105,7 @@ class BrowserControlTool:
         self._current_channel: str = ""
         self._pw_queue: queue.Queue | None = None
         self._pw_thread: threading.Thread | None = None
+        self._last_obs: dict[str, Any] | None = None
 
     def has_active_page(self) -> bool:
         return self._page is not None
@@ -413,13 +408,18 @@ class BrowserControlTool:
 
                 const interactive = [];
                 const seenEls = new Set();
+                const seenIds = new Set();
                 const q = 'button, a[href], input:not([type="hidden"]), textarea, select, [contenteditable="true"], [role="button"], [role="link"], [role="textbox"], [role="searchbox"], [role="option"], [role="listitem"], [role="menuitem"], [role="tab"]';
-                let seq = 1;
+                let seq = Number(window.__ariaElSeq || 1);
                 document.querySelectorAll(q).forEach((el) => {
                     if (interactive.length >= 45 || seenEls.has(el) || !isVis(el)) return;
                     seenEls.add(el);
-                    const aid = 'el-' + (seq++);
-                    el.setAttribute('data-aria-id', aid);
+                    let aid = el.getAttribute('data-aria-id');
+                    if (!aid || seenIds.has(aid)) {
+                        aid = 'el-' + (seq++);
+                        el.setAttribute('data-aria-id', aid);
+                    }
+                    seenIds.add(aid);
                     const tag = el.tagName.toLowerCase();
                     const typeAttr = (el.getAttribute('type') || '').toLowerCase();
                     const isPass = typeAttr === 'password';
@@ -430,6 +430,13 @@ class BrowserControlTool:
                     else if (el.isContentEditable) val = clean(el.innerText || '', 120);
                     const container = el.closest('[role="dialog"], [role="listitem"], [role="main"], form, section, nav, header');
                     const ctxTxt = container ? clean(container.getAttribute('aria-label') || '', 60) : '';
+                    const ariaState = [
+                        el.checked === true ? 'checked' : '',
+                        el.getAttribute('aria-checked') || '',
+                        el.getAttribute('aria-pressed') || '',
+                        el.getAttribute('aria-selected') || '',
+                        el.getAttribute('aria-expanded') || '',
+                    ].filter(Boolean).join('|');
                     interactive.push({
                         id: aid,
                         tag,
@@ -441,9 +448,11 @@ class BrowserControlTool:
                         editable,
                         focused: document.activeElement === el,
                         in_dialog: Boolean(el.closest('[role="dialog"], dialog[open], [aria-modal="true"]')),
+                        aria_state: ariaState,
                         context: ctxTxt,
                     });
                 });
+                window.__ariaElSeq = seq;
 
                 const dialogs = [];
                 document.querySelectorAll('[role="dialog"], dialog[open], [aria-modal="true"]').forEach((d) => {
@@ -453,7 +462,17 @@ class BrowserControlTool:
 
                 const pwdVisible = Array.from(document.querySelectorAll('input[type="password"]')).some(isVis);
                 const otpVisible = Array.from(document.querySelectorAll('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="code" i]')).some(isVis);
-                const bodyRaw = clean(document.body ? document.body.innerText : '', 2500);
+                const rawInner = document.body ? (document.body.innerText || '') : '';
+                const visible_lines = [];
+                const seenLines = new Set();
+                rawInner.split(/\\r?\\n+/).forEach((ln) => {
+                    const c = clean(ln, 120);
+                    if (c && !seenLines.has(c) && visible_lines.length < 40) {
+                        seenLines.add(c);
+                        visible_lines.push(c);
+                    }
+                });
+                const bodyRaw = clean(rawInner, 2000);
                 const bodyLow = bodyRaw.toLowerCase();
                 const captchaFound = Boolean(document.querySelector('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], [class*="captcha" i], [id*="captcha" i]'))
                     || /verify you are human|complete the captcha|i am not a robot/.test(bodyLow);
@@ -520,7 +539,8 @@ class BrowserControlTool:
                         messages: msgNodes,
                     },
                     focused,
-                    visible_excerpt: bodyRaw.slice(0, 1800),
+                    visible_lines,
+                    visible_excerpt: visible_lines.join(' | ').slice(0, 600),
                 };
             }"""
         )
@@ -565,38 +585,181 @@ class BrowserControlTool:
                 out.append(txt)
         return out
 
+    @classmethod
+    def _compute_observation_diff(cls, before_obs: dict[str, Any] | None, after_obs: dict[str, Any]) -> dict[str, Any]:
+        """Compute structural accessibility/DOM diff between two observations without raw DOM repetition."""
+        if not before_obs:
+            return {
+                "url_changed": True,
+                "title_changed": True,
+                "new_dialogs": list(after_obs.get("dialogs") or []),
+                "new_msgs": [],
+                "added_or_changed_elements": [
+                    {"kind": "+", "el": el} for el in (after_obs.get("interactive_elements") or [])[:30]
+                ],
+                "removed_count": 0,
+                "added_lines": list(after_obs.get("visible_lines") or [])[:10],
+                "unchanged_count": 0,
+                "state_changed": True,
+            }
+
+        url_changed = str(after_obs.get("url") or "") != str(before_obs.get("url") or "")
+        title_changed = str(after_obs.get("title") or "") != str(before_obs.get("title") or "")
+        before_dlgs = list(before_obs.get("dialogs") or [])
+        after_dlgs = list(after_obs.get("dialogs") or [])
+        new_dialogs = [d for d in after_dlgs if d not in before_dlgs]
+
+        before_chat = before_obs.get("chat_state") or {}
+        after_chat = after_obs.get("chat_state") or {}
+        chat_header_changed = str(after_chat.get("header") or "") != str(before_chat.get("header") or "")
+        new_outgoing = cls._extract_new_outgoing_messages(before_obs, after_obs)
+        prev_chat_msgs = {str(m.get("text") or "") for m in (before_chat.get("messages") or [])}
+        new_chat_msgs = [
+            m for m in (after_chat.get("messages") or [])
+            if m.get("text") and str(m.get("text")) not in prev_chat_msgs
+        ]
+
+        def _sig(el: dict[str, Any]) -> tuple[Any, ...]:
+            return (
+                el.get("role", ""),
+                el.get("name", ""),
+                el.get("value", ""),
+                bool(el.get("enabled", True)),
+                bool(el.get("in_dialog", False)),
+                el.get("aria_state", ""),
+                bool(el.get("focused", False)) if el.get("editable") else False,
+            )
+
+        before_elems = {str(el.get("id") or ""): el for el in (before_obs.get("interactive_elements") or []) if el.get("id")}
+        after_elems_list = list(after_obs.get("interactive_elements") or [])
+        after_ids = {str(el.get("id") or "") for el in after_elems_list if el.get("id")}
+        changed_els: list[dict[str, Any]] = []
+        unchanged = 0
+        for el in after_elems_list:
+            eid = str(el.get("id") or "")
+            prev = before_elems.get(eid)
+            if prev is None:
+                changed_els.append({"kind": "+", "el": el})
+            elif _sig(prev) != _sig(el):
+                changed_els.append({"kind": "~", "el": el})
+            else:
+                unchanged += 1
+        removed_count = sum(1 for eid in before_elems if eid not in after_ids)
+
+        before_lines = set(before_obs.get("visible_lines") or [])
+        added_lines = [ln for ln in (after_obs.get("visible_lines") or []) if ln and ln not in before_lines][:8]
+
+        state_changed = bool(
+            url_changed
+            or title_changed
+            or new_dialogs
+            or (len(after_dlgs) != len(before_dlgs))
+            or chat_header_changed
+            or new_outgoing
+            or new_chat_msgs
+            or changed_els
+            or removed_count > 0
+            or added_lines
+        )
+        return {
+            "url_changed": url_changed,
+            "title_changed": title_changed,
+            "chat_header_changed": chat_header_changed,
+            "new_dialogs": new_dialogs,
+            "new_msgs": new_outgoing,
+            "new_chat_msgs": new_chat_msgs,
+            "added_or_changed_elements": changed_els,
+            "removed_count": removed_count,
+            "added_lines": added_lines,
+            "unchanged_count": unchanged,
+            "state_changed": state_changed,
+        }
+
     @staticmethod
-    def _format_observation_text(obs: dict[str, Any]) -> tuple[str, list[str]]:
+    def _format_el_line(el: dict[str, Any], prefix: str = "  ") -> str:
+        val_s = f" val={el['value']!r}" if el.get("value") else ""
+        dis_s = " [DISABLED]" if not el.get("enabled", True) else ""
+        foc_s = " [FOCUSED]" if el.get("focused") else ""
+        dlg_s = " [DIALOG]" if el.get("in_dialog") else ""
+        return f"{prefix}{el['id']} ({el['role']}): {el['name']!r}{val_s}{dis_s}{foc_s}{dlg_s}"
+
+    @classmethod
+    def _format_observation_text(
+        cls,
+        obs: dict[str, Any],
+        *,
+        prev_obs: dict[str, Any] | None = None,
+        diff_only: bool = False,
+    ) -> tuple[str, list[str]]:
         url = str(obs.get("url") or "")
         title = str(obs.get("title") or "")
         auth = obs.get("auth_state") or {}
+        chat = obs.get("chat_state") or {}
+
+        # Emit compact delta when page URL stayed the same and diff mode requested
+        if diff_only and prev_obs is not None and str(prev_obs.get("url") or "") == url:
+            diff = cls._compute_observation_diff(prev_obs, obs)
+            lines = [f"Page: {title or url} | Tabs: {obs.get('tab_count', 1)} (#{obs.get('active_tab_index', 0)})"]
+            if diff["title_changed"]:
+                lines.append(f"Title Changed: {title}")
+            if auth.get("auth_required"):
+                lines.append(f"AUTH_GATE [{auth.get('auth_kind')}]: {auth.get('detail')}")
+            if diff["new_dialogs"]:
+                lines.append("New Dialogs: " + " | ".join(str(d)[:140] for d in diff["new_dialogs"][:2]))
+            if diff["chat_header_changed"] or diff["new_chat_msgs"] or diff["new_msgs"]:
+                if chat.get("header"):
+                    lines.append(f"Chat Header: {chat.get('header')}")
+                msgs_show = diff["new_chat_msgs"][-4:] if diff["new_chat_msgs"] else [{"text": t, "outgoing": True} for t in diff["new_msgs"][-4:]]
+                if msgs_show:
+                    lines.append(
+                        "New Messages: "
+                        + " | ".join(f"{'[OUT]' if m.get('outgoing') else '[MSG]'} {str(m.get('text', ''))[:80]}" for m in msgs_show)
+                    )
+            chg = diff["added_or_changed_elements"]
+            if chg:
+                lines.append("Changed/Added Elements:")
+                for item in chg[:24]:
+                    lines.append(cls._format_el_line(item["el"], prefix=f"  {item['kind']} "))
+            if diff["unchanged_count"] or diff["removed_count"]:
+                lines.append(f"Elements Summary: {diff['unchanged_count']} unchanged, {diff['removed_count']} removed")
+            elem_names = {str(e.get("name") or "").strip().lower() for e in (obs.get("interactive_elements") or []) if e.get("name")}
+            novel_lines = [ln for ln in diff["added_lines"] if ln.strip().lower() not in elem_names]
+            if novel_lines:
+                txt_joined = " | ".join(novel_lines)[:420]
+                lines.append(f"Text Diff: {txt_joined}")
+            if not diff["state_changed"]:
+                foc = obs.get("focused") or {}
+                foc_str = f" | Focused: {foc.get('id') or foc.get('role', '')} {foc.get('name', '')!r}" if foc.get("name") or foc.get("id") else ""
+                lines.append(f"No visible DOM change detected.{foc_str}")
+            wrapped, flags = wrap_untrusted_content(url or "browser", "\n".join(lines))
+            return wrapped, flags
+
         lines = [
-            f"URL: {url} | Origin: {obs.get('origin', '')} | Title: {title} | Ready: {obs.get('ready_state', '')} | Tabs: {obs.get('tab_count', 1)} (active #{obs.get('active_tab_index', 0)})",
+            f"URL: {url} | Title: {title} | Ready: {obs.get('ready_state', '')} | Tabs: {obs.get('tab_count', 1)} (#{obs.get('active_tab_index', 0)})",
         ]
         if auth.get("auth_required"):
             lines.append(f"AUTH_GATE [{auth.get('auth_kind')}]: {auth.get('detail')}")
         if obs.get("dialogs"):
-            lines.append("Visible Dialogs: " + " | ".join(str(d)[:160] for d in obs["dialogs"][:2]))
-        chat = obs.get("chat_state") or {}
+            lines.append("Dialogs: " + " | ".join(str(d)[:140] for d in obs["dialogs"][:2]))
         if chat.get("header") or chat.get("messages"):
-            lines.append(f"Chat Thread Header: {chat.get('header', '')}")
+            lines.append(f"Chat Header: {chat.get('header', '')}")
             if chat.get("messages"):
                 msgs_str = " | ".join(
                     f"{'[OUT]' if m.get('outgoing') else '[MSG]'} {m.get('text', '')[:80]}"
-                    for m in chat["messages"][-5:]
+                    for m in chat["messages"][-4:]
                 )
-                lines.append(f"Recent Thread Messages: {msgs_str}")
+                lines.append(f"Messages: {msgs_str}")
         elems = obs.get("interactive_elements") or []
         if elems:
             lines.append("Interactive Elements:")
-            for el in elems[:32]:
-                val_s = f" val={el['value']!r}" if el.get("value") else ""
-                dis_s = " [DISABLED]" if not el.get("enabled", True) else ""
-                foc_s = " [FOCUSED]" if el.get("focused") else ""
-                dlg_s = " [DIALOG]" if el.get("in_dialog") else ""
-                lines.append(f"  {el['id']} ({el['role']}): {el['name']!r}{val_s}{dis_s}{foc_s}{dlg_s}")
-        if obs.get("visible_excerpt"):
-            lines.append("Visible Excerpt:\n" + str(obs["visible_excerpt"])[:1200])
+            for el in elems[:30]:
+                lines.append(cls._format_el_line(el))
+        elem_names = {str(e.get("name") or "").strip().lower() for e in elems if e.get("name")}
+        novel_vis = [ln for ln in (obs.get("visible_lines") or []) if ln.strip().lower() not in elem_names]
+        if novel_vis:
+            lines.append("Text: " + " | ".join(novel_vis)[:450])
+        elif obs.get("visible_excerpt") and not elems:
+            lines.append("Text: " + str(obs["visible_excerpt"])[:450])
         wrapped, flags = wrap_untrusted_content(url or "browser", "\n".join(lines))
         return wrapped, flags
 
@@ -710,6 +873,7 @@ class BrowserControlTool:
                 pass
             status = resp.status if resp else 200
             obs = self._collect_structured_observation(page)
+            self._last_obs = obs
             wrapped, flags = self._format_observation_text(obs)
             ok = status < 400
             auth = obs.get("auth_state") or {}
@@ -730,6 +894,7 @@ class BrowserControlTool:
                     "dialogs": obs["dialogs"],
                     "tab_count": obs["tab_count"],
                     "chat_state": obs["chat_state"],
+                    "focused": obs["focused"],
                     "injection_flags": flags,
                     "evidence_level": "app_state_achieved" if ok else "unverified",
                 },
@@ -983,6 +1148,7 @@ class BrowserControlTool:
                     page.locator(f'[data-aria-sel="{chosen["sel_id"]}"]').first.click()
                     page.wait_for_load_state("domcontentloaded", timeout=5000)
                 obs = self._collect_structured_observation(page)
+                self._last_obs = obs
                 return ToolResult(
                     success=True,
                     output=f"Selected matching result '{chosen['title']}' -> {obs['url']}",
@@ -993,6 +1159,7 @@ class BrowserControlTool:
                         "channel_matched": True,
                         "chat_state": obs["chat_state"],
                         "interactive_elements": obs["interactive_elements"],
+                        "focused": obs["focused"],
                         "browser_channel": self._current_channel,
                     },
                     context_updates={"current_url": obs["url"], "verified_target": chosen["title"]},
@@ -1178,6 +1345,7 @@ class BrowserControlTool:
             if self._page is None or self._page.is_closed():
                 return ToolResult(success=False, error="No active Playwright page. Call 'navigate' first.")
             obs = self._collect_structured_observation(self._page)
+            self._last_obs = obs
             wrapped, flags = self._format_observation_text(obs)
             auth = obs.get("auth_state") or {}
             return ToolResult(
@@ -1244,17 +1412,13 @@ class BrowserControlTool:
             time.sleep(0.25)
             cur_page = self._page or page
             after_obs = self._collect_structured_observation(cur_page)
-            wrapped, flags = self._format_observation_text(after_obs)
-            new_msgs = self._extract_new_outgoing_messages(before_obs, after_obs)
-            state_changed = (
-                after_obs["url"] != before_obs["url"]
-                or after_obs["title"] != before_obs["title"]
-                or len(after_obs.get("dialogs") or []) != len(before_obs.get("dialogs") or [])
-                or bool(new_msgs)
-                or (after_obs.get("chat_state") or {}).get("header") != (before_obs.get("chat_state") or {}).get("header")
-            )
+            self._last_obs = after_obs
+            diff = self._compute_observation_diff(before_obs, after_obs)
+            wrapped, flags = self._format_observation_text(after_obs, prev_obs=before_obs, diff_only=True)
+            new_msgs = diff["new_msgs"]
+            state_changed = bool(diff["state_changed"])
             auth = after_obs.get("auth_state") or {}
-            ev_level = "consequential_completed" if new_msgs else ("app_state_achieved" if state_changed else "input_accepted")
+            ev_level = "consequential_completed" if new_msgs else ("app_state_achieved" if state_changed else "input_issued")
             return ToolResult(
                 success=True,
                 output=f"Clicked target ({params.get('element_id') or params.get('name') or params.get('role')}); state={ev_level}\n\n{wrapped}",
@@ -1267,7 +1431,9 @@ class BrowserControlTool:
                     "interactive_elements": after_obs["interactive_elements"],
                     "dialogs": after_obs["dialogs"],
                     "chat_state": after_obs["chat_state"],
+                    "focused": after_obs["focused"],
                     "new_outgoing_messages": new_msgs,
+                    "added_lines": diff["added_lines"],
                     "state_changed": state_changed,
                     "evidence_level": ev_level,
                     "injection_flags": flags,
@@ -1278,7 +1444,7 @@ class BrowserControlTool:
                     "page_state": after_obs["title"],
                     "auth_required": bool(auth.get("auth_required")),
                 },
-                verified=True,
+                verified=bool(state_changed or new_msgs),
             )
 
         try:
@@ -1306,6 +1472,7 @@ class BrowserControlTool:
                         "candidates": cands,
                     },
                 )
+            before_obs = self._last_obs or self._collect_structured_observation(page)
             is_native_input = loc.evaluate("el => ['input','textarea'].includes(el.tagName.toLowerCase())")
             if is_native_input:
                 loc.fill(value)
@@ -1325,7 +1492,9 @@ class BrowserControlTool:
                 loc.press("Enter")
                 time.sleep(0.25)
             obs = self._collect_structured_observation(page)
-            wrapped, _ = self._format_observation_text(obs)
+            self._last_obs = obs
+            diff = self._compute_observation_diff(before_obs, obs)
+            wrapped, _ = self._format_observation_text(obs, prev_obs=before_obs, diff_only=True)
             return ToolResult(
                 success=matched,
                 output=(
@@ -1340,6 +1509,7 @@ class BrowserControlTool:
                     "verified_value": matched,
                     "actual_value": actual,
                     "expected_value": value,
+                    "state_changed": bool(diff["state_changed"]),
                     "evidence_level": "input_accepted" if matched else "input_issued",
                     "interactive_elements": obs["interactive_elements"],
                     "chat_state": obs["chat_state"],
@@ -1367,9 +1537,12 @@ class BrowserControlTool:
             page.keyboard.press(key)
             time.sleep(0.35)
             after_obs = self._collect_structured_observation(page)
-            wrapped, flags = self._format_observation_text(after_obs)
-            new_msgs = self._extract_new_outgoing_messages(before_obs, after_obs)
-            ev_level = "consequential_completed" if new_msgs else "input_issued"
+            self._last_obs = after_obs
+            diff = self._compute_observation_diff(before_obs, after_obs)
+            wrapped, flags = self._format_observation_text(after_obs, prev_obs=before_obs, diff_only=True)
+            new_msgs = diff["new_msgs"]
+            state_changed = bool(diff["state_changed"])
+            ev_level = "consequential_completed" if new_msgs else ("app_state_achieved" if state_changed else "input_issued")
             return ToolResult(
                 success=True,
                 output=f"Pressed '{key}' on {after_obs['url']} (evidence_level={ev_level})\n\n{wrapped}",
@@ -1378,13 +1551,16 @@ class BrowserControlTool:
                     "origin": after_obs["origin"],
                     "key": key,
                     "new_outgoing_messages": new_msgs,
+                    "added_lines": diff["added_lines"],
+                    "state_changed": state_changed,
                     "chat_state": after_obs["chat_state"],
                     "interactive_elements": after_obs["interactive_elements"],
                     "dialogs": after_obs["dialogs"],
+                    "focused": after_obs["focused"],
                     "evidence_level": ev_level,
                     "injection_flags": flags,
                 },
-                verified=True,
+                verified=bool(new_msgs or state_changed),
             )
 
         try:
@@ -1401,9 +1577,30 @@ class BrowserControlTool:
             loc, err, cands = self._resolve_locator_safe(self._page, params, consequential=False)
             if loc is None:
                 return ToolResult(success=False, error=err, data={"disambiguation_required": bool(cands), "candidates": cands})
+            before_obs = self._last_obs or self._collect_structured_observation(self._page)
             loc.select_option(value)
+            sel_info = loc.evaluate("el => ({v: el.value || '', t: (el.options && el.selectedIndex >= 0) ? (el.options[el.selectedIndex].text || '') : ''})")
+            matched = value in (str(sel_info.get("v") or ""), str(sel_info.get("t") or ""))
             obs = self._collect_structured_observation(self._page)
-            return ToolResult(success=True, output=f"Selected option '{value}'.", data={"url": obs["url"], "evidence_level": "input_accepted"}, verified=True)
+            self._last_obs = obs
+            diff = self._compute_observation_diff(before_obs, obs)
+            wrapped, _ = self._format_observation_text(obs, prev_obs=before_obs, diff_only=True)
+            return ToolResult(
+                success=matched,
+                output=f"Selected option '{value}' (verified={matched}).\n\n{wrapped}",
+                error="" if matched else f"Selected value {sel_info!r} did not match {value!r}.",
+                data={
+                    "url": obs["url"],
+                    "origin": obs["origin"],
+                    "selected_value": sel_info.get("v", ""),
+                    "selected_label": sel_info.get("t", ""),
+                    "state_changed": bool(diff["state_changed"]),
+                    "interactive_elements": obs["interactive_elements"],
+                    "focused": obs["focused"],
+                    "evidence_level": "input_accepted" if matched else "input_issued",
+                },
+                verified=matched,
+            )
 
         try:
             return self._run_pw(_do, timeout=20.0)
@@ -1416,6 +1613,7 @@ class BrowserControlTool:
         direction = str(params.get("direction") or "down").lower()
 
         def _do() -> ToolResult:
+            before_obs = self._last_obs or self._collect_structured_observation(self._page)
             if direction == "top":
                 self._page.evaluate("window.scrollTo(0, 0)")
             elif direction == "bottom":
@@ -1425,8 +1623,9 @@ class BrowserControlTool:
             else:
                 self._page.evaluate("window.scrollBy(0, 600)")
             obs = self._collect_structured_observation(self._page)
-            wrapped, _ = self._format_observation_text(obs)
-            return ToolResult(success=True, output=f"Scrolled {direction}.\n\n{wrapped}", data={"url": obs["url"], "interactive_elements": obs["interactive_elements"]}, verified=True)
+            self._last_obs = obs
+            wrapped, _ = self._format_observation_text(obs, prev_obs=before_obs, diff_only=True)
+            return ToolResult(success=True, output=f"Scrolled {direction}.\n\n{wrapped}", data={"url": obs["url"], "interactive_elements": obs["interactive_elements"], "focused": obs["focused"]}, verified=True)
 
         try:
             return self._run_pw(_do, timeout=15.0)
@@ -1440,13 +1639,15 @@ class BrowserControlTool:
         txt = str(params.get("name") or "").strip()
 
         def _do() -> ToolResult:
+            before_obs = self._last_obs or self._collect_structured_observation(self._page)
             if sel:
                 self._page.wait_for_selector(sel, timeout=8000)
             elif txt:
                 self._page.get_by_text(txt).first.wait_for(timeout=8000)
             obs = self._collect_structured_observation(self._page)
-            wrapped, _ = self._format_observation_text(obs)
-            return ToolResult(success=True, output=f"Target appeared.\n\n{wrapped}", data={"url": obs["url"], "interactive_elements": obs["interactive_elements"]}, verified=True)
+            self._last_obs = obs
+            wrapped, _ = self._format_observation_text(obs, prev_obs=before_obs, diff_only=True)
+            return ToolResult(success=True, output=f"Target appeared.\n\n{wrapped}", data={"url": obs["url"], "interactive_elements": obs["interactive_elements"], "focused": obs["focused"]}, verified=True)
 
         try:
             return self._run_pw(_do, timeout=15.0)
@@ -1465,8 +1666,9 @@ class BrowserControlTool:
             self._page = pages[tab_index]
             self._page.bring_to_front()
             obs = self._collect_structured_observation(self._page)
+            self._last_obs = obs
             wrapped, _ = self._format_observation_text(obs)
-            return ToolResult(success=True, output=f"Switched to tab #{tab_index}: {obs['url']}\n\n{wrapped}", data={"url": obs["url"], "tabs": obs["tabs"]}, verified=True)
+            return ToolResult(success=True, output=f"Switched to tab #{tab_index}: {obs['url']}\n\n{wrapped}", data={"url": obs["url"], "tabs": obs["tabs"], "interactive_elements": obs["interactive_elements"], "focused": obs["focused"]}, verified=True)
 
         try:
             return self._run_pw(_do, timeout=15.0)
@@ -1535,6 +1737,7 @@ class BrowserControlTool:
                 setattr(self, obj_name, None)
         self._current_headless = None
         self._current_channel = ""
+        self._last_obs = None
 
     def _close_browser(self, params: dict[str, Any] | None = None) -> ToolResult:
         try:

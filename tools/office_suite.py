@@ -28,43 +28,32 @@ from core.document_schema import (
     strip_inline_markdown,
 )
 from memory.logger import logger
-from safety.security import Sandbox
+from safety.security import Sandbox, SideEffectCategory
 from tools.registry import ToolResult
 from tools.window_patterns import find_window_by_pattern, force_activate_window
 
 
 class OfficeSuiteTool:
-    DESCRIPTION = (
-        "Create, append, or edit professional Word (.docx), Excel (.xlsx with formulas & charts), "
-        "PowerPoint (.pptx with exact slide_count), and PDF (.pdf) files."
-    )
+    DESCRIPTION = "Create or edit Word (.docx), Excel (.xlsx), PowerPoint (.pptx), and PDF (.pdf) files."
     CAPABILITIES = ["create_docx", "append_docx", "edit_active_word", "create_xlsx", "create_pptx", "create_pdf"]
     SIDE_EFFECTS = "writes_document_files"
     VERIFICATION_CAPABILITIES = ["reopen_from_disk", "word_count", "table_count", "slide_count", "excel_formulas_and_charts"]
     SAFE_TO_RETRY = False
     ACTION_SPECS = {
-        "create": {"summary": "Create Office/PDF artifact", "required_params": ["doc_type", "filename"], "side_effects": "local_file_write", "risk_level": "medium", "permission_level": "auto", "safe_to_retry": False, "idempotency": "pre_commit_only"},
-        "append": {"summary": "Append content to existing Word document", "required_params": ["doc_type", "filename"], "side_effects": "local_file_modify", "risk_level": "medium", "permission_level": "ask", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
-        "edit_active_word": {"summary": "Edit currently open Word document via COM", "required_params": ["content"], "side_effects": "active_document_modify", "risk_level": "medium", "permission_level": "ask", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
+        "create": {"summary": "Create Office/PDF artifact", "required_params": ["doc_type", "filename"], "effect_category": SideEffectCategory.FILE_WRITE, "side_effects": "local_file_write", "risk_level": "medium", "permission_level": "auto", "safe_to_retry": False, "idempotency": "pre_commit_only"},
+        "append": {"summary": "Append content to existing Word document", "required_params": ["doc_type", "filename"], "effect_category": SideEffectCategory.FILE_WRITE, "side_effects": "local_file_modify", "risk_level": "medium", "permission_level": "ask", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
+        "edit_active_word": {"summary": "Edit currently open Word document via COM", "required_params": ["content"], "effect_category": SideEffectCategory.FILE_WRITE, "side_effects": "active_document_modify", "risk_level": "medium", "permission_level": "ask", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
     }
     PARAMETERS_SCHEMA = {
         "type": "object",
         "required": ["doc_type", "filename"],
         "properties": {
-            "doc_type": {
-                "type": "string",
-                "enum": ["docx", "xlsx", "pptx", "pdf"],
-                "description": "Document format to create or edit.",
-            },
-            "filename": {"type": "string", "description": "Output filename (e.g. Documents/Superposition_Notes.docx)."},
-            "mode": {
-                "type": "string",
-                "enum": ["create", "append", "edit_active_word"],
-                "description": "Operation mode: create new file, append to existing docx, or edit currently open Word document.",
-            },
-            "title": {"type": "string", "description": "Document or presentation title."},
-            "content": {"type": "string", "description": "Full structured Markdown, table, or slide content. Never pass placeholders or '...'."},
-            "slide_count": {"type": "integer", "description": "Exact total slide count requested for PowerPoint."},
+            "doc_type": {"type": "string", "enum": ["docx", "xlsx", "pptx", "pdf"]},
+            "filename": {"type": "string", "description": "Output file path."},
+            "mode": {"type": "string", "enum": ["create", "append", "edit_active_word"]},
+            "title": {"type": "string"},
+            "content": {"type": "string", "description": "Full Markdown/table/slide content (no placeholders)."},
+            "slide_count": {"type": "integer", "description": "Exact slide count for pptx."},
             "slides": {
                 "type": "array",
                 "items": {
@@ -75,25 +64,19 @@ class OfficeSuiteTool:
                         "notes": {"type": "string"},
                     },
                 },
-                "description": "Optional structured slides [{title, bullets, notes}] for PowerPoint.",
             },
-            "rows": {
-                "type": "array",
-                "items": {"type": "array"},
-                "description": "Optional 2D array of rows (including =SUM(...) formulas) for Excel.",
-            },
+            "rows": {"type": "array", "items": {"type": "array"}, "description": "2D array of rows for Excel."},
             "chart": {
                 "type": "object",
                 "properties": {
                     "type": {"type": "string", "enum": ["bar", "pie", "line"]},
                     "title": {"type": "string"},
-                    "cat_col": {"type": "integer", "description": "1-based category column index (default 1)."},
-                    "data_col": {"type": "integer", "description": "1-based numeric data column index (default 2)."},
-                    "max_row": {"type": "integer", "description": "Last data row excluding any Total row."},
+                    "cat_col": {"type": "integer"},
+                    "data_col": {"type": "integer"},
+                    "max_row": {"type": "integer"},
                 },
-                "description": "Optional Excel chart config {type: 'bar'|'pie'|'line', title, cat_col, data_col, max_row}.",
             },
-            "open_app": {"type": "boolean", "description": "Open the created file in the default desktop app (default false)."},
+            "open_app": {"type": "boolean"},
         },
     }
 

@@ -22,6 +22,7 @@ import psutil
 
 from config import CACHE_DIR, SCREENSHOT_TEMP_DIR
 from memory.logger import logger
+from safety.security import SideEffectCategory
 from tools.registry import ToolResult
 from tools.window_patterns import APP_REGISTRY, TITLE_PATTERNS, find_window_by_pattern, force_activate_window
 
@@ -30,27 +31,26 @@ APP_CACHE_FILE = CACHE_DIR / "app_paths.json"
 
 class DesktopAutomationTool:
     DESCRIPTION = (
-        "Control Windows 11 desktop applications and UI safely: open_app, close_app, list_windows, "
-        "focus_window, arrange_window, inspect_controls, click_control, type_text, shortcut, "
-        "dismiss_dialog, capture_and_read, whatsapp_message."
+        "Control Windows 11 apps and UIA controls. Prefer 'inspect_controls', 'click_control', and 'type_text'; "
+        "use 'capture_and_read' only when UIA controls are insufficient."
     )
     CAPABILITIES = ["open_app", "close_app", "window_management", "uia_controls", "keyboard_mouse_fallback"]
     SIDE_EFFECTS = "desktop_ui_and_process_control"
     VERIFICATION_CAPABILITIES = ["window_title_match", "process_active", "uia_tree_inspection"]
     SAFE_TO_RETRY = False
     ACTION_SPECS = {
-        "list_windows": {"read_only": True, "safe_to_retry": True, "idempotent": True},
-        "inspect_controls": {"read_only": True, "safe_to_retry": True, "idempotent": True, "required_params": ["app_name"]},
-        "capture_and_read": {"read_only": True, "safe_to_retry": True, "idempotent": True},
-        "open_app": {"read_only": False, "safe_to_retry": True, "idempotent": True, "required_params": ["app_name"]},
-        "focus_window": {"read_only": False, "safe_to_retry": True, "idempotent": True, "required_params": ["app_name"]},
-        "arrange_window": {"read_only": False, "safe_to_retry": True, "idempotent": True, "required_params": ["app_name"]},
-        "close_app": {"read_only": False, "safe_to_retry": False, "idempotent": False, "required_params": ["app_name"]},
-        "click_control": {"read_only": False, "safe_to_retry": False, "idempotent": False, "required_params": ["app_name", "control_name"]},
-        "type_text": {"read_only": False, "safe_to_retry": False, "idempotent": False, "required_params": ["content"]},
-        "shortcut": {"read_only": False, "safe_to_retry": False, "idempotent": False, "required_params": ["shortcut"]},
-        "dismiss_dialog": {"read_only": False, "safe_to_retry": False, "idempotent": False},
-        "whatsapp_message": {"read_only": False, "safe_to_retry": False, "idempotent": False, "required_params": ["recipient", "message"]},
+        "list_windows": {"read_only": True, "effect_category": SideEffectCategory.READ_ONLY, "safe_to_retry": True, "idempotent": True},
+        "inspect_controls": {"read_only": True, "effect_category": SideEffectCategory.READ_ONLY, "safe_to_retry": True, "idempotent": True, "required_params": ["app_name"]},
+        "capture_and_read": {"read_only": True, "effect_category": SideEffectCategory.READ_ONLY, "safe_to_retry": True, "idempotent": True},
+        "open_app": {"read_only": False, "effect_category": SideEffectCategory.NAVIGATION, "safe_to_retry": True, "idempotent": True, "required_params": ["app_name"]},
+        "focus_window": {"read_only": False, "effect_category": SideEffectCategory.NAVIGATION, "safe_to_retry": True, "idempotent": True, "required_params": ["app_name"]},
+        "arrange_window": {"read_only": False, "effect_category": SideEffectCategory.NAVIGATION, "safe_to_retry": True, "idempotent": True, "required_params": ["arrangement"]},
+        "close_app": {"read_only": False, "effect_category": SideEffectCategory.PROCESS_CONTROL, "safe_to_retry": False, "idempotent": False, "required_params": ["app_name"]},
+        "click_control": {"read_only": False, "effect_category": SideEffectCategory.AMBIGUOUS_INTERACTIVE, "safe_to_retry": False, "idempotent": False, "required_params": ["app_name", "control_name"]},
+        "type_text": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "safe_to_retry": False, "idempotent": False, "required_params": ["content"]},
+        "shortcut": {"read_only": False, "effect_category": SideEffectCategory.AMBIGUOUS_INTERACTIVE, "safe_to_retry": False, "idempotent": False, "required_params": ["shortcut"]},
+        "dismiss_dialog": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "safe_to_retry": False, "idempotent": False},
+        "whatsapp_message": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "safe_to_retry": False, "idempotent": False, "required_params": ["recipient", "message"]},
     }
     PARAMETERS_SCHEMA = {
         "type": "object",
@@ -64,17 +64,17 @@ class DesktopAutomationTool:
                     "type_text", "shortcut", "dismiss_dialog",
                     "capture_and_read", "whatsapp_message",
                 ],
-                "description": "Desktop action to perform.",
+                "description": "Desktop action.",
             },
-            "app_name": {"type": "string", "description": "Application name (e.g. notepad, calc, winword, chrome)."},
-            "control_name": {"type": "string", "description": "Accessible control name or title substring."},
-            "content": {"type": "string", "description": "Text to type or paste."},
-            "shortcut": {"type": "string", "description": "Keyboard shortcut like 'ctrl+s' or 'alt+f4'."},
-            "arrangement": {"type": "string", "enum": ["maximize", "minimize", "restore", "left", "right"], "description": "Window layout."},
-            "objective": {"type": "string", "description": "Question or target when inspecting screen via vision."},
-            "recipient": {"type": "string", "description": "WhatsApp recipient name."},
-            "message": {"type": "string", "description": "WhatsApp message text."},
-            "send_now": {"type": "boolean", "description": "Dispatch message immediately (requires user approval)."},
+            "app_name": {"type": "string", "description": "App name (notepad, calc, winword, chrome)."},
+            "control_name": {"type": "string", "description": "UIA control name."},
+            "content": {"type": "string", "description": "Text to type/paste."},
+            "shortcut": {"type": "string", "description": "Shortcut (e.g. 'ctrl+s')."},
+            "arrangement": {"type": "string", "enum": ["maximize", "minimize", "restore", "left", "right"]},
+            "objective": {"type": "string", "description": "Target question for on-demand vision."},
+            "recipient": {"type": "string", "description": "Recipient name."},
+            "message": {"type": "string", "description": "Message text."},
+            "send_now": {"type": "boolean", "description": "Send immediately (requires approval)."},
         },
     }
 
@@ -82,6 +82,7 @@ class DesktopAutomationTool:
         self.inference = inference_manager
         self._cancel_event: Optional[threading.Event] = None
         self._app_cache: dict[str, str] = self._load_cache()
+        self._last_uia_snapshots: dict[str, dict[str, Any]] = {}
 
     @staticmethod
     def _load_cache() -> dict[str, str]:
@@ -234,7 +235,7 @@ class DesktopAutomationTool:
         return ToolResult(
             success=True,
             output=f"Launched and verified '{app_name}'" + (f" (window: '{win_title}')" if win_title else " (process active)"),
-            data={"app_name": app_name, "exe": exe, "pid": pid, "window_title": win_title},
+            data={"app_name": app_name, "exe": exe, "pid": pid, "window_title": win_title, "process_active": bool(proc_found or win_title), "evidence_level": "app_state_achieved"},
             context_updates={"last_app_name": app_name, "last_app_window_title": win_title},
             verified=True,
             verification_summary=f"Verified '{app_name}' window/process active.",
@@ -261,7 +262,7 @@ class DesktopAutomationTool:
             return ToolResult(
                 success=True,
                 output=f"Closed {len(terminated_procs)} process(es) for '{app_name}'.",
-                data={"terminated": len(terminated_procs)},
+                data={"terminated": len(terminated_procs), "evidence_level": "consequential_completed"},
                 verified=True,
             )
         return ToolResult(success=False, error=f"No running process found matching '{app_name}'.")
@@ -274,7 +275,7 @@ class DesktopAutomationTool:
                 if w.visible and w.title and w.width > 50 and w.height > 50:
                     wins.append({"title": w.title, "left": w.left, "top": w.top, "width": w.width, "height": w.height, "active": bool(w.isActive)})
             lines = [f"- {'[ACTIVE] ' if w['active'] else ''}{w['title']} ({w['width']}x{w['height']})" for w in wins[:25]]
-            return ToolResult(success=True, output="\n".join(lines) or "(no visible windows)", data={"windows": wins[:25]}, verified=True)
+            return ToolResult(success=True, output="\n".join(lines) or "(no visible windows)", data={"windows": wins[:25], "evidence_level": "observed"}, verified=True)
         except Exception as e:
             return ToolResult(success=False, error=f"Failed to list windows: {e}")
 
@@ -285,12 +286,12 @@ class DesktopAutomationTool:
         w = find_window_by_pattern(app_name)
         if not w:
             return ToolResult(success=False, error=f"Window for '{app_name}' not found.")
-        ok = force_activate_window(w)
+        ok = force_activate_window(w) and self._verify_foreground_window(w, timeout=0.8)
         return ToolResult(
             success=ok,
             output=f"Focused window: '{w.title}'" if ok else f"Failed to activate '{w.title}'",
-            data={"window_title": w.title},
-            verified=ok,
+            data={"window_title": w.title, "state_changed": bool(ok), "evidence_level": "app_state_achieved" if ok else "input_issued"},
+            verified=bool(ok),
         )
 
     def _arrange_window(self, params: dict[str, Any]) -> ToolResult:
@@ -307,12 +308,16 @@ class DesktopAutomationTool:
             return ToolResult(success=False, error="Target window not found.")
         try:
             force_activate_window(w)
+            state_ok = True
             if mode == "maximize":
                 w.maximize()
+                state_ok = bool(getattr(w, "isMaximized", True))
             elif mode == "minimize":
                 w.minimize()
+                state_ok = bool(getattr(w, "isMinimized", True))
             elif mode == "restore":
                 w.restore()
+                state_ok = not bool(getattr(w, "isMinimized", False))
             elif mode in ("left", "right"):
                 import pyautogui
                 sw, sh = pyautogui.size()
@@ -320,7 +325,12 @@ class DesktopAutomationTool:
                     w.restore()
                 w.resizeTo(sw // 2, sh - 48)
                 w.moveTo(0 if mode == "left" else sw // 2, 0)
-            return ToolResult(success=True, output=f"Arranged '{w.title}' -> {mode}", verified=True)
+            return ToolResult(
+                success=True,
+                output=f"Arranged '{w.title}' -> {mode}",
+                data={"window_title": w.title, "arrangement": mode, "state_changed": state_ok, "evidence_level": "app_state_achieved" if state_ok else "input_issued"},
+                verified=state_ok,
+            )
         except Exception as e:
             return ToolResult(success=False, error=f"Window arrangement failed: {e}")
 
@@ -406,31 +416,61 @@ class DesktopAutomationTool:
             uia_win, gw_win = self._connect_uia_window(app_name)
             if not uia_win:
                 return ToolResult(success=False, error=f"Window '{app_name}' not found.")
-            controls = []
-            elements = []
+            controls: list[str] = []
+            elements: list[dict[str, Any]] = []
+            seen_entries: set[str] = set()
+            interactive_types = ("Button", "Edit", "Document", "MenuItem", "TabItem", "CheckBox", "ComboBox", "ListItem")
             for child in uia_win.descendants()[:90]:
                 try:
                     info = child.element_info
                     name = (child.window_text() or "").strip()
                     ctype = getattr(info, "control_type", "") or ""
-                    if ctype in ("Button", "Edit", "Document", "MenuItem", "TabItem", "CheckBox", "ComboBox", "ListItem", "Text"):
+                    if ctype in (*interactive_types, "Text"):
+                        if ctype == "Text" and (not name or len(elements) >= 24):
+                            continue
                         is_pw = bool(getattr(info, "is_password", False))
                         val = "<REDACTED_PASSWORD>" if is_pw else (self._safe_uia_value(child)[:80] if ctype in ("Edit", "Document") else "")
                         label = name or (f"({ctype})" if ctype in ("Edit", "Document") else "")
                         if label:
-                            entry = f"[{ctype}] {label}" + (f" value={val!r}" if val and val != label else "")
+                            entry = f"[{ctype}] {label}" + (f" val={val!r}" if val and val != label else "")
+                            if entry in seen_entries:
+                                continue
+                            seen_entries.add(entry)
                             controls.append(entry)
                             elements.append({"control_type": ctype, "name": label, "value_preview": val})
+                            if len(controls) >= 30:
+                                break
                 except Exception:
                     continue
-            unique = list(dict.fromkeys(controls))[:45]
+
+            win_key = str(getattr(gw_win, "_hWnd", "") or app_name.lower())
+            prev_snap = self._last_uia_snapshots.get(win_key)
+            self._last_uia_snapshots[win_key] = {"title": gw_win.title, "controls": list(controls)}
+
+            if prev_snap and prev_snap.get("title") == gw_win.title:
+                prev_set = set(prev_snap.get("controls") or [])
+                cur_set = set(controls)
+                added = [c for c in controls if c not in prev_set]
+                removed = len(prev_set - cur_set)
+                if not added and removed == 0:
+                    out_txt = f"UIA '{gw_win.title}': No control changes ({len(controls)} controls active)."
+                elif len(added) < len(controls):
+                    out_txt = (
+                        f"UIA Diff '{gw_win.title}' ({len(controls)} total, {removed} removed):\n"
+                        + "\n".join(f"+ {c}" for c in added[:20])
+                    )
+                else:
+                    out_txt = f"Controls in '{gw_win.title}':\n" + ("\n".join(controls) or "(no named controls found)")
+            else:
+                out_txt = f"Controls in '{gw_win.title}':\n" + ("\n".join(controls) or "(no named controls found)")
+
             return ToolResult(
                 success=True,
-                output=f"Controls in '{gw_win.title}':\n" + ("\n".join(unique) or "(no named controls found)"),
+                output=out_txt,
                 data={
                     "window_title": gw_win.title,
-                    "controls": unique,
-                    "elements": elements[:45],
+                    "controls": controls,
+                    "elements": elements[:30],
                     "evidence_level": "observed",
                 },
                 verified=True,
@@ -529,17 +569,27 @@ class DesktopAutomationTool:
                 after_names = set(self._safe_uia_text(c) for c in uia_win.descendants()[:50])
             except Exception:
                 after_names = before_names
-            state_changed = (after_title != before_title) or (after_names != before_names)
+            added_names = sorted(n for n in (after_names - before_names) if n)
+            title_changed = after_title != before_title
+            state_changed = title_changed or (after_names != before_names)
+            diff_bits = []
+            if title_changed:
+                diff_bits.append(f"Title->{after_title!r}")
+            if added_names:
+                diff_bits.append("+" + ", ".join(added_names[:6]))
+            diff_note = f" | Diff: {'; '.join(diff_bits)}" if diff_bits else ""
             return ToolResult(
                 success=True,
-                output=f"Clicked [{ctype}] '{matched_name}' in {app_name} via UIA.",
+                output=f"Clicked [{ctype}] '{matched_name}' in {app_name} via UIA (state_changed={state_changed}){diff_note}.",
                 data={
                     "control_type": ctype,
                     "control_name": matched_name,
+                    "window_title": after_title,
                     "state_changed": state_changed,
+                    "added_controls": added_names[:10],
                     "evidence_level": "app_state_achieved" if (state_changed or used_invoke) else "input_issued",
                 },
-                verified=bool(state_changed or used_invoke),
+                verified=bool(state_changed),
             )
         except Exception as e:
             return ToolResult(success=False, error=f"UIA click failed: {e}")
@@ -927,8 +977,10 @@ class DesktopAutomationTool:
                 data={
                     "status": "staged",
                     "requires_approval": True,
+                    "recipient": recipient,
                     "recipient_confirmed": True,
                     "draft_observed": draft_observed,
+                    "draft_text": message if draft_observed else "",
                     "evidence_level": "app_state_achieved" if draft_observed else "input_issued",
                 },
                 verified=bool(draft_observed),
@@ -970,6 +1022,7 @@ class DesktopAutomationTool:
                 "recipient": recipient,
                 "recipient_confirmed": True,
                 "outgoing_observed": outgoing_observed,
+                "new_outgoing_messages": [message] if outgoing_observed else [],
                 "evidence_level": "consequential_completed" if outgoing_observed else "input_issued",
             },
             verified=bool(outgoing_observed),

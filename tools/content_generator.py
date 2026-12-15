@@ -50,10 +50,7 @@ _SECTION_WRITE_TEMPLATE = (
 
 
 class ContentGeneratorTool:
-    DESCRIPTION = (
-        "Generate substantive, validated Markdown content (notes, reports, slide outlines, summaries) "
-        "before creating Word, PowerPoint, or PDF documents."
-    )
+    DESCRIPTION = "Generate validated Markdown notes, reports, or slide outlines for document creation."
     CAPABILITIES = ["generate_document_content", "generate_slide_outline", "sectioned_long_generation"]
     SIDE_EFFECTS = "local_llm_inference_only"
     VERIFICATION_CAPABILITIES = ["context_aware_content_validation", "topic_relevance", "no_unresolved_templates"]
@@ -62,25 +59,11 @@ class ContentGeneratorTool:
         "type": "object",
         "required": ["topic"],
         "properties": {
-            "topic": {"type": "string", "description": "Subject or full prompt for content generation."},
-            "style": {
-                "type": "string",
-                "enum": ["notes", "report", "slides", "summary", "essay"],
-                "description": "Content format (default notes).",
-            },
-            "length": {
-                "type": "string",
-                "enum": ["short", "medium", "long"],
-                "description": "Target depth (default medium).",
-            },
-            "extra_instructions": {
-                "type": "string",
-                "description": "Specific constraints (e.g. '7 content slides', table columns, source data).",
-            },
-            "sectioned": {
-                "type": "boolean",
-                "description": "Generate very long documents section-by-section so valid sections are never regenerated.",
-            },
+            "topic": {"type": "string", "description": "Document topic/prompt."},
+            "style": {"type": "string", "enum": ["notes", "report", "slides", "summary", "essay"]},
+            "length": {"type": "string", "enum": ["short", "medium", "long"]},
+            "extra_instructions": {"type": "string", "description": "Slide count, columns, or constraints."},
+            "sectioned": {"type": "boolean"},
         },
     }
 

@@ -63,7 +63,7 @@ from core.task_manager import TaskState
 from core.verifier import VerificationEngine, VerificationReport
 from memory.database import db
 from memory.logger import logger
-from safety.security import AuthorizationLedger, PermissionLevel, SecurityEngine
+from safety.security import AuthorizationLedger, PermissionLevel, SecurityEngine, SideEffectCategory
 from tools.registry import ToolRegistry, ToolResult
 
 CHAT_SYSTEM_PROMPT = build_chat_system_prompt(ResponseMode.DETAILED_EXPLANATION)
@@ -555,6 +555,88 @@ class Orchestrator:
                     contract=contract.to_dict(),
                     response_mode=contract.response_mode,
                 )
+
+            if contract.fast_path.get("kind") == "deterministic_navigate":
+                target_url = str(contract.fast_path.get("url") or "").strip()
+                emit({"type": "task_stage", "stage": "executing", "message": f"Navigating to {target_url}..."})
+                self._push_activity(ctx, emit, f"Opening {target_url}", "running")
+                actual_tool, res, gate_status, exec_params, dur_step = self._execute_validated_tool(
+                    ctx=ctx,
+                    step_num=1,
+                    tool_name="browser_control",
+                    raw_args={"action": "navigate", "url": target_url},
+                    emit=emit,
+                    iteration=1,
+                    rec_engine=rec_engine,
+                    check_contract=True,
+                    skip_duplicate_check=True,
+                )
+                if gate_status in ("security_blocked", "permission_denied"):
+                    self._push_activity(ctx, emit, f"Blocked navigating to {target_url}", "failed", res.error)
+                    return ExecutionResult(command=effective_command, success=False, error=res.error, final_output=res.error, total_duration_ms=int((time.perf_counter() - t0) * 1000), activity=list(ctx.activity), contract=contract.to_dict())
+                step_rec = [{"step_number": 1, "tool_name": actual_tool, "params": exec_params, "success": res.success, "output": res.output, "error": res.error, "duration_ms": dur_step, "data": res.data or {}, "verified": res.verified}]
+                if (res.data or {}).get("auth_required"):
+                    ctx.paused_for_auth = True
+                    ctx.auth_block_reason = f"Blocked by authentication requirement at {(res.data or {}).get('url') or target_url}."
+                    return self._finalize_result(effective_command, ctx, step_rec, ctx.auth_block_reason, emit=emit, timings={"inference_calls": 0})
+                self._push_activity(ctx, emit, f"Loaded {target_url}" if res.success else f"Failed loading {target_url}", "completed" if res.success else "failed")
+                ans = f"Opened **{target_url}** ({(res.data or {}).get('title') or (res.data or {}).get('url') or target_url})." if res.success else f"Could not load {target_url}: {res.error}"
+                return self._finalize_result(effective_command, ctx, step_rec, ans, emit=emit, timings={"inference_calls": 0}, explicit_error="" if res.success else res.error)
+
+            if contract.fast_path.get("kind") == "deterministic_desktop_action":
+                fp_d = contract.fast_path
+                da_args: dict[str, Any] = {"action": fp_d["action"]}
+                if fp_d.get("app_name"):
+                    da_args["app_name"] = fp_d["app_name"]
+                if fp_d.get("arrangement"):
+                    da_args["arrangement"] = fp_d["arrangement"]
+                lbl = self._friendly_step_label("desktop_automation", da_args)
+                emit({"type": "task_stage", "stage": "executing", "message": lbl})
+                self._push_activity(ctx, emit, lbl, "running")
+                actual_tool, res, gate_status, exec_params, dur_step = self._execute_validated_tool(
+                    ctx=ctx,
+                    step_num=1,
+                    tool_name="desktop_automation",
+                    raw_args=da_args,
+                    emit=emit,
+                    iteration=1,
+                    rec_engine=None,
+                    check_contract=True,
+                )
+                if gate_status in ("security_blocked", "permission_denied"):
+                    self._push_activity(ctx, emit, lbl, "failed", res.error)
+                    return ExecutionResult(command=effective_command, success=False, error=res.error, final_output=res.error, total_duration_ms=int((time.perf_counter() - t0) * 1000), activity=list(ctx.activity), contract=contract.to_dict())
+                step_rec = [{"step_number": 1, "tool_name": actual_tool, "params": exec_params, "success": res.success, "output": res.output, "error": res.error, "duration_ms": dur_step, "data": res.data or {}, "verified": res.verified}]
+                self._push_activity(ctx, emit, lbl, "completed" if res.success else "failed", res.error)
+                ans = res.output if res.success else f"Desktop action failed: {res.error}"
+                return self._finalize_result(effective_command, ctx, step_rec, ans, emit=emit, timings={"inference_calls": 0}, explicit_error="" if res.success else res.error)
+
+            if contract.fast_path.get("kind") == "deterministic_file_action":
+                fp_f = contract.fast_path
+                fm_args: dict[str, Any] = {"operation": fp_f["operation"]}
+                for k in ("directory", "filename", "query"):
+                    if fp_f.get(k):
+                        fm_args[k] = fp_f[k]
+                lbl = self._friendly_step_label("file_manager", fm_args)
+                emit({"type": "task_stage", "stage": "executing", "message": lbl})
+                self._push_activity(ctx, emit, lbl, "running")
+                actual_tool, res, gate_status, exec_params, dur_step = self._execute_validated_tool(
+                    ctx=ctx,
+                    step_num=1,
+                    tool_name="file_manager",
+                    raw_args=fm_args,
+                    emit=emit,
+                    iteration=1,
+                    rec_engine=None,
+                    check_contract=True,
+                )
+                if gate_status in ("security_blocked", "permission_denied"):
+                    self._push_activity(ctx, emit, lbl, "failed", res.error)
+                    return ExecutionResult(command=effective_command, success=False, error=res.error, final_output=res.error, total_duration_ms=int((time.perf_counter() - t0) * 1000), activity=list(ctx.activity), contract=contract.to_dict())
+                step_rec = [{"step_number": 1, "tool_name": actual_tool, "params": exec_params, "success": res.success, "output": res.output, "error": res.error, "duration_ms": dur_step, "data": res.data or {}, "verified": res.verified}]
+                self._push_activity(ctx, emit, lbl, "completed" if res.success else "failed", res.error)
+                ans = res.output if res.success else f"File operation failed: {res.error}"
+                return self._finalize_result(effective_command, ctx, step_rec, ans, emit=emit, timings={"inference_calls": 0}, explicit_error="" if res.success else res.error)
 
             # ── Direct Objective-Driven Media Playback Pipeline ───────────────
             if contract.fast_path.get("kind") == "direct_media":
@@ -1551,6 +1633,11 @@ class Orchestrator:
         """Update structured runtime observation state from latest tool output cleanly."""
         data = res.data if isinstance(res.data, dict) else {}
         ctx_upd = res.context_updates if isinstance(res.context_updates, dict) else {}
+        prev_url = str(ctx.op_context.get("url") or "")
+        new_url = str(data.get("current_url") or ctx_upd.get("current_url") or data.get("url") or ctx_upd.get("url") or "")
+        if new_url and prev_url and new_url != prev_url:
+            for stale_k in ("active_chat_header", "verified_target", "recipient", "staged_payload", "message_prepared", "page_is_messaging_or_form", "focused_is_composer", "focused_is_form", "focused_is_search", "focused_known"):
+                ctx.op_context.pop(stale_k, None)
         for k in ("current_url", "page_state", "url", "origin", "title"):
             v = data.get(k) or ctx_upd.get(k)
             if v:
@@ -1599,6 +1686,18 @@ class Orchestrator:
             ctx.op_context["interactive_elements"] = el_map
             if has_send_or_submit and has_textbox:
                 ctx.op_context["page_is_messaging_or_form"] = True
+        foc = data.get("focused")
+        if isinstance(foc, dict) and (foc.get("role") or foc.get("tag") or foc.get("id") or foc.get("name")):
+            ctx.op_context["focused_known"] = True
+            is_search = bool(foc.get("is_search"))
+            is_edit = bool(foc.get("is_editable"))
+            fname = str(foc.get("name") or "").lower()
+            ctx.op_context["focused_is_search"] = is_search
+            ctx.op_context["focused_is_form"] = is_edit and not is_search
+            ctx.op_context["focused_is_composer"] = is_edit and not is_search and (
+                bool(ctx.op_context.get("page_is_messaging_or_form"))
+                or any(w in fname for w in ("message", "chat", "reply", "comment", "post", "composer"))
+            )
         if tool_name == "browser_control" and str(params.get("action") or "").lower() == "fill" and params.get("value"):
             ctx.op_context["staged_payload"] = str(params["value"])
             if data.get("readback_matched") or data.get("evidence_level") == "input_accepted":
@@ -1667,12 +1766,13 @@ class Orchestrator:
             auth_ledger=ctx.auth_ledger,
         )
 
-        # Action-level idempotency ledger: never duplicate an already-succeeded consequential send/submit/delete
+        # Unified side-effect ledger: never duplicate an already-committed OR uncertainly-committed consequential action
         action_name = str(validated_args.get("action") or validated_args.get("operation") or "").strip().lower()
         target_id = str(
             ctx.op_context.get("recipient")
             or ctx.op_context.get("active_chat_header")
             or validated_args.get("recipient")
+            or getattr(sec, "bound_target", "")
             or validated_args.get("element_id")
             or validated_args.get("selector")
             or validated_args.get("control_name")
@@ -1680,17 +1780,37 @@ class Orchestrator:
             or validated_args.get("filename")
             or ""
         ).strip().lower()
-        payload_txt = str(validated_args.get("message") or validated_args.get("value") or validated_args.get("content") or "").strip()
+        payload_txt = str(
+            validated_args.get("message")
+            or validated_args.get("value")
+            or validated_args.get("content")
+            or ctx.op_context.get("staged_payload")
+            or ""
+        ).strip()
         payload_dig = hashlib.sha256(payload_txt.encode("utf-8", errors="ignore")).hexdigest()[:16] if payload_txt else ""
         origin_app = str(ctx.op_context.get("origin") or validated_args.get("app_name") or ctx.op_context.get("app_name") or "").strip().lower()
-        is_conseq_effect = (
-            getattr(sec, "effect_type", "") in ("send_or_submit", "desktop_message", "destructive_filesystem")
-            or (tool_name == "desktop_automation" and action_name == "whatsapp_message" and bool(validated_args.get("send_now")))
-        )
+        effect_cat = str(getattr(sec, "effect_category", "") or classify_action_effect(tool_name, validated_args, context=ctx.op_context))
+        is_conseq_effect = effect_cat in SideEffectCategory.CONSEQUENTIAL_LEDGER_EFFECTS
         ledger_key = ""
         if not skip_duplicate_check and is_conseq_effect and not self.tools.is_action_safe_to_retry(tool_name, validated_args):
-            ledger_key = f"{tool_name}|{action_name}|{origin_app}|{target_id}|{payload_dig}"
-            if ledger_key in ctx.action_ledger:
+            if effect_cat == SideEffectCategory.EXTERNAL_TRANSMIT:
+                ledger_key = f"{effect_cat}|{origin_app}|{target_id}|{payload_dig}"
+            else:
+                ledger_key = f"{tool_name}|{effect_cat}|{action_name}|{origin_app}|{target_id}|{payload_dig}"
+            prior_entry = ctx.action_ledger.get(ledger_key)
+            if prior_entry:
+                p_status = str(prior_entry.get("status") or "committed")
+                if p_status == "uncertain_committed":
+                    obs_note = ""
+                    if tool_name == "browser_control":
+                        bc_inst = self.tools.get_tool("browser_control")
+                        if bc_inst and hasattr(bc_inst, "has_active_page") and bc_inst.has_active_page():
+                            t_obs = {"task_id": ctx.task_id, "origin": ctx.op_context.get("origin", ""), "url": ctx.op_context.get("url", "")}
+                            obs_res = self.tools.execute("browser_control", {"action": "get_state"}, trusted_meta=t_obs)
+                            self._update_op_context(ctx, "browser_control", {"action": "get_state"}, obs_res)
+                            obs_note = f"\n{obs_res.output or obs_res.error}"
+                    unc_err = f"REOBSERVE_REQUIRED: Prior consequential '{effect_cat}' action may already have committed; blind re-execution blocked.{obs_note}"
+                    return tool_name, ToolResult(success=False, error=unc_err, output=unc_err, data={"duplicate_suppressed": True, "uncertain_committed": True, "reobserved": bool(obs_note)}), "reobserve_required", validated_args, 0
                 dup_err = "Duplicate non-idempotent consequential action suppressed (already completed for this target & payload in current task)."
                 return tool_name, ToolResult(success=False, error=dup_err, data={"duplicate_suppressed": True}), "duplicate_blocked", validated_args, 0
 
@@ -1758,13 +1878,29 @@ class Orchestrator:
         self._update_op_context(ctx, tool_name, validated_args, t_res)
 
         if t_res.success:
-            if ledger_key and ((t_res.data or {}).get("evidence_level") == "consequential_completed" or t_res.verified or is_conseq_effect):
-                ctx.action_ledger[ledger_key] = {"step": step_num, "tool": tool_name, "time": time.time()}
+            if ledger_key:
+                ev_lvl = str((t_res.data or {}).get("evidence_level") or "")
+                if effect_cat == SideEffectCategory.EXTERNAL_TRANSMIT and ev_lvl == "input_issued":
+                    ctx.action_ledger[ledger_key] = {"status": "uncertain_committed", "step": step_num, "tool": tool_name, "effect_category": effect_cat, "time": time.time()}
+                elif ev_lvl == "consequential_completed" or t_res.verified or is_conseq_effect:
+                    ctx.action_ledger[ledger_key] = {"status": "committed", "step": step_num, "tool": tool_name, "effect_category": effect_cat, "time": time.time()}
             return tool_name, t_res, "ok", validated_args, dur_ms
 
         # Failure handling + validated recovery path (never bypasses schema/security/contract!)
+        aspec = self.tools.get_action_spec(tool_name, validated_args)
+        if ledger_key and RecoveryEngine._is_potentially_committed_non_idempotent(
+            tool_name, validated_args, t_res.error, action_spec=aspec, context=ctx.op_context
+        ):
+            ctx.action_ledger[ledger_key] = {
+                "status": "uncertain_committed",
+                "step": step_num,
+                "tool": tool_name,
+                "effect_category": effect_cat,
+                "error": t_res.error,
+                "time": time.time(),
+            }
+
         if rec_engine is not None and not ctx.cancel_event.is_set():
-            aspec = self.tools.get_action_spec(tool_name, validated_args)
             should_retry, alt_tool, new_params, note = rec_engine.attempt_recovery(
                 tool_name,
                 tool_name,
@@ -3891,10 +4027,10 @@ class Orchestrator:
             attach_note = "\nATTACHED FILES:\n" + "\n".join(f"- {a.get('name', 'file')}: {a.get('path', '')}" for a in attachments)
 
         contract_block = f"{contract.summary_prompt_block()}\n\n" if contract else ""
-        user_prompt = f"{contract_block}CURRENT OBJECTIVE:\n{command}{attach_note}"
+        ctx_prefix = f"{ctx_snippet}\n\n" if ctx_snippet else ""
+        user_prompt = f"{ctx_prefix}{contract_block}CURRENT OBJECTIVE:\n{command}{attach_note}"
+        # Keep system message 100% static and byte-identical across turns for Ollama KV-cache prefix reuse
         sys_prompt = ORCHESTRATOR_SYSTEM_PROMPT
-        if ctx_snippet:
-            sys_prompt = f"{sys_prompt}\n\n{ctx_snippet}"
 
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": sys_prompt},
@@ -3910,7 +4046,7 @@ class Orchestrator:
             if (contract is None or getattr(contract, "allow_unscoped_tools", False))
             else list(contract.allowed_tools)
         )
-        tool_schemas = self.tools.get_ollama_tools(scoped_names)
+        tool_schemas = self.tools.get_ollama_tools(scoped_names, contract=contract)
 
         is_complex = len(command.split()) > 12 or any(k in command.lower() for k in ("and ", "then ", "compile", "research", "organize", "powerpoint", "spreadsheet", "word"))
         planned_steps = [p.to_dict() for p in contract.plan_steps] if (contract and contract.plan_steps) else (
@@ -3968,14 +4104,22 @@ class Orchestrator:
             emit({"type": "task_stage", "stage": "executing", "message": f"Planning next action (step {iteration})..." if iteration > 1 else "Analyzing task and selecting tools..."})
             _loop_cfg = self._inference_profile_dict()
             _loop_budget = max(1024, int(_loop_cfg.get("num_ctx") or 4096) - min(2048, int(_loop_cfg.get("num_predict") or _loop_cfg.get("max_tokens") or 1200)) - 250)
-            compacted_msgs = self._compact_tool_history(messages, keep_last=2)
-            trimmed_messages = self._trim_messages(compacted_msgs, token_budget=_loop_budget)
+            est_toks = sum(max(8, (len(str(m.get("content") or "")) + len(str(m.get("tool_calls") or "")) + 3) // 4) for m in messages)
+            if est_toks <= _loop_budget:
+                # Preserve exact append-only message prefix so Ollama KV cache stays hot across turns
+                trimmed_messages = [
+                    {k: v for k, v in m.items() if k not in ("_protected", "_truncatable")}
+                    for m in messages
+                ]
+            else:
+                compacted_msgs = self._compact_tool_history(messages, keep_last=2)
+                trimmed_messages = self._trim_messages(compacted_msgs, token_budget=_loop_budget)
 
             ctx.inference_calls += 1
             resp = self.inference.chat_with_tools(
                 messages=trimmed_messages,
                 tools=tool_schemas,
-                complex_reasoning=(is_complex and iteration <= 2),
+                complex_reasoning=False,
                 cancel_event=ctx.cancel_event,
             )
             ctx.total_tokens += int(getattr(resp, "tokens_used", 0) or 0)
@@ -4240,10 +4384,11 @@ class Orchestrator:
                     break
 
                 obs = t_res.output if t_res.success else f"ERROR: {t_res.error}"
+                obs_cap = 4200 if actual_tool == "file_manager" else 2600
                 if actual_tool == "content_generator" and len(obs) > 700:
                     obs = obs[:700] + f"\n[Full {len(t_res.output)} chars cached for office_suite auto-injection.]"
-                elif len(obs) > 4800:
-                    obs = obs[:4800] + "\n[... truncated ...]"
+                elif len(obs) > obs_cap:
+                    obs = obs[:obs_cap] + "\n[... truncated ...]"
                 messages.append({"role": "tool", "content": obs})
 
             if halt_loop_now:

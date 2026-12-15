@@ -290,6 +290,7 @@ class TaskContract:
     allowed_tools: list[str] = field(default_factory=list)
     allow_unscoped_tools: bool = False
     forbidden_tools: list[str] = field(default_factory=list)
+    tool_budget: int = 8
     required_outcomes: list[OutcomeRequirement] = field(default_factory=list)
     plan_steps: list[PlanStepContract] = field(default_factory=list)
     canvas_hint: dict[str, Any] = field(default_factory=dict)
@@ -317,6 +318,11 @@ class TaskContract:
     ambiguities: list[str] = field(default_factory=list)
     verification_requirements: list[str] = field(default_factory=list)
     contract_id: str = field(default_factory=lambda: f"ctr-{uuid.uuid4().hex[:8]}")
+
+    def __post_init__(self) -> None:
+        self.tool_budget = min(max(1, int(getattr(self, "tool_budget", 8) or 8)), 10)
+        if self.allowed_tools and len(self.allowed_tools) > self.tool_budget:
+            self.allowed_tools = list(self.allowed_tools[: self.tool_budget])
 
     def validate(self) -> tuple[bool, list[str]]:
         """
@@ -404,6 +410,11 @@ class TaskContract:
             # Strictly honor forbidden_tools over permissive overlaps
             self.allowed_tools = [t for t in self.allowed_tools if t not in forbidden_set]
             allowed_set -= forbidden_set
+
+        self.tool_budget = min(max(1, int(getattr(self, "tool_budget", 8) or 8)), 10)
+        if self.allowed_tools and len(self.allowed_tools) > self.tool_budget:
+            self.allowed_tools = list(self.allowed_tools[: self.tool_budget])
+            allowed_set = set(self.allowed_tools)
 
         # Ensure pure conversational/code-gen intents never retain consequential tools unless explicit
         if self.intent in (IntentCategory.GENERAL_CONVERSATION, IntentCategory.KNOWLEDGE_EXPLANATION, IntentCategory.CODE_GENERATION):
@@ -630,6 +641,7 @@ class TaskContract:
             "constraints": dict(self.constraints),
             "allowed_tools": list(self.allowed_tools),
             "forbidden_tools": list(self.forbidden_tools),
+            "tool_budget": int(self.tool_budget),
             "required_outcomes": [o.to_dict() for o in self.required_outcomes],
             "plan_steps": [p.to_dict() for p in self.plan_steps],
             "canvas_hint": dict(self.canvas_hint or {}),

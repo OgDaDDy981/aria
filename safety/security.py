@@ -35,6 +35,52 @@ class PermissionLevel:
     BLOCK = "block"
 
 
+class SideEffectCategory:
+    """Authoritative shared taxonomy of action side-effect categories across tools, security, recovery, and orchestrator."""
+
+    READ_ONLY = "read_only"
+    NAVIGATION = "navigation"
+    UI_INPUT = "ui_input"
+    MEDIA_CONTROL = "media_control"
+    EXTERNAL_TRANSMIT = "external_transmit"
+    FILE_WRITE = "file_write"
+    FILE_MOVE = "file_move"
+    FILE_DELETE = "file_delete"
+    PROCESS_CONTROL = "process_control"
+    CODE_EXEC = "code_exec"
+    PACKAGE_INSTALL = "package_install"
+    AMBIGUOUS_INTERACTIVE = "ambiguous_interactive"
+
+    NON_IDEMPOTENT_EFFECTS = frozenset({
+        EXTERNAL_TRANSMIT,
+        FILE_WRITE,
+        FILE_MOVE,
+        FILE_DELETE,
+        PROCESS_CONTROL,
+        PACKAGE_INSTALL,
+        AMBIGUOUS_INTERACTIVE,
+    })
+
+    CONSEQUENTIAL_LEDGER_EFFECTS = frozenset({
+        EXTERNAL_TRANSMIT,
+        FILE_WRITE,
+        FILE_MOVE,
+        FILE_DELETE,
+        PROCESS_CONTROL,
+        PACKAGE_INSTALL,
+        AMBIGUOUS_INTERACTIVE,
+    })
+
+    HIGH_RISK_CONFIRM_EFFECTS = frozenset({
+        EXTERNAL_TRANSMIT,
+        FILE_DELETE,
+        FILE_MOVE,
+        PROCESS_CONTROL,
+        PACKAGE_INSTALL,
+        AMBIGUOUS_INTERACTIVE,
+    })
+
+
 @dataclass
 class ValidationResult:
     allowed: bool
@@ -42,6 +88,7 @@ class ValidationResult:
     reason: str = ""
     risk_level: str = "low"
     effect_type: str = "read"
+    effect_category: str = SideEffectCategory.READ_ONLY
     effect_fingerprint: str = ""
     bound_target: str = ""
 
@@ -49,14 +96,26 @@ class ValidationResult:
 _CONSEQUENTIAL_CONTROL_RE = re.compile(
     r"\b(?:send|submit|post|publish|tweet|comment|share|reply|forward|dispatch|dm|"
     r"buy|purchase|order|checkout|pay|confirm|delete|remove|erase|deactivate|"
-    r"unsubscribe|disconnect|transfer|grant|revoke|save\s+changes|update\s+profile|"
-    r"change\s+password|sign\s+out|log\s+out|apply|accept\s+and\s+submit)\b",
+    r"unsubscribe|disconnect|transfer|grant|revoke|save(?:\s+(?:changes|preferences|settings|profile))?(?!\s+(?:as\s+)?draft)|"
+    r"update\s+profile|change\s+password|sign\s+out|log\s+out|apply|accept\s+and\s+submit)\b",
     re.IGNORECASE,
 )
 
 _SAFE_INSPECT_CONTROL_RE = re.compile(
-    r"\b(?:search|filter|next|prev|previous|back|close|cancel|dismiss|expand|collapse|"
-    r"menu|tab|home|profile|messages|inbox|chats|notifications|settings|play|pause|mute|skip)\b",
+    r"\b(?:search|filter|prev|previous|back|close|cancel|dismiss|expand|collapse|"
+    r"menu|tab|home|profile|messages|inbox|chats|notifications|settings|play|pause|mute|skip|"
+    r"display\s+controls|refresh|reload|details|info|view)\b",
+    re.IGNORECASE,
+)
+
+_AMBIGUOUS_CONTROL_RE = re.compile(
+    r"^(?:ok|okay|yes|confirm|continue|proceed|done|apply|accept|allow|agree|finish|go|next|action|button|click)$",
+    re.IGNORECASE,
+)
+
+_SAFE_NAV_SHORTCUT_RE = re.compile(
+    r"^(?:ctrl\+f|ctrl\+c|ctrl\+a|ctrl\+l|ctrl\+tab|ctrl\+shift\+tab|esc|escape|tab|shift\+tab|"
+    r"up|down|left|right|home|end|pageup|pagedown|f5)$",
     re.IGNORECASE,
 )
 
@@ -69,6 +128,123 @@ _SUBMIT_KEY_RE = re.compile(
     r"^(?:enter|return|ctrl\+enter|control\+enter|space)$",
     re.IGNORECASE,
 )
+
+
+def classify_action_effect(
+    tool_name: str,
+    params: dict[str, Any] | None = None,
+    *,
+    context: dict[str, Any] | None = None,
+    action_spec: dict[str, Any] | None = None,
+) -> str:
+    """Classify any tool invocation into a canonical SideEffectCategory."""
+    p = params or {}
+    ctx = context or {}
+    act = str(p.get("action") or p.get("operation") or p.get("mode") or "").lower().strip()
+
+    if tool_name == "system_info":
+        return SideEffectCategory.READ_ONLY
+    if tool_name in ("visualizer", "content_generator"):
+        return SideEffectCategory.READ_ONLY
+    if tool_name == "code_runner":
+        return SideEffectCategory.PACKAGE_INSTALL if p.get("packages") else SideEffectCategory.CODE_EXEC
+    if tool_name == "file_manager":
+        if act in ("list", "search", "find", "exists", "read", "read_pdf", "inspect", "duplicates", "organize_preview"):
+            return SideEffectCategory.READ_ONLY
+        if act in ("delete", "remove", "unlink", "rmdir"):
+            return SideEffectCategory.FILE_DELETE
+        if act in ("move", "rename", "organize_apply"):
+            return SideEffectCategory.FILE_MOVE
+        return SideEffectCategory.FILE_WRITE
+    if tool_name == "office_suite":
+        return SideEffectCategory.FILE_WRITE
+    if tool_name in ("app_launcher", "desktop_automation"):
+        if act in ("list_windows", "inspect_controls", "capture_and_read"):
+            return SideEffectCategory.READ_ONLY
+        if act in ("open_app", "focus_window", "arrange_window"):
+            return SideEffectCategory.NAVIGATION
+        if act in ("close_app", "kill_app"):
+            return SideEffectCategory.PROCESS_CONTROL
+        if act in ("whatsapp_message", "send_whatsapp"):
+            return SideEffectCategory.EXTERNAL_TRANSMIT if p.get("send_now", False) else SideEffectCategory.UI_INPUT
+        if act == "click_control":
+            ctrl = str(p.get("control_name") or "").strip()
+            if _CONSEQUENTIAL_CONTROL_RE.search(ctrl):
+                return SideEffectCategory.EXTERNAL_TRANSMIT
+            if not ctrl or _AMBIGUOUS_CONTROL_RE.match(ctrl):
+                return SideEffectCategory.AMBIGUOUS_INTERACTIVE
+            return SideEffectCategory.UI_INPUT
+        if act == "shortcut":
+            sc = str(p.get("shortcut") or "").strip().lower()
+            if _DESTRUCTIVE_SHORTCUT_RE.match(sc):
+                return SideEffectCategory.PROCESS_CONTROL
+            if _SUBMIT_KEY_RE.match(sc) and ctx.get("is_messaging_or_form"):
+                return SideEffectCategory.EXTERNAL_TRANSMIT
+            if sc and not _SAFE_NAV_SHORTCUT_RE.match(sc):
+                return SideEffectCategory.AMBIGUOUS_INTERACTIVE
+            return SideEffectCategory.UI_INPUT
+        if act == "type_text":
+            return SideEffectCategory.UI_INPUT
+        if act == "dismiss_dialog":
+            return SideEffectCategory.UI_INPUT
+    if tool_name == "browser_control":
+        if act in ("search_extract", "extract_page", "get_state", "screenshot"):
+            return SideEffectCategory.READ_ONLY
+        if act in ("navigate", "open_url", "search_site", "scroll", "wait_for", "switch_tab", "search_and_select", "close"):
+            return SideEffectCategory.NAVIGATION
+        if act == "media_control":
+            return SideEffectCategory.MEDIA_CONTROL
+        if act == "download_file":
+            return SideEffectCategory.FILE_WRITE
+        if act in ("send_message", "submit_form", "click_submit"):
+            return SideEffectCategory.EXTERNAL_TRANSMIT
+        if act == "select_option":
+            return SideEffectCategory.UI_INPUT
+        if act == "fill":
+            return SideEffectCategory.EXTERNAL_TRANSMIT if (p.get("submit") or p.get("press_enter")) and not ctx.get("focused_is_search") else SideEffectCategory.UI_INPUT
+        if act == "click":
+            el_id = str(p.get("element_id") or "").strip()
+            el_map = ctx.get("interactive_elements") if isinstance(ctx.get("interactive_elements"), dict) else {}
+            el_meta = el_map.get(el_id) if el_id else {}
+            resolved_name = str(p.get("name") or (el_meta or {}).get("name") or ctx.get("target_label") or "").strip()
+            target_desc = " ".join(
+                str(x or "")
+                for x in (
+                    p.get("name"),
+                    (el_meta or {}).get("name"),
+                    p.get("selector"),
+                    el_id,
+                    p.get("role") or (el_meta or {}).get("role"),
+                    (el_meta or {}).get("type"),
+                    ctx.get("target_label"),
+                    ctx.get("effect_hint"),
+                )
+            ).strip()
+            if p.get("submit") or _CONSEQUENTIAL_CONTROL_RE.search(target_desc):
+                return SideEffectCategory.EXTERNAL_TRANSMIT
+            unknown_ref = bool(el_id and el_map and el_id not in el_map and not p.get("name"))
+            if ctx.get("ambiguous_effect") or not resolved_name or unknown_ref or _AMBIGUOUS_CONTROL_RE.match(resolved_name):
+                return SideEffectCategory.AMBIGUOUS_INTERACTIVE
+            return SideEffectCategory.UI_INPUT
+        if act == "press":
+            key = str(p.get("key") or "").strip()
+            if _SUBMIT_KEY_RE.match(key):
+                if p.get("submit"):
+                    return SideEffectCategory.EXTERNAL_TRANSMIT
+                if (
+                    ctx.get("focused_is_composer")
+                    or ctx.get("focused_is_form")
+                    or ctx.get("page_is_messaging_or_form")
+                    or ctx.get("message_prepared")
+                ) and not ctx.get("focused_is_search"):
+                    return SideEffectCategory.EXTERNAL_TRANSMIT
+                if not ctx.get("focused_known") and not ctx.get("focused_is_search"):
+                    return SideEffectCategory.AMBIGUOUS_INTERACTIVE
+            return SideEffectCategory.UI_INPUT
+
+    if action_spec and action_spec.get("effect_category"):
+        return str(action_spec["effect_category"])
+    return SideEffectCategory.READ_ONLY
 
 
 class AuthorizationLedger:
@@ -420,6 +596,7 @@ class SecurityEngine:
             origin_or_app: str,
             bound_target: str,
             payload: str = "",
+            effect_category: str = SideEffectCategory.AMBIGUOUS_INTERACTIVE,
         ) -> ValidationResult:
             fp = AuthorizationLedger.build_fingerprint(
                 task_id=task_id,
@@ -434,6 +611,7 @@ class SecurityEngine:
                     f"Authorized by bound task grant ({effect_type})",
                     risk_level=risk_level,
                     effect_type=effect_type,
+                    effect_category=effect_category,
                     effect_fingerprint=fp,
                     bound_target=bound_target,
                 )
@@ -441,9 +619,12 @@ class SecurityEngine:
                 True, PermissionLevel.ASK, reason,
                 risk_level=risk_level,
                 effect_type=effect_type,
+                effect_category=effect_category,
                 effect_fingerprint=fp,
                 bound_target=bound_target,
             )
+
+        effect_cat = classify_action_effect(tool_name, params, context=ctx)
 
         if tool_name == "file_manager":
             op = str(params.get("operation", "list")).lower()
@@ -452,17 +633,18 @@ class SecurityEngine:
                 if target:
                     ok, reason = self.sandbox.validate_path(str(self.sandbox.resolve_safe_path(target)), op)
                     if not ok:
-                        return ValidationResult(False, PermissionLevel.BLOCK, reason, risk_level="critical")
-                return ValidationResult(True, PermissionLevel.AUTO, "Read/inspect operation", risk_level="low", effect_type="read")
+                        return ValidationResult(False, PermissionLevel.BLOCK, reason, risk_level="critical", effect_category=SideEffectCategory.READ_ONLY)
+                return ValidationResult(True, PermissionLevel.AUTO, "Read/inspect operation", risk_level="low", effect_type="read", effect_category=SideEffectCategory.READ_ONLY)
             if do_not_overwrite and op in ("create", "write", "move", "rename", "copy"):
                 chk_path = self.sandbox.resolve_safe_path(str(params.get("destination") or target))
                 if chk_path.exists() and chk_path.is_file() and chk_path.stat().st_size > 0:
-                    return ValidationResult(False, PermissionLevel.BLOCK, f"Blocked by exclusion: overwriting existing file '{chk_path.name}' is prohibited.", risk_level="high")
+                    return ValidationResult(False, PermissionLevel.BLOCK, f"Blocked by exclusion: overwriting existing file '{chk_path.name}' is prohibited.", risk_level="high", effect_category=effect_cat)
             if exclusions & {"do_not_delete"} and op in ("delete", "remove", "unlink", "rmdir"):
-                return ValidationResult(False, PermissionLevel.BLOCK, "Blocked by exclusion: file deletion is prohibited.", risk_level="high")
+                return ValidationResult(False, PermissionLevel.BLOCK, "Blocked by exclusion: file deletion is prohibited.", risk_level="high", effect_category=SideEffectCategory.FILE_DELETE)
             vr = self.validate_file_operation(op, target)
+            vr.effect_category = effect_cat
             if vr.permission == PermissionLevel.ASK:
-                return _finalize_ask(vr.reason, vr.risk_level, f"file:{op}", "filesystem", target, str(params.get("content") or ""))
+                return _finalize_ask(vr.reason, vr.risk_level, f"file:{op}", "filesystem", target, str(params.get("content") or ""), effect_category=effect_cat)
             return vr
 
         if tool_name == "office_suite":
@@ -471,10 +653,11 @@ class SecurityEngine:
             if do_not_overwrite and mode == "create":
                 chk_path = self.sandbox.resolve_safe_path(fn)
                 if chk_path.exists() and chk_path.is_file() and chk_path.stat().st_size > 0:
-                    return ValidationResult(False, PermissionLevel.BLOCK, f"Blocked by exclusion: overwriting '{chk_path.name}' is prohibited.", risk_level="high")
+                    return ValidationResult(False, PermissionLevel.BLOCK, f"Blocked by exclusion: overwriting '{chk_path.name}' is prohibited.", risk_level="high", effect_category=SideEffectCategory.FILE_WRITE)
             vr = self.validate_file_operation("create" if mode == "create" else "write", fn)
+            vr.effect_category = SideEffectCategory.FILE_WRITE
             if vr.permission == PermissionLevel.ASK:
-                return _finalize_ask(vr.reason, vr.risk_level, f"office:{mode}", "office_suite", fn)
+                return _finalize_ask(vr.reason, vr.risk_level, f"office:{mode}", "office_suite", fn, effect_category=SideEffectCategory.FILE_WRITE)
             return vr
 
         if tool_name == "code_runner":
@@ -485,10 +668,11 @@ class SecurityEngine:
                 return _finalize_ask(
                     f"Install Python packages: {', '.join(str(p) for p in packages)}",
                     "high", "install_packages", "code_runner", ",".join(str(p) for p in packages),
+                    effect_category=SideEffectCategory.PACKAGE_INSTALL,
                 )
-            if lang in ("c", "cpp", "c++"):
-                return self.validate_c_code(code)
-            return self.validate_python_code(code)
+            vr = self.validate_c_code(code) if lang in ("c", "cpp", "c++") else self.validate_python_code(code)
+            vr.effect_category = SideEffectCategory.CODE_EXEC
+            return vr
 
         if tool_name == "app_launcher" or tool_name == "desktop_automation":
             action = str(params.get("action", "open_app")).lower()
@@ -498,44 +682,58 @@ class SecurityEngine:
             if action in ("whatsapp_message", "send_whatsapp"):
                 if params.get("send_now", False):
                     if do_not_send:
-                        return ValidationResult(False, PermissionLevel.BLOCK, "Blocked by user exclusion: sending message is prohibited (prepare/draft only).", risk_level="high")
+                        return ValidationResult(False, PermissionLevel.BLOCK, "Blocked by user exclusion: sending message is prohibited (prepare/draft only).", risk_level="high", effect_category=SideEffectCategory.EXTERNAL_TRANSMIT)
                     rec = str(params.get("recipient") or "contact")
                     msg = str(params.get("message") or "")
                     return _finalize_ask(
                         f"Send external WhatsApp message to '{rec}'",
                         "high", "send_message", "whatsapp", rec, msg,
+                        effect_category=SideEffectCategory.EXTERNAL_TRANSMIT,
                     )
-                return ValidationResult(True, PermissionLevel.AUTO, "Stage draft without sending", risk_level="low", effect_type="prepare")
+                return ValidationResult(True, PermissionLevel.AUTO, "Stage draft without sending", risk_level="low", effect_type="prepare", effect_category=SideEffectCategory.UI_INPUT)
             if action in ("close_app", "kill_app"):
-                return _finalize_ask(f"Close running application '{app}'", "medium", "close_app", app, app)
+                return _finalize_ask(f"Close running application '{app}'", "medium", "close_app", app, app, effect_category=SideEffectCategory.PROCESS_CONTROL)
             if action == "open_app":
-                return self.validate_app_launch(app)
-            if action == "click_control" and _CONSEQUENTIAL_CONTROL_RE.search(ctrl):
-                if do_not_send and re.search(r"\b(?:send|submit|post|publish|reply)\b", ctrl, re.IGNORECASE):
-                    return ValidationResult(False, PermissionLevel.BLOCK, f"Blocked by user exclusion: clicking '{ctrl}' would transmit/submit.", risk_level="high")
-                return _finalize_ask(
-                    f"Click consequential desktop control '{ctrl}' in '{app or 'active window'}'",
-                    "high", "desktop_consequential_click", app or "desktop", ctrl,
-                )
+                vr = self.validate_app_launch(app)
+                vr.effect_category = SideEffectCategory.NAVIGATION
+                return vr
+            if action == "click_control":
+                is_conseq_ctrl = bool(_CONSEQUENTIAL_CONTROL_RE.search(ctrl))
+                is_ambig_ctrl = (not ctrl) or bool(_AMBIGUOUS_CONTROL_RE.match(ctrl))
+                if is_conseq_ctrl or is_ambig_ctrl:
+                    if do_not_send and re.search(r"\b(?:send|submit|post|publish|reply)\b", ctrl, re.IGNORECASE):
+                        return ValidationResult(False, PermissionLevel.BLOCK, f"Blocked by user exclusion: clicking '{ctrl}' would transmit/submit.", risk_level="high", effect_category=SideEffectCategory.EXTERNAL_TRANSMIT)
+                    reason_c = (
+                        f"Click consequential desktop control '{ctrl}' in '{app or 'active window'}'"
+                        if is_conseq_ctrl
+                        else f"Confirm unknown/ambiguous desktop control '{ctrl or '<unlabeled>'}' in '{app or 'active window'}'"
+                    )
+                    cat_c = SideEffectCategory.EXTERNAL_TRANSMIT if is_conseq_ctrl else SideEffectCategory.AMBIGUOUS_INTERACTIVE
+                    return _finalize_ask(reason_c, "high" if is_conseq_ctrl else "medium", "desktop_consequential_click", app or "desktop", ctrl or "unknown_control", effect_category=cat_c)
             if action == "shortcut":
                 if do_not_send and _SUBMIT_KEY_RE.match(sc) and ctx.get("is_messaging_or_form"):
-                    return ValidationResult(False, PermissionLevel.BLOCK, f"Blocked by user exclusion: shortcut '{sc}' would transmit/submit.", risk_level="high")
-                if _DESTRUCTIVE_SHORTCUT_RE.match(sc) or (_SUBMIT_KEY_RE.match(sc) and ctx.get("is_messaging_or_form")):
+                    return ValidationResult(False, PermissionLevel.BLOCK, f"Blocked by user exclusion: shortcut '{sc}' would transmit/submit.", risk_level="high", effect_category=SideEffectCategory.EXTERNAL_TRANSMIT)
+                if _DESTRUCTIVE_SHORTCUT_RE.match(sc) or (_SUBMIT_KEY_RE.match(sc) and ctx.get("is_messaging_or_form")) or (sc and not _SAFE_NAV_SHORTCUT_RE.match(sc)):
+                    cat_s = SideEffectCategory.PROCESS_CONTROL if _DESTRUCTIVE_SHORTCUT_RE.match(sc) else (SideEffectCategory.EXTERNAL_TRANSMIT if _SUBMIT_KEY_RE.match(sc) else SideEffectCategory.AMBIGUOUS_INTERACTIVE)
                     return _finalize_ask(
-                        f"Send consequential keyboard shortcut '{sc}' to '{app or 'active window'}'",
-                        "high", "desktop_shortcut", app or "desktop", sc,
+                        f"Send consequential/non-navigation keyboard shortcut '{sc}' to '{app or 'active window'}'",
+                        "high" if cat_s != SideEffectCategory.AMBIGUOUS_INTERACTIVE else "medium",
+                        "desktop_shortcut", app or "desktop", sc,
+                        effect_category=cat_s,
                     )
-            return ValidationResult(True, PermissionLevel.AUTO, "UI inspection/interaction", risk_level="low", effect_type="ui_interact")
+            return ValidationResult(True, PermissionLevel.AUTO, "UI inspection/interaction", risk_level="low", effect_type="ui_interact", effect_category=effect_cat)
 
         if tool_name == "browser_control":
             action = str(params.get("action", "")).lower().strip()
             cur_url = str(params.get("url") or ctx.get("origin") or ctx.get("current_url") or ctx.get("url") or "")
             origin = self._origin_from_url(cur_url) or "current_page"
             el_id = str(params.get("element_id") or "").strip()
-            el_meta = (ctx.get("interactive_elements") or {}).get(el_id) if (el_id and isinstance(ctx.get("interactive_elements"), dict)) else {}
+            el_map = ctx.get("interactive_elements") if isinstance(ctx.get("interactive_elements"), dict) else {}
+            el_meta = el_map.get(el_id) if el_id else {}
             el_meta_name = str((el_meta or {}).get("name") or "")
             el_meta_role = str((el_meta or {}).get("role") or "")
             el_meta_type = str((el_meta or {}).get("type") or "")
+            resolved_name = str(params.get("name") or el_meta_name or ctx.get("target_label") or "").strip()
             target_desc = " ".join(
                 str(x or "")
                 for x in (
@@ -554,37 +752,46 @@ class SecurityEngine:
 
             if action in ("send_message", "submit_form", "click_submit"):
                 if do_not_send:
-                    return ValidationResult(False, PermissionLevel.BLOCK, "Blocked by user exclusion: sending/submitting is prohibited.", risk_level="high")
+                    return ValidationResult(False, PermissionLevel.BLOCK, "Blocked by user exclusion: sending/submitting is prohibited.", risk_level="high", effect_category=SideEffectCategory.EXTERNAL_TRANSMIT)
                 rec = str(op_details.get("recipient") or ctx.get("verified_target") or target_desc or origin)
                 return _finalize_ask(
                     f"Perform consequential web '{action}' on {origin} (target: {rec})",
                     "high", action, origin, rec, payload_text,
+                    effect_category=SideEffectCategory.EXTERNAL_TRANSMIT,
                 )
 
             if action == "click":
                 is_conseq = bool(params.get("submit")) or bool(_CONSEQUENTIAL_CONTROL_RE.search(target_desc))
+                unknown_ref = bool(el_id and el_map and el_id not in el_map)
+                is_unlabeled = not resolved_name
+                is_ambig_label = bool(resolved_name) and bool(_AMBIGUOUS_CONTROL_RE.match(resolved_name))
                 is_unclassified_btn = bool(
                     not is_conseq
                     and (
                         ctx.get("ambiguous_effect")
-                        or (
-                            str(params.get("locator_type") or "selector").lower() == "selector"
-                            and not params.get("name")
-                            and not _SAFE_INSPECT_CONTROL_RE.search(target_desc)
-                            and bool(ctx.get("page_is_interactive_auth"))
-                        )
+                        or unknown_ref
+                        or is_unlabeled
+                        or is_ambig_label
                     )
+                    and not (resolved_name and _SAFE_INSPECT_CONTROL_RE.search(resolved_name) and not is_ambig_label and not unknown_ref)
                 )
                 if is_conseq or is_unclassified_btn:
                     if do_not_send and re.search(r"\b(?:send|submit|post|publish|reply|dispatch)\b", target_desc, re.IGNORECASE):
-                        return ValidationResult(False, PermissionLevel.BLOCK, f"Blocked by user exclusion: clicking '{target_desc}' would send/submit.", risk_level="high")
-                    rec = str(op_details.get("recipient") or ctx.get("verified_target") or target_desc or "control")
+                        return ValidationResult(False, PermissionLevel.BLOCK, f"Blocked by user exclusion: clicking '{target_desc}' would send/submit.", risk_level="high", effect_category=SideEffectCategory.EXTERNAL_TRANSMIT)
+                    rec = str(op_details.get("recipient") or ctx.get("verified_target") or target_desc or el_id or "control")
                     reason = (
-                        f"Click consequential control '{target_desc or params.get('element_id')}' on {origin}"
+                        f"Click consequential control '{resolved_name or target_desc or el_id}' on {origin}"
                         if is_conseq
-                        else f"Confirm unclassified browser click '{target_desc or params.get('element_id')}' on {origin}"
+                        else f"Confirm unknown/unlabeled/ambiguous browser control '{resolved_name or params.get('selector') or el_id or '<unlabeled>'}' on {origin}"
                     )
-                    return _finalize_ask(reason, "high", "browser_consequential_click", origin, rec, payload_text)
+                    cat_b = SideEffectCategory.EXTERNAL_TRANSMIT if is_conseq else SideEffectCategory.AMBIGUOUS_INTERACTIVE
+                    return _finalize_ask(
+                        reason,
+                        "high" if is_conseq else "medium",
+                        "browser_consequential_click" if is_conseq else "browser_ambiguous_click",
+                        origin, rec, payload_text,
+                        effect_category=cat_b,
+                    )
 
             if action == "press":
                 key = str(params.get("key") or "").strip()
@@ -595,39 +802,50 @@ class SecurityEngine:
                     or ctx.get("page_is_messaging_or_form")
                     or (op_details.get("kind") == "communication" and ctx.get("message_prepared"))
                 ) and not bool(ctx.get("focused_is_search"))
-                if _SUBMIT_KEY_RE.match(key) and in_submit_ctx:
-                    if do_not_send:
-                        return ValidationResult(False, PermissionLevel.BLOCK, f"Blocked by user exclusion: pressing '{key}' in composer/form would submit/send.", risk_level="high")
+                unknown_submit_key = bool(
+                    _SUBMIT_KEY_RE.match(key)
+                    and not ctx.get("focused_known")
+                    and not ctx.get("focused_is_search")
+                )
+                if _SUBMIT_KEY_RE.match(key) and (in_submit_ctx or unknown_submit_key):
+                    if do_not_send and in_submit_ctx:
+                        return ValidationResult(False, PermissionLevel.BLOCK, f"Blocked by user exclusion: pressing '{key}' in composer/form would submit/send.", risk_level="high", effect_category=SideEffectCategory.EXTERNAL_TRANSMIT)
                     rec = str(op_details.get("recipient") or ctx.get("verified_target") or origin)
+                    cat_k = SideEffectCategory.EXTERNAL_TRANSMIT if in_submit_ctx else SideEffectCategory.AMBIGUOUS_INTERACTIVE
                     return _finalize_ask(
-                        f"Press '{key}' in active composer/form on {origin} (target: {rec})",
-                        "high", "browser_key_submit", origin, rec, payload_text,
+                        f"Press '{key}' in {'active composer/form' if in_submit_ctx else 'unverified focus context'} on {origin} (target: {rec})",
+                        "high" if in_submit_ctx else "medium",
+                        "browser_key_submit", origin, rec, payload_text,
+                        effect_category=cat_k,
                     )
 
             if action == "fill" and (params.get("submit", False) or params.get("press_enter", False)):
                 if do_not_send and not ctx.get("focused_is_search"):
-                    return ValidationResult(False, PermissionLevel.BLOCK, "Blocked by user exclusion: fill+submit is prohibited.", risk_level="high")
+                    return ValidationResult(False, PermissionLevel.BLOCK, "Blocked by user exclusion: fill+submit is prohibited.", risk_level="high", effect_category=SideEffectCategory.EXTERNAL_TRANSMIT)
                 return _finalize_ask(
                     f"Fill and submit '{target_desc or 'field'}' on {origin}",
                     "high", "fill_and_submit", origin, target_desc or origin, str(params.get("value") or ""),
+                    effect_category=SideEffectCategory.EXTERNAL_TRANSMIT,
                 )
 
             if params.get("submit", False):
                 if do_not_send:
-                    return ValidationResult(False, PermissionLevel.BLOCK, "Blocked by user exclusion: form submission is prohibited.", risk_level="high")
+                    return ValidationResult(False, PermissionLevel.BLOCK, "Blocked by user exclusion: form submission is prohibited.", risk_level="high", effect_category=SideEffectCategory.EXTERNAL_TRANSMIT)
                 return _finalize_ask(
                     f"Submit external web form on {origin}",
                     "high", "submit_form", origin, target_desc or origin, payload_text,
+                    effect_category=SideEffectCategory.EXTERNAL_TRANSMIT,
                 )
 
             if action == "download_file":
                 return _finalize_ask(
                     f"Download file from {params.get('url', '')}",
                     "medium", "download_file", origin, str(params.get("url") or ""),
+                    effect_category=SideEffectCategory.FILE_WRITE,
                 )
-            return ValidationResult(True, PermissionLevel.AUTO, "Browser read/navigation", risk_level="low", effect_type="browser_inspect_or_nav")
+            return ValidationResult(True, PermissionLevel.AUTO, "Browser read/navigation", risk_level="low", effect_type="browser_inspect_or_nav", effect_category=effect_cat)
 
-        return ValidationResult(True, PermissionLevel.AUTO, "Standard safe tool", risk_level="low", effect_type="standard")
+        return ValidationResult(True, PermissionLevel.AUTO, "Standard safe tool", risk_level="low", effect_type="standard", effect_category=effect_cat)
 
 
 # Backward-compatible export aliases for legacy callers/tests
