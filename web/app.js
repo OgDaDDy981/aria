@@ -2387,6 +2387,34 @@
       $("#diagnostics-cards").innerHTML = cards
         .map(([lbl, val, sub]) => `<div class="metric-box"><span>${lbl}</span><strong>${esc(val)}</strong><small>${esc(sub)}</small></div>`)
         .join("");
+
+      const doctorBox = $("#doctor-engines-list");
+      const engines = d.accelerators?.engines || [];
+      if (doctorBox) {
+        doctorBox.innerHTML = engines.length
+          ? engines.map((e) => {
+              const copyBtn = !e.active && e.install_cmd
+                ? `<button type="button" class="btn-ghost doctor-copy-btn" data-cmd="${esc(e.install_cmd)}">Copy Install</button>`
+                : "";
+              return `<div class="data-row">
+                <div><strong>${esc(e.name)}</strong> • <span>${esc(e.status_label)}</span><br/><small>${esc(e.detail || "")}</small></div>
+                <div class="row-actions">${copyBtn}</div>
+              </div>`;
+            }).join("")
+          : `<div class="empty-hint">No accelerator checks returned.</div>`;
+        doctorBox.querySelectorAll(".doctor-copy-btn").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const cmd = btn.getAttribute("data-cmd") || "";
+            if (!cmd) return;
+            try {
+              await navigator.clipboard.writeText(cmd);
+              const prev = btn.textContent;
+              btn.textContent = "Copied!";
+              setTimeout(() => { btn.textContent = prev || "Copy Install"; }, 1400);
+            } catch (_) {}
+          });
+        });
+      }
     } catch (_) {}
   }
 

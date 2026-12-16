@@ -35,6 +35,7 @@ colorama>=0.4.6
 # Search & Readable Web Extraction
 ddgs>=9.0.0
 requests>=2.32.0
+trafilatura>=1.12.0
 beautifulsoup4>=4.12.0
 markdownify>=0.13.0
 

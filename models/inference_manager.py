@@ -26,6 +26,13 @@ from models.base_client import LLMResponse
 from models.ollama_client import OllamaClient
 
 
+MAI_UI_MODELS: tuple[str, ...] = (
+    "ahmadwaqar/mai-ui:2b",
+    "maternion/mai-ui:2b",
+    "mai-ui:2b",
+)
+
+
 class InferenceManager:
     """Single-model, resource-aware local AI inference orchestrator."""
 
@@ -612,6 +619,88 @@ class InferenceManager:
 
         return self._prepare_model_and_run(_run)
 
+    def resolve_mai_ui_model(self, force_refresh: bool = False) -> str:
+        """Detect an installed local MAI-UI-2B model (ahmadwaqar/mai-ui:2b or maternion/mai-ui:2b)."""
+        installed = self.get_installed_model_names(force_refresh=force_refresh)
+        if not installed:
+            return ""
+        lower_map = {str(m).strip().lower(): str(m).strip() for m in installed if str(m).strip()}
+        for cand in MAI_UI_MODELS:
+            if cand.lower() in lower_map:
+                return lower_map[cand.lower()]
+        for low, orig in lower_map.items():
+            if "mai-ui" in low:
+                return orig
+        return ""
+
+    def query_mai_ui_grounding(
+        self,
+        image_bytes: bytes,
+        objective: str,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> LLMResponse:
+        """
+        Execute on-demand 2B visual GUI grounding under strict 6 GB VRAM protection.
+        Yields loaded models if needed and enforces keep_alive=0 + format='json' + temperature=0.0
+        so MAI-UI-2B immediately unloads right after emitting the target bounding box.
+        """
+        if cancel_event and cancel_event.is_set():
+            return LLMResponse(
+                text="", model="mai-ui:2b", provider="ollama",
+                success=False, error="Cancelled by user", user_cancelled=True,
+            )
+        mai_model = self.resolve_mai_ui_model()
+        if not mai_model:
+            return LLMResponse(
+                text="", model="ahmadwaqar/mai-ui:2b", provider="ollama",
+                success=False, error="MAI-UI-2B model is not installed in Ollama.",
+            )
+
+        prompt = (
+            f"Target UI element to interact with: {str(objective or '').strip()[:260]}\n"
+            "Locate the exact bounding box [x1, y1, x2, y2] in image pixel coordinates.\n"
+            'Respond STRICTLY with JSON: {"bbox": [x1, y1, x2, y2], "reason": "<short label>"}.'
+        )
+        system_prompt = (
+            'Return strictly JSON {"bbox": [x1, y1, x2, y2], "reason": "..."} for the single best control.'
+        )
+
+        with self._inference_lock:
+            # Strict single-model 6 GB VRAM guard: unload active primary model before transient 2B call
+            loaded = self.get_loaded_models()
+            for m in loaded:
+                m_name = str(m.get("name") or "")
+                if m_name and m_name != mai_model:
+                    OllamaClient.unload_model(m_name, self._base_url)
+            if self._active_model_in_session and self._active_model_in_session != mai_model:
+                OllamaClient.unload_model(self._active_model_in_session, self._base_url)
+                self._active_model_in_session = ""
+                self._session_ctx = None
+                self._last_prefix_hash = ""
+
+            client = self._get_client(mai_model)
+            self._is_inferring = True
+            try:
+                resp = client.generate_vision(
+                    prompt=prompt,
+                    image_bytes=image_bytes,
+                    system_prompt=system_prompt,
+                    max_tokens=220,
+                    num_ctx=2048,
+                    keep_alive=0,
+                    cancel_event=cancel_event,
+                    response_format="json",
+                    temperature=0.0,
+                )
+                self._last_inference_ts = time.time()
+                # Immediate eviction policy: do not mark MAI-UI-2B as session resident
+                self._active_model_in_session = ""
+                self._record_metrics(resp, prefix_hash="")
+                return resp
+            finally:
+                self._is_inferring = False
+
     def get_diagnostics(self) -> dict[str, Any]:
         eff_name, cfg, reason = self.get_profile_config()
         loaded = self.get_loaded_models()
@@ -624,10 +713,16 @@ class InferenceManager:
             if sz > 0:
                 gpu_resident_pct = round((sz_v / sz) * 100.0, 1)
                 break
+        mai_ui_model = self.resolve_mai_ui_model() if self.is_online() else ""
         return {
             "online": self.is_online(),
             "configured_model": self._primary_model,
             "fallback_model": self._fallback_model,
+            "mai_ui_2b": {
+                "installed": bool(mai_ui_model),
+                "model": mai_ui_model or "ahmadwaqar/mai-ui:2b",
+                "keep_alive": 0,
+            },
             "configured_profile": self._profile_name,
             "effective_profile": eff_name,
             "adaptation_reason": reason,

@@ -200,9 +200,9 @@ def classify_action_effect(
         if act == "dismiss_dialog":
             return SideEffectCategory.UI_INPUT
     if tool_name == "browser_control":
-        if act in ("search_extract", "extract_page", "get_state", "screenshot", "som_inspect"):
+        if act in ("search_extract", "extract_page", "get_state", "snapshot_interactive", "eval_fast", "screenshot", "som_inspect"):
             return SideEffectCategory.READ_ONLY
-        if act in ("navigate", "open_url", "search_site", "scroll", "wait_for", "wait_and_observe", "switch_tab", "search_and_select", "close"):
+        if act in ("navigate", "open", "open_url", "search_site", "scroll", "back", "wait_for", "wait_and_observe", "switch_tab", "search_and_select", "search_on_page", "close"):
             return SideEffectCategory.NAVIGATION
         if act in ("media_control", "media_action"):
             return SideEffectCategory.MEDIA_CONTROL
@@ -212,8 +212,8 @@ def classify_action_effect(
             return SideEffectCategory.EXTERNAL_TRANSMIT
         if act == "select_option":
             return SideEffectCategory.UI_INPUT
-        if act in ("fill", "type_and_submit"):
-            el_id = str(p.get("element_id") or "").strip().strip("[]")
+        if act in ("fill", "fill_ref", "type_and_submit"):
+            el_id = str(p.get("element_id") or p.get("ref") or "").strip().strip("[]").lstrip("@")
             el_map = ctx.get("interactive_elements") if isinstance(ctx.get("interactive_elements"), dict) else {}
             el_meta = el_map.get(el_id) if el_id else {}
             r_name = str(p.get("name") or (el_meta or {}).get("name") or "").lower()
@@ -229,8 +229,8 @@ def classify_action_effect(
             if wants_sub and is_search_tgt and not p.get("submit"):
                 return SideEffectCategory.NAVIGATION
             return SideEffectCategory.EXTERNAL_TRANSMIT if wants_sub else SideEffectCategory.UI_INPUT
-        if act in ("click", "click_ref", "som_click"):
-            el_id = str(p.get("element_id") or "").strip().strip("[]")
+        if act in ("click", "click_ref", "som_click", "open_result_and_verify"):
+            el_id = str(p.get("element_id") or p.get("ref") or "").strip().strip("[]").lstrip("@")
             el_map = ctx.get("interactive_elements") if isinstance(ctx.get("interactive_elements"), dict) else {}
             el_meta = el_map.get(el_id) if el_id else {}
             resolved_name = str(p.get("name") or (el_meta or {}).get("name") or ctx.get("target_label") or "").strip()

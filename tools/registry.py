@@ -229,19 +229,21 @@ class ToolRegistry:
 
         if spec.name == "browser_control":
             if intent == "web_research":
-                _prune_actions("action", keep={"search_extract", "extract_page", "navigate", "get_state", "click_ref", "click", "scroll", "wait_and_observe", "wait_for", "close"})
-                _prune_props("site", "target_kind", "media_action", "expected_channel", "browser_channel", "value", "key", "tab_index", "press_enter", "submit", "headless", "context_hint")
+                _prune_actions("action", keep={"search_extract", "extract_page", "navigate", "get_state", "click_ref", "click", "scroll", "back", "wait_and_observe", "wait_for", "close"})
+                _prune_props("site", "target_kind", "media_action", "expected_channel", "browser_channel", "value", "key", "tab_index", "press_enter", "submit", "headless", "context_hint", "play_media", "ref")
             elif intent == "media_playback":
-                _prune_actions("action", keep={"navigate", "get_state", "click_ref", "click", "type_and_submit", "fill", "press_key", "press", "scroll", "wait_and_observe", "media_action", "media_control", "som_inspect", "som_click", "close"})
+                _prune_actions("action", keep={"navigate", "get_state", "click_ref", "type_and_submit", "fill", "press_key", "scroll", "back", "eval_fast", "wait_and_observe", "search_on_page", "open_result_and_verify", "media_action", "som_inspect", "som_click", "close"})
                 _prune_props("site", "target_kind", "browser_channel", "headless", "max_results", "tab_index", "submit", "context_hint")
             elif intent in ("browser_operation", "communication", "combined_workflow"):
-                drop_acts = {"open_url", "search_site", "search_and_select"}
+                drop_acts = {"open_url", "search_site", "search_and_select", "open", "fill_ref", "snapshot_interactive", "back", "eval_fast"}
                 if not any(w in obj_low for w in ("video", "youtube", "spotify", "audio", "music", "play", "pause", "media", "stream", "song", "track")):
-                    drop_acts.update({"media_control", "media_action"})
-                    _prune_props("media_action", "expected_channel")
+                    drop_acts.update({"media_control", "media_action", "search_on_page", "open_result_and_verify"})
+                    _prune_props("media_action", "expected_channel", "play_media")
                 if intent == "communication":
-                    drop_acts.update({"search_extract", "extract_page"})
-                    _prune_props("max_results")
+                    drop_acts.update({"search_extract", "extract_page", "type_and_submit"})
+                    _prune_props("max_results", "ref")
+                else:
+                    _prune_props("ref")
                 _prune_actions("action", drop=drop_acts)
                 _prune_props("site", "target_kind", "browser_channel", "headless")
 

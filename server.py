@@ -326,6 +326,13 @@ class AriaBackend:
             worker.join(timeout=wait_timeout)
         if not (worker and worker.is_alive()):
             self.is_executing = False
+        try:
+            browser = self.tools.get_tool("browser_control")
+            if browser and getattr(browser, "_using_agent_browser", False) and getattr(browser, "_ab_driver", None):
+                browser._ab_driver.close()
+                browser._using_agent_browser = False
+        except Exception:
+            pass
         return cancelled
 
     def shutdown(self) -> None:
@@ -596,13 +603,24 @@ def api_active_state():
 
 @app.route("/api/diagnostics", methods=["GET"])
 def api_diagnostics():
+    inf_diag = backend.inference.get_diagnostics()
+    cdp_on = bool(db.get_pref("browser_cdp_enabled", False))
+    accel = hardware_monitor.get_accelerator_status(inference_diagnostics=inf_diag, cdp_enabled=cdp_on)
     return jsonify({
         "hardware": hardware_monitor.get_static_capabilities(),
         "live": hardware_monitor.get_live_metrics(gpu_poll_interval_s=3.0),
         "storage": hardware_monitor.get_storage_breakdown(),
-        "inference": backend.inference.get_diagnostics(),
+        "inference": inf_diag,
         "voice": voice_manager.get_voice_status(),
+        "accelerators": accel,
     })
+
+
+@app.route("/api/doctor", methods=["GET"])
+def api_doctor():
+    inf_diag = backend.inference.get_diagnostics()
+    cdp_on = bool(db.get_pref("browser_cdp_enabled", False))
+    return jsonify(hardware_monitor.get_accelerator_status(inference_diagnostics=inf_diag, cdp_enabled=cdp_on))
 
 
 @app.route("/api/eval/scorecard", methods=["GET"])

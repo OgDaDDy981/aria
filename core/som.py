@@ -159,6 +159,168 @@ def query_som_recommendation(
     return {"index": m_idx, "reason": reason}
 
 
+def parse_mai_ui_bbox(
+    raw_text: str,
+    *,
+    width: int = 0,
+    height: int = 0,
+) -> dict[str, Any]:
+    """
+    Parse [x1, y1, x2, y2] or coordinate outputs from MAI-UI-2B JSON responses.
+    Supports pixel coordinates as well as normalized [0..1] floats.
+    """
+    txt = str(raw_text or "").strip()
+    coords: list[float] | None = None
+    reason = ""
+    json_m = re.search(r"\{[\s\S]*?\}", txt)
+    if json_m:
+        try:
+            obj = json.loads(json_m.group(0))
+            reason = str(obj.get("reason") or "")[:180]
+            raw_box = obj.get("bbox") or obj.get("box") or obj.get("rect")
+            if isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
+                coords = [float(v) for v in raw_box]
+            elif isinstance(obj.get("coordinate") or obj.get("point"), (list, tuple)):
+                pt = obj.get("coordinate") or obj.get("point")
+                if len(pt) >= 2:
+                    px, py = float(pt[0]), float(pt[1])
+                    coords = [px - 8.0, py - 8.0, px + 8.0, py + 8.0]
+        except Exception:
+            coords = None
+
+    if coords is None:
+        arr_m = re.search(
+            r"\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]",
+            txt,
+        )
+        if arr_m:
+            coords = [float(arr_m.group(i)) for i in range(1, 5)]
+
+    if not coords:
+        return {"bbox": None, "center": None, "reason": reason}
+
+    x1, y1, x2, y2 = coords
+    # Handle normalized 0..1 coordinates when explicit image dimensions are provided.
+    if width > 0 and height > 0 and max(abs(x1), abs(y1), abs(x2), abs(y2)) <= 1.05:
+        x1, x2 = x1 * width, x2 * width
+        y1, y2 = y1 * height, y2 * height
+
+    if x2 < x1:
+        x1, x2 = x2, x1
+    if y2 < y1:
+        y1, y2 = y2, y1
+
+    ix1, iy1, ix2, iy2 = int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2))
+    if width > 0:
+        ix1 = max(0, min(width - 1, ix1))
+        ix2 = max(ix1 + 1, min(width, ix2))
+    if height > 0:
+        iy1 = max(0, min(height - 1, iy1))
+        iy2 = max(iy1 + 1, min(height, iy2))
+
+    cx = int(round((ix1 + ix2) / 2.0))
+    cy = int(round((iy1 + iy2) / 2.0))
+    return {"bbox": [ix1, iy1, ix2, iy2], "center": [cx, cy], "reason": reason}
+
+
+def query_visual_grounding(
+    inference_manager: Any,
+    image_bytes: bytes,
+    regions: list[dict[str, Any]],
+    objective: str,
+    *,
+    labeled_count: int | None = None,
+    width: int = 0,
+    height: int = 0,
+    cancel_event: Any = None,
+) -> dict[str, Any]:
+    """
+    On-demand visual GUI grounding ladder:
+    1. Reject immediately if >= 3 labeled interactive refs are already known (no SoM spam).
+    2. Prefer MAI-UI-2B (keep_alive=0, format='json', temperature=0) when installed in Ollama.
+    3. Fall back seamlessly to ARIA annotated Set-of-Mark overlay + legend.
+    """
+    if labeled_count is not None and int(labeled_count) >= 3:
+        return {
+            "skipped": True,
+            "source": "guard",
+            "reason": f"Skipped visual grounding: {int(labeled_count)} labeled interactive refs already present.",
+            "bbox": None,
+            "center": None,
+            "index": None,
+            "marks": [],
+            "annotated_png": b"",
+        }
+
+    # Resolve image dimensions if not passed explicitly
+    if (width <= 0 or height <= 0) and image_bytes:
+        try:
+            from PIL import Image
+
+            with Image.open(io.BytesIO(image_bytes)) as im:
+                width, height = im.size
+        except Exception:
+            pass
+
+    if inference_manager and hasattr(inference_manager, "query_mai_ui_grounding") and str(objective or "").strip():
+        try:
+            has_mai = bool(getattr(inference_manager, "resolve_mai_ui_model", lambda: "")())
+            if has_mai:
+                resp = inference_manager.query_mai_ui_grounding(
+                    image_bytes,
+                    objective,
+                    cancel_event=cancel_event,
+                )
+                if getattr(resp, "success", False) and getattr(resp, "text", ""):
+                    parsed = parse_mai_ui_bbox(resp.text, width=width, height=height)
+                    if parsed.get("center") and parsed.get("bbox"):
+                        return {
+                            "skipped": False,
+                            "source": "mai-ui-2b",
+                            "bbox": parsed["bbox"],
+                            "center": parsed["center"],
+                            "index": None,
+                            "marks": [],
+                            "annotated_png": b"",
+                            "reason": parsed.get("reason") or "Localized via MAI-UI-2B",
+                        }
+        except Exception:
+            pass
+
+    # Seamless fallback: annotated Set-of-Mark overlay
+    if regions:
+        annotated_png, marks = render_som_overlay(image_bytes, regions)
+        rec = query_som_recommendation(
+            inference_manager,
+            annotated_png,
+            marks,
+            objective,
+            cancel_event=cancel_event,
+        )
+        matched = next((m for m in marks if int(m.get("index", 0)) == rec.get("index")), None)
+        return {
+            "skipped": False,
+            "source": "som",
+            "bbox": matched.get("bbox") if matched else None,
+            "center": matched.get("center") if matched else None,
+            "index": rec.get("index"),
+            "marks": marks,
+            "annotated_png": annotated_png,
+            "reason": rec.get("reason") or "",
+        }
+
+    return {
+        "skipped": False,
+        "source": "none",
+        "bbox": None,
+        "center": None,
+        "index": None,
+        "marks": [],
+        "annotated_png": b"",
+        "reason": "No visual grounding candidate available.",
+    }
+
+
 def cleanup_temp_files(paths: list[str | Path]) -> int:
     """Best-effort immediate cleanup of temporary screenshot captures."""
     removed = 0

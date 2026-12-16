@@ -1226,6 +1226,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
         tool_last_error_class: dict[str, str] = {}
         blocked_tools: set[str] = set()
         som_attempted = False
+        last_readonly_obs_sig: tuple[str, str, str] | None = None
 
         def _has_unsatisfied_consequential_outcome() -> bool:
             if not contract:
@@ -1260,6 +1261,39 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             if "code_ran" in req_keys:
                 if not any(s.get("tool_name") == "code_runner" for s in ok_steps):
                     return True
+            if "browser_action_verified" in req_keys or "operation_verified" in req_keys:
+                # If user requested saving/submitting/confirming and a visible matching button
+                # on the page has not yet been clicked/activated, keep the loop running.
+                cmd_low = str(getattr(contract, "raw_command", "") or "").lower()
+                el_map = ctx.op_context.get("interactive_elements") if isinstance(ctx.op_context.get("interactive_elements"), dict) else {}
+                wants_save_btn = any(w in cmd_low for w in ("save", "submit", "confirm", "apply"))
+                if wants_save_btn and "send_message" not in (contract.exclusions or []):
+                    commit_btns = [
+                        v for v in el_map.values()
+                        if isinstance(v, dict)
+                        and str(v.get("control_kind") or v.get("role") or "").lower() == "button"
+                        and any(w in str(v.get("name") or "").lower() for w in ("save", "submit", "confirm", "apply"))
+                    ]
+                    if commit_btns:
+                        commit_ids = {str(v.get("id") or "").lstrip("@") for v in commit_btns if v.get("id")}
+                        already_clicked_commit = any(
+                            str((s.get("params") or {}).get("action") or "").lower() in ("click", "click_ref", "som_click", "open_result_and_verify")
+                            and (
+                                str((s.get("params") or {}).get("element_id") or (s.get("params") or {}).get("ref") or "").strip("[]").lstrip("@") in commit_ids
+                                or str((s.get("data") or {}).get("target_ref") or "").lstrip("@") in commit_ids
+                                or any(
+                                    w in (
+                                        str((s.get("params") or {}).get("name") or "")
+                                        + " "
+                                        + str(((s.get("data") or {}).get("cursor_action") or {}).get("label") or "")
+                                    ).lower()
+                                    for w in ("save", "submit", "confirm", "apply")
+                                )
+                            )
+                            for s in ok_steps
+                        )
+                        if not already_clicked_commit:
+                            return True
             return False
 
         for iteration in range(1, REACT_MAX_ITERATIONS + 1):
@@ -1552,8 +1586,9 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     repeat_count = 0
 
                 # Anti-stall dead-click guard: prevent repeating a known zero-navigation element ref on the same URL
-                if tool_name == "browser_control" and str(raw_args.get("action") or "").lower() in ("click", "click_ref"):
-                    cand_ref = str(raw_args.get("element_id") or "").strip().strip("[]")
+                act_lower_pre = str(raw_args.get("action") or "").lower().strip()
+                if tool_name == "browser_control" and act_lower_pre in ("click", "click_ref", "open_result_and_verify"):
+                    cand_ref = str(raw_args.get("element_id") or raw_args.get("ref") or "").strip().strip("[]").lstrip("@")
                     if cand_ref.startswith("el-") and cand_ref[3:].isdigit():
                         cand_ref = "e" + cand_ref[3:]
                     cur_u_ctx = str(ctx.op_context.get("url") or "")
@@ -1566,6 +1601,44 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                         emit({"type": "step_progress", "step": len(step_records) + 1, "tool": tool_name, "message": blk_msg, "iteration": iteration})
                         messages.append({"role": "tool", "content": f"ERROR: {blk_msg}"})
                         continue
+
+                # Anti-loop circuit breaker:
+                # 1) Never allow two consecutive read-only observations on an unchanged URL/window state.
+                # 2) Never run Set-of-Mark / MAI-UI visual grounding when >= 3 labeled interactive refs exist.
+                _readonly_obs_actions = {
+                    "get_state", "snapshot_interactive", "inspect_controls",
+                    "list_windows", "som_inspect", "screenshot", "capture_and_read",
+                }
+                if tool_name in ("browser_control", "desktop_automation") and act_lower_pre in _readonly_obs_actions:
+                    if act_lower_pre == "som_inspect" and not raw_args.get("force_som"):
+                        labeled_key = "last_labeled_browser_refs" if tool_name == "browser_control" else "last_labeled_desktop_refs"
+                        labeled_cnt = int(ctx.op_context.get(labeled_key) or 0)
+                        if labeled_cnt >= 3:
+                            som_blk = (
+                                f"SET-OF-MARK BLOCKED: {labeled_cnt} labeled interactive refs are already available. "
+                                "Select one directly using click_ref / fill_ref instead of running Set-of-Mark."
+                            )
+                            emit({"type": "step_progress", "step": len(step_records) + 1, "tool": tool_name, "message": som_blk, "iteration": iteration})
+                            messages.append({"role": "tool", "content": f"ERROR: {som_blk}"})
+                            continue
+
+                    state_key = (
+                        str(ctx.op_context.get("url") or "")
+                        if tool_name == "browser_control"
+                        else f"{raw_args.get('app_name') or ctx.op_context.get('app_name') or ''}|{ctx.op_context.get('window_title') or ''}"
+                    )
+                    obs_sig = (tool_name, act_lower_pre, state_key)
+                    if last_readonly_obs_sig == obs_sig:
+                        loop_msg = (
+                            f"LOOP CIRCUIT BREAKER: Blocked consecutive read-only '{act_lower_pre}' call on unchanged state ({state_key or 'current'}). "
+                            "Execute a concrete action next (`search_on_page`, `click_ref`, `fill_ref`, `open_result_and_verify`) or conclude."
+                        )
+                        emit({"type": "step_progress", "step": len(step_records) + 1, "tool": tool_name, "message": loop_msg, "iteration": iteration})
+                        messages.append({"role": "tool", "content": f"ERROR: {loop_msg}"})
+                        continue
+                    last_readonly_obs_sig = obs_sig
+                else:
+                    last_readonly_obs_sig = None
 
                 # Auto-inject full content, validated metadata, requested save directory, and visual enrichment on office_suite calls
                 if tool_name == "office_suite":
@@ -1687,7 +1760,11 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     else ""
                 )
                 ref_bit = f"ref={tgt_ref}" + (f"({tgt_kind})" if tgt_kind else "") if tgt_ref else ""
-                cur_bit = f"cursor={cur_act['to']} ({cur_act.get('steps', 0)} steps)" if cur_act.get("moved") else ""
+                cur_bit = (
+                    (f"cursor={cur_act.get('to') or cur_act.get('method') or 'target'}" + (f" ({cur_act['steps']} steps)" if cur_act.get("steps") else ""))
+                    if cur_act.get("moved")
+                    else ""
+                )
                 dead_bit = dead_notice[:160] if dead_clk and dead_notice else ""
                 timeline_bits = [b for b in (perc_sum, ref_bit, delta_s, dead_bit, media_s, cur_bit) if b]
                 if timeline_bits:
@@ -1900,6 +1977,12 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
         final_timings.setdefault("tokens_used", ctx.total_tokens)
 
         if cancelled:
+            try:
+                bc_inst = self.tools.get_tool("browser_control") if hasattr(self.tools, "get_tool") else None
+                if bc_inst and hasattr(bc_inst, "has_active_page") and bc_inst.has_active_page():
+                    bc_inst.execute({"action": "close"})
+            except Exception:
+                pass
             msg = "Task stopped by user. No further operations will execute."
             emit({"type": "task_cancelled", "cancelled": True, "message": msg, "duration_ms": total_ms})
             return ExecutionResult(

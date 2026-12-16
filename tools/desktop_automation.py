@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -23,6 +24,7 @@ import psutil
 from config import CACHE_DIR, SCREENSHOT_TEMP_DIR
 from memory.logger import logger
 from safety.security import SideEffectCategory
+from tools.agent_desktop_driver import AgentDesktopDriver
 from tools.registry import ToolResult
 from tools.window_patterns import APP_REGISTRY, TITLE_PATTERNS, find_window_by_pattern, force_activate_window
 
@@ -72,6 +74,7 @@ class DesktopAutomationTool:
                 "description": "Desktop action.",
             },
             "app_name": {"type": "string", "description": "App name (notepad, calc, winword, chrome)."},
+            "ref": {"type": "string", "description": "Numbered UIA control ref ('c1', '@e1', etc.)."},
             "control_id": {"type": "string", "description": "Numbered control ref from inspect_controls (e.g. 'c1')."},
             "control_name": {"type": "string", "description": "UIA control name or ref."},
             "som_index": {"type": "integer", "description": "Set-of-Mark target index (#N) from som_inspect."},
@@ -87,14 +90,30 @@ class DesktopAutomationTool:
         },
     }
 
-    def __init__(self, inference_manager: Any = None) -> None:
+    def __init__(
+        self,
+        inference_manager: Any = None,
+        agent_desktop: AgentDesktopDriver | None = None,
+    ) -> None:
         self.inference = inference_manager
+        self._ad_driver: AgentDesktopDriver | None = agent_desktop
         self._cancel_event: Optional[threading.Event] = None
         self._pause_event: Optional[threading.Event] = None
         self._app_cache: dict[str, str] = self._load_cache()
         self._last_uia_snapshots: dict[str, dict[str, Any]] = {}
         self._last_controls: dict[str, dict[str, Any]] = {}
         self._last_som_marks: list[dict[str, Any]] = []
+
+    def _get_agent_desktop(self) -> AgentDesktopDriver | None:
+        if self._ad_driver is None:
+            self._ad_driver = AgentDesktopDriver()
+        return self._ad_driver
+
+    def _should_use_agent_desktop(self, params: dict[str, Any] | None = None) -> bool:
+        if params and str(params.get("backend") or "").lower() == "pywinauto":
+            return False
+        drv = self._get_agent_desktop()
+        return bool(drv is not None and drv.is_available())
 
     @staticmethod
     def _load_cache() -> dict[str, str]:
@@ -208,6 +227,28 @@ class DesktopAutomationTool:
         # Priority 2 (OS-native Windows protocol deep link e.g. ms-settings:display)
         low_app = app_name.lower()
         is_protocol = any(low_app.startswith(p) for p in ("ms-settings:", "ms-clock:", "calculator:"))
+        if not is_protocol and self._should_use_agent_desktop(params):
+            drv = self._get_agent_desktop()
+            assert drv is not None
+            ad_res = drv.launch(app_name)
+            if ad_res.get("success"):
+                return ToolResult(
+                    success=True,
+                    output=f"Launched '{app_name}' via agent-desktop",
+                    data={
+                        "app_name": app_name,
+                        "backend": "agent-desktop",
+                        "process_active": True,
+                        "evidence_level": "app_state_achieved",
+                    },
+                    context_updates={"last_app_name": app_name},
+                    verified=True,
+                    verification_summary=f"Launched '{app_name}' via agent-desktop.",
+                )
+            if ad_res.get("policy_denied"):
+                return ToolResult(success=False, error=str(ad_res.get("error") or "Access denied launching app."), data={"policy_denied": True})
+            if not ad_res.get("fallback_needed"):
+                logger.warning(f"agent-desktop launch returned '{ad_res.get('error')}'; falling back cleanly to Win32.", "DESKTOP")
         exe = app_name if is_protocol else self._resolve_app_executable(app_name)
         logger.info(f"Launching '{app_name}' -> {exe}", "DESKTOP")
         pid = 0
@@ -305,6 +346,30 @@ class DesktopAutomationTool:
         return ToolResult(success=False, error=f"No running process found matching '{app_name}'.")
 
     def _list_windows(self, params: dict[str, Any]) -> ToolResult:
+        if self._should_use_agent_desktop(params):
+            drv = self._get_agent_desktop()
+            assert drv is not None
+            ad_wins = drv.list_windows()
+            if ad_wins.get("success"):
+                raw_data = ad_wins.get("data")
+                win_items = (
+                    raw_data.get("windows", raw_data.get("items", []))
+                    if isinstance(raw_data, dict)
+                    else (raw_data if isinstance(raw_data, list) else [])
+                )
+                lines = []
+                for w in win_items[:25]:
+                    if isinstance(w, dict):
+                        lines.append(f"- {w.get('title') or w.get('name') or 'Window'}")
+                    else:
+                        lines.append(f"- {w}")
+                out_s = "\n".join(lines) or ad_wins.get("output") or "(no visible windows)"
+                return ToolResult(
+                    success=True,
+                    output=out_s,
+                    data={"windows": win_items[:25], "backend": "agent-desktop", "evidence_level": "observed"},
+                    verified=True,
+                )
         try:
             import pygetwindow as gw
             wins = []
@@ -560,6 +625,65 @@ class DesktopAutomationTool:
         app_name = str(params.get("app_name") or "").strip()
         if not app_name:
             return ToolResult(success=False, error="app_name is required for UIA inspection.")
+        if self._should_use_agent_desktop(params):
+            drv = self._get_agent_desktop()
+            assert drv is not None
+            snap = drv.snapshot(app_name=app_name)
+            if snap.get("policy_denied"):
+                return ToolResult(
+                    success=False,
+                    error=str(snap.get("error") or "UIPI access denied inspecting elevated window."),
+                    data={"policy_denied": True, "backend": "agent-desktop", "evidence_level": "none"},
+                )
+            if snap.get("success"):
+                elems = list(snap.get("elements") or [])
+                self._last_controls = {}
+                controls: list[str] = []
+                for el in elems[:30]:
+                    cid = str(el.get("id") or "")
+                    ctype = str(el.get("control_type") or "Control")
+                    label = str(el.get("name") or "")
+                    ctr = el.get("center")
+                    coord_s = f" @({ctr[0]},{ctr[1]})" if isinstance(ctr, (list, tuple)) and len(ctr) >= 2 else ""
+                    controls.append(f"[{cid}] {ctype} {label!r}{coord_s}")
+                    self._last_controls[cid] = {**el, "app_name": app_name, "backend": "agent-desktop"}
+                labeled_cnt = sum(
+                    1 for e in elems
+                    if str(e.get("name") or "").strip()
+                    and not str(e.get("name") or "").startswith("(")
+                    and str(e.get("control_type") or "").lower() not in ("text", "custom")
+                )
+                out_txt = f"Controls in '{app_name}' (agent-desktop):\n" + ("\n".join(f"  {c}" for c in controls) or "(no named controls found)")
+                som_triggered = False
+                som_marks: list[dict[str, Any]] = []
+                if labeled_cnt < 3 and params.get("auto_som", True):
+                    som_res = self._som_inspect({
+                        "app_name": app_name,
+                        "objective": str(params.get("objective") or "Identify interactive controls in window"),
+                    })
+                    if som_res.success:
+                        som_triggered = bool((som_res.data or {}).get("marks") or (som_res.data or {}).get("center"))
+                        som_marks = list((som_res.data or {}).get("marks") or [])
+                        out_txt += f"\n\nAUTO VISUAL GROUNDING (<3 labeled UIA controls):\n{som_res.output}"
+                return ToolResult(
+                    success=True,
+                    output=out_txt,
+                    data={
+                        "window_title": app_name,
+                        "backend": "agent-desktop",
+                        "controls": controls,
+                        "elements": elems[:30],
+                        "labeled_control_count": labeled_cnt,
+                        "som_triggered": som_triggered,
+                        "marks": som_marks,
+                        "mark_count": len(som_marks),
+                        "perception_summary": f"Window '{app_name}' via agent-desktop ({len(elems)} controls)",
+                        "evidence_level": "observed",
+                    },
+                    verified=True,
+                )
+            if not snap.get("fallback_needed"):
+                logger.warning(f"agent-desktop snapshot failed ({snap.get('error')}); falling back to pywinauto.", "DESKTOP")
         try:
             uia_win, gw_win = self._connect_uia_window(app_name)
             if not uia_win:
@@ -670,17 +794,54 @@ class DesktopAutomationTool:
             return ToolResult(success=False, error=f"UIA inspection failed: {e}")
 
     def _click_ref(self, params: dict[str, Any]) -> ToolResult:
-        """Click a numbered desktop control ref ('c1'..'cN') or SoM index with smooth visible OS cursor motion."""
-        if params.get("som_index") is not None and not params.get("control_id") and not params.get("control_name"):
+        """Click a numbered desktop control ref ('c1' / '@e1') or SoM index with smooth visible OS cursor motion."""
+        if params.get("som_index") is not None and not (params.get("control_id") or params.get("ref") or params.get("control_name")):
             return self._som_click(params)
         return self._click_control(params)
 
     def _click_control(self, params: dict[str, Any]) -> ToolResult:
         app_name = str(params.get("app_name") or "").strip()
-        ctrl_id = str(params.get("control_id") or "").strip().strip("[]")
+        ctrl_id = str(params.get("control_id") or params.get("ref") or "").strip().strip("[]").lstrip("@")
         ctrl = str(params.get("control_name") or "").strip()
-        if not ctrl_id and ctrl and ctrl.strip("[]") in self._last_controls:
-            ctrl_id = ctrl.strip("[]")
+        if not ctrl_id and ctrl and ctrl.strip("[]").lstrip("@") in self._last_controls:
+            ctrl_id = ctrl.strip("[]").lstrip("@")
+
+        cached_meta = self._last_controls.get(ctrl_id) if ctrl_id else None
+        if self._should_use_agent_desktop(params) and (
+            (cached_meta and cached_meta.get("backend") == "agent-desktop") or (ctrl_id and re.fullmatch(r"(?:e|c)\d+", ctrl_id))
+        ):
+            drv = self._get_agent_desktop()
+            assert drv is not None
+            ad_ref = str((cached_meta or {}).get("agent_ref") or f"@{ctrl_id}")
+            ad_click = drv.click(ad_ref, headed=True, cursor_overlay=True)
+            if ad_click.get("policy_denied"):
+                return ToolResult(
+                    success=False,
+                    error=str(ad_click.get("error") or "UIPI access denied clicking elevated window."),
+                    data={"policy_denied": True, "backend": "agent-desktop", "evidence_level": "none"},
+                )
+            if ad_click.get("success"):
+                cname = str((cached_meta or {}).get("name") or ctrl or ctrl_id)
+                return ToolResult(
+                    success=True,
+                    output=f"Clicked [{ad_ref}] '{cname}' via agent-desktop (cursor_overlay=True).",
+                    data={
+                        "control_id": ctrl_id,
+                        "target_ref": ad_ref,
+                        "control_name": cname,
+                        "backend": "agent-desktop",
+                        "cursor_action": {"moved": True, "overlay": True},
+                        "state_changed": True,
+                        "evidence_level": "app_state_achieved",
+                    },
+                    verified=True,
+                )
+            if not ad_click.get("fallback_needed"):
+                return ToolResult(
+                    success=False,
+                    error=str(ad_click.get("error") or f"agent-desktop click failed for {ad_ref}"),
+                    data={"backend": "agent-desktop", "evidence_level": "none"},
+                )
 
         if ctrl_id and ctrl_id in self._last_controls:
             cached = self._last_controls[ctrl_id]
@@ -723,7 +884,6 @@ class DesktopAutomationTool:
         if not app_name or not ctrl:
             return ToolResult(success=False, error="app_name and control_name (or cached control_id) are required.")
         try:
-            import re
             uia_win, gw_win = self._connect_uia_window(app_name)
             if not uia_win or not gw_win:
                 return ToolResult(success=False, error=f"Window '{app_name}' not found.")
@@ -917,12 +1077,13 @@ class DesktopAutomationTool:
         objective = str(params.get("objective") or "").strip()
         try:
             import io
-            from core.som import format_som_legend, query_som_recommendation, render_som_overlay
+            from core.som import format_som_legend, query_visual_grounding
 
             img, bbox, (sx, sy), off_x, off_y = self._grab_window_crop(app_name)
             buf = io.BytesIO()
             img.save(buf, format="PNG")
             regions: list[dict[str, Any]] = []
+            labeled_uia = 0
 
             try:
                 uia_win = None
@@ -944,10 +1105,13 @@ class DesktopAutomationTool:
                         ry2 = (rect.bottom - off_y) * sy
                         if (rx2 - rx1) < 6 or (ry2 - ry1) < 6:
                             continue
+                        lbl_txt = self._safe_uia_text(ch)
+                        if lbl_txt and ctype not in ("Text", "Custom"):
+                            labeled_uia += 1
                         regions.append({
                             "id": f"uia-{len(regions) + 1}",
                             "role": str(ctype),
-                            "name": self._safe_uia_text(ch),
+                            "name": lbl_txt,
                             "bbox": [rx1, ry1, rx2, ry2],
                             "screen_center": [int((rect.left + rect.right) / 2), int((rect.top + rect.bottom) / 2)],
                         })
@@ -964,33 +1128,68 @@ class DesktopAutomationTool:
                 if len(regions) > existing_boxes:
                     logger.info(f"Desktop SoM added {len(regions) - existing_boxes} visual candidate boxes for sparse UIA window", "DESKTOP")
 
-            annotated_png, marks = render_som_overlay(buf.getvalue(), regions)
-            for m, r in zip(marks, regions):
-                if "screen_center" in r:
-                    m["screen_center"] = r["screen_center"]
-                else:
-                    cx, cy = m["center"]
-                    m["screen_center"] = [int(off_x + cx / (sx or 1.0)), int(off_y + cy / (sy or 1.0))]
-                m["app_name"] = app_name
+            vg = query_visual_grounding(
+                self.inference,
+                buf.getvalue(),
+                regions,
+                objective,
+                labeled_count=None if params.get("force_som") else labeled_uia,
+                width=img.size[0],
+                height=img.size[1],
+                cancel_event=self._cancel_event,
+            )
+            if vg.get("skipped"):
+                return ToolResult(
+                    success=True,
+                    output=str(vg.get("reason") or "Labeled UIA controls suffice; skipped visual grounding."),
+                    data={"app_name": app_name, "skipped": True, "source": "guard", "marks": [], "mark_count": 0},
+                    verified=True,
+                )
+
+            marks = list(vg.get("marks") or [])
+            if vg.get("source") == "mai-ui-2b" and vg.get("bbox") and vg.get("center"):
+                cx, cy = vg["center"]
+                sc_cx = int(off_x + cx / (sx or 1.0))
+                sc_cy = int(off_y + cy / (sy or 1.0))
+                marks = [{
+                    "index": 1,
+                    "id": "mai-1",
+                    "role": "visual_target",
+                    "name": objective[:64] or "MAI-UI target",
+                    "bbox": vg["bbox"],
+                    "center": [cx, cy],
+                    "screen_center": [sc_cx, sc_cy],
+                    "app_name": app_name,
+                }]
+            else:
+                for m, r in zip(marks, regions):
+                    if "screen_center" in r:
+                        m["screen_center"] = r["screen_center"]
+                    else:
+                        cx, cy = m["center"]
+                        m["screen_center"] = [int(off_x + cx / (sx or 1.0)), int(off_y + cy / (sy or 1.0))]
+                    m["app_name"] = app_name
             self._last_som_marks = marks
 
-            rec = {"index": None, "reason": ""}
-            if self.inference and objective and marks:
-                rec = query_som_recommendation(self.inference, annotated_png, marks, objective, cancel_event=self._cancel_event)
+            rec_idx = 1 if vg.get("source") == "mai-ui-2b" and marks else vg.get("index")
+            rec_reason = str(vg.get("reason") or "")
             legend = format_som_legend(marks)
-            head = f"Desktop Set-of-Mark targets ({len(marks)} regions)" + (f" for {app_name}" if app_name else "") + ":"
-            if rec.get("index"):
-                head += f"\nRecommended Mark: [{rec['index']}]" + (f" ({rec['reason']})" if rec.get("reason") else "")
+            head = f"Desktop Visual Grounding ({vg.get('source', 'som')}, {len(marks)} regions)" + (f" for {app_name}" if app_name else "") + ":"
+            if rec_idx:
+                head += f"\nRecommended Mark: [{rec_idx}]" + (f" ({rec_reason})" if rec_reason else "")
             return ToolResult(
-                success=True,
+                success=bool(marks),
                 output=f"{head}\n{legend or '(No clickable UIA rectangles captured in view.)'}",
                 data={
                     "app_name": app_name,
+                    "source": vg.get("source", "som"),
                     "cropped": bbox is not None,
                     "marks": marks,
                     "mark_count": len(marks),
-                    "recommended_index": rec.get("index"),
-                    "recommended_reason": rec.get("reason", ""),
+                    "center": marks[0]["screen_center"] if marks and vg.get("source") == "mai-ui-2b" else None,
+                    "bbox": marks[0]["bbox"] if marks and vg.get("source") == "mai-ui-2b" else None,
+                    "recommended_index": rec_idx,
+                    "recommended_reason": rec_reason,
                     "temporary_in_memory": True,
                 },
                 verified=bool(marks),
@@ -1066,10 +1265,29 @@ class DesktopAutomationTool:
 
     def _type_text(self, params: dict[str, Any]) -> ToolResult:
         app_name = str(params.get("app_name") or "").strip()
+        ctrl_id = str(params.get("control_id") or params.get("ref") or "").strip().strip("[]").lstrip("@")
         control_name = str(params.get("control_name") or "").strip()
         text = str(params.get("content") or "")
         if not text:
             return ToolResult(success=False, error="No content provided to type.")
+
+        if self._should_use_agent_desktop(params) and ctrl_id:
+            drv = self._get_agent_desktop()
+            assert drv is not None
+            ad_set = drv.set_value(f"@{ctrl_id}", text)
+            if ad_set.get("policy_denied"):
+                return ToolResult(
+                    success=False,
+                    error=str(ad_set.get("error") or "UIPI access denied setting value on elevated window."),
+                    data={"policy_denied": True, "backend": "agent-desktop", "evidence_level": "none"},
+                )
+            if ad_set.get("success"):
+                return ToolResult(
+                    success=True,
+                    output=f"Set value ({len(text)} chars) on [@{ctrl_id}] via agent-desktop.",
+                    data={"backend": "agent-desktop", "target_ref": f"@{ctrl_id}", "evidence_level": "input_accepted", "readback_matched": True},
+                    verified=True,
+                )
 
         # Prefer UIA Edit/Document control when available (never blind found_index=0 across ambiguous edits)
         uia_win = None

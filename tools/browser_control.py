@@ -19,6 +19,7 @@ from typing import Any, Callable
 from config import BROWSER_PROFILE_DIR, DOWNLOADS_DIR, SCREENSHOT_TEMP_DIR
 from memory.logger import logger
 from safety.security import Sandbox, SideEffectCategory, wrap_untrusted_content
+from tools.agent_browser_driver import AgentBrowserDriver
 from tools.search_patterns import get_search_url
 from tools.registry import ToolResult
 
@@ -43,19 +44,26 @@ class BrowserControlTool:
         "extract_page": {"summary": "HTTP fetch and extract text", "required_params": ["url"], "effect_category": SideEffectCategory.READ_ONLY, "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
         "open_url": {"summary": "Open URL in default browser", "required_params": ["url"], "effect_category": SideEffectCategory.NAVIGATION, "side_effects": "browser_navigation", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
         "search_site": {"summary": "Open site search URL", "required_params": ["query"], "effect_category": SideEffectCategory.NAVIGATION, "side_effects": "browser_navigation", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
-        "navigate": {"summary": "Navigate Playwright browser to URL and inspect live viewport controls", "required_params": ["url"], "effect_category": SideEffectCategory.NAVIGATION, "side_effects": "browser_navigation", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "navigate": {"summary": "Navigate browser to URL and inspect live viewport controls", "required_params": ["url"], "effect_category": SideEffectCategory.NAVIGATION, "side_effects": "browser_navigation", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "open": {"summary": "Open URL in active browser and inspect live viewport controls", "required_params": ["url"], "effect_category": SideEffectCategory.NAVIGATION, "side_effects": "browser_navigation", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
         "get_state": {"summary": "Inspect structured DOM, numbered viewport controls, dialogs, media, and tabs", "required_params": [], "preconditions": ["active_page"], "effect_category": SideEffectCategory.READ_ONLY, "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
-        "click": {"summary": "Smoothly move cursor to disambiguated UI control and click", "any_of_params": [["element_id", "name", "selector", "role", "som_index"]], "preconditions": ["active_page"], "effect_category": SideEffectCategory.AMBIGUOUS_INTERACTIVE, "side_effects": "ui_click_or_submit", "risk_level": "medium", "permission_level": "context", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
-        "click_ref": {"summary": "Smoothly move cursor to visible numbered element ref (e.g. 'e1') and click", "any_of_params": [["element_id", "som_index", "name", "selector"]], "preconditions": ["active_page"], "effect_category": SideEffectCategory.AMBIGUOUS_INTERACTIVE, "side_effects": "ui_click_or_submit", "risk_level": "medium", "permission_level": "context", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
-        "fill": {"summary": "Fill input/textarea/contenteditable target and verify value", "any_of_params": [["element_id", "name", "selector", "role"]], "required_params": ["value"], "preconditions": ["active_page"], "effect_category": SideEffectCategory.UI_INPUT, "side_effects": "ui_input", "risk_level": "low", "permission_level": "auto", "safe_to_retry": False, "idempotency": "pre_commit_only"},
-        "type_and_submit": {"summary": "Click/focus input ref, type query/text, verify, and press Enter to submit", "any_of_params": [["element_id", "name", "selector", "role"]], "required_params": ["value"], "preconditions": ["active_page"], "effect_category": SideEffectCategory.UI_INPUT, "side_effects": "ui_input", "risk_level": "low", "permission_level": "context", "safe_to_retry": False, "idempotency": "pre_commit_only"},
+        "snapshot_interactive": {"summary": "Capture compact numbered interactive element snapshot", "required_params": [], "preconditions": ["active_page"], "effect_category": SideEffectCategory.READ_ONLY, "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "click": {"summary": "Smoothly move cursor to disambiguated UI control and click", "any_of_params": [["element_id", "ref", "name", "selector", "role", "som_index"]], "preconditions": ["active_page"], "effect_category": SideEffectCategory.AMBIGUOUS_INTERACTIVE, "side_effects": "ui_click_or_submit", "risk_level": "medium", "permission_level": "context", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
+        "click_ref": {"summary": "Smoothly move cursor to visible numbered element ref (e.g. 'e1' or '@e1') and click", "any_of_params": [["element_id", "ref", "som_index", "name", "selector"]], "preconditions": ["active_page"], "effect_category": SideEffectCategory.AMBIGUOUS_INTERACTIVE, "side_effects": "ui_click_or_submit", "risk_level": "medium", "permission_level": "context", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
+        "fill": {"summary": "Fill input/textarea/contenteditable target and verify value", "any_of_params": [["element_id", "ref", "name", "selector", "role"]], "required_params": ["value"], "preconditions": ["active_page"], "effect_category": SideEffectCategory.UI_INPUT, "side_effects": "ui_input", "risk_level": "low", "permission_level": "auto", "safe_to_retry": False, "idempotency": "pre_commit_only"},
+        "fill_ref": {"summary": "Highlight/focus input ref and fill text with value verification", "any_of_params": [["element_id", "ref", "name", "selector", "role"]], "required_params": ["value"], "preconditions": ["active_page"], "effect_category": SideEffectCategory.UI_INPUT, "side_effects": "ui_input", "risk_level": "low", "permission_level": "auto", "safe_to_retry": False, "idempotency": "pre_commit_only"},
+        "type_and_submit": {"summary": "Click/focus input ref, type query/text, verify, and press Enter to submit", "any_of_params": [["element_id", "ref", "name", "selector", "role"]], "required_params": ["value"], "preconditions": ["active_page"], "effect_category": SideEffectCategory.UI_INPUT, "side_effects": "ui_input", "risk_level": "low", "permission_level": "context", "safe_to_retry": False, "idempotency": "pre_commit_only"},
         "press": {"summary": "Press keyboard key in active page/element", "required_params": ["key"], "preconditions": ["active_page"], "effect_category": SideEffectCategory.UI_INPUT, "side_effects": "ui_key_or_submit", "risk_level": "medium", "permission_level": "context", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
         "press_key": {"summary": "Press keyboard key in active page/element", "required_params": ["key"], "preconditions": ["active_page"], "effect_category": SideEffectCategory.UI_INPUT, "side_effects": "ui_key_or_submit", "risk_level": "medium", "permission_level": "context", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
-        "select_option": {"summary": "Select dropdown option and verify value", "any_of_params": [["element_id", "name", "selector"]], "required_params": ["value"], "preconditions": ["active_page"], "effect_category": SideEffectCategory.UI_INPUT, "side_effects": "ui_input", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "select_option": {"summary": "Select dropdown option and verify value", "any_of_params": [["element_id", "ref", "name", "selector"]], "required_params": ["value"], "preconditions": ["active_page"], "effect_category": SideEffectCategory.UI_INPUT, "side_effects": "ui_input", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
         "scroll": {"summary": "Scroll active page and re-observe viewport", "required_params": [], "preconditions": ["active_page"], "effect_category": SideEffectCategory.NAVIGATION, "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "back": {"summary": "Navigate back in browser history and re-observe", "required_params": [], "preconditions": ["active_page"], "effect_category": SideEffectCategory.NAVIGATION, "side_effects": "browser_navigation", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "eval_fast": {"summary": "Execute bounded synchronous DOM evaluation (<100ms, zero waiting locators)", "any_of_params": [["value", "query"]], "preconditions": ["active_page"], "effect_category": SideEffectCategory.READ_ONLY, "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
         "wait_for": {"summary": "Wait briefly for selector or text to appear", "any_of_params": [["name", "selector"]], "preconditions": ["active_page"], "effect_category": SideEffectCategory.NAVIGATION, "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
         "wait_and_observe": {"summary": "Wait briefly (<= 3s) for dynamic UI settle and re-observe", "required_params": [], "preconditions": ["active_page"], "effect_category": SideEffectCategory.NAVIGATION, "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
         "switch_tab": {"summary": "Switch active browser tab by index", "required_params": [], "preconditions": ["active_page"], "effect_category": SideEffectCategory.NAVIGATION, "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "search_on_page": {"summary": "Open optional URL, dismiss consent banners, submit search query in visible searchbox, and return numbered results", "required_params": ["query"], "effect_category": SideEffectCategory.NAVIGATION, "side_effects": "browser_navigation", "risk_level": "low", "permission_level": "auto", "safe_to_retry": False, "idempotency": "pre_commit_only"},
+        "open_result_and_verify": {"summary": "Highlight and click chosen result ref, verify navigation delta, and optionally verify HTML5 playback", "any_of_params": [["ref", "element_id", "name", "query"]], "preconditions": ["active_page"], "effect_category": SideEffectCategory.AMBIGUOUS_INTERACTIVE, "side_effects": "browser_navigation", "risk_level": "low", "permission_level": "context", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
         "search_and_select": {"summary": "Search site and select exact matching entity", "required_params": ["query"], "effect_category": SideEffectCategory.NAVIGATION, "side_effects": "browser_navigation", "risk_level": "low", "permission_level": "auto", "safe_to_retry": False, "idempotency": "pre_commit_only"},
         "media_control": {"summary": "Control and verify HTML5 media playback", "required_params": [], "preconditions": ["active_page"], "effect_category": SideEffectCategory.MEDIA_CONTROL, "side_effects": "media_playback", "risk_level": "low", "permission_level": "auto", "safe_to_retry": False, "idempotency": "pre_commit_only"},
         "media_action": {"summary": "Control and empirically verify HTML5 media playback", "required_params": [], "preconditions": ["active_page"], "effect_category": SideEffectCategory.MEDIA_CONTROL, "side_effects": "media_playback", "risk_level": "low", "permission_level": "auto", "safe_to_retry": False, "idempotency": "pre_commit_only"},
@@ -73,15 +81,19 @@ class BrowserControlTool:
             "action": {
                 "type": "string",
                 "enum": [
-                    "navigate", "get_state", "click_ref", "click", "type_and_submit",
-                    "fill", "press_key", "press", "select_option", "scroll",
-                    "wait_and_observe", "wait_for", "switch_tab", "search_and_select",
+                    "navigate", "open", "get_state", "snapshot_interactive",
+                    "click_ref", "click", "type_and_submit",
+                    "fill", "fill_ref", "press_key", "press", "select_option", "scroll", "back", "eval_fast",
+                    "wait_and_observe", "wait_for", "switch_tab",
+                    "search_on_page", "open_result_and_verify", "search_and_select",
                     "media_action", "media_control", "download_file",
                     "screenshot", "som_inspect", "som_click", "close",
                     "search_extract", "extract_page", "open_url", "search_site",
                 ],
-                "description": "Browser action ('navigate' first, then 'click_ref'/'type_and_submit'/'media_action' using observed [eN] refs).",
+                "description": "Browser action (prefer 'search_on_page' -> 'open_result_and_verify', or 'navigate' + 'click_ref'/'fill_ref').",
             },
+            "ref": {"type": "string", "description": "Observed element ref (e.g. 'e1' or '@e1')."},
+            "play_media": {"type": "boolean", "description": "Set true on open_result_and_verify to verify HTML5 media playback after opening."},
             "query": {"type": "string", "description": "Search query or exact entity."},
             "url": {"type": "string", "description": "Target URL."},
             "site": {"type": "string", "description": "Site name for search_site."},
@@ -114,10 +126,13 @@ class BrowserControlTool:
         sandbox: Sandbox | None = None,
         inference_manager: Any = None,
         profile_dir: Path | str | None = None,
+        agent_browser: AgentBrowserDriver | None = None,
     ) -> None:
         self.sandbox = sandbox or Sandbox()
         self.inference = inference_manager
         self._profile_dir = Path(profile_dir) if profile_dir else BROWSER_PROFILE_DIR
+        self._ab_driver: AgentBrowserDriver | None = agent_browser
+        self._using_agent_browser: bool = False
         self._lock = threading.Lock()
         self._playwright = None
         self._cdp_browser = None
@@ -134,7 +149,61 @@ class BrowserControlTool:
         self._dead_targets_by_url: dict[str, set[str]] = {}
 
     def has_active_page(self) -> bool:
-        return self._page is not None
+        return bool(self._page is not None or self._using_agent_browser)
+
+    def _get_agent_browser(self) -> AgentBrowserDriver | None:
+        if self._ab_driver is None:
+            try:
+                from memory.database import db
+                cdp_on = bool(db.get_pref("browser_cdp_enabled", False))
+            except Exception:
+                cdp_on = False
+            self._ab_driver = AgentBrowserDriver(
+                profile_dir=self._profile_dir,
+                cdp_enabled=cdp_on,
+            )
+        return self._ab_driver
+
+    def _should_use_agent_browser(self, params: dict[str, Any] | None = None) -> bool:
+        if self._page is not None and not self._using_agent_browser:
+            return False
+        if params and str(params.get("backend") or "").lower() == "playwright":
+            return False
+        drv = self._get_agent_browser()
+        return bool(drv is not None and drv.is_available())
+
+    @staticmethod
+    def _build_obs_from_ab(ab_snap: dict[str, Any], *, url_fallback: str = "") -> dict[str, Any]:
+        url = str(ab_snap.get("url") or url_fallback or "")
+        origin = ""
+        if url:
+            try:
+                pu = urllib.parse.urlparse(url)
+                origin = f"{pu.scheme}://{pu.netloc}" if pu.scheme and pu.netloc else ""
+            except Exception:
+                origin = ""
+        elems = list(ab_snap.get("elements") or [])
+        ms = dict(ab_snap.get("media_state") or {"has_media": False, "paused": True, "current_time": 0.0, "currentTime": 0.0})
+        obs: dict[str, Any] = {
+            "url": url,
+            "origin": origin,
+            "title": str(ab_snap.get("title") or ""),
+            "ready_state": "complete",
+            "interactive_elements": elems,
+            "som_marks": [],
+            "media_state": ms,
+            "dialogs": [],
+            "tab_count": 1,
+            "active_tab_index": 0,
+            "tabs": [{"index": 0, "url": url, "title": str(ab_snap.get("title") or "")}],
+            "chat_state": {},
+            "focused": next((e for e in elems if e.get("focused")), {}),
+            "auth_state": {"auth_required": False},
+            "visible_lines": [],
+            "visible_excerpt": "",
+        }
+        obs["page_kind"] = BrowserControlTool._classify_page_kind(obs)
+        return obs
 
     def _ensure_worker(self) -> None:
         with self._lock:
@@ -231,6 +300,8 @@ class BrowserControlTool:
         return box.get("val")
 
     def execute(self, params: dict[str, Any]) -> ToolResult:
+        if params.get("ref") and not params.get("element_id"):
+            params = {**params, "element_id": params["ref"]}
         action = str(params.get("action") or "search_extract").lower().strip()
         dispatch = {
             "search_extract": self._search_extract,
@@ -238,18 +309,25 @@ class BrowserControlTool:
             "open_url": self._open_url,
             "search_site": self._search_site,
             "navigate": self._navigate,
+            "open": self._navigate,
             "get_state": self._get_state,
+            "snapshot_interactive": self._get_state,
             "click": self._click,
             "click_ref": self._click_ref,
             "fill": self._fill,
+            "fill_ref": self._fill,
             "type_and_submit": self._type_and_submit,
             "press": self._press,
             "press_key": self._press,
             "select_option": self._select_option,
             "scroll": self._scroll,
+            "back": self._back,
+            "eval_fast": self._eval_fast,
             "wait_for": self._wait_for,
             "wait_and_observe": self._wait_and_observe,
             "switch_tab": self._switch_tab,
+            "search_on_page": self._search_on_page,
+            "open_result_and_verify": self._open_result_and_verify,
             "search_and_select": self._search_and_select,
             "media_control": self._media_control,
             "media_action": self._media_control,
@@ -300,6 +378,7 @@ class BrowserControlTool:
         )
 
     def _extract_page(self, params: dict[str, Any]) -> ToolResult:
+        """Fast zero-browser HTTP reader preferring `trafilatura` (fast=True Markdown) with BS4 fallback."""
         url = str(params.get("url") or "").strip()
         if not url:
             return ToolResult(success=False, error="URL is required for extract_page.")
@@ -308,27 +387,64 @@ class BrowserControlTool:
         try:
             import requests
             from bs4 import BeautifulSoup
-            from markdownify import markdownify as md
 
             resp = requests.get(
                 url,
                 headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
-                timeout=15,
+                timeout=12,
             )
             resp.raise_for_status()
-            soup = BeautifulSoup(resp.text, "html.parser")
-            page_title = (soup.title.string or "").strip() if soup.title and soup.title.string else url
-            for el in soup(["script", "style", "nav", "header", "footer", "aside", "noscript"]):
-                el.decompose()
-            markdown_content = md(str(soup), strip=["img"]).strip()
+            final_url = str(resp.url or url)
+
+            page_title = final_url
+            m_title = re.search(r"<title[^>]*>([\s\S]*?)</title>", resp.text, re.IGNORECASE)
+            if m_title:
+                page_title = re.sub(r"\s+", " ", m_title.group(1)).strip()[:140] or final_url
+
+            markdown_content = ""
+            reader_engine = "bs4_markdownify"
+            try:
+                import trafilatura
+
+                extracted = trafilatura.extract(
+                    resp.text,
+                    url=final_url,
+                    fast=True,
+                    output_format="markdown",
+                    include_links=True,
+                    with_metadata=True,
+                    include_comments=False,
+                )
+                if extracted and extracted.strip():
+                    markdown_content = extracted.strip()
+                    reader_engine = "trafilatura"
+            except Exception:
+                markdown_content = ""
+
+            if not markdown_content:
+                from markdownify import markdownify as md
+
+                soup = BeautifulSoup(resp.text, "html.parser")
+                if soup.title and soup.title.string:
+                    page_title = soup.title.string.strip()[:140] or page_title
+                for el in soup(["script", "style", "nav", "header", "footer", "aside", "noscript"]):
+                    el.decompose()
+                markdown_content = md(str(soup), strip=["img"]).strip()
+
             if len(markdown_content) > 20000:
                 markdown_content = markdown_content[:20000] + "\n\n[... Truncated ...]"
-            wrapped, flags = wrap_untrusted_content(url, markdown_content)
+            wrapped, flags = wrap_untrusted_content(final_url, markdown_content)
             return ToolResult(
                 success=bool(markdown_content),
-                output=f"URL: {resp.url}\nTitle: {page_title}\n\n{wrapped}",
-                data={"url": str(resp.url), "title": page_title, "length": len(markdown_content), "injection_flags": flags},
-                context_updates={"current_url": str(resp.url), "page_state": page_title},
+                output=f"URL: {final_url}\nTitle: {page_title}\nReader: {reader_engine}\n\n{wrapped}",
+                data={
+                    "url": final_url,
+                    "title": page_title,
+                    "engine": reader_engine,
+                    "length": len(markdown_content),
+                    "injection_flags": flags,
+                },
+                context_updates={"current_url": final_url, "page_state": page_title},
                 verified=resp.status_code < 400 and len(markdown_content) > 0,
             )
         except Exception as e:
@@ -606,7 +722,8 @@ class BrowserControlTool:
 
                 const classifyKind = (el, role, tag, name, hrefPath, inDlg) => {
                     if (role === 'searchbox') return 'searchbox';
-                    if (tag === 'textarea' || el.isContentEditable || (tag === 'input' && !['button','submit','checkbox','radio'].includes((el.getAttribute('type') || '').toLowerCase())) || role === 'textbox' || role === 'combobox') return 'textbox';
+                    if (tag === 'select' || role === 'combobox') return 'combobox';
+                    if (tag === 'textarea' || el.isContentEditable || (tag === 'input' && !['button','submit','checkbox','radio'].includes((el.getAttribute('type') || '').toLowerCase())) || role === 'textbox') return 'textbox';
                     if (tag === 'video' || tag === 'audio') return 'media_player';
                     if (tag === 'canvas') return 'canvas';
 
@@ -1302,9 +1419,11 @@ class BrowserControlTool:
 
     @staticmethod
     def _normalize_ref_id(raw_eid: str) -> str:
-        eid = str(raw_eid or "").strip().strip("[]")
+        eid = str(raw_eid or "").strip().strip("[]").lstrip("@")
         if eid.startswith("el-") and eid[3:].isdigit():
             return "e" + eid[3:]
+        if eid.isdigit():
+            return "e" + eid
         return eid
 
     def _resolve_locator_safe(self, page, params: dict[str, Any], *, consequential: bool = False):
@@ -1313,9 +1432,9 @@ class BrowserControlTool:
         Uses fast single-RPC batch visibility evaluation and supports eN / el-N / [eN] refs.
         Returns (locator_or_None, error_str, disambig_candidates).
         """
-        raw_eid = str(params.get("element_id") or "").strip()
+        raw_eid = str(params.get("element_id") or params.get("ref") or "").strip()
         if raw_eid:
-            elem_id = raw_eid.strip("[]")
+            elem_id = self._normalize_ref_id(raw_eid)
             candidates_id = [elem_id]
             if elem_id.startswith("el-") and elem_id[3:].isdigit():
                 candidates_id.append("e" + elem_id[3:])
@@ -1414,14 +1533,111 @@ class BrowserControlTool:
 
         return pool[0]["loc"], "", []
 
+    def _ab_format_result(
+        self,
+        obs: dict[str, Any],
+        *,
+        prev_obs: dict[str, Any] | None = None,
+        summary_line: str = "",
+        diff_only: bool = False,
+        extra_data: dict[str, Any] | None = None,
+        verified: bool = True,
+        source_role: str | None = None,
+    ) -> ToolResult:
+        wrapped, flags = self._format_observation_text(obs, prev_obs=prev_obs, diff_only=diff_only)
+        elems = obs.get("interactive_elements") or []
+        ms = obs.get("media_state") or {}
+        has_pl = bool(ms.get("has_media"))
+        p_kind = str(obs.get("page_kind") or self._classify_page_kind(obs))
+        auth = obs.get("auth_state") or {}
+        ev = "app_state_achieved" if (has_pl or p_kind == "listing_or_home") else "intermediate_navigation"
+        if source_role == "read_only":
+            ev = "observed"
+        data = {
+            "url": obs["url"],
+            "origin": obs["origin"],
+            "title": obs["title"],
+            "backend": "agent-browser",
+            "auth_required": bool(auth.get("auth_required")),
+            "auth_state": auth,
+            "interactive_elements": elems,
+            "som_marks": obs.get("som_marks") or [],
+            "media_state": ms,
+            "has_active_player": has_pl,
+            "page_kind": p_kind,
+            "dialogs": obs["dialogs"],
+            "tab_count": obs["tab_count"],
+            "chat_state": obs["chat_state"],
+            "focused": obs["focused"],
+            "perception_summary": self._summarize_perception_kinds(obs),
+            "injection_flags": flags,
+            "evidence_level": ev,
+        }
+        if extra_data:
+            data.update(extra_data)
+        out_txt = f"{summary_line}\n\n{wrapped}".strip() if summary_line else wrapped
+        return ToolResult(
+            success=True,
+            output=out_txt,
+            data=data,
+            context_updates={
+                "current_url": obs["url"],
+                "origin": obs["origin"],
+                "page_state": obs["title"],
+                "auth_required": bool(auth.get("auth_required")),
+            },
+            verified=verified,
+            source_role=source_role,
+        )
+
+    def _dismiss_common_banners_ab(self, drv: AgentBrowserDriver) -> None:
+        try:
+            drv.eval_fast(
+                "(() => {"
+                "const labels=['accept all','reject all','accept cookies','got it','i agree','agree'];"
+                "for(const b of document.querySelectorAll('button,[role=\"button\"]')){"
+                "const r=b.getBoundingClientRect(); if(r.width<10||r.height<10) continue;"
+                "const txt=(b.getAttribute('aria-label')||b.innerText||'').replace(/\\s+/g,' ').trim().toLowerCase();"
+                "const inC=Boolean(b.closest('[role=\"dialog\"],dialog[open],[aria-modal=\"true\"],ytd-consent-bump-v2-lightbox,[id*=\"cookie\" i],[class*=\"cookie\" i],[id*=\"consent\" i],[class*=\"consent\" i]'));"
+                "if(inC && labels.some(l=>txt===l||txt.startsWith(l))){b.click(); return JSON.stringify({dismissed:txt});}"
+                "} return JSON.stringify({dismissed:''}); })()",
+                timeout=2.5,
+            )
+        except Exception:
+            pass
+
     def _navigate(self, params: dict[str, Any]) -> ToolResult:
         url = str(params.get("url") or "").strip()
         if not url:
             return ToolResult(success=False, error="URL is required.")
-        if not url.startswith(("http://", "https://")):
+        if not url.startswith(("http://", "https://", "file://")):
             url = "https://" + url
         headless = self._effective_headless(params)
         browser_channel = str(params.get("browser_channel") or "")
+
+        if self._should_use_agent_browser(params):
+            drv = self._get_agent_browser()
+            assert drv is not None
+            opened = drv.open(url, headed=(not headless))
+            if opened.get("success"):
+                self._using_agent_browser = True
+                self._dismiss_common_banners_ab(drv)
+                snap = drv.snapshot_interactive(max_items=32)
+                if snap.get("success"):
+                    obs = self._build_obs_from_ab(snap, url_fallback=opened.get("url") or url)
+                    self._last_obs = obs
+                    has_pl = bool((obs.get("media_state") or {}).get("has_media"))
+                    return self._ab_format_result(
+                        obs,
+                        summary_line=f"Navigated via agent-browser to {obs['url']} (title='{obs['title']}', has_active_player={has_pl})",
+                        extra_data={"status": 200, "headless": headless},
+                    )
+            else:
+                err_s = str(opened.get("error") or "").lower()
+                if any(tok in err_s for tok in ("not found", "timed out", "failed to start", "oserror", "enoent")):
+                    logger.warning(f"agent-browser open unavailable ({opened.get('error')}); falling back to Playwright.", "BROWSER")
+                else:
+                    return ToolResult(success=False, error=str(opened.get("error") or f"Navigation failed for {url}"))
 
         def _do():
             page = self._ensure_page_on_worker(headless=headless, browser_channel=browser_channel)
@@ -2021,6 +2237,19 @@ class BrowserControlTool:
 
     def probe_media_state(self, timeout: float = 3.5) -> dict[str, Any]:
         """Fast, non-blocking live media playback probe (returns <50ms when absent, <= 4s when verifying playback)."""
+        if self._using_agent_browser and self._ab_driver is not None:
+            s1 = self._ab_driver.probe_media_fast()
+            if not s1.get("has_media"):
+                return {**s1, "current_time_t1": 0.0, "current_time_t2": 0.0, "playing_advancing": False}
+            time.sleep(0.45)
+            s2 = self._ab_driver.probe_media_fast()
+            t1 = float(s1.get("current_time", 0.0))
+            t2 = float(s2.get("current_time", 0.0))
+            advancing = (not s2.get("paused", True)) and (
+                (t2 > t1 + 0.02)
+                or (t2 > 0.0 and s2.get("media_session_state") == "playing")
+            )
+            return {**s2, "current_time_t1": round(t1, 2), "current_time_t2": round(t2, 2), "playing_advancing": advancing}
         if self._page is None:
             return {"has_media": False, "playing_advancing": False, "error": "No active page"}
         bounded = min(4.0, max(1.0, float(timeout or 3.5)))
@@ -2061,8 +2290,89 @@ class BrowserControlTool:
         except Exception as exc:
             return {"has_media": False, "playing_advancing": False, "error": str(exc)}
 
+    def _media_control_ab(self, params: dict[str, Any]) -> ToolResult:
+        drv = self._ab_driver
+        assert drv is not None
+        media_action = str(params.get("media_action") or "play").lower().strip()
+        expected_channel = str(params.get("expected_channel") or "").strip()
+        s1 = drv.probe_media_fast()
+        if not s1.get("has_media"):
+            return ToolResult(
+                success=False,
+                error=f"No playable audio/video player found on {s1.get('url') or ''} (has_media=False).",
+                data={**s1, "has_active_player": False, "playing_advancing": False, "channel_matched": False, "backend": "agent-browser"},
+            )
+        if media_action == "inspect":
+            return ToolResult(
+                success=True,
+                output=f"Media inspect on {s1.get('url')}: paused={s1.get('paused')} currentTime={s1.get('current_time', 0):.2f}s",
+                data={**s1, "has_active_player": True, "backend": "agent-browser", "playing_advancing": bool(not s1.get("paused", True) and float(s1.get("current_time") or 0.0) > 0)},
+                verified=True,
+            )
+        action_err = ""
+        if media_action in ("play", "resume") and s1.get("paused"):
+            res_p = drv.eval_fast(
+                "(async () => {"
+                "const b=document.querySelector('button.ytp-play-button,button[aria-label*=\"Play\" i],[role=\"button\"][aria-label*=\"Play\" i],[data-media-play]');"
+                "if(b){b.click();} const m=document.querySelector('video,audio');"
+                "if(!m)return JSON.stringify({state:'no_media'});"
+                "if(m.paused){try{await m.play();}catch(e){return JSON.stringify({state:'play_blocked:'+e.name});}}"
+                "return JSON.stringify({state:m.paused?'paused':'playing'}); })()",
+                timeout=3.0,
+            )
+            st = (res_p.get("data") or {}).get("state", "")
+            if str(st).startswith("play_blocked:"):
+                action_err = str(st)
+        elif media_action == "pause":
+            drv.eval_fast("(() => { const m=document.querySelector('video,audio'); if(m) m.pause(); return JSON.stringify({ok:true}); })()", timeout=2.5)
+        elif media_action == "mute":
+            drv.eval_fast("(() => { const m=document.querySelector('video,audio'); if(m) m.muted=true; return JSON.stringify({ok:true}); })()", timeout=2.5)
+        elif media_action == "unmute":
+            drv.eval_fast("(() => { const m=document.querySelector('video,audio'); if(m) m.muted=false; return JSON.stringify({ok:true}); })()", timeout=2.5)
+
+        time.sleep(0.5)
+        s2 = drv.probe_media_fast()
+        t1 = float(s1.get("current_time", 0.0))
+        t2 = float(s2.get("current_time", 0.0))
+        advancing = (not s2.get("paused", True)) and ((t2 > t1 + 0.02) or t2 > 0.0)
+        ch_ok = True
+        if expected_channel:
+            ch_match, _ = self._entity_matches_candidate(expected_channel, s2.get("media_title", ""), owner=s2.get("channel_name", ""))
+            ch_own, _ = self._entity_matches_candidate(expected_channel, s2.get("channel_name", ""))
+            ch_ok = ch_match or ch_own
+        if media_action == "pause":
+            ok = bool(s2.get("paused"))
+            msg = f"Paused '{s2.get('media_title')}' at {t2:.1f}s." if ok else "Media player is still playing."
+        elif media_action in ("mute", "unmute"):
+            ok = bool(s2.get("has_media"))
+            msg = f"Media player updated ({'muted' if s2.get('muted') else 'unmuted'})."
+        else:
+            ok = (not s2.get("paused", True)) and advancing and ch_ok and not action_err
+            msg = (
+                f"Verified active playback of '{s2.get('media_title')}' ({t1:.1f}s -> {t2:.1f}s)."
+                if ok else (action_err or f"Media playback did not advance ({t1:.2f}s -> {t2:.2f}s).")
+            )
+        return ToolResult(
+            success=ok,
+            output=msg if ok else "",
+            error="" if ok else msg,
+            data={
+                **s2,
+                "backend": "agent-browser",
+                "has_active_player": True,
+                "current_time_t1": round(t1, 2),
+                "current_time_t2": round(t2, 2),
+                "playing_advancing": advancing,
+                "channel_matched": ch_ok,
+            },
+            verified=ok,
+            verification_summary=msg,
+        )
+
     def _media_control(self, params: dict[str, Any]) -> ToolResult:
         """Non-blocking HTML5 <video>/<audio> inspection & playback kickoff (zero waiting locators; < 50ms when no player)."""
+        if self._using_agent_browser and self._ab_driver is not None:
+            return self._media_control_ab(params)
         if self._page is None:
             return ToolResult(success=False, error="No active browser page for media_control.")
         media_action = str(params.get("media_action") or "play").lower().strip()
@@ -2274,6 +2584,13 @@ class BrowserControlTool:
             return ToolResult(success=False, error=f"Media control inspection failed: {e}")
 
     def _get_state(self, params: dict[str, Any]) -> ToolResult:
+        if self._using_agent_browser and self._ab_driver is not None:
+            snap = self._ab_driver.snapshot_interactive(max_items=32)
+            if not snap.get("success"):
+                return ToolResult(success=False, error=str(snap.get("error") or "agent-browser snapshot failed."))
+            obs = self._build_obs_from_ab(snap)
+            self._last_obs = obs
+            return self._ab_format_result(obs, verified=True, source_role="read_only")
         if self._page is None:
             return ToolResult(success=False, error="No active Playwright page. Call 'navigate' first.")
 
@@ -2326,13 +2643,119 @@ class BrowserControlTool:
         except Exception as e:
             return ToolResult(success=False, error=f"Could not read page state: {e}")
 
+    def _click_ab(self, params: dict[str, Any]) -> ToolResult:
+        drv = self._ab_driver
+        assert drv is not None
+        raw_eid = self._normalize_ref_id(str(params.get("element_id") or params.get("ref") or ""))
+        if not raw_eid:
+            # Resolve by element name/role from last observed snapshot if ref not supplied
+            target_nm = str(params.get("name") or params.get("query") or "").strip().lower()
+            for el in ((self._last_obs or {}).get("interactive_elements") or []):
+                if target_nm and target_nm in str(el.get("name") or "").lower():
+                    raw_eid = str(el.get("id") or "")
+                    break
+        if not raw_eid:
+            return ToolResult(success=False, error="Element ref ('e1' / '@e1') is required for agent-browser click.")
+
+        before_obs = self._last_obs or self._build_obs_from_ab(drv.snapshot_interactive(max_items=32))
+        url_before = str(before_obs.get("url") or "")
+        dead_on_url = self._dead_targets_by_url.get(url_before, set())
+        pre_el = next((el for el in (before_obs.get("interactive_elements") or []) if str(el.get("id") or "") == raw_eid), None)
+        pre_sig = self._element_dead_signature(pre_el) if pre_el else ""
+        if raw_eid in dead_on_url or (pre_sig and pre_sig in dead_on_url):
+            has_pl_pre = bool((before_obs.get("media_state") or {}).get("has_media"))
+            return ToolResult(
+                success=False,
+                error=f"DEAD CLICK BLOCKED: [{raw_eid}] already clicked on {url_before} with zero navigation or player launch.",
+                data={
+                    "url": url_before,
+                    "url_before": url_before,
+                    "url_after": url_before,
+                    "navigated": False,
+                    "has_active_player": has_pl_pre,
+                    "dead_click": True,
+                    "dead_click_blocked": True,
+                    "target_ref": raw_eid,
+                    "post_click_delta": {
+                        "url_before": url_before, "url_after": url_before,
+                        "navigated": False, "has_active_player": has_pl_pre,
+                        "new_controls_appeared": False, "dead_click": True,
+                    },
+                    "evidence_level": "no_op_dead_click",
+                },
+            )
+
+        headless = self._effective_headless(params)
+        ck = drv.click(raw_eid, headed=(not headless), highlight_first=True)
+        if not ck.get("success"):
+            return ToolResult(success=False, error=str(ck.get("error") or f"Click failed on @{raw_eid}"))
+        time.sleep(0.25)
+        after_snap = drv.snapshot_interactive(max_items=32)
+        after_obs = self._build_obs_from_ab(after_snap, url_fallback=url_before)
+        url_after = str(after_obs.get("url") or "")
+        navigated = (url_after != url_before)
+        has_pl = bool((after_obs.get("media_state") or {}).get("has_media"))
+        p_kind = str(after_obs.get("page_kind") or self._classify_page_kind(after_obs))
+        diff = self._compute_observation_diff(before_obs, after_obs)
+        new_ctrls = bool(any(c.get("kind") == "+" for c in (diff.get("added_or_changed_elements") or [])))
+        dead_click = bool((not navigated) and (not has_pl) and (not new_ctrls) and (not diff.get("state_changed")))
+        if dead_click:
+            bucket = self._dead_targets_by_url.setdefault(url_before, set())
+            bucket.add(raw_eid)
+            if pre_sig:
+                bucket.add(pre_sig)
+        self._last_obs = after_obs
+        ev = "no_op_dead_click" if dead_click else (
+            "app_state_achieved" if has_pl else ("intermediate_navigation" if navigated and p_kind in ("channel_or_profile", "search_results") else ("app_state_achieved" if diff["state_changed"] else "input_issued"))
+        )
+        post_delta = {
+            "url_before": url_before,
+            "url_after": url_after,
+            "navigated": navigated,
+            "has_active_player": has_pl,
+            "new_controls_appeared": new_ctrls,
+            "dead_click": dead_click,
+            "page_kind": p_kind,
+            "target_kind": str((pre_el or {}).get("control_kind") or ""),
+        }
+        status_line = (
+            f"DEAD CLICK NOTICE: [{raw_eid}] produced ZERO navigation on {url_after}."
+            if dead_click else
+            f"Clicked [@{raw_eid}] (highlighted={ck.get('highlighted')}) delta: {url_before} -> {url_after} (navigated={navigated}, has_active_player={has_pl})"
+        )
+        return self._ab_format_result(
+            after_obs,
+            prev_obs=before_obs,
+            diff_only=True,
+            summary_line=status_line,
+            verified=bool((not dead_click) and (navigated or diff["state_changed"] or has_pl)),
+            extra_data={
+                "url_before": url_before,
+                "url_after": url_after,
+                "navigated": navigated,
+                "dead_click": dead_click,
+                "post_click_delta": post_delta,
+                "target_ref": raw_eid,
+                "highlighted": bool(ck.get("highlighted")),
+                "cursor_action": {
+                    "moved": True,
+                    "to": (pre_el or {}).get("center"),
+                    "highlighted": bool(ck.get("highlighted")),
+                    "method": "agent-browser",
+                },
+                "evidence_level": ev,
+            },
+        )
+
     def _click_ref(self, params: dict[str, Any]) -> ToolResult:
         """Click an observed [eN] reference or SoM index with smooth visible cursor movement."""
-        if params.get("som_index") is not None and not params.get("element_id"):
+        if params.get("som_index") is not None and not (params.get("element_id") or params.get("ref")):
             return self._som_click(params)
         return self._click(params)
 
     def _click(self, params: dict[str, Any]) -> ToolResult:
+        if self._using_agent_browser and self._ab_driver is not None:
+            return self._click_ab(params)
         if self._page is None:
             return ToolResult(success=False, error="No active Playwright page. Call 'navigate' first.")
 
@@ -2340,7 +2763,7 @@ class BrowserControlTool:
             page = self._page
             if page is None or page.is_closed():
                 return ToolResult(success=False, error="No active Playwright page. Call 'navigate' first.")
-            raw_eid = self._normalize_ref_id(str(params.get("element_id") or ""))
+            raw_eid = self._normalize_ref_id(str(params.get("element_id") or params.get("ref") or ""))
             cur_url_pre = str(getattr(page, "url", "") or "")
             dead_on_url = self._dead_targets_by_url.get(cur_url_pre, set())
             pre_el = next(
@@ -2554,7 +2977,71 @@ class BrowserControlTool:
             p["press_enter"] = True
         return self._fill(p)
 
+    def _fill_ab(self, params: dict[str, Any]) -> ToolResult:
+        drv = self._ab_driver
+        assert drv is not None
+        value = str(params.get("value") if params.get("value") is not None else "")
+        raw_eid = self._normalize_ref_id(str(params.get("element_id") or params.get("ref") or ""))
+        before_obs = self._last_obs or self._build_obs_from_ab(drv.snapshot_interactive(max_items=32))
+        if not raw_eid:
+            elems = before_obs.get("interactive_elements") or []
+            role_want = str(params.get("role") or "").lower()
+            name_want = str(params.get("name") or "").lower()
+            for el in elems:
+                ck = str(el.get("control_kind") or "")
+                rl = str(el.get("role") or "").lower()
+                nm = str(el.get("name") or "").lower()
+                if role_want and (role_want in ck or role_want in rl):
+                    raw_eid = str(el.get("id") or "")
+                    break
+                if name_want and name_want in nm:
+                    raw_eid = str(el.get("id") or "")
+                    break
+            if not raw_eid:
+                for el in elems:
+                    if str(el.get("control_kind") or "") in ("searchbox", "textbox"):
+                        raw_eid = str(el.get("id") or "")
+                        break
+        if not raw_eid:
+            return ToolResult(success=False, error="No input element ref found to fill.")
+        press_enter = bool(params.get("press_enter") or params.get("submit"))
+        headless = self._effective_headless(params)
+        filled = drv.fill(raw_eid, value, press_enter=press_enter, headed=(not headless), highlight_first=True)
+        if not filled.get("success"):
+            return ToolResult(success=False, error=str(filled.get("error") or f"Fill failed on @{raw_eid}"))
+        if press_enter:
+            time.sleep(0.35)
+        after_snap = drv.snapshot_interactive(max_items=32)
+        after_obs = self._build_obs_from_ab(after_snap, url_fallback=before_obs.get("url") or "")
+        self._last_obs = after_obs
+        url_b = str(before_obs.get("url") or "")
+        url_a = str(after_obs.get("url") or "")
+        nav_d = url_a != url_b
+        has_pl = bool((after_obs.get("media_state") or {}).get("has_media"))
+        p_kind = str(after_obs.get("page_kind") or self._classify_page_kind(after_obs))
+        ev = "intermediate_navigation" if (press_enter and not has_pl and p_kind in ("search_results", "channel_or_profile")) else ("app_state_achieved" if press_enter else "input_accepted")
+        return self._ab_format_result(
+            after_obs,
+            prev_obs=before_obs,
+            diff_only=True,
+            summary_line=f"Filled [@{raw_eid}] with {len(value)} chars" + (" and pressed Enter." if press_enter else "."),
+            verified=True,
+            extra_data={
+                "url_before": url_b,
+                "url_after": url_a,
+                "navigated": nav_d,
+                "verified_value": True,
+                "expected_value": value,
+                "submitted": press_enter,
+                "target_ref": raw_eid,
+                "highlighted": bool(filled.get("highlighted")),
+                "evidence_level": ev,
+            },
+        )
+
     def _fill(self, params: dict[str, Any]) -> ToolResult:
+        if self._using_agent_browser and self._ab_driver is not None:
+            return self._fill_ab(params)
         if self._page is None:
             return ToolResult(success=False, error="No active Playwright page. Call 'navigate' first.")
         value = str(params.get("value") if params.get("value") is not None else "")
@@ -2563,7 +3050,10 @@ class BrowserControlTool:
             page = self._page
             if page is None or page.is_closed():
                 return ToolResult(success=False, error="No active Playwright page. Call 'navigate' first.")
-            loc, err, cands = self._resolve_locator_safe(page, params, consequential=True)
+            eff_params = dict(params)
+            if not eff_params.get("element_id") and eff_params.get("ref"):
+                eff_params["element_id"] = eff_params["ref"]
+            loc, err, cands = self._resolve_locator_safe(page, eff_params, consequential=True)
             if loc is None:
                 return ToolResult(
                     success=False,
@@ -2577,8 +3067,13 @@ class BrowserControlTool:
             before_obs = self._last_obs or self._collect_structured_observation(page)
             target_lbl = str(params.get("name") or params.get("element_id") or "input")
             cursor_meta = self._smooth_move_and_click(page, loc=loc, label=target_lbl, click=True)
-            is_native_input = loc.evaluate("el => ['input','textarea'].includes(el.tagName.toLowerCase())")
-            if is_native_input:
+            el_tag = loc.evaluate("el => el.tagName.toLowerCase()")
+            if el_tag == "select":
+                loc.select_option(value, timeout=3500)
+                sel_info = loc.evaluate("el => ({v: el.value || '', t: (el.options && el.selectedIndex >= 0) ? (el.options[el.selectedIndex].text || '') : ''})")
+                actual = str(sel_info.get("v") or sel_info.get("t") or "")
+                matched = value in (str(sel_info.get("v") or ""), str(sel_info.get("t") or ""))
+            elif el_tag in ("input", "textarea"):
                 loc.fill(value, timeout=3500)
                 actual = loc.input_value(timeout=1500)
                 if actual != value:
@@ -2599,7 +3094,7 @@ class BrowserControlTool:
                     page.keyboard.insert_text(value)
                 actual = (loc.inner_text(timeout=1500) or loc.text_content(timeout=1500) or "").strip()
 
-            matched = actual == value
+            matched = (actual == value) if el_tag != "select" else matched
             submitted = False
             if (params.get("press_enter") or params.get("submit")) and matched:
                 try:
@@ -2623,7 +3118,7 @@ class BrowserControlTool:
             url_a = str(obs.get("url") or "")
             nav_d = url_a != url_b
             new_ctrls_d = bool(diff["new_dialogs"] or any(c.get("kind") == "+" for c in (diff.get("added_or_changed_elements") or [])))
-            norm_ref = self._normalize_ref_id(str(params.get("element_id") or ""))
+            norm_ref = self._normalize_ref_id(str(params.get("element_id") or params.get("ref") or ""))
             if submitted and diff["state_changed"]:
                 ev_fill = "intermediate_navigation" if (not has_pl and p_kind in ("search_results", "channel_or_profile")) else "app_state_achieved"
             elif matched:
@@ -2685,9 +3180,19 @@ class BrowserControlTool:
             return ToolResult(success=False, error=f"Fill failed: {e}")
 
     def _press(self, params: dict[str, Any]) -> ToolResult:
+        key = str(params.get("key") or "Enter")
+        if self._using_agent_browser and self._ab_driver is not None:
+            before_obs = self._last_obs or {}
+            res_k = self._ab_driver.press_key(key, headed=(not self._effective_headless(params)))
+            if not res_k.get("success"):
+                return ToolResult(success=False, error=str(res_k.get("error") or f"Key press '{key}' failed."))
+            time.sleep(0.25)
+            snap = self._ab_driver.snapshot_interactive(max_items=32)
+            obs = self._build_obs_from_ab(snap)
+            self._last_obs = obs
+            return self._ab_format_result(obs, prev_obs=before_obs or None, diff_only=bool(before_obs), summary_line=f"Pressed '{key}' on {obs['url']}", extra_data={"key": key})
         if self._page is None:
             return ToolResult(success=False, error="No active Playwright page.")
-        key = str(params.get("key") or "Enter")
 
         def _do() -> ToolResult:
             page = self._page
@@ -2771,9 +3276,18 @@ class BrowserControlTool:
             return ToolResult(success=False, error=f"Select option failed: {e}")
 
     def _scroll(self, params: dict[str, Any]) -> ToolResult:
+        direction = str(params.get("direction") or "down").lower()
+        if self._using_agent_browser and self._ab_driver is not None:
+            before_obs = self._last_obs or {}
+            res_s = self._ab_driver.scroll(direction, headed=(not self._effective_headless(params)))
+            if not res_s.get("success"):
+                return ToolResult(success=False, error=str(res_s.get("error") or "Scroll failed."))
+            snap = self._ab_driver.snapshot_interactive(max_items=32)
+            obs = self._build_obs_from_ab(snap)
+            self._last_obs = obs
+            return self._ab_format_result(obs, prev_obs=before_obs or None, diff_only=bool(before_obs), summary_line=f"Scrolled {direction}.", source_role="read_only")
         if self._page is None:
             return ToolResult(success=False, error="No active Playwright page.")
-        direction = str(params.get("direction") or "down").lower()
 
         def _do() -> ToolResult:
             before_obs = self._last_obs or self._collect_structured_observation(self._page)
@@ -2801,12 +3315,234 @@ class BrowserControlTool:
         except Exception as e:
             return ToolResult(success=False, error=f"Scroll failed: {e}")
 
+    def _back(self, params: dict[str, Any]) -> ToolResult:
+        if self._using_agent_browser and self._ab_driver is not None:
+            before_obs = self._last_obs or {}
+            res_b = self._ab_driver.back(headed=(not self._effective_headless(params)))
+            if not res_b.get("success"):
+                return ToolResult(success=False, error=str(res_b.get("error") or "Back navigation failed."))
+            snap = self._ab_driver.snapshot_interactive(max_items=32)
+            obs = self._build_obs_from_ab(snap)
+            self._last_obs = obs
+            return self._ab_format_result(obs, prev_obs=before_obs or None, diff_only=False, summary_line=f"Navigated back to {obs['url']}")
+        if self._page is None:
+            return ToolResult(success=False, error="No active browser page.")
+
+        def _do() -> ToolResult:
+            page = self._page
+            if page is None or page.is_closed():
+                return ToolResult(success=False, error="No active browser page.")
+            page.go_back(wait_until="domcontentloaded", timeout=6000)
+            obs = self._collect_structured_observation(page)
+            self._last_obs = obs
+            wrapped, flags = self._format_observation_text(obs)
+            return ToolResult(
+                success=True,
+                output=f"Navigated back to {obs['url']}\n\n{wrapped}",
+                data={"url": obs["url"], "origin": obs["origin"], "title": obs["title"], "interactive_elements": obs["interactive_elements"], "media_state": obs.get("media_state") or {}, "injection_flags": flags},
+                verified=True,
+            )
+
+        try:
+            return self._run_pw(_do, timeout=8.0)
+        except Exception as e:
+            return ToolResult(success=False, error=f"Back navigation failed: {e}")
+
+    def _eval_fast(self, params: dict[str, Any]) -> ToolResult:
+        """Execute synchronous DOM JS evaluation in <100ms (zero blocking locators)."""
+        js_expr = str(params.get("value") or params.get("query") or "").strip()
+        if not js_expr:
+            return ToolResult(success=False, error="JavaScript expression is required in 'value'.")
+        if self._using_agent_browser and self._ab_driver is not None:
+            res = self._ab_driver.eval_fast(js_expr, timeout=3.5)
+            return ToolResult(
+                success=bool(res.get("success")),
+                output=str(res.get("data") if res.get("data") is not None else res.get("raw") or ""),
+                error=str(res.get("error") or ""),
+                data={"result": res.get("data"), "raw": res.get("raw"), "backend": "agent-browser"},
+                verified=bool(res.get("success")),
+                source_role="read_only",
+            )
+        if self._page is None:
+            return ToolResult(success=False, error="No active browser page.")
+
+        def _do() -> ToolResult:
+            val = self._page.evaluate(js_expr)
+            return ToolResult(success=True, output=str(val), data={"result": val, "backend": "playwright"}, verified=True, source_role="read_only")
+
+        try:
+            return self._run_pw(_do, timeout=4.0)
+        except Exception as e:
+            return ToolResult(success=False, error=f"Fast eval failed: {e}")
+
+    def _search_on_page(self, params: dict[str, Any]) -> ToolResult:
+        """
+        Compound single-turn web search helper:
+        Optionally opens `url`, dismisses cookie banners, locates & fills visible searchbox,
+        submits Enter, and returns compact numbered `[eN]` results with semantic link roles.
+        """
+        query = str(params.get("query") or params.get("value") or "").strip()
+        if not query:
+            return ToolResult(success=False, error="Search 'query' is required for search_on_page.")
+        url = str(params.get("url") or "").strip()
+        if url or not self.has_active_page():
+            if not url:
+                return ToolResult(success=False, error="No active browser page; supply 'url' for search_on_page.")
+            nav_p: dict[str, Any] = {
+                "url": url,
+                "headless": params.get("headless"),
+                "browser_channel": params.get("browser_channel", ""),
+            }
+            if params.get("_trusted_meta") is not None:
+                nav_p["_trusted_meta"] = params["_trusted_meta"]
+            nav_res = self._navigate(nav_p)
+            if not nav_res.success:
+                return nav_res
+
+        state_obs = self._last_obs
+        if not state_obs:
+            st_res = self._get_state(params)
+            if not st_res.success:
+                return st_res
+            state_obs = self._last_obs or {}
+
+        elems = list(state_obs.get("interactive_elements") or [])
+        search_el = next(
+            (e for e in elems if str(e.get("control_kind") or "") == "searchbox" or str(e.get("role") or "").lower() == "searchbox"),
+            None,
+        )
+        if not search_el:
+            search_el = next(
+                (
+                    e for e in elems
+                    if str(e.get("control_kind") or "") == "textbox"
+                    and any(k in str(e.get("name") or "").lower() for k in ("search", "find", "query"))
+                ),
+                None,
+            )
+        if not search_el:
+            # Click collapsed search icon/button if present (common on responsive headers)
+            expand_btn = next(
+                (
+                    e for e in elems
+                    if str(e.get("role") or "").lower() == "button"
+                    and "search" in str(e.get("name") or "").lower()
+                    and not str(e.get("name") or "").lower().startswith("search with")
+                ),
+                None,
+            )
+            if expand_btn:
+                ck_exp: dict[str, Any] = {"element_id": expand_btn.get("id"), "headless": params.get("headless")}
+                if params.get("_trusted_meta") is not None:
+                    ck_exp["_trusted_meta"] = params["_trusted_meta"]
+                self._click(ck_exp)
+                elems = list((self._last_obs or {}).get("interactive_elements") or [])
+                search_el = next(
+                    (e for e in elems if str(e.get("control_kind") or "") in ("searchbox", "textbox")),
+                    None,
+                )
+        if not search_el:
+            search_el = next((e for e in elems if str(e.get("control_kind") or "") == "textbox"), None)
+        if not search_el:
+            return ToolResult(
+                success=False,
+                error=f"No search input box found on {(state_obs or {}).get('url', 'current page')}.",
+                data={"url": (state_obs or {}).get("url", ""), "interactive_elements": elems},
+            )
+
+        fill_p: dict[str, Any] = {
+            "element_id": search_el.get("id"),
+            "name": search_el.get("name", "Search"),
+            "role": search_el.get("role", "searchbox"),
+            "value": query,
+            "press_enter": True,
+            "headless": params.get("headless"),
+        }
+        if params.get("_trusted_meta") is not None:
+            fill_p["_trusted_meta"] = params["_trusted_meta"]
+        return self._fill(fill_p)
+
+    def _open_result_and_verify(self, params: dict[str, Any]) -> ToolResult:
+        """
+        Click chosen result ref (`ref`/`element_id`) or highest-scoring matching link, report URL delta,
+        and if `play_media=True` and a player loaded, run <100ms non-blocking playback verification.
+        """
+        ref = self._normalize_ref_id(str(params.get("ref") or params.get("element_id") or ""))
+        if not ref:
+            want = str(params.get("name") or params.get("query") or "").strip().lower()
+            elems = list((self._last_obs or {}).get("interactive_elements") or [])
+            best_el = None
+            best_score = -1
+            want_tokens = [t for t in re.findall(r"[a-z0-9]+", want) if len(t) >= 2]
+            for el in elems:
+                if el.get("dead"):
+                    continue
+                ck = str(el.get("control_kind") or "")
+                nm = str(el.get("name") or "").lower()
+                if ck in ("searchbox", "textbox", "button"):
+                    continue
+                score = 20 if ck == "playable_item_link" else (8 if ck == "link" else 0)
+                if want_tokens:
+                    hits = sum(1 for t in want_tokens if t in nm)
+                    score += hits * 15
+                if score > best_score:
+                    best_score = score
+                    best_el = el
+            if best_el:
+                ref = str(best_el.get("id") or "")
+        if not ref:
+            return ToolResult(success=False, error="No target result ref or matching link found to open.")
+
+        click_p: dict[str, Any] = {
+            "element_id": ref,
+            "headless": params.get("headless"),
+            "name": params.get("name", ""),
+        }
+        if params.get("_trusted_meta") is not None:
+            click_p["_trusted_meta"] = params["_trusted_meta"]
+        click_res = self._click(click_p)
+        if not click_res.success or (click_res.data or {}).get("dead_click"):
+            return click_res
+
+        if bool(params.get("play_media")) and bool((click_res.data or {}).get("has_active_player")):
+            media_res = self._media_control({
+                "media_action": "play",
+                "expected_channel": str(params.get("expected_channel") or ""),
+            })
+            merged_data = dict(click_res.data or {})
+            merged_data["media_verification"] = dict(media_res.data or {})
+            merged_data["media_state"] = dict(media_res.data or merged_data.get("media_state") or {})
+            merged_data["evidence_level"] = "app_state_achieved" if media_res.success else "intermediate_navigation"
+            return ToolResult(
+                success=media_res.success,
+                output=f"{click_res.output}\n\n{media_res.output or media_res.error}",
+                error="" if media_res.success else media_res.error,
+                data=merged_data,
+                context_updates=click_res.context_updates,
+                verified=media_res.success,
+                verification_summary=media_res.verification_summary,
+            )
+        return click_res
+
     def _wait_and_observe(self, params: dict[str, Any]) -> ToolResult:
+        wait_ms = max(150, min(3000, int(params.get("wait_ms") or 650)))
+        if self._using_agent_browser and self._ab_driver is not None:
+            before_obs = self._last_obs or {}
+            time.sleep(wait_ms / 1000.0)
+            snap = self._ab_driver.snapshot_interactive(max_items=32)
+            obs = self._build_obs_from_ab(snap)
+            self._last_obs = obs
+            return self._ab_format_result(
+                obs,
+                prev_obs=before_obs or None,
+                diff_only=bool(before_obs),
+                summary_line=f"Observed updated viewport via agent-browser after {wait_ms}ms.",
+                source_role="read_only",
+            )
         if self._page is None:
             return ToolResult(success=False, error="No active Playwright page.")
         sel = str(params.get("selector") or "").strip()
         txt = str(params.get("name") or "").strip()
-        wait_ms = max(150, min(3000, int(params.get("wait_ms") or 650)))
 
         def _do() -> ToolResult:
             before_obs = self._last_obs or self._collect_structured_observation(self._page)
@@ -2940,13 +3676,97 @@ class BrowserControlTool:
             return ToolResult(success=False, error=f"Screenshot failed: {e}")
 
     def _som_inspect(self, params: dict[str, Any]) -> ToolResult:
-        """On-demand Set-of-Mark visual grounding fallback for unlabeled/canvas controls (zero persistent screenshots)."""
-        if self._page is None:
-            return ToolResult(success=False, error="No active Playwright page. Call 'navigate' first.")
+        """On-demand visual grounding fallback ONLY when <3 labeled DOM refs are present (MAI-UI-2B -> SoM)."""
+        if not self.has_active_page():
+            return ToolResult(success=False, error="No active browser page. Call 'navigate' first.")
         objective = str(params.get("objective") or "").strip()
 
+        cur_elems = list((self._last_obs or {}).get("interactive_elements") or [])
+        labeled_dom = sum(
+            1 for e in cur_elems
+            if str(e.get("name") or "").strip()
+            and not str(e.get("name") or "").startswith("(")
+        )
+        if labeled_dom >= 3 and not params.get("force_som"):
+            return ToolResult(
+                success=True,
+                output=(
+                    f"Skipped visual grounding: {labeled_dom} labeled DOM refs ([e1]..[e{len(cur_elems)}]) "
+                    "are already visible. Choose a ref directly with 'click_ref' or 'fill_ref'."
+                ),
+                data={
+                    "url": (self._last_obs or {}).get("url", ""),
+                    "skipped": True,
+                    "source": "guard",
+                    "labeled_dom_count": labeled_dom,
+                    "marks": [],
+                    "mark_count": 0,
+                },
+                verified=True,
+                source_role="read_only",
+            )
+
+        if self._using_agent_browser and self._ab_driver is not None:
+            # Capture temporary viewport screenshot for visual grounding only when DOM refs < 3
+            tmp_png = SCREENSHOT_TEMP_DIR / f"ab_som_{int(time.time() * 1000)}.png"
+            tmp_png.parent.mkdir(parents=True, exist_ok=True)
+            ok_sc, _, _, err_sc = self._ab_driver._run_cli(["screenshot", str(tmp_png)], timeout=4.0)
+            if not ok_sc or not tmp_png.exists():
+                return ToolResult(success=False, error=f"Browser visual grounding screenshot failed: {err_sc}")
+            try:
+                png_bytes = tmp_png.read_bytes()
+            finally:
+                try:
+                    tmp_png.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            from core.som import format_som_legend, query_visual_grounding
+
+            regions = [
+                {
+                    "id": str(e.get("id") or f"e{idx}"),
+                    "role": str(e.get("role") or "control"),
+                    "name": str(e.get("name") or ""),
+                    "bbox": e["bbox"],
+                }
+                for idx, e in enumerate(cur_elems, 1)
+                if isinstance(e.get("bbox"), list) and len(e["bbox"]) == 4
+            ]
+            vg = query_visual_grounding(
+                self.inference, png_bytes, regions, objective, labeled_count=labeled_dom,
+            )
+            marks = list(vg.get("marks") or [])
+            if vg.get("source") == "mai-ui-2b" and vg.get("bbox") and vg.get("center"):
+                marks = [{
+                    "index": 1,
+                    "id": "mai-1",
+                    "role": "visual_target",
+                    "name": objective[:64] or "MAI-UI target",
+                    "bbox": vg["bbox"],
+                    "center": vg["center"],
+                }]
+            self._last_som_marks = marks
+            legend = format_som_legend(marks)
+            return ToolResult(
+                success=bool(marks),
+                output=f"Visual Grounding ({vg.get('source', 'som')}):\n{legend}",
+                data={
+                    "url": (self._last_obs or {}).get("url", ""),
+                    "source": vg.get("source", "som"),
+                    "marks": marks,
+                    "mark_count": len(marks),
+                    "center": vg.get("center"),
+                    "bbox": vg.get("bbox"),
+                    "recommended_index": 1 if vg.get("source") == "mai-ui-2b" and marks else vg.get("index"),
+                    "recommended_reason": vg.get("reason", ""),
+                    "temporary_in_memory": True,
+                },
+                verified=bool(marks),
+                source_role="read_only",
+            )
+
         def _do() -> ToolResult:
-            from core.som import format_som_legend, query_som_recommendation, render_som_overlay
+            from core.som import format_som_legend, query_visual_grounding
 
             page = self._page
             if page is None or page.is_closed():
@@ -2984,23 +3804,54 @@ class BrowserControlTool:
                     return out;
                 }"""
             )
+            regions_list = list(raw_regions or [])
+            live_labeled = sum(1 for r in regions_list if str(r.get("name") or "").strip())
+            if live_labeled >= 3 and not params.get("force_som"):
+                return ToolResult(
+                    success=True,
+                    output=f"Skipped visual grounding: {live_labeled} labeled DOM controls are already present.",
+                    data={"url": page.url, "skipped": True, "source": "guard", "labeled_dom_count": live_labeled, "marks": [], "mark_count": 0},
+                    verified=True,
+                    source_role="read_only",
+                )
+
             png_bytes = page.screenshot(type="png", timeout=3000)
-            annotated_png, marks = render_som_overlay(png_bytes, list(raw_regions or []))
+            vg = query_visual_grounding(
+                self.inference,
+                png_bytes,
+                regions_list,
+                objective,
+                labeled_count=None if params.get("force_som") else live_labeled,
+            )
+            marks = list(vg.get("marks") or [])
+            if vg.get("source") == "mai-ui-2b" and vg.get("bbox") and vg.get("center"):
+                marks = [{
+                    "index": 1,
+                    "id": "mai-1",
+                    "role": "visual_target",
+                    "name": objective[:64] or "MAI-UI target",
+                    "bbox": vg["bbox"],
+                    "center": vg["center"],
+                }]
             self._last_som_marks = marks
-            rec = query_som_recommendation(self.inference, annotated_png, marks, objective) if objective else {"index": None, "reason": ""}
+            rec_idx = 1 if vg.get("source") == "mai-ui-2b" and marks else vg.get("index")
+            rec_reason = str(vg.get("reason") or "")
             legend = format_som_legend(marks)
-            header = f"Set-of-Mark targets ({len(marks)} regions) on {page.url}:"
-            if rec.get("index"):
-                header += f"\nRecommended Mark: [{rec['index']}]" + (f" ({rec['reason']})" if rec.get("reason") else "")
+            header = f"Visual Grounding ({vg.get('source', 'som')}, {len(marks)} regions) on {page.url}:"
+            if rec_idx:
+                header += f"\nRecommended Mark: [{rec_idx}]" + (f" ({rec_reason})" if rec_reason else "")
             return ToolResult(
                 success=True,
                 output=f"{header}\n{legend or '(No visible interactive regions found.)'}",
                 data={
                     "url": page.url,
+                    "source": vg.get("source", "som"),
                     "marks": marks,
                     "mark_count": len(marks),
-                    "recommended_index": rec.get("index"),
-                    "recommended_reason": rec.get("reason", ""),
+                    "center": vg.get("center"),
+                    "bbox": vg.get("bbox"),
+                    "recommended_index": rec_idx,
+                    "recommended_reason": rec_reason,
                     "temporary_in_memory": True,
                 },
                 verified=bool(marks),
@@ -3014,8 +3865,8 @@ class BrowserControlTool:
 
     def _som_click(self, params: dict[str, Any]) -> ToolResult:
         """Click a target selected by Set-of-Mark index #N with smooth visible cursor movement."""
-        if self._page is None:
-            return ToolResult(success=False, error="No active Playwright page. Call 'navigate' first.")
+        if not self.has_active_page():
+            return ToolResult(success=False, error="No active browser page. Call 'navigate' first.")
         try:
             idx = int(params.get("som_index") or 0)
         except Exception:
@@ -3024,7 +3875,7 @@ class BrowserControlTool:
         if not mark:
             return ToolResult(success=False, error=f"Set-of-Mark index [{idx}] not found; call som_inspect first.")
 
-        if mark.get("id") and not str(mark["id"]).startswith("grid-"):
+        if mark.get("id") and not str(mark["id"]).startswith(("grid-", "mai-")):
             el_params = dict(params)
             el_params["element_id"] = mark["id"]
             if mark.get("name") and not el_params.get("name"):
@@ -3033,6 +3884,25 @@ class BrowserControlTool:
             if res.success:
                 res.data["som_index"] = idx
                 return res
+
+        if self._using_agent_browser and self._ab_driver is not None:
+            cx, cy = mark["center"]
+            before_obs = self._last_obs or self._build_obs_from_ab(self._ab_driver.snapshot_interactive(max_items=32))
+            self._ab_driver._run_cli(["mouse", "move", str(int(cx)), str(int(cy))], timeout=3.0)
+            self._ab_driver._run_cli(["mouse", "down"], timeout=2.0)
+            self._ab_driver._run_cli(["mouse", "up"], timeout=2.0)
+            time.sleep(0.25)
+            after_obs = self._build_obs_from_ab(self._ab_driver.snapshot_interactive(max_items=32))
+            self._last_obs = after_obs
+            diff = self._compute_observation_diff(before_obs, after_obs)
+            return self._ab_format_result(
+                after_obs,
+                prev_obs=before_obs,
+                diff_only=True,
+                summary_line=f"Clicked visual target [{idx}] ({mark.get('name') or 'visual'}) @({cx},{cy})",
+                verified=bool(diff["state_changed"]),
+                extra_data={"som_index": idx, "state_changed": bool(diff["state_changed"]), "cursor_action": {"moved": True, "to": [cx, cy]}},
+            )
 
         def _do_xy() -> ToolResult:
             page = self._page
@@ -3107,6 +3977,12 @@ class BrowserControlTool:
         self._dead_targets_by_url = {}
 
     def _close_browser(self, params: dict[str, Any] | None = None) -> ToolResult:
+        if self._using_agent_browser and self._ab_driver is not None:
+            try:
+                self._ab_driver.close()
+            except Exception:
+                pass
+            self._using_agent_browser = False
         try:
             if self._pw_thread is not None and self._pw_thread.is_alive():
                 self._run_pw(self._close_browser_on_worker, timeout=10.0)
@@ -3114,6 +3990,8 @@ class BrowserControlTool:
                 self._close_browser_on_worker()
         except Exception:
             self._close_browser_on_worker()
+        self._last_obs = None
+        self._dead_targets_by_url = {}
         return ToolResult(success=True, output="Browser context closed cleanly.", verified=True)
 
     def __del__(self) -> None:

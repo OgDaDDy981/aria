@@ -512,11 +512,17 @@ class OrchestratorContextMixin:
                 ctx.op_context["recipient"] = str(params["recipient"])
             if isinstance(data.get("elements"), list):
                 d_map: dict[str, dict[str, Any]] = {}
+                labeled_d = 0
                 for el in data["elements"]:
                     if isinstance(el, dict) and el.get("id"):
-                        d_map[str(el["id"])] = el
+                        did = str(el["id"]).lstrip("@")
+                        d_map[did] = el
+                        d_map[f"@{did}"] = el
+                        if str(el.get("name") or "").strip() and not str(el.get("name") or "").startswith("("):
+                            labeled_d += 1
                 if d_map:
                     ctx.op_context["desktop_controls"] = d_map
+                ctx.op_context["last_labeled_desktop_refs"] = int(data.get("labeled_control_count") if data.get("labeled_control_count") is not None else labeled_d)
         if data.get("chat_state") and isinstance(data["chat_state"], dict):
             cs = data["chat_state"]
             hdr = cs.get("active_header") or cs.get("header")
@@ -530,21 +536,26 @@ class OrchestratorContextMixin:
             el_map: dict[str, dict[str, Any]] = {}
             has_send_or_submit = False
             has_textbox = False
+            labeled_b = 0
             for el in data["interactive_elements"]:
                 if isinstance(el, dict) and el.get("id"):
-                    eid = str(el["id"])
+                    eid = str(el["id"]).lstrip("@")
                     el_map[eid] = el
+                    el_map[f"@{eid}"] = el
                     if eid.startswith("e") and eid[1:].isdigit():
                         el_map[f"el-{eid[1:]}"] = el
                     elif eid.startswith("el-") and eid[3:].isdigit():
                         el_map[f"e{eid[3:]}"] = el
                     ename = str(el.get("name") or "").lower()
+                    if str(el.get("name") or "").strip() and not str(el.get("name") or "").startswith("("):
+                        labeled_b += 1
                     erole = str(el.get("role") or "").lower()
                     if any(w in ename for w in ("send", "submit", "post", "publish", "reply")):
                         has_send_or_submit = True
                     if erole == "textbox" or el.get("editable"):
                         has_textbox = True
             ctx.op_context["interactive_elements"] = el_map
+            ctx.op_context["last_labeled_browser_refs"] = labeled_b
             if has_send_or_submit and has_textbox:
                 ctx.op_context["page_is_messaging_or_form"] = True
         if isinstance(data.get("media_state"), dict):

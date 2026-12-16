@@ -236,14 +236,15 @@ def build_task_contract(
     mode_hint = str(requested_mode or "auto").strip().lower()
     if mode_hint not in ("auto", "quick", "explain", "create", "operate"):
         mode_hint = "auto"
-    entities = extract_named_entities(raw)
-    sig = _assess_routing_signals(raw, sem, has_attachments=has_att, mode_hint=mode_hint)
-    op_details = _extract_operation_details(raw, sem, sig, entities)
+    parse_cmd = cmd or raw
+    entities = extract_named_entities(parse_cmd)
+    sig = _assess_routing_signals(parse_cmd, sem, has_attachments=has_att, mode_hint=mode_hint)
+    op_details = _extract_operation_details(parse_cmd, sem, sig, entities)
     literal_payloads = list(sem.get("literal_payloads") or [])
     protected_spans = list(sem.get("protected_spans") or [])
-    decision = classify_intent(raw, has_attachments=has_att)
-    resolved_topic = resolve_contextual_topic(raw, context_text, attachments=eff_attachments, context_bundle=context_bundle)
-    deliverables, code_requested, clean_topic, code_only_visual = classify_deliverables(raw, resolved_topic, attachments=eff_attachments)
+    decision = classify_intent(parse_cmd, has_attachments=has_att)
+    resolved_topic = resolve_contextual_topic(parse_cmd, context_text, attachments=eff_attachments, context_bundle=context_bundle)
+    deliverables, code_requested, clean_topic, code_only_visual = classify_deliverables(parse_cmd, resolved_topic, attachments=eff_attachments)
     if "source_code" in excl_set:
         code_requested = False
 
@@ -636,24 +637,39 @@ def build_task_contract(
             outcomes.append(OutcomeRequirement("app_open", f"{app} opened"))
             plan.append(PlanStepContract(step_i, f"Launch or activate {app}", tool="desktop_automation", purpose="Open user-requested browser", expected_result=f"{app} window active"))
             step_i += 1
-        if svc:
+        if svc and (channel_ent or target_label):
+            q_target = channel_ent.raw_text if channel_ent else target_label
             outcomes.append(OutcomeRequirement("site_loaded", f"{svc} loaded"))
-            plan.append(PlanStepContract(step_i, f"Navigate to {svc} and observe visible controls", tool="browser_control", purpose="Load target site and perceive interactive refs", expected_result=f"{svc} viewport controls observed"))
+            if channel_ent:
+                outcomes.append(OutcomeRequirement("channel_identified", f"Requested channel '{channel_ent.raw_text}' identified"))
+                outcomes.append(OutcomeRequirement("video_belongs_to_channel", f"Selected video belongs to '{channel_ent.raw_text}'"))
+            plan.append(PlanStepContract(
+                step_i,
+                f"Open {svc} and search '{q_target}'",
+                tool="browser_control",
+                purpose="Prefer search_on_page(url, query) for 1-turn site navigation & search results snapshot",
+                expected_result="Ranked interactive result refs [eN] observed",
+            ))
             step_i += 1
-        if channel_ent:
-            outcomes.append(OutcomeRequirement("channel_identified", f"Requested channel '{channel_ent.raw_text}' identified"))
-            plan.append(PlanStepContract(step_i, f"Perceive search box and search '{channel_ent.raw_text}'", tool="browser_control", purpose="Preserve exact entity during search", expected_result="Matching channel/item results observed"))
+            plan.append(PlanStepContract(
+                step_i,
+                f"Open matching playable item for '{q_target}'" + (" and verify playback" if action_verb == "play" else ""),
+                tool="browser_control",
+                purpose="Use open_result_and_verify / click_ref until an active <video>/<audio> player loads (handle channel/Videos tabs if needed)",
+                expected_result="Playable media player page active" + (" and advancing" if action_verb == "play" else ""),
+            ))
             step_i += 1
-            outcomes.append(OutcomeRequirement("video_belongs_to_channel", f"Selected video belongs to '{channel_ent.raw_text}'"))
-            plan.append(PlanStepContract(step_i, f"Navigate to a playable item from '{channel_ent.raw_text}' (via playable_item_link or channel Videos/Live tab until player loads)", tool="browser_control", purpose="Reach actual player view (never stop on intermediate channel/search page without <video>)", expected_result="Playable media player page active"))
+        elif svc:
+            outcomes.append(OutcomeRequirement("site_loaded", f"{svc} loaded"))
+            plan.append(PlanStepContract(step_i, f"Navigate to {svc} and inspect visible controls", tool="browser_control", purpose="Load target site and perceive interactive refs", expected_result=f"{svc} viewport controls observed"))
             step_i += 1
-        elif target_label or svc:
-            query_lbl = target_label or "requested media"
-            plan.append(PlanStepContract(step_i, f"Perceive search/results on screen and open playable item '{query_lbl}'", tool="browser_control", purpose="Navigate via playable_item_link refs until active player loads (never treat channel/search listing as done)", expected_result="Playable media player page active"))
+        elif target_label:
+            plan.append(PlanStepContract(step_i, f"Select playable item '{target_label}'", tool="browser_control", purpose="Open playable item ref until player loads", expected_result="Playable media player active"))
             step_i += 1
         if action_verb == "play":
             outcomes.append(OutcomeRequirement("media_playing", "Active video playback started & verified"))
-            plan.append(PlanStepContract(step_i, "Verify active media playback", tool="browser_control", purpose="Verify HTML5 player unpaused & advancing", expected_result="currentTime advancing"))
+            if not (svc and (channel_ent or target_label)):
+                plan.append(PlanStepContract(step_i, "Verify active media playback", tool="browser_control", purpose="Verify HTML5 player unpaused & advancing", expected_result="currentTime advancing"))
         elif action_verb == "pause":
             outcomes.append(OutcomeRequirement("media_paused", "Media playback paused"))
             plan.append(PlanStepContract(step_i, "Pause active media playback", tool="browser_control", purpose="Pause active media element", expected_result="player paused"))

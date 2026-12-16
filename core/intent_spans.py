@@ -231,6 +231,13 @@ def normalize_informal_command(command: str) -> str:
         (r"\bms\s+powerpoint\b", "microsoft powerpoint"),
     ]
     out = work
+    # Normalize clipped sentence/clause-initial 'pen <site/app>' -> 'open <site/app>' safely
+    out = re.sub(
+        r"(?:(?<=^)|(?<=\band\s)|(?<=\bthen\s)|(?<=,\s))pen(?=\s+(?:https?://|[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b|__ARIASPAN[X]*_\d+__|chrome\b|edge\b|youtube\b|spotify\b|notepad\b|calculator\b|word\b|excel\b|powerpoint\b|settings\b|explorer\b|terminal\b|firefox\b))",
+        "open",
+        out,
+        flags=re.IGNORECASE,
+    )
     for pat, repl in replacements:
         out = re.sub(rf"(?<!\.){pat}(?!\.)", repl, out, flags=re.IGNORECASE)
 

@@ -332,5 +332,130 @@ class HardwareMonitor:
             self._last_storage_ts = now
         return snapshot
 
+    def get_accelerator_status(
+        self,
+        *,
+        inference_diagnostics: dict[str, Any] | None = None,
+        cdp_enabled: bool = False,
+    ) -> dict[str, Any]:
+        """
+        ARIA Doctor: Inspect live local-first runtime availability for all 5 peak-efficiency
+        accelerators (`agent-browser`, `agent-desktop`, `trafilatura`, `es.exe`, `MAI-UI-2B`)
+        and report active vs graceful fallback modes with one-line install commands.
+        """
+        import importlib.util
+        import subprocess
+        from tools.agent_browser_driver import AgentBrowserDriver
+        from tools.agent_desktop_driver import AgentDesktopDriver
+        from tools.file_manager import FileManagerTool
+
+        # 1. Native Rust Browser (`agent-browser` -> Playwright fallback)
+        ab_drv = AgentBrowserDriver(cdp_enabled=cdp_enabled)
+        ab_health = ab_drv.check_health(force_refresh=True)
+        ab_active = bool(ab_health.get("installed") and ab_health.get("healthy"))
+
+        # 2. Native Rust Desktop (`agent-desktop` -> pywinauto fallback)
+        ad_drv = AgentDesktopDriver()
+        ad_health = ad_drv.check_health(force_refresh=True)
+        ad_active = bool(ad_health.get("installed") and ad_health.get("healthy"))
+
+        # 3. Fast Zero-Browser Web Reader (`trafilatura` -> BS4 fallback)
+        trafi_spec = importlib.util.find_spec("trafilatura")
+        trafi_ver = ""
+        if trafi_spec is not None:
+            try:
+                import trafilatura
+                trafi_ver = str(getattr(trafilatura, "__version__", "installed") or "installed")
+            except Exception:
+                trafi_ver = "installed"
+
+        # 4. Instant Everything NTFS File Search (`es.exe` -> os.scandir fallback)
+        es_bin = FileManagerTool._find_everything_es_binary()
+        es_reachable = False
+        es_note = "Not installed (Python os.scandir fallback active)"
+        if es_bin:
+            try:
+                proc = subprocess.run(
+                    [es_bin, "-n", "1", "*.ini"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0,
+                    shell=False,
+                    creationflags=(0x08000000 if os.name == "nt" else 0),
+                )
+                es_reachable = proc.returncode == 0
+                es_note = f"Ready ({es_bin})" if es_reachable else f"Installed at {es_bin}, Everything service not reachable (os.scandir fallback active)"
+            except Exception as exc:
+                es_note = f"Installed at {es_bin}, IPC check error ({exc}); using os.scandir"
+
+        # 5. On-demand 2B Visual GUI Grounding (`MAI-UI-2B`, keep_alive=0 -> Set-of-Mark fallback)
+        mai_info = (inference_diagnostics or {}).get("mai_ui_2b") if isinstance(inference_diagnostics, dict) else None
+        if not isinstance(mai_info, dict):
+            mai_info = {"installed": False, "model": "ahmadwaqar/mai-ui:2b", "keep_alive": 0}
+        mai_installed = bool(mai_info.get("installed"))
+
+        engines = [
+            {
+                "id": "agent-browser",
+                "name": "Browser Engine",
+                "installed": bool(ab_health.get("installed")),
+                "active": ab_active,
+                "status_label": "Active: agent-browser" if ab_active else "Fallback: Playwright",
+                "detail": str(ab_health.get("doctor_summary") or "Ready"),
+                "version": str(ab_health.get("version") or ""),
+                "auto_connect": bool(cdp_enabled),
+                "install_cmd": "npm install -g agent-browser && agent-browser install",
+            },
+            {
+                "id": "agent-desktop",
+                "name": "Windows Desktop Engine",
+                "installed": bool(ad_health.get("installed")),
+                "active": ad_active,
+                "status_label": "Active: agent-desktop" if ad_active else "Fallback: pywinauto UIA",
+                "detail": str(ad_health.get("status_summary") or "Ready"),
+                "version": "",
+                "install_cmd": "cargo install agent-desktop  # or add agent-desktop.exe to PATH",
+            },
+            {
+                "id": "trafilatura",
+                "name": "Fast Web Reader",
+                "installed": trafi_spec is not None,
+                "active": trafi_spec is not None,
+                "status_label": "Active: trafilatura" if trafi_spec is not None else "Fallback: BeautifulSoup",
+                "detail": f"v{trafi_ver} (fast=True Markdown, zero Chromium startup)" if trafi_spec is not None else "Not installed",
+                "version": trafi_ver,
+                "install_cmd": "pip install trafilatura",
+            },
+            {
+                "id": "es.exe",
+                "name": "Instant NTFS Search",
+                "installed": bool(es_bin),
+                "active": bool(es_bin and es_reachable),
+                "status_label": "Active: Everything es.exe" if (es_bin and es_reachable) else "Fallback: os.scandir",
+                "detail": es_note,
+                "version": "",
+                "install_cmd": "winget install voidtools.Everything.Cli",
+            },
+            {
+                "id": "mai-ui-2b",
+                "name": "On-Demand 2B Visual Grounder",
+                "installed": mai_installed,
+                "active": mai_installed,
+                "status_label": f"Active: {mai_info.get('model')} (keep_alive=0)" if mai_installed else "Fallback: Annotated Set-of-Mark",
+                "detail": "Triggered only when <3 labeled refs exist; strict keep_alive=0 VRAM eviction for qwen3.5:4b",
+                "version": "",
+                "keep_alive": 0,
+                "install_cmd": "ollama pull ahmadwaqar/mai-ui:2b",
+            },
+        ]
+        active_count = sum(1 for e in engines if e["active"])
+        return {
+            "engines": engines,
+            "active_count": active_count,
+            "total_count": len(engines),
+            "vram_isolation_policy": "keep_alive=0 (<3 labeled refs gate; primary qwen3.5:4b stays VRAM resident)",
+            "cdp_auto_connect": bool(cdp_enabled),
+        }
+
 
 hardware_monitor = HardwareMonitor()

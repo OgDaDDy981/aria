@@ -9,7 +9,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
+import subprocess
 import uuid
 import zipfile
 from collections import defaultdict
@@ -280,10 +282,108 @@ class FileManagerTool:
             verified=True,
         )
 
-    def _search(self, params: dict[str, Any]) -> ToolResult:
-        query = str(params.get("query") or params.get("filename") or "").lower().strip()
-        directory = str(params.get("directory") or "").strip()
-        roots = [self.sandbox.resolve_safe_path(directory)] if directory else [DOWNLOADS_DIR, DOCUMENTS_DIR, WORKSPACE_DIR, DESKTOP_DIR]
+    @staticmethod
+    def _find_everything_es_binary() -> str | None:
+        """Detect Voidtools Everything CLI (`es.exe`) cleanly without throwing."""
+        for name in ("es.exe", "es"):
+            found = shutil.which(name)
+            if found:
+                return found
+        if os.name == "nt":
+            winapps = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WindowsApps" / "es.exe"
+            candidates = [
+                winapps,
+                Path(r"C:\Program Files\Everything\es.exe"),
+                Path(r"C:\Program Files (x86)\Everything\es.exe"),
+            ]
+            for cand in candidates:
+                try:
+                    if cand.is_file():
+                        return str(cand)
+                except OSError:
+                    continue
+        return None
+
+    @staticmethod
+    def _sanitize_es_query(raw: str) -> str:
+        """Strip control chars, shell metacharacters, and leading dashes for safe argv passing."""
+        cleaned = re.sub(r"[\x00-\x1f\x7f\"'`|;&><$]+", " ", str(raw or "")).strip()
+        cleaned = re.sub(r"\s+", " ", cleaned)
+        while cleaned.startswith("-"):
+            cleaned = cleaned[1:].lstrip()
+        return cleaned[:160]
+
+    def _search_via_es(self, query: str, roots: list[Path], *, limit: int = 30) -> tuple[bool, list[str]]:
+        """Execute <10ms indexed NTFS search via Voidtools `es.exe` (strict shell=False list argv)."""
+        es_bin = self._find_everything_es_binary()
+        if not es_bin:
+            return False, []
+        safe_q = self._sanitize_es_query(query)
+        if not safe_q:
+            return False, []
+        cmd = [es_bin, "-n", str(limit), "-sort", "dm", "-full-path-and-name", safe_q]
+        if len(roots) == 1:
+            cmd.extend(["-path", str(roots[0])])
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=3.5,
+                shell=False,
+                creationflags=(0x08000000 if os.name == "nt" else 0),
+            )
+        except Exception:
+            return False, []
+        if proc.returncode != 0:
+            return False, []
+
+        raw_out = (proc.stdout or "").strip()
+        if not raw_out:
+            return True, []
+
+        raw_paths: list[str] = []
+        if raw_out.startswith("[") or raw_out.startswith("{"):
+            try:
+                parsed = json.loads(raw_out)
+                items = parsed.get("results", parsed.get("items", [])) if isinstance(parsed, dict) else parsed
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, str):
+                            raw_paths.append(item)
+                        elif isinstance(item, dict):
+                            fp = item.get("full_path") or item.get("path") or item.get("name")
+                            if fp:
+                                raw_paths.append(str(fp))
+            except Exception:
+                raw_paths = []
+        if not raw_paths:
+            raw_paths = [ln.strip() for ln in raw_out.splitlines() if ln.strip()]
+
+        resolved_roots = [r.resolve() for r in roots if r.exists()]
+        matches: list[str] = []
+        for cand in raw_paths:
+            p = Path(cand)
+            if not p.is_file():
+                continue
+            ok, _ = self.sandbox.validate_path(str(p), "search")
+            if not ok:
+                continue
+            if resolved_roots:
+                try:
+                    rp = p.resolve()
+                    if not any(rp == r or r in rp.parents for r in resolved_roots):
+                        continue
+                except OSError:
+                    continue
+            matches.append(str(p))
+            if len(matches) >= limit:
+                break
+        return True, matches
+
+    def _search_via_scandir(self, query: str, roots: list[Path], *, limit: int = 30) -> list[str]:
+        """Fast Python `os.scandir` recursive fallback when Everything `es.exe` is unavailable."""
+        q_low = (query or "").lower().strip()
         matches: list[str] = []
         for root in roots:
             if not root.exists():
@@ -291,20 +391,46 @@ class FileManagerTool:
             ok, _ = self.sandbox.validate_path(str(root), "search")
             if not ok:
                 continue
-            for item in root.rglob("*"):
+            stack = [str(root)]
+            while stack and len(matches) < limit:
+                cur_dir = stack.pop()
                 try:
-                    if item.is_file() and (not query or query in item.name.lower()):
-                        matches.append(str(item))
-                        if len(matches) >= 30:
-                            break
+                    with os.scandir(cur_dir) as it:
+                        for entry in it:
+                            try:
+                                if entry.is_dir(follow_symlinks=False):
+                                    stack.append(entry.path)
+                                elif entry.is_file(follow_symlinks=False):
+                                    if not q_low or q_low in entry.name.lower():
+                                        matches.append(entry.path)
+                                        if len(matches) >= limit:
+                                            break
+                            except OSError:
+                                continue
                 except OSError:
                     continue
+        return matches
+
+    def _search(self, params: dict[str, Any]) -> ToolResult:
+        raw_query = str(params.get("query") or params.get("filename") or "").strip()
+        query = raw_query.lower()
+        directory = str(params.get("directory") or "").strip()
+        roots = [self.sandbox.resolve_safe_path(directory)] if directory else [DOWNLOADS_DIR, DOCUMENTS_DIR, WORKSPACE_DIR, DESKTOP_DIR]
+
+        used_es = False
+        es_ok, matches = self._search_via_es(raw_query, roots, limit=30)
+        if es_ok and matches:
+            used_es = True
+        else:
+            matches = self._search_via_scandir(query, roots, limit=30)
+
         if not matches:
             return ToolResult(success=False, error=f"No files matching '{query}' found.")
+        engine_label = "es.exe" if used_es else "os.scandir"
         return ToolResult(
             success=True,
-            output=f"Found {len(matches)} matching file(s):\n" + "\n".join(f"- {m}" for m in matches),
-            data={"files": matches, "first_match": matches[0]},
+            output=f"Found {len(matches)} matching file(s) via {engine_label}:\n" + "\n".join(f"- {m}" for m in matches),
+            data={"files": matches, "first_match": matches[0], "engine": engine_label},
             verified=True,
         )
 

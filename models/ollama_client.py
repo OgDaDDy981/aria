@@ -473,6 +473,8 @@ class OllamaClient(BaseLLMClient):
         num_ctx: int = 4096,
         keep_alive: str | int = "5m",
         cancel_event: Optional[threading.Event] = None,
+        response_format: Optional[str | dict[str, Any]] = None,
+        temperature: float = 0.15,
     ) -> LLMResponse:
         b64 = base64.b64encode(image_bytes).decode("utf-8")
         messages: list[dict[str, Any]] = []
@@ -481,9 +483,10 @@ class OllamaClient(BaseLLMClient):
         messages.append({"role": "user", "content": prompt, "images": [b64]})
         return self.chat(
             messages=messages,
+            response_format=response_format,
             num_ctx=num_ctx,
             max_tokens=max_tokens,
-            temperature=0.15,
+            temperature=temperature,
             think=False,
             keep_alive=keep_alive,
             cancel_event=cancel_event,
