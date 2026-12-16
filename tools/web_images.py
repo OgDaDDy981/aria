@@ -427,9 +427,14 @@ def fetch_web_images(
         scored_candidates.append((rel_sc, cand))
     scored_candidates.sort(key=lambda pair: pair[0], reverse=True)
 
+    if not scored_candidates:
+        return []
+
     prepared: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
-    with httpx.Client(timeout=10.0, headers=_HEADERS, follow_redirects=True) as dl:
+    needs_http = any(c.get("_raw_bytes") is None for _, c in scored_candidates)
+
+    def _process_candidates(dl: httpx.Client | None) -> None:
         for _score, cand in scored_candidates:
             if len(prepared) >= count:
                 break
@@ -439,6 +444,8 @@ def fetch_web_images(
             seen_urls.add(u)
             raw_bytes = cand.get("_raw_bytes")
             if raw_bytes is None:
+                if dl is None:
+                    continue
                 try:
                     resp = dl.get(u)
                     if resp.status_code != 200:
@@ -468,4 +475,13 @@ def fetch_web_images(
                     "url": u,
                     "relevance_score": _score,
                 })
+
+    if needs_http:
+        try:
+            with httpx.Client(timeout=10.0, headers=_HEADERS, follow_redirects=True) as dl:
+                _process_candidates(dl)
+        except Exception as e:
+            logger.debug(f"Web image HTTP client error for {clean_q!r}: {e}", "IMAGES")
+    else:
+        _process_candidates(None)
     return prepared

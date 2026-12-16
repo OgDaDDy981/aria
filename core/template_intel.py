@@ -716,6 +716,7 @@ def fit_slides_to_slot_budgets(
     """
     from core.doc_formatting import (
         condense_at_sentence_boundary,
+        fit_pptx_callout_box,
         measure_pptx_text_block,
         rich_text_to_plain_unicode,
     )
@@ -741,14 +742,28 @@ def fit_slides_to_slot_budgets(
         if len(raw_pts) >= 2 and not has_visual and s.get("reserve_visual_width"):
             has_visual = True
 
-        # Inner text box dimensions on our 13.333" x 7.5" widescreen grid
-        text_w_in = 5.45 if has_visual else 11.0
-        base_text_h_in = 4.42
+        # Fit callouts first so bullet box budget reserves exact measured callout height
+        fitted_callouts: list[str] = []
+        callout_h_in = 0.0
+        callout_font_pt = 12.0
         if raw_callouts:
-            base_text_h_in -= 0.88
+            callout_w_in = (6.05 if has_visual else 11.63) - 0.65
+            co_fit = fit_pptx_callout_box(raw_callouts[0], callout_w_in)
+            if co_fit["text"]:
+                fitted_callouts = [co_fit["text"]]
+                callout_h_in = float(co_fit["box_height_in"])
+                callout_font_pt = float(co_fit["font_size_pt"])
+                if co_fit.get("overflow_note") and co_fit["overflow_note"] not in overflow_notes:
+                    overflow_notes.append(co_fit["overflow_note"])
+
+        # Inner text box dimensions on our 13.333" x 7.5" widescreen grid (6.48 - 1.90 = 4.58" max card body)
+        text_w_in = 5.45 if has_visual else 11.0
+        base_text_h_in = 4.50
+        if fitted_callouts:
+            base_text_h_in -= (callout_h_in + 0.14)
         if raw_eqs:
             base_text_h_in -= 1.02
-        base_text_h_in = max(2.1, base_text_h_in)
+        base_text_h_in = max(1.8, base_text_h_in)
 
         # Normalize extremely dense paragraphs at complete sentence boundaries only when rigid limit forces it
         norm_pts: list[str] = []
@@ -762,8 +777,12 @@ def fit_slides_to_slot_budgets(
             else:
                 norm_pts.append(pt)
 
+        cap_font_pt = float(s["_cap_font_size_pt"]) if s.get("_cap_font_size_pt") else None
+
         def _pick_font_size(pts_chunk: list[str], h_in: float) -> tuple[float, bool]:
             cand_sizes = (14.5, 13.5, 12.5, 12.0) if has_visual else (15.5, 14.5, 13.5, 12.5, 12.0)
+            if cap_font_pt is not None:
+                cand_sizes = tuple(f for f in cand_sizes if f <= cap_font_pt) or (12.0,)
             for fsz in cand_sizes:
                 m = measure_pptx_text_block(
                     pts_chunk,
@@ -792,7 +811,9 @@ def fit_slides_to_slot_budgets(
                 "slide_id": sid,
                 "title": stitle,
                 "points": chunk,
-                "callouts": raw_callouts if is_parent else [],
+                "callouts": fitted_callouts if is_parent else [],
+                "callout_height_in": callout_h_in if (is_parent and fitted_callouts) else 0.72,
+                "callout_font_pt": callout_font_pt if (is_parent and fitted_callouts) else 12.0,
                 "display_equations": raw_eqs if is_parent else [],
                 "notes": notes if is_parent else "",
                 "overflow_notes": extra_notes,

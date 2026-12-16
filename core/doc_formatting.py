@@ -142,11 +142,11 @@ class DocumentMetadata:
 
 _PROMPT_LEAKAGE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:can\s+you|could\s+you|would\s+you|please\s+(?:make|create|write|build|save|include|add)|help\s+me|i\s+(?:want|need)\s+(?:you\s+)?to)\b", re.I),
-    re.compile(r"\b(?:save|put|store|write|export|place)\s+(?:it|this|that|the\s+\w+)?\s*(?:to|in|into|on|onto|at)\s+(?:the\s+|my\s+)?(?:desktop|downloads|documents|workspace|laptop)\b", re.I),
+    re.compile(r"\b(?:save|put|store|write|export|place)\s+(?:it|this|that|the\s+(?:file|deck|presentation|pptx?|ppt|document|doc|report|notes|slides|pdf|workbook|spreadsheet))?\s*(?:to|in|into|on|onto|at)\s+(?:the\s+|my\s+)?(?:desktop|downloads|documents|workspace|laptop)\b", re.I),
     re.compile(r"\b(?:cleanly|neatly)\s+(?:on|in|to)\s+(?:the\s+|my\s+)?(?:desktop|downloads|documents|laptop)\b", re.I),
     re.compile(r"\b(?:totaling|lasting)\s+\d+\s*(?:minutes?|mins?|hours?)\b", re.I),
     re.compile(r"\bfor\s+\d+\s+(?:speakers?|presenters?|panelists?|people)\b", re.I),
-    re.compile(r"\b(?:create|make|prepare|build|generate|draft)\s+(?:a|an|the)?\s*(?:powerpoint|presentation|slide\s*deck|word\s+doc|pdf\s+doc)\b", re.I),
+    re.compile(r"\b(?:create|make|prepare|build|generate|draft)\s+(?:a|an|the)?\s*(?:powerpoint|pptx?|ppt|presentation|slide\s*deck|word\s+doc|pdf\s+doc)\b", re.I),
     re.compile(r"\b(?:make\s+it\s+(?:attractive|professional|clean|simple|concise|detailed)|explaining\s+me|do\s+this\s+on\s+my\s+laptop|please\s+include)\b", re.I),
 )
 
@@ -253,13 +253,19 @@ def extract_clean_document_topic(raw_command: str, explicit_title: str = "") -> 
 
     # Strip save/destination clauses anywhere
     work = re.sub(
-        r"(?:,\s*|\band\s+|\bthen\s+)?\b(?:please\s+)?(?:save|put|store|write|export|place|output)\s+(?:it|this|that|the\s+(?:file|deck|presentation|document|report|slides))?\s*"
+        r"(?:,\s*|\band\s+|\bthen\s+)?\b(?:please\s+)?(?:save|put|store|write|export|place|output)\s+(?:it|this|that|the\s+(?:file|deck|presentation|pptx?|ppt|document|doc|report|notes|slides|pdf|workbook|spreadsheet))?\s*"
         r"(?:cleanly\s+|neatly\s+|directly\s+)?(?:to|in|into|on|onto|inside|at)\s+(?:the\s+|my\s+)?(?:desktop|downloads|documents|workspace|laptop)(?:\s+(?:folder|directory))?[^.!?\n]*",
         " ",
         work,
         flags=re.I,
     )
     work = re.sub(r"\b(?:on|in|into|onto|to)\s+(?:the\s+|my\s+)?(?:desktop|downloads|documents|workspace)(?:\s+(?:folder|directory))?\b", " ", work, flags=re.I)
+    work = re.sub(
+        r"(?:,\s*|\band\s+|\bthen\s+)?\b(?:please\s+)?(?:save|export|store)\s+(?:it|this|that|the\s+(?:file|deck|presentation|pptx?|ppt|document|doc|report|notes|slides|pdf|workbook|spreadsheet))\s*$",
+        " ",
+        work,
+        flags=re.I,
+    )
     work = re.sub(r"\bdo\s+this\s+on\s+my\s+laptop\b", " ", work, flags=re.I)
 
     # Strip polite openers and request verbs
@@ -306,11 +312,16 @@ def extract_clean_document_topic(raw_command: str, explicit_title: str = "") -> 
 
     # Locate topic pivot after creation/format header: "... presentation/report/notes (on|about|regarding|explaining|covering|for) <SUBJECT>"
     work_clean = re.sub(r"\s+", " ", work).strip(" ,.;:!?-")
-    m_pivot = re.search(
-        r"\b(?:powerpoint|presentation|slide\s*deck|slides|deck|word\s+doc(?:ument)?|pdf\s+doc(?:ument)?|"
+    m_topic_marker = re.search(
+        r"\b(?:on|about|regarding|covering|discussing|exploring)\s+(?:the\s+)?(?:topic|subject)\s+(?:of\s+)?(.+)$",
+        work_clean,
+        flags=re.I,
+    )
+    m_pivot = m_topic_marker or re.search(
+        r"\b(?:powerpoint|pptx?|ppt|presentation|slide\s*deck|slides|deck|word\s+doc(?:ument)?|pdf\s+doc(?:ument)?|"
         r"document|doc|report|notes|essay|summary|guide|pitch|proposal|brief|whitepaper|spreadsheet|workbook)\b"
         r"(?:\s+(?:for|inside|which|that))?"
-        r".{0,24}?\b(?:on|about|regarding|explaining|covering|discussing|exploring|introducing|titled|called|for)\s+(.+)$",
+        r".{0,60}?\b(?:on|about|regarding|explaining|covering|discussing|exploring|introducing|titled|called|for)\s+(.+)$",
         work_clean,
         flags=re.I,
     )
@@ -320,7 +331,7 @@ def extract_clean_document_topic(raw_command: str, explicit_title: str = "") -> 
         cand = re.sub(
             r"^(?:open|create|make|build|prepare|generate|write|draft|export)\s+(?:a|an|the)?\s*"
             r"(?:(?:new|blank|messy|informal|comprehensive|detailed|short|brief|structured|formatted|microsoft)\s+)*"
-            r"(?:powerpoint|presentation|slide\s*deck|slides|deck|word|docx|pdf|report|notes|essay|summary|guide|pitch|document|doc|file)?\s*"
+            r"(?:powerpoint|pptx?|ppt|presentation|slide\s*deck|slides|deck|word|docx|pdf|report|notes|essay|summary|guide|pitch|document|doc|file)?\s*"
             r"(?:on|about|regarding|explaining|covering|for|of|into)?\s*",
             "",
             work_clean,
@@ -329,7 +340,7 @@ def extract_clean_document_topic(raw_command: str, explicit_title: str = "") -> 
 
     # Remove dangling leading prepositions / action wrappers
     cand = re.sub(
-        r"^(?:how\s+to\s+create\s+[^,.;]*|inside\s+(?:it\s+)?(?:add|write|include)?\s*|(?:the\s+)?concept\s+of\s+|(?:a|an|the|on|about|regarding|for|of|with|to|and|explaining|covering)\s+)+",
+        r"^(?:how\s+to\s+create\s+[^,.;]*|inside\s+(?:it\s+)?(?:add|write|include)?\s*|(?:the\s+)?(?:concept|topic|subject)\s+of\s+|(?:the\s+)?(?:topic|subject)\s+|(?:a|an|the|on|about|regarding|for|of|with|to|and|explaining|covering)\s+)+",
         "",
         cand,
         flags=re.I,
@@ -1275,7 +1286,7 @@ def measure_pptx_text_block(
 def step_title_font_size(title_text: str, box_width_in: float, box_height_in: float, font_name: str = "Segoe UI", start_pt: float = 25.0) -> float:
     """Step slide title font size down cleanly so it stays comfortably inside the header box."""
     cand = float(start_pt)
-    while cand >= 17.0:
+    while cand >= 14.0:
         m = measure_pptx_text_block(
             [title_text],
             box_width_in,
@@ -1283,14 +1294,93 @@ def step_title_font_size(title_text: str, box_width_in: float, box_height_in: fl
             cand,
             font_name=font_name,
             space_before_pt=0.0,
-            line_spacing=1.12,
+            line_spacing=1.18,
             bullet_prefix=False,
             bold=True,
+            margin_h_in=0.22,
+            margin_v_in=0.12,
         )
         if m["fits"]:
             return cand
         cand -= 1.5
-    return 17.0
+    return 14.0
+
+
+def fit_pptx_callout_box(
+    text: str,
+    box_width_in: float,
+    *,
+    font_name: str = "Segoe UI",
+    min_box_h_in: float = 0.72,
+    max_box_h_in: float = 1.18,
+) -> dict[str, Any]:
+    """
+    Measure and fit a PPTX callout box so its rendered height never overflows
+    `inspect_pptx_slide_geometry`. Condenses strictly at sentence/clause boundaries
+    when exceeding `max_box_h_in`, returning full omitted text for Speaker Notes.
+    """
+    raw_plain = rich_text_to_plain_unicode(text)
+    clean_single_para = re.sub(r"\s+", " ", str(text or "").strip())
+    if not clean_single_para:
+        return {"text": "", "font_size_pt": 12.0, "box_height_in": min_box_h_in, "overflow_note": ""}
+
+    def _measure_cand(cand_txt: str, fsz: float, target_box_h: float) -> dict[str, Any]:
+        inner_h = max(0.55, target_box_h - 0.06)
+        return measure_pptx_text_block(
+            [cand_txt],
+            box_width_in,
+            inner_h,
+            fsz,
+            font_name=font_name,
+            space_before_pt=0.0,
+            line_spacing=1.18,
+            bullet_prefix=False,
+            bold=True,
+            margin_h_in=0.22,
+            margin_v_in=0.12,
+        )
+
+    for fsz in (12.0, 11.0, 10.5):
+        m = _measure_cand(clean_single_para, fsz, max_box_h_in)
+        if m["fits"]:
+            needed_box_h = max(min_box_h_in, round(m["required_height_pt"] / 72.0 + 0.18, 2))
+            return {
+                "text": clean_single_para,
+                "font_size_pt": fsz,
+                "box_height_in": min(max_box_h_in, needed_box_h),
+                "overflow_note": "",
+            }
+
+    words = raw_plain.split()
+    condensed = raw_plain
+    for cap_w in range(max(8, len(words) - 4), 7, -4):
+        trial = condense_at_sentence_boundary(raw_plain, cap_w)
+        condensed = trial
+        if _measure_cand(trial, 10.5, max_box_h_in)["fits"]:
+            break
+
+    if not _measure_cand(condensed, 10.5, max_box_h_in)["fits"]:
+        clauses = [c.strip() for c in re.split(r"\s*[;:]\s+|\s+—\s+|,\s+", condensed) if c.strip()]
+        if len(clauses) > 1:
+            acc: list[str] = []
+            for cl in clauses:
+                cand_c = ", ".join(acc + [cl]).rstrip(".,;:") + "."
+                if _measure_cand(cand_c, 10.5, max_box_h_in)["fits"] or not acc:
+                    acc.append(cl)
+                else:
+                    break
+            cand_joined = ", ".join(acc).rstrip(".,;:") + "."
+            if not has_dangling_clause_ending(cand_joined)[0] and _measure_cand(cand_joined, 10.5, max_box_h_in)["fits"]:
+                condensed = cand_joined
+
+    m_out = _measure_cand(condensed, 10.5, max_box_h_in)
+    needed_box_h = max(min_box_h_in, round(m_out["required_height_pt"] / 72.0 + 0.18, 2))
+    return {
+        "text": condensed,
+        "font_size_pt": 10.5,
+        "box_height_in": min(1.85, needed_box_h),
+        "overflow_note": raw_plain if condensed != raw_plain else "",
+    }
 
 
 def synthesize_speaker_notes(slide_data: dict[str, Any], *, deck_title: str = "", slide_index: int = 1, total_slides: int = 1, duration_per_slide: str = "") -> str:

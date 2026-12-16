@@ -127,13 +127,25 @@ class AriaLogger:
                     if d in self._callbacks:
                         self._callbacks.remove(d)
 
+    def debug(self, message: str, category: str = "SYSTEM") -> None:
+        self._log("DEBUG", message, category)
+
     def info(self, message: str, category: str = "SYSTEM") -> None:
         self._log("INFO", message, category)
 
     def warning(self, message: str, category: str = "SYSTEM") -> None:
         self._log("WARNING", message, category)
 
+    def warn(self, message: str, category: str = "SYSTEM") -> None:
+        self._log("WARNING", message, category)
+
     def error(self, message: str, category: str = "SYSTEM") -> None:
+        self._log("ERROR", message, category)
+
+    def critical(self, message: str, category: str = "SYSTEM") -> None:
+        self._log("CRITICAL", message, category)
+
+    def exception(self, message: str, category: str = "SYSTEM") -> None:
         self._log("ERROR", message, category)
 
     def success(self, message: str, category: str = "SYSTEM") -> None:

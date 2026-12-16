@@ -1327,13 +1327,17 @@ class OfficeSuiteTool:
                     pass
 
             if fetched_count < max_web_per_deck and v_kind != "none":
-                fetched = fetch_web_images(
-                    v_query,
-                    count=1,
-                    target_width=1200,
-                    target_height=780,
-                    core_subject=core_subject,
-                )
+                try:
+                    fetched = fetch_web_images(
+                        v_query,
+                        count=1,
+                        target_width=1200,
+                        target_height=780,
+                        core_subject=core_subject,
+                    )
+                except Exception as e:
+                    logger.debug(f"Slide web photo enrichment skipped for {v_query!r}: {e}", "OFFICE")
+                    fetched = []
                 if fetched:
                     f_im = dict(fetched[0])
                     f_im["_temp_web_path"] = f_im.get("path", "")
@@ -1349,11 +1353,15 @@ class OfficeSuiteTool:
                     if str(expr).strip():
                         eq_slots.append((s_rec, str(expr).strip()))
             if eq_slots:
-                rendered_eqs = render_display_equations_katex(
-                    [expr for _, expr in eq_slots],
-                    text_hex=eq_text_hex,
-                    font_px=34,
-                )
+                try:
+                    rendered_eqs = render_display_equations_katex(
+                        [expr for _, expr in eq_slots],
+                        text_hex=eq_text_hex,
+                        font_px=34,
+                    )
+                except Exception as e:
+                    logger.debug(f"Batch KaTeX equation render skipped: {e}", "OFFICE")
+                    rendered_eqs = []
                 for (s_rec, expr), ren in zip(eq_slots, rendered_eqs):
                     if ren and Path(str(ren.get("path") or "")).is_file():
                         s_rec["_rendered_eq"] = ren
@@ -1372,6 +1380,7 @@ class OfficeSuiteTool:
 
         from core.doc_formatting import (
             build_validated_document_metadata,
+            fit_pptx_callout_box,
             has_dangling_clause_ending,
             has_prompt_leakage,
             make_short_header,
@@ -1585,8 +1594,14 @@ class OfficeSuiteTool:
 
                 interior_bottom = card_top + card_h - 0.14  # 6.48"
                 callout_top = interior_bottom
+                callout_overflow_extra: list[str] = []
                 if callouts:
-                    callout_h = 0.72
+                    co_fit = fit_pptx_callout_box(callouts[0], card_w - 0.65, font_name=b_font)
+                    co_txt = str(co_fit.get("text") or callouts[0]).strip()
+                    callout_h = float(co_fit.get("box_height_in") or s_data.get("callout_height_in") or 0.72)
+                    co_font_pt = float(co_fit.get("font_size_pt") or s_data.get("callout_font_pt") or 12.0)
+                    if co_fit.get("overflow_note"):
+                        callout_overflow_extra.append(str(co_fit["overflow_note"]))
                     callout_top = interior_bottom - callout_h
                     co_bar = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(card_left + 0.25), Inches(callout_top), Inches(0.08), Inches(callout_h))
                     co_bar.fill.solid()
@@ -1597,7 +1612,7 @@ class OfficeSuiteTool:
                     cotf = co_box.text_frame
                     cotf.word_wrap = True
                     cop = cotf.paragraphs[0]
-                    render_rich_runs_pptx(cop, callouts[0], font_size_pt=12.0, color_rgb=IVORY, font_name=b_font, bold_default=False)
+                    render_rich_runs_pptx(cop, co_txt, font_size_pt=co_font_pt, color_rgb=IVORY, font_name=b_font, bold_default=False)
                     interior_bottom = callout_top - 0.12
 
                 if display_eqs:
@@ -1628,7 +1643,7 @@ class OfficeSuiteTool:
                         render_rich_runs_pptx(eqp, display_eqs[0], font_size_pt=14.0, color_rgb=ACCENT, font_name="Cambria Math", italic_default=True)
                     interior_bottom = eq_top - 0.12
 
-                bullet_h = max(1.8, interior_bottom - 1.90)
+                bullet_h = max(1.0, interior_bottom - 1.90)
                 c_box = slide.shapes.add_textbox(Inches(card_left + 0.28), Inches(1.90), Inches(card_w - 0.56), Inches(bullet_h))
                 ctf = c_box.text_frame
                 ctf.word_wrap = True
@@ -1673,8 +1688,15 @@ class OfficeSuiteTool:
 
                 # Zone 6: Substantive Speaker Notes
                 try:
+                    notes_payload = s_data
+                    if callout_overflow_extra:
+                        merged_ov = list(s_data.get("overflow_notes") or [])
+                        for ov in callout_overflow_extra:
+                            if ov not in merged_ov:
+                                merged_ov.append(ov)
+                        notes_payload = {**s_data, "overflow_notes": merged_ov}
                     slide.notes_slide.notes_text_frame.text = synthesize_speaker_notes(
-                        s_data,
+                        notes_payload,
                         deck_title=title,
                         slide_index=idx,
                         total_slides=len(deck_slides) + 1,
@@ -1707,7 +1729,7 @@ class OfficeSuiteTool:
                         "title": rich_text_to_plain_unicode(fs.get("title") or "Overview"),
                         "points": r_pts,
                         "callouts": [re.sub(r"[,;:\-—\s]+$", "", c) + ("." if c and not c.endswith((".", "!", "?")) else "") for c in r_cos if c],
-                        "font_size_pt": max(12.0, float(fs.get("font_size_pt") or 14.0) - 1.0),
+                        "_cap_font_size_pt": max(12.0, float(fs.get("font_size_pt") or 14.0) - 1.0),
                     })
                 fitted_slides = fit_slides_to_slot_budgets(repaired, exact_slide_limit=exact_limit)
                 _write_deck(fitted_slides)

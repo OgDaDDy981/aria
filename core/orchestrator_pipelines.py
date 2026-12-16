@@ -1189,13 +1189,20 @@ class OrchestratorPipelinesMixin:
             self._push_activity(ctx, emit, "Opened in Microsoft Word" if spec.doc_type == "docx" else "Opened in viewer", "completed")
 
         # Build clean user-facing final response
-        fpath = (off_res.data or {}).get("file_path", "")
-        wc = (off_res.data or {}).get("word_count", 0)
-        hc = (off_res.data or {}).get("section_count", 0)
-        opened = bool((off_res.data or {}).get("app_opened"))
+        d_out = off_res.data or {}
+        fpath = d_out.get("file_path", "")
+        wc = d_out.get("word_count", 0)
+        hc = d_out.get("section_count", 0)
+        opened = bool(d_out.get("app_opened"))
+        if spec.doc_type == "pptx" and d_out.get("slides"):
+            stat_str = f"({int(d_out['slides'])} slides)"
+        elif spec.doc_type == "pdf" and d_out.get("pages"):
+            stat_str = f"({int(d_out['pages'])} pages)"
+        else:
+            stat_str = f"({wc} words, {hc} sections)"
         final_msg = (
             f"Created and verified **{Path(fpath).name if fpath else title_clean}** "
-            f"({wc} words, {hc} sections)."
+            f"{stat_str}."
             + (" Opened in Microsoft Word." if (opened and spec.doc_type == "docx") else (" Opened in your default viewer." if opened else ""))
             + (f"\n\nSaved to `{fpath}`" if fpath else "")
         )
