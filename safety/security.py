@@ -168,8 +168,11 @@ def classify_action_effect(
             return SideEffectCategory.PROCESS_CONTROL
         if act in ("whatsapp_message", "send_whatsapp"):
             return SideEffectCategory.EXTERNAL_TRANSMIT if p.get("send_now", False) else SideEffectCategory.UI_INPUT
-        if act in ("click_control", "som_click"):
-            ctrl = str(p.get("control_name") or p.get("name") or ctx.get("target_label") or "").strip()
+        if act in ("click_control", "click_ref", "som_click"):
+            cid = str(p.get("control_id") or "").strip().strip("[]")
+            d_map = ctx.get("desktop_controls") if isinstance(ctx.get("desktop_controls"), dict) else {}
+            d_meta = d_map.get(cid) if cid else {}
+            ctrl = str(p.get("control_name") or (d_meta or {}).get("name") or p.get("name") or ctx.get("target_label") or "").strip()
             if _CONSEQUENTIAL_CONTROL_RE.search(ctrl):
                 return SideEffectCategory.EXTERNAL_TRANSMIT
             if not ctrl or _AMBIGUOUS_CONTROL_RE.match(ctrl):
@@ -184,16 +187,24 @@ def classify_action_effect(
             if sc and not _SAFE_NAV_SHORTCUT_RE.match(sc):
                 return SideEffectCategory.AMBIGUOUS_INTERACTIVE
             return SideEffectCategory.UI_INPUT
-        if act == "type_text":
+        if act in ("type_text", "type_and_submit"):
+            if act == "type_and_submit":
+                cid = str(p.get("control_id") or "").strip().strip("[]")
+                d_map = ctx.get("desktop_controls") if isinstance(ctx.get("desktop_controls"), dict) else {}
+                d_meta = d_map.get(cid) if cid else {}
+                cname = str(p.get("control_name") or (d_meta or {}).get("name") or "").lower()
+                if "search" in cname or "find" in cname:
+                    return SideEffectCategory.NAVIGATION
+                return SideEffectCategory.EXTERNAL_TRANSMIT if ctx.get("is_messaging_or_form") else SideEffectCategory.UI_INPUT
             return SideEffectCategory.UI_INPUT
         if act == "dismiss_dialog":
             return SideEffectCategory.UI_INPUT
     if tool_name == "browser_control":
         if act in ("search_extract", "extract_page", "get_state", "screenshot", "som_inspect"):
             return SideEffectCategory.READ_ONLY
-        if act in ("navigate", "open_url", "search_site", "scroll", "wait_for", "switch_tab", "search_and_select", "close"):
+        if act in ("navigate", "open_url", "search_site", "scroll", "wait_for", "wait_and_observe", "switch_tab", "search_and_select", "close"):
             return SideEffectCategory.NAVIGATION
-        if act == "media_control":
+        if act in ("media_control", "media_action"):
             return SideEffectCategory.MEDIA_CONTROL
         if act == "download_file":
             return SideEffectCategory.FILE_WRITE
@@ -201,10 +212,25 @@ def classify_action_effect(
             return SideEffectCategory.EXTERNAL_TRANSMIT
         if act == "select_option":
             return SideEffectCategory.UI_INPUT
-        if act == "fill":
-            return SideEffectCategory.EXTERNAL_TRANSMIT if (p.get("submit") or p.get("press_enter")) and not ctx.get("focused_is_search") else SideEffectCategory.UI_INPUT
-        if act in ("click", "som_click"):
-            el_id = str(p.get("element_id") or "").strip()
+        if act in ("fill", "type_and_submit"):
+            el_id = str(p.get("element_id") or "").strip().strip("[]")
+            el_map = ctx.get("interactive_elements") if isinstance(ctx.get("interactive_elements"), dict) else {}
+            el_meta = el_map.get(el_id) if el_id else {}
+            r_name = str(p.get("name") or (el_meta or {}).get("name") or "").lower()
+            r_role = str(p.get("role") or (el_meta or {}).get("role") or "").lower()
+            r_type = str((el_meta or {}).get("type") or "").lower()
+            is_search_tgt = (
+                r_role == "searchbox"
+                or r_type == "search"
+                or ("search" in r_name and not any(w in r_name for w in ("message", "chat", "send", "password")))
+                or bool(ctx.get("focused_is_search"))
+            )
+            wants_sub = bool(p.get("submit") or p.get("press_enter") or act == "type_and_submit")
+            if wants_sub and is_search_tgt and not p.get("submit"):
+                return SideEffectCategory.NAVIGATION
+            return SideEffectCategory.EXTERNAL_TRANSMIT if wants_sub else SideEffectCategory.UI_INPUT
+        if act in ("click", "click_ref", "som_click"):
+            el_id = str(p.get("element_id") or "").strip().strip("[]")
             el_map = ctx.get("interactive_elements") if isinstance(ctx.get("interactive_elements"), dict) else {}
             el_meta = el_map.get(el_id) if el_id else {}
             resolved_name = str(p.get("name") or (el_meta or {}).get("name") or ctx.get("target_label") or "").strip()
@@ -227,7 +253,7 @@ def classify_action_effect(
             if ctx.get("ambiguous_effect") or not resolved_name or unknown_ref or _AMBIGUOUS_CONTROL_RE.match(resolved_name):
                 return SideEffectCategory.AMBIGUOUS_INTERACTIVE
             return SideEffectCategory.UI_INPUT
-        if act == "press":
+        if act in ("press", "press_key"):
             key = str(p.get("key") or "").strip()
             if _SUBMIT_KEY_RE.match(key):
                 if p.get("submit"):
@@ -802,8 +828,11 @@ class SecurityEngine:
                 vr = self.validate_app_launch(app)
                 vr.effect_category = SideEffectCategory.NAVIGATION
                 return vr
-            if action in ("click_control", "som_click"):
-                ctrl = str(params.get("control_name") or params.get("name") or ctx.get("target_label") or "").strip()
+            if action in ("click_control", "click_ref", "som_click"):
+                cid = str(params.get("control_id") or "").strip().strip("[]")
+                d_map = ctx.get("desktop_controls") if isinstance(ctx.get("desktop_controls"), dict) else {}
+                d_meta = d_map.get(cid) if cid else {}
+                ctrl = str(params.get("control_name") or (d_meta or {}).get("name") or params.get("name") or ctx.get("target_label") or "").strip()
                 is_conseq_ctrl = bool(_CONSEQUENTIAL_CONTROL_RE.search(ctrl))
                 is_ambig_ctrl = (not ctrl) or bool(_AMBIGUOUS_CONTROL_RE.match(ctrl))
                 if is_conseq_ctrl or is_ambig_ctrl:
@@ -816,6 +845,17 @@ class SecurityEngine:
                     )
                     cat_c = SideEffectCategory.EXTERNAL_TRANSMIT if is_conseq_ctrl else SideEffectCategory.AMBIGUOUS_INTERACTIVE
                     return _finalize_ask(reason_c, "high" if is_conseq_ctrl else "medium", "desktop_consequential_click", app or "desktop", ctrl or "unknown_control", effect_category=cat_c)
+            if action == "type_and_submit":
+                cid = str(params.get("control_id") or "").strip().strip("[]")
+                d_map = ctx.get("desktop_controls") if isinstance(ctx.get("desktop_controls"), dict) else {}
+                d_meta = d_map.get(cid) if cid else {}
+                cname = str(params.get("control_name") or (d_meta or {}).get("name") or "").lower()
+                is_search_d = "search" in cname or "find" in cname
+                if not is_search_d:
+                    if do_not_send:
+                        return ValidationResult(False, PermissionLevel.BLOCK, "Blocked by user exclusion: desktop type_and_submit is prohibited.", risk_level="high", effect_category=SideEffectCategory.EXTERNAL_TRANSMIT)
+                    if ctx.get("is_messaging_or_form") or params.get("submit"):
+                        return _finalize_ask(f"Type and submit into '{cname or 'desktop field'}' in '{app or 'active window'}'", "high", "desktop_type_submit", app or "desktop", cname or "field", str(params.get("content") or ""), effect_category=SideEffectCategory.EXTERNAL_TRANSMIT)
             if action == "shortcut":
                 if do_not_send and _SUBMIT_KEY_RE.match(sc) and ctx.get("is_messaging_or_form"):
                     return ValidationResult(False, PermissionLevel.BLOCK, f"Blocked by user exclusion: shortcut '{sc}' would transmit/submit.", risk_level="high", effect_category=SideEffectCategory.EXTERNAL_TRANSMIT)
@@ -833,7 +873,7 @@ class SecurityEngine:
             action = str(params.get("action", "")).lower().strip()
             cur_url = str(params.get("url") or ctx.get("origin") or ctx.get("current_url") or ctx.get("url") or "")
             origin = self._origin_from_url(cur_url) or "current_page"
-            el_id = str(params.get("element_id") or "").strip()
+            el_id = str(params.get("element_id") or "").strip().strip("[]")
             el_map = ctx.get("interactive_elements") if isinstance(ctx.get("interactive_elements"), dict) else {}
             el_meta = el_map.get(el_id) if el_id else {}
             el_meta_name = str((el_meta or {}).get("name") or "")
@@ -866,7 +906,7 @@ class SecurityEngine:
                     effect_category=SideEffectCategory.EXTERNAL_TRANSMIT,
                 )
 
-            if action in ("click", "som_click"):
+            if action in ("click", "click_ref", "som_click"):
                 is_conseq = bool(params.get("submit")) or bool(_CONSEQUENTIAL_CONTROL_RE.search(target_desc))
                 unknown_ref = bool(el_id and el_map and el_id not in el_map)
                 is_unlabeled = not resolved_name
@@ -899,7 +939,7 @@ class SecurityEngine:
                         effect_category=cat_b,
                     )
 
-            if action == "press":
+            if action in ("press", "press_key"):
                 key = str(params.get("key") or "").strip()
                 in_submit_ctx = bool(
                     params.get("submit")
@@ -925,7 +965,15 @@ class SecurityEngine:
                         effect_category=cat_k,
                     )
 
-            if action == "fill" and (params.get("submit", False) or params.get("press_enter", False)):
+            if action in ("fill", "type_and_submit") and (action == "type_and_submit" or params.get("submit", False) or params.get("press_enter", False)):
+                is_search_tgt = (
+                    el_meta_role == "searchbox"
+                    or el_meta_type == "search"
+                    or ("search" in resolved_name.lower() and not any(w in resolved_name.lower() for w in ("message", "chat", "send", "password")))
+                    or bool(ctx.get("focused_is_search"))
+                )
+                if is_search_tgt and not params.get("submit"):
+                    return ValidationResult(True, PermissionLevel.AUTO, f"Submit search query in '{resolved_name or el_id}'", risk_level="low", effect_type="browser_search_submit", effect_category=SideEffectCategory.NAVIGATION)
                 if do_not_send and not ctx.get("focused_is_search"):
                     return ValidationResult(False, PermissionLevel.BLOCK, "Blocked by user exclusion: fill+submit is prohibited.", risk_level="high", effect_category=SideEffectCategory.EXTERNAL_TRANSMIT)
                 return _finalize_ask(

@@ -231,6 +231,14 @@ def decompose_compound_command(
             tools=list(_DOMAIN_TOOL_SLICES.get(dom, _DOMAIN_TOOL_SLICES["general"])[:8]),
             depends_on=[prev_id] if idx > 1 else [],
         ))
+
+    # Keep continuous single-session UI perception chains (browser_web / desktop_os only) unified
+    # so the Perceive -> Reason -> Act -> Re-Observe loop preserves full context without resetting per click.
+    if len(subgoals) >= 2 and not has_attachments and all(sg.domain in ("browser_web", "desktop_os") for sg in subgoals):
+        dom = "browser_web" if any(sg.domain == "browser_web" for sg in subgoals) else "desktop_os"
+        tools = list(dict.fromkeys([t for sg in subgoals for t in sg.tools]))[:8]
+        return [SubGoal(id="sg_1", index=1, title=raw[:64], objective=raw, domain=dom, tools=tools)]
+
     return subgoals
 
 

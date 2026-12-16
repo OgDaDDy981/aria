@@ -1282,13 +1282,22 @@ def extract_named_entities(command: str) -> list[NamedEntity]:
         re.compile(r"\b(?:search|find|look\s+up)\s+(?:for\s+)?([A-Za-z0-9][A-Za-z0-9 &._\-]{1,45}?)\s+on\s+youtube\b", re.IGNORECASE),
         re.compile(r"\bplay\s+(?:a\s+)?(?:video|song|music|track)\s+(?:called|named|titled)?\s*(.+?)\s+(?:on\s+youtube|from\s+youtube)\b", re.IGNORECASE),
     ]
-    for pat in chan_patterns:
+    for pat, etype in (
+        *[(p, "") for p in chan_patterns],
+        (re.compile(r"\b(?:play|watch|stream|listen\s+to)\s+(?:the\s+|a\s+|an\s+)?(?:song|video|music|track|podcast|audio)?\s*([^.,;\n]{2,90}?)(?:\s+(?:on|in)\s+[A-Za-z0-9.\-]+\s*$|\s*$)", re.IGNORECASE), "media_title"),
+    ):
         m = pat.search(cmd)
         if m:
-            candidate = re.sub(r"^(?:a\s+video\s+from|the\s+|channel\s+)", "", m.group(1).strip(), flags=re.IGNORECASE).strip()
-            if candidate and candidate.lower() not in ("youtube", "chrome", "a video", "video"):
-                etype = "media_title" if "called" in pat.pattern or "song" in pat.pattern else "youtube_channel"
-                _add(candidate, etype, "explicit creator/media phrase")
+            candidate = re.sub(r"^(?:a\s+video\s+from|the\s+|channel\s+|a\s+song\s+(?:called|named)\s+)", "", m.group(1).strip(), flags=re.IGNORECASE).strip()
+            if etype == "media_title":
+                # Preserve exact artist & track words while removing connector noise like "song from" / "on youtube"
+                candidate = re.sub(r"\s+\b(?:on|in)\s+(?:youtube|youtu\.be|spotify|chrome|edge|browser)\b.*$", "", candidate, flags=re.IGNORECASE).strip()
+                candidate = re.sub(r"\s+\b(?:song|video|music|track|podcast)\s+(?:from|by)\b", " ", candidate, flags=re.IGNORECASE).strip()
+                candidate = re.sub(r"\s+", " ", candidate).strip(" .?!\"'`")
+            if candidate and candidate.lower() not in ("youtube", "spotify", "chrome", "edge", "a video", "video", "song", "music", "track", "it", "this", "that"):
+                resolved_type = etype or ("media_title" if ("called" in pat.pattern or "song" in pat.pattern) else "youtube_channel")
+                if not any(e.entity_type in ("youtube_channel", "media_title") for e in entities):
+                    _add(candidate, resolved_type, "explicit creator/media phrase")
 
     # 2b. Generalized recipient / target conversation entity (independent of platform)
     masked_cmd, _ = mask_protected_spans(cmd)

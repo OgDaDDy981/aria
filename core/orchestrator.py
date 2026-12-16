@@ -89,7 +89,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
         self.tools = tools
         self.inference = inference_manager
         self.security = security
-        self.verifier = VerificationEngine()
+        self.verifier = VerificationEngine(tools=self.tools)
         self.recovery = RecoveryEngine(inference_manager)
 
         self._legacy_cancel = threading.Event()
@@ -1230,7 +1230,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
         def _has_unsatisfied_consequential_outcome() -> bool:
             if not contract:
                 return False
-            conseq_keys = {"message_sent", "message_prepared", "file_verified", "code_ran", "form_submitted", "browser_action_verified", "desktop_action_verified", "operation_verified", "file_op"}
+            conseq_keys = {"message_sent", "message_prepared", "file_verified", "code_ran", "form_submitted", "browser_action_verified", "desktop_action_verified", "operation_verified", "file_op", "media_playing", "media_paused"}
             req_keys = {o.key for o in (contract.required_outcomes or []) if o.required and o.key in conseq_keys}
             if not req_keys:
                 return False
@@ -1242,6 +1242,17 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     ((s.get("data") or {}).get("evidence_level") == "consequential_completed" or (s.get("data") or {}).get("outgoing_observed") or (s.get("data") or {}).get("new_outgoing_messages"))
                     for s in ok_steps
                 ):
+                    return True
+            if "media_playing" in req_keys:
+                def _step_has_playing(st: dict[str, Any]) -> bool:
+                    d = st.get("data") or {}
+                    ms = d.get("media_state") if isinstance(d.get("media_state"), dict) else {}
+                    return bool(
+                        d.get("playing_advancing")
+                        or (ms.get("has_media") and not ms.get("paused") and float(ms.get("current_time") or 0) > 0)
+                        or (d.get("has_media") and not d.get("paused") and float(d.get("current_time_t2") or d.get("current_time") or 0) > 0)
+                    )
+                if not any(_step_has_playing(s) for s in ok_steps):
                     return True
             if "file_verified" in req_keys:
                 if not any(s.get("tool_name") in ("office_suite", "file_manager") for s in ok_steps):
@@ -1304,6 +1315,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                 ("task_demand", ctx.task_demand),
                 ("num_ctx_override", ctx.locked_num_ctx),
                 ("requested_mode", str((contract.constraints or {}).get("requested_mode") or "auto") if contract else "auto"),
+                ("temperature", 0.0),
             ):
                 if ev is not None and (cwt_has_kw or ek in cwt_sig.parameters):
                     cwt_extra[ek] = ev
@@ -1365,10 +1377,97 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     and not ctx.paused_for_auth
                     and not ctx.paused_for_disambiguation
                     and not blocked_tools
-                    and missing_tool_recoveries < 2
+                    and missing_tool_recoveries < 3
                     and (not any(s.get("success") for s in step_records) or premature_refusal or _has_unsatisfied_consequential_outcome())
                 )
                 if needs_tool_steer:
+                    # Goal-true media handling: if contract requires media_playing, check whether player is active or still on intermediate page
+                    req_outcome_keys = {o.key for o in (contract.required_outcomes or []) if o.required} if contract else set()
+                    if "media_playing" in req_outcome_keys and _has_unsatisfied_consequential_outcome():
+                        bc_inst = self.tools.get_tool("browser_control")
+                        if bc_inst is not None and hasattr(bc_inst, "has_active_page") and bc_inst.has_active_page():
+                            insp_res = bc_inst.execute({"action": "media_action", "media_action": "inspect"})
+                            insp_d = insp_res.data or {}
+                            if insp_d.get("has_media"):
+                                if not ctx.op_context.get("_auto_media_kickoff_attempted"):
+                                    ctx.op_context["_auto_media_kickoff_attempted"] = True
+                                    kick_num = len(step_records) + 1
+                                    kick_args = {"action": "media_action", "media_action": "play"}
+                                    emit({"type": "tool_started", "step": kick_num, "tool": "browser_control", "params": kick_args, "iteration": iteration})
+                                    emit({"type": "tool_call", "step": kick_num, "tool": "browser_control", "params": kick_args, "iteration": iteration})
+                                    k_tool, k_res, k_status, k_exec, k_dur = self._execute_validated_tool(
+                                        ctx=ctx,
+                                        step_num=kick_num,
+                                        tool_name="browser_control",
+                                        raw_args=kick_args,
+                                        emit=emit,
+                                        iteration=iteration,
+                                        rec_engine=rec_engine,
+                                        check_contract=True,
+                                        skip_duplicate_check=True,
+                                    )
+                                    k_data = k_res.data if isinstance(k_res.data, dict) else {}
+                                    k_ms = k_data.get("media_state") if isinstance(k_data.get("media_state"), dict) else k_data
+                                    k_rec = {
+                                        "step_number": kick_num,
+                                        "tool_name": k_tool,
+                                        "params": k_exec,
+                                        "success": k_res.success,
+                                        "output": k_res.output or "",
+                                        "error": k_res.error or "",
+                                        "duration_ms": k_dur,
+                                        "data": k_data,
+                                        "has_active_player": bool(k_data.get("has_active_player", k_data.get("has_media"))),
+                                        "media_state": k_ms,
+                                        "verified": k_res.verified,
+                                    }
+                                    step_records.append(k_rec)
+                                    emit({
+                                        "type": "tool_completed" if k_res.success else "tool_failed",
+                                        "step": kick_num,
+                                        "tool": k_tool,
+                                        "success": k_res.success,
+                                        "output": (k_res.output or "")[:600],
+                                        "error": k_res.error or "",
+                                        "duration_ms": k_dur,
+                                        "has_active_player": bool(k_data.get("has_active_player", k_data.get("has_media"))),
+                                        "media_state": k_ms,
+                                    })
+                                    emit({
+                                        "type": "tool_result",
+                                        "step": kick_num,
+                                        "tool": k_tool,
+                                        "success": k_res.success,
+                                        "output": (k_res.output or "")[:600],
+                                        "error": k_res.error or "",
+                                        "duration_ms": k_dur,
+                                        "verified": k_res.verified,
+                                        "has_active_player": bool(k_data.get("has_active_player", k_data.get("has_media"))),
+                                        "media_state": k_ms,
+                                    })
+                                    if k_res.success and k_data.get("playing_advancing"):
+                                        final_answer = cand_txt or k_res.output or "Playback started and verified."
+                                        break
+                                    messages.append({"role": "tool", "content": k_res.output if k_res.success else f"ERROR: {k_res.error}"})
+                                    missing_tool_recoveries += 1
+                                    continue
+                            elif missing_tool_recoveries < 3:
+                                missing_tool_recoveries += 1
+                                if cand_txt:
+                                    messages.append({"role": "assistant", "content": cand_txt})
+                                cur_obs_res = bc_inst.execute({"action": "get_state"})
+                                cur_obs_txt = (cur_obs_res.output or "")[:1800] if cur_obs_res.success else ""
+                                messages.append({
+                                    "role": "user",
+                                    "content": (
+                                        "SYSTEM REMINDER: Play objective is NOT complete because has_active_player=False "
+                                        "(currently on an intermediate search/channel/listing page with no <video>/<audio> player). "
+                                        "Do NOT stop and do NOT call media_action yet. Click a playable_item_link (or a Videos/Live section_tab) "
+                                        "from the visible viewport refs:\n" + cur_obs_txt
+                                    ),
+                                })
+                                continue
+
                     missing_tool_recoveries += 1
                     if cand_txt:
                         messages.append({"role": "assistant", "content": cand_txt})
@@ -1451,6 +1550,22 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                 else:
                     last_call_sig = sig
                     repeat_count = 0
+
+                # Anti-stall dead-click guard: prevent repeating a known zero-navigation element ref on the same URL
+                if tool_name == "browser_control" and str(raw_args.get("action") or "").lower() in ("click", "click_ref"):
+                    cand_ref = str(raw_args.get("element_id") or "").strip().strip("[]")
+                    if cand_ref.startswith("el-") and cand_ref[3:].isdigit():
+                        cand_ref = "e" + cand_ref[3:]
+                    cur_u_ctx = str(ctx.op_context.get("url") or "")
+                    dead_refs = (ctx.op_context.get("dead_browser_refs") or {}).get(cur_u_ctx) or set()
+                    if cand_ref and cand_ref in dead_refs:
+                        blk_msg = (
+                            f"DEAD CLICK BLOCKED: [{cand_ref}] already clicked on {cur_u_ctx} with navigated=False and "
+                            f"has_active_player=False. Choose a different playable_item_link or section_tab (e.g. Videos/Live)."
+                        )
+                        emit({"type": "step_progress", "step": len(step_records) + 1, "tool": tool_name, "message": blk_msg, "iteration": iteration})
+                        messages.append({"role": "tool", "content": f"ERROR: {blk_msg}"})
+                        continue
 
                 # Auto-inject full content, validated metadata, requested save directory, and visual enrichment on office_suite calls
                 if tool_name == "office_suite":
@@ -1544,6 +1659,51 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                         halted_by_circuit_breaker = True
                         final_answer = _friendly_error_summary(t_res.error)
 
+                t_data = t_res.data if isinstance(t_res.data, dict) else {}
+                perc_sum = str(t_data.get("perception_summary") or "")
+                tgt_ref = str(
+                    t_data.get("target_ref")
+                    or exec_params.get("element_id")
+                    or exec_params.get("control_id")
+                    or exec_params.get("control_name")
+                    or (f"som#{exec_params.get('som_index')}" if exec_params.get("som_index") is not None else "")
+                    or ""
+                )
+                tgt_kind = str(t_data.get("target_kind") or "")
+                delta = t_data.get("post_click_delta") if isinstance(t_data.get("post_click_delta"), dict) else {}
+                dead_clk = bool(t_data.get("dead_click"))
+                dead_notice = str(t_data.get("dead_click_notice") or "")
+                ms_t = t_data.get("media_state") if isinstance(t_data.get("media_state"), dict) else {}
+                has_pl_flag = bool(t_data.get("has_active_player", ms_t.get("has_media", t_data.get("has_media"))))
+                cur_act = t_data.get("cursor_action") if isinstance(t_data.get("cursor_action"), dict) else {}
+                delta_s = (
+                    f"delta={delta.get('url_before', '')} -> {delta.get('url_after', '')} (nav={delta.get('navigated')}, player={delta.get('has_active_player')})"
+                    if delta
+                    else ""
+                )
+                media_s = (
+                    f"media=(has_media={ms_t.get('has_media', t_data.get('has_media'))}, paused={ms_t.get('paused', t_data.get('paused'))}, currentTime={ms_t.get('current_time', t_data.get('current_time_t2', t_data.get('current_time')))})"
+                    if (ms_t.get("has_media") or "has_media" in ms_t or "has_media" in t_data)
+                    else ""
+                )
+                ref_bit = f"ref={tgt_ref}" + (f"({tgt_kind})" if tgt_kind else "") if tgt_ref else ""
+                cur_bit = f"cursor={cur_act['to']} ({cur_act.get('steps', 0)} steps)" if cur_act.get("moved") else ""
+                dead_bit = dead_notice[:160] if dead_clk and dead_notice else ""
+                timeline_bits = [b for b in (perc_sum, ref_bit, delta_s, dead_bit, media_s, cur_bit) if b]
+                if timeline_bits:
+                    emit({
+                        "type": "step_progress",
+                        "step": step_num,
+                        "tool": actual_tool,
+                        "message": " | ".join(timeline_bits),
+                        "iteration": iteration,
+                        "target_kind": tgt_kind,
+                        "post_click_delta": delta,
+                        "dead_click": dead_clk,
+                        "has_active_player": has_pl_flag,
+                        "media_state": ms_t,
+                    })
+
                 rec = {
                     "step_number": step_num,
                     "tool_name": actual_tool,
@@ -1552,7 +1712,16 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     "output": t_res.output or "",
                     "error": t_res.error or "",
                     "duration_ms": dur_ms,
-                    "data": t_res.data or {},
+                    "data": t_data,
+                    "perception_summary": perc_sum,
+                    "target_ref": tgt_ref,
+                    "target_kind": tgt_kind,
+                    "post_click_delta": delta,
+                    "dead_click": dead_clk,
+                    "dead_click_notice": dead_notice,
+                    "has_active_player": has_pl_flag,
+                    "media_state": ms_t,
+                    "cursor_action": cur_act,
                     "verified": t_res.verified,
                 }
                 step_records.append(rec)
@@ -1572,7 +1741,24 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                 self._push_activity(
                     ctx, emit, lbl_friendly, "completed" if t_res.success else "failed", t_res.error
                 )
-                emit({"type": "tool_completed" if t_res.success else "tool_failed", "step": step_num, "tool": actual_tool, "success": t_res.success, "output": (t_res.output or "")[:600], "error": t_res.error or "", "duration_ms": dur_ms})
+                emit({
+                    "type": "tool_completed" if t_res.success else "tool_failed",
+                    "step": step_num,
+                    "tool": actual_tool,
+                    "success": t_res.success,
+                    "output": (t_res.output or "")[:600],
+                    "error": t_res.error or "",
+                    "duration_ms": dur_ms,
+                    "perception_summary": perc_sum,
+                    "target_ref": tgt_ref,
+                    "target_kind": tgt_kind,
+                    "post_click_delta": delta,
+                    "dead_click": dead_clk,
+                    "dead_click_notice": dead_notice,
+                    "has_active_player": has_pl_flag,
+                    "media_state": ms_t,
+                    "cursor_action": cur_act,
+                })
                 emit({
                     "type": "tool_result",
                     "step": step_num,
@@ -1582,9 +1768,16 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     "error": t_res.error or "",
                     "duration_ms": dur_ms,
                     "verified": t_res.verified,
+                    "perception_summary": perc_sum,
+                    "target_ref": tgt_ref,
+                    "target_kind": tgt_kind,
+                    "post_click_delta": delta,
+                    "dead_click": dead_clk,
+                    "dead_click_notice": dead_notice,
+                    "has_active_player": has_pl_flag,
+                    "media_state": ms_t,
+                    "cursor_action": cur_act,
                 })
-
-                t_data = t_res.data if isinstance(t_res.data, dict) else {}
                 # Ambiguous multiple targets -> stop immediately and request focused disambiguation
                 if t_data.get("disambiguation_required"):
                     cands = list(t_data.get("candidates") or [])
@@ -1633,7 +1826,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     break
 
                 obs = redact_secrets(t_res.output if t_res.success else f"ERROR: {t_res.error}")
-                obs_cap = 4200 if actual_tool == "file_manager" else 2600
+                obs_cap = 4200 if actual_tool == "file_manager" else (3200 if actual_tool in ("browser_control", "desktop_automation") else 2600)
                 if actual_tool == "content_generator" and len(obs) > 700:
                     obs = obs[:700] + f"\n[Full {len(t_res.output)} chars cached for office_suite auto-injection.]"
                 elif len(obs) > obs_cap:

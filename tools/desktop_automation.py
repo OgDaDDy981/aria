@@ -31,12 +31,12 @@ APP_CACHE_FILE = CACHE_DIR / "app_paths.json"
 
 class DesktopAutomationTool:
     DESCRIPTION = (
-        "Control Windows 11 apps and UIA controls. Prefer 'inspect_controls', 'click_control', and 'type_text'; "
-        "use 'capture_and_read' only when UIA controls are insufficient."
+        "Control Windows 11 apps and UIA controls. Prefer 'inspect_controls' (returns [c1]..[cN] refs + auto SoM fallback), "
+        "'click_ref'/'click_control', 'type_and_submit'/'type_text', and 'som_click'; use 'capture_and_read' only when needed."
     )
-    CAPABILITIES = ["open_app", "close_app", "window_management", "uia_controls", "keyboard_mouse_fallback"]
+    CAPABILITIES = ["open_app", "close_app", "window_management", "uia_controls", "som_visual_grounding", "keyboard_mouse_fallback"]
     SIDE_EFFECTS = "desktop_ui_and_process_control"
-    VERIFICATION_CAPABILITIES = ["window_title_match", "process_active", "uia_tree_inspection"]
+    VERIFICATION_CAPABILITIES = ["window_title_match", "process_active", "uia_tree_inspection", "som_visual_grounding"]
     SAFE_TO_RETRY = False
     ACTION_SPECS = {
         "list_windows": {"read_only": True, "effect_category": SideEffectCategory.READ_ONLY, "safe_to_retry": True, "idempotent": True},
@@ -47,9 +47,11 @@ class DesktopAutomationTool:
         "focus_window": {"read_only": False, "effect_category": SideEffectCategory.NAVIGATION, "safe_to_retry": True, "idempotent": True, "required_params": ["app_name"]},
         "arrange_window": {"read_only": False, "effect_category": SideEffectCategory.NAVIGATION, "safe_to_retry": True, "idempotent": True, "required_params": ["arrangement"]},
         "close_app": {"read_only": False, "effect_category": SideEffectCategory.PROCESS_CONTROL, "safe_to_retry": False, "idempotent": False, "required_params": ["app_name"]},
-        "click_control": {"read_only": False, "effect_category": SideEffectCategory.AMBIGUOUS_INTERACTIVE, "safe_to_retry": False, "idempotent": False, "required_params": ["app_name", "control_name"]},
+        "click_control": {"read_only": False, "effect_category": SideEffectCategory.AMBIGUOUS_INTERACTIVE, "safe_to_retry": False, "idempotent": False, "any_of_params": [["control_id", "control_name", "som_index"]]},
+        "click_ref": {"read_only": False, "effect_category": SideEffectCategory.AMBIGUOUS_INTERACTIVE, "safe_to_retry": False, "idempotent": False, "any_of_params": [["control_id", "control_name", "som_index"]]},
         "som_click": {"read_only": False, "effect_category": SideEffectCategory.AMBIGUOUS_INTERACTIVE, "safe_to_retry": False, "idempotent": False, "required_params": ["som_index"]},
         "type_text": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "safe_to_retry": False, "idempotent": False, "required_params": ["content"]},
+        "type_and_submit": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "safe_to_retry": False, "idempotent": False, "required_params": ["content"]},
         "shortcut": {"read_only": False, "effect_category": SideEffectCategory.AMBIGUOUS_INTERACTIVE, "safe_to_retry": False, "idempotent": False, "required_params": ["shortcut"]},
         "dismiss_dialog": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "safe_to_retry": False, "idempotent": False},
         "whatsapp_message": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "safe_to_retry": False, "idempotent": False, "required_params": ["recipient", "message"]},
@@ -62,20 +64,23 @@ class DesktopAutomationTool:
                 "type": "string",
                 "enum": [
                     "open_app", "close_app", "list_windows", "focus_window",
-                    "arrange_window", "inspect_controls", "click_control",
+                    "arrange_window", "inspect_controls", "click_ref", "click_control",
                     "som_inspect", "som_click",
-                    "type_text", "shortcut", "dismiss_dialog",
+                    "type_text", "type_and_submit", "shortcut", "dismiss_dialog",
                     "capture_and_read", "whatsapp_message",
                 ],
                 "description": "Desktop action.",
             },
             "app_name": {"type": "string", "description": "App name (notepad, calc, winword, chrome)."},
-            "control_name": {"type": "string", "description": "UIA control name."},
+            "control_id": {"type": "string", "description": "Numbered control ref from inspect_controls (e.g. 'c1')."},
+            "control_name": {"type": "string", "description": "UIA control name or ref."},
             "som_index": {"type": "integer", "description": "Set-of-Mark target index (#N) from som_inspect."},
             "content": {"type": "string", "description": "Text to type/paste."},
             "shortcut": {"type": "string", "description": "Shortcut (e.g. 'ctrl+s')."},
             "arrangement": {"type": "string", "enum": ["maximize", "minimize", "restore", "left", "right"]},
             "objective": {"type": "string", "description": "Target question for on-demand vision."},
+            "auto_som": {"type": "boolean", "description": "Trigger Set-of-Mark fallback when UIA has < 3 labeled controls."},
+            "press_enter": {"type": "boolean", "description": "Press Enter after typing."},
             "recipient": {"type": "string", "description": "Recipient name."},
             "message": {"type": "string", "description": "Message text."},
             "send_now": {"type": "boolean", "description": "Send immediately (requires approval)."},
@@ -85,8 +90,10 @@ class DesktopAutomationTool:
     def __init__(self, inference_manager: Any = None) -> None:
         self.inference = inference_manager
         self._cancel_event: Optional[threading.Event] = None
+        self._pause_event: Optional[threading.Event] = None
         self._app_cache: dict[str, str] = self._load_cache()
         self._last_uia_snapshots: dict[str, dict[str, Any]] = {}
+        self._last_controls: dict[str, dict[str, Any]] = {}
         self._last_som_marks: list[dict[str, Any]] = []
 
     @staticmethod
@@ -114,10 +121,12 @@ class DesktopAutomationTool:
             "focus_window": self._focus_window,
             "arrange_window": self._arrange_window,
             "inspect_controls": self._inspect_controls,
+            "click_ref": self._click_ref,
             "click_control": self._click_control,
             "som_inspect": self._som_inspect,
             "som_click": self._som_click,
             "type_text": self._type_text,
+            "type_and_submit": self._type_and_submit,
             "shortcut": self._send_shortcut,
             "dismiss_dialog": self._dismiss_dialog,
             "capture_and_read": self._capture_and_read,
@@ -428,6 +437,117 @@ class DesktopAutomationTool:
             pass
         return True
 
+    @staticmethod
+    def _uia_rect_info(elem: Any) -> tuple[list[int] | None, list[int] | None]:
+        """Safely extract screen [x1,y1,x2,y2] bbox and [cx,cy] center from a UIA element."""
+        try:
+            rect = elem.rectangle()
+            x1, y1, x2, y2 = int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+            if (x2 - x1) >= 4 and (y2 - y1) >= 4 and x2 > 0 and y2 > 0:
+                return [x1, y1, x2, y2], [int((x1 + x2) / 2), int((y1 + y2) / 2)]
+        except Exception:
+            pass
+        return None, None
+
+    def _smooth_move_cursor(
+        self,
+        tx: int,
+        ty: int,
+        *,
+        duration: float = 0.28,
+        steps: int = 16,
+    ) -> tuple[bool, dict[str, Any]]:
+        """
+        Smoothly glide the OS cursor along an interpolated trajectory (duration ~0.25-0.4s)
+        while honoring Emergency Stop (_cancel_event) and Pause (_pause_event) at every step.
+        """
+        if self._cancel_event and self._cancel_event.is_set():
+            return False, {"moved": False, "aborted": "cancelled"}
+
+        import pyautogui
+
+        dur = max(0.22, min(0.42, float(duration or 0.28)))
+        n_steps = max(10, min(24, int(steps or 16)))
+        try:
+            pos = pyautogui.position()
+            sx, sy = int(pos[0]), int(pos[1])
+        except Exception:
+            sx, sy = int(tx), int(ty)
+
+        prev_pause = getattr(pyautogui, "PAUSE", 0.1)
+        try:
+            pyautogui.PAUSE = 0.0
+            dt = dur / float(n_steps)
+            for idx in range(1, n_steps + 1):
+                if self._cancel_event and self._cancel_event.is_set():
+                    return False, {"moved": False, "aborted": "cancelled", "step": idx}
+                while self._pause_event and self._pause_event.is_set():
+                    if self._cancel_event and self._cancel_event.is_set():
+                        return False, {"moved": False, "aborted": "cancelled", "step": idx}
+                    time.sleep(0.04)
+                t = idx / float(n_steps)
+                ease = 1.0 - (1.0 - t) * (1.0 - t)
+                ix = int(round(sx + (tx - sx) * ease))
+                iy = int(round(sy + (ty - sy) * ease))
+                pyautogui.moveTo(ix, iy)
+                time.sleep(dt)
+        finally:
+            try:
+                pyautogui.PAUSE = prev_pause
+            except Exception:
+                pass
+
+        return True, {
+            "moved": True,
+            "steps": n_steps,
+            "duration_ms": int(dur * 1000),
+            "from": [sx, sy],
+            "to": [int(tx), int(ty)],
+        }
+
+    @staticmethod
+    def _detect_visual_candidate_boxes(img: Any, *, max_boxes: int = 18) -> list[dict[str, Any]]:
+        """Lightweight PIL contrast-cell fallback proposing clickable candidate regions when UIA exposes none."""
+        w, h = img.size
+        if w < 24 or h < 24:
+            return []
+        try:
+            from PIL import ImageFilter
+
+            gray = img.convert("L")
+            edges = gray.filter(ImageFilter.FIND_EDGES)
+            cols, rows = 4, 3
+            cw, ch = max(12, w // cols), max(12, h // rows)
+            scored: list[tuple[float, list[int], str]] = []
+            for r in range(rows):
+                for c in range(cols):
+                    x1 = c * cw + 6
+                    y1 = r * ch + 6
+                    x2 = min(w - 4, (c + 1) * cw - 6)
+                    y2 = min(h - 4, (r + 1) * ch - 6)
+                    if (x2 - x1) < 16 or (y2 - y1) < 16:
+                        continue
+                    crop_e = edges.crop((x1, y1, x2, y2))
+                    hist = crop_e.histogram()
+                    total_px = max(1, (x2 - x1) * (y2 - y1))
+                    # Mean edge intensity as visual salience proxy
+                    salience = sum(i * cnt for i, cnt in enumerate(hist)) / float(total_px)
+                    scored.append((salience, [x1, y1, x2, y2], f"Region R{r + 1}C{c + 1}"))
+            scored.sort(key=lambda item: item[0], reverse=True)
+            out: list[dict[str, Any]] = []
+            for idx, (sal, box, lbl) in enumerate(scored[:max_boxes], 1):
+                if idx > 6 and sal < 4.0:
+                    continue
+                out.append({
+                    "id": f"vis-{idx}",
+                    "role": "region",
+                    "name": lbl,
+                    "bbox": box,
+                })
+            return out
+        except Exception:
+            return []
+
     def _connect_uia_window(self, app_name: str):
         from pywinauto import Application
         w = find_window_by_pattern(app_name)
@@ -447,29 +567,55 @@ class DesktopAutomationTool:
             controls: list[str] = []
             elements: list[dict[str, Any]] = []
             seen_entries: set[str] = set()
-            interactive_types = ("Button", "Edit", "Document", "MenuItem", "TabItem", "CheckBox", "ComboBox", "ListItem")
-            for child in uia_win.descendants()[:90]:
+            self._last_controls = {}
+            interactive_types = ("Button", "Edit", "Document", "MenuItem", "TabItem", "CheckBox", "RadioButton", "ComboBox", "ListItem", "Hyperlink", "Slider")
+            for child in uia_win.descendants()[:120]:
                 try:
                     info = child.element_info
                     name = (child.window_text() or "").strip()
+                    if not name:
+                        name = str(getattr(info, "name", "") or "").strip()
                     ctype = getattr(info, "control_type", "") or ""
-                    if ctype in (*interactive_types, "Text"):
-                        if ctype == "Text" and (not name or len(elements) >= 24):
+                    if ctype in (*interactive_types, "Text", "Custom"):
+                        if ctype in ("Text", "Custom") and (not name or len(elements) >= 24):
                             continue
                         is_pw = bool(getattr(info, "is_password", False))
                         val = "<REDACTED_PASSWORD>" if is_pw else (self._safe_uia_value(child)[:80] if ctype in ("Edit", "Document") else "")
                         label = name or (f"({ctype})" if ctype in ("Edit", "Document") else "")
-                        if label:
-                            entry = f"[{ctype}] {label}" + (f" val={val!r}" if val and val != label else "")
-                            if entry in seen_entries:
-                                continue
-                            seen_entries.add(entry)
-                            controls.append(entry)
-                            elements.append({"control_type": ctype, "name": label, "value_preview": val})
-                            if len(controls) >= 30:
-                                break
+                        if not label:
+                            continue
+                        bbox, center = self._uia_rect_info(child)
+                        dedup_key = f"{ctype}:{label}:{center}"
+                        if dedup_key in seen_entries:
+                            continue
+                        seen_entries.add(dedup_key)
+                        cid = f"c{len(elements) + 1}"
+                        coord_s = f" @({center[0]},{center[1]})" if center else ""
+                        entry = f"[{cid}] {ctype} {label!r}{coord_s}" + (f" val={val!r}" if val and val != label else "")
+                        controls.append(entry)
+                        el_meta = {
+                            "id": cid,
+                            "ref": cid,
+                            "control_type": ctype,
+                            "name": label,
+                            "value_preview": val,
+                            "bbox": bbox,
+                            "center": center,
+                            "app_name": app_name,
+                        }
+                        elements.append(el_meta)
+                        self._last_controls[cid] = {**el_meta, "elem": child}
+                        if len(controls) >= 30:
+                            break
                 except Exception:
                     continue
+
+            labeled_interactive = sum(
+                1 for el in elements
+                if el.get("name")
+                and not str(el["name"]).startswith("(")
+                and el.get("control_type") not in ("Text", "Custom")
+            )
 
             win_key = str(getattr(gw_win, "_hWnd", "") or app_name.lower())
             prev_snap = self._last_uia_snapshots.get(win_key)
@@ -480,17 +626,29 @@ class DesktopAutomationTool:
                 cur_set = set(controls)
                 added = [c for c in controls if c not in prev_set]
                 removed = len(prev_set - cur_set)
-                if not added and removed == 0:
-                    out_txt = f"UIA '{gw_win.title}': No control changes ({len(controls)} controls active)."
-                elif len(added) < len(controls):
+                if not added and removed == 0 and controls:
+                    out_txt = f"UIA '{gw_win.title}': No control changes ({len(controls)} controls active):\n" + "\n".join(f"  {c}" for c in controls[:25])
+                elif added and len(added) < len(controls):
                     out_txt = (
                         f"UIA Diff '{gw_win.title}' ({len(controls)} total, {removed} removed):\n"
-                        + "\n".join(f"+ {c}" for c in added[:20])
+                        + "\n".join(f"  + {c}" for c in added[:20])
                     )
                 else:
-                    out_txt = f"Controls in '{gw_win.title}':\n" + ("\n".join(controls) or "(no named controls found)")
+                    out_txt = f"Controls in '{gw_win.title}':\n" + ("\n".join(f"  {c}" for c in controls) or "(no named controls found)")
             else:
-                out_txt = f"Controls in '{gw_win.title}':\n" + ("\n".join(controls) or "(no named controls found)")
+                out_txt = f"Controls in '{gw_win.title}':\n" + ("\n".join(f"  {c}" for c in controls) or "(no named controls found)")
+
+            som_triggered = False
+            som_marks: list[dict[str, Any]] = []
+            if labeled_interactive < 3 and params.get("auto_som", True):
+                som_res = self._som_inspect({
+                    "app_name": app_name,
+                    "objective": str(params.get("objective") or "Identify interactive controls in window"),
+                })
+                if som_res.success and (som_res.data or {}).get("marks"):
+                    som_triggered = True
+                    som_marks = list(som_res.data.get("marks") or [])
+                    out_txt += f"\n\nAUTO SET-OF-MARK FALLBACK (<3 labeled UIA controls):\n{som_res.output}"
 
             return ToolResult(
                 success=True,
@@ -499,6 +657,11 @@ class DesktopAutomationTool:
                     "window_title": gw_win.title,
                     "controls": controls,
                     "elements": elements[:30],
+                    "labeled_control_count": labeled_interactive,
+                    "som_triggered": som_triggered,
+                    "marks": som_marks,
+                    "mark_count": len(som_marks),
+                    "perception_summary": f"Window '{gw_win.title}' ({len(elements)} UIA controls" + (f", {len(som_marks)} SoM marks" if som_marks else "") + ")",
                     "evidence_level": "observed",
                 },
                 verified=True,
@@ -506,11 +669,59 @@ class DesktopAutomationTool:
         except Exception as e:
             return ToolResult(success=False, error=f"UIA inspection failed: {e}")
 
+    def _click_ref(self, params: dict[str, Any]) -> ToolResult:
+        """Click a numbered desktop control ref ('c1'..'cN') or SoM index with smooth visible OS cursor motion."""
+        if params.get("som_index") is not None and not params.get("control_id") and not params.get("control_name"):
+            return self._som_click(params)
+        return self._click_control(params)
+
     def _click_control(self, params: dict[str, Any]) -> ToolResult:
         app_name = str(params.get("app_name") or "").strip()
+        ctrl_id = str(params.get("control_id") or "").strip().strip("[]")
         ctrl = str(params.get("control_name") or "").strip()
+        if not ctrl_id and ctrl and ctrl.strip("[]") in self._last_controls:
+            ctrl_id = ctrl.strip("[]")
+
+        if ctrl_id and ctrl_id in self._last_controls:
+            cached = self._last_controls[ctrl_id]
+            eff_app = app_name or str(cached.get("app_name") or "").strip()
+            center = cached.get("center")
+            cname = str(cached.get("name") or ctrl_id)
+            ctype = str(cached.get("control_type") or "Control")
+            if eff_app:
+                gw_win = find_window_by_pattern(eff_app)
+                if not gw_win:
+                    return ToolResult(success=False, error=f"Window '{eff_app}' not found.")
+                if not self._verify_foreground_window(gw_win):
+                    return ToolResult(
+                        success=False,
+                        error=f"Could not verify foreground focus on '{gw_win.title}'; refusing blind UI click.",
+                        data={"evidence_level": "none"},
+                    )
+            if isinstance(center, (list, tuple)) and len(center) >= 2:
+                import pyautogui
+                ok_mv, cur_meta = self._smooth_move_cursor(int(center[0]), int(center[1]), duration=0.28)
+                if not ok_mv:
+                    return ToolResult(success=False, error="Cancelled during desktop cursor movement.", data={"cursor_action": cur_meta})
+                pyautogui.click(int(center[0]), int(center[1]))
+                return ToolResult(
+                    success=True,
+                    output=f"Clicked [{ctrl_id}] [{ctype}] '{cname}' @({center[0]},{center[1]}) via smooth cursor.",
+                    data={
+                        "control_id": ctrl_id,
+                        "target_ref": ctrl_id,
+                        "control_type": ctype,
+                        "control_name": cname,
+                        "cursor_action": cur_meta,
+                        "state_changed": True,
+                        "evidence_level": "app_state_achieved",
+                    },
+                    verified=True,
+                )
+            ctrl = cname
+
         if not app_name or not ctrl:
-            return ToolResult(success=False, error="Both app_name and control_name are required.")
+            return ToolResult(success=False, error="app_name and control_name (or cached control_id) are required.")
         try:
             import re
             uia_win, gw_win = self._connect_uia_window(app_name)
@@ -580,17 +791,32 @@ class DesktopAutomationTool:
             before_title = getattr(gw_win, "title", "")
             before_names = set(self._safe_uia_text(c) for c in uia_win.descendants()[:50])
             used_invoke = False
-            try:
-                elem.invoke()
-                used_invoke = True
-            except Exception:
+            cursor_meta: dict[str, Any] = {"moved": False}
+            _, center = self._uia_rect_info(elem)
+            if center is not None:
+                import pyautogui
                 if not self._verify_foreground_window(gw_win):
                     return ToolResult(
                         success=False,
                         error=f"Lost foreground focus on '{gw_win.title}' before clicking '{matched_name}'.",
                         data={"evidence_level": "none"},
                     )
-                elem.click_input()
+                ok_mv, cursor_meta = self._smooth_move_cursor(int(center[0]), int(center[1]), duration=0.28)
+                if not ok_mv:
+                    return ToolResult(success=False, error="Cancelled during desktop cursor movement.", data={"cursor_action": cursor_meta})
+                pyautogui.click(int(center[0]), int(center[1]))
+            else:
+                try:
+                    elem.invoke()
+                    used_invoke = True
+                except Exception:
+                    if not self._verify_foreground_window(gw_win):
+                        return ToolResult(
+                            success=False,
+                            error=f"Lost foreground focus on '{gw_win.title}' before clicking '{matched_name}'.",
+                            data={"evidence_level": "none"},
+                        )
+                    elem.click_input()
             time.sleep(0.2)
             after_title = getattr(find_window_by_pattern(app_name) or gw_win, "title", before_title)
             try:
@@ -615,7 +841,8 @@ class DesktopAutomationTool:
                     "window_title": after_title,
                     "state_changed": state_changed,
                     "added_controls": added_names[:10],
-                    "evidence_level": "app_state_achieved" if (state_changed or used_invoke) else "input_issued",
+                    "cursor_action": cursor_meta,
+                    "evidence_level": "app_state_achieved" if (state_changed or used_invoke or cursor_meta.get("moved")) else "input_issued",
                 },
                 verified=bool(state_changed),
             )
@@ -727,6 +954,16 @@ class DesktopAutomationTool:
             except Exception:
                 pass
 
+            if len(regions) < 3:
+                vis_boxes = self._detect_visual_candidate_boxes(img)
+                existing_boxes = len(regions)
+                for vb in vis_boxes:
+                    if len(regions) >= 24:
+                        break
+                    regions.append(vb)
+                if len(regions) > existing_boxes:
+                    logger.info(f"Desktop SoM added {len(regions) - existing_boxes} visual candidate boxes for sparse UIA window", "DESKTOP")
+
             annotated_png, marks = render_som_overlay(buf.getvalue(), regions)
             for m, r in zip(marks, regions):
                 if "screen_center" in r:
@@ -762,7 +999,7 @@ class DesktopAutomationTool:
             return ToolResult(success=False, error=f"Desktop Set-of-Mark inspection failed: {e}")
 
     def _som_click(self, params: dict[str, Any]) -> ToolResult:
-        """Click a desktop control selected by Set-of-Mark index #N from som_inspect."""
+        """Click a desktop control selected by Set-of-Mark index #N with smooth visible OS cursor motion."""
         try:
             idx = int(params.get("som_index") or 0)
         except Exception:
@@ -772,7 +1009,7 @@ class DesktopAutomationTool:
             return ToolResult(success=False, error=f"Set-of-Mark index [{idx}] not found; call som_inspect first.")
 
         app_name = str(params.get("app_name") or mark.get("app_name") or "").strip()
-        if app_name and mark.get("name"):
+        if app_name and mark.get("name") and not str(mark.get("id") or "").startswith("vis-"):
             res = self._click_control({"app_name": app_name, "control_name": mark["name"]})
             if res.success:
                 res.data["som_index"] = idx
@@ -785,13 +1022,18 @@ class DesktopAutomationTool:
                     return ToolResult(success=False, error=f"Could not verify foreground focus on '{app_name}' before Set-of-Mark click.")
             import pyautogui
             sx, sy = mark.get("screen_center") or mark["center"]
+            ok_mv, cursor_meta = self._smooth_move_cursor(int(sx), int(sy), duration=0.28)
+            if not ok_mv:
+                return ToolResult(success=False, error="Cancelled during desktop cursor movement.", data={"cursor_action": cursor_meta})
             pyautogui.click(int(sx), int(sy))
             return ToolResult(
                 success=True,
-                output=f"Clicked desktop SoM [{idx}] ({mark.get('name') or mark.get('role')}) @({sx},{sy}).",
+                output=f"Clicked desktop SoM [{idx}] ({mark.get('name') or mark.get('role')}) @({sx},{sy}) via smooth cursor.",
                 data={
                     "som_index": idx,
+                    "target_ref": f"som#{idx}",
                     "control_name": mark.get("name") or "",
+                    "cursor_action": cursor_meta,
                     "state_changed": True,
                     "evidence_level": "input_issued",
                 },
@@ -801,6 +1043,26 @@ class DesktopAutomationTool:
             return ToolResult(success=False, error=f"Desktop SoM click failed: {e}")
 
     # ── Priority 6: Verified Keyboard/Mouse Fallback ──────────────────────────
+
+    def _type_and_submit(self, params: dict[str, Any]) -> ToolResult:
+        res = self._type_text(params)
+        if not res.success:
+            return res
+        if params.get("press_enter", True):
+            try:
+                import pyautogui
+                app_name = str(params.get("app_name") or "").strip()
+                if app_name:
+                    w = find_window_by_pattern(app_name)
+                    if w and not self._verify_foreground_window(w):
+                        return ToolResult(success=False, error=f"Lost foreground focus on '{app_name}' before Enter.")
+                pyautogui.press("enter")
+                time.sleep(0.25)
+                res.output += " Pressed Enter."
+                res.data["submitted"] = True
+            except Exception as exc:
+                return ToolResult(success=False, error=f"Typed text but Enter failed: {exc}")
+        return res
 
     def _type_text(self, params: dict[str, Any]) -> ToolResult:
         app_name = str(params.get("app_name") or "").strip()

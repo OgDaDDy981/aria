@@ -229,21 +229,21 @@ class ToolRegistry:
 
         if spec.name == "browser_control":
             if intent == "web_research":
-                _prune_actions("action", keep={"search_extract", "extract_page", "navigate", "get_state", "click", "scroll", "wait_for", "close"})
+                _prune_actions("action", keep={"search_extract", "extract_page", "navigate", "get_state", "click_ref", "click", "scroll", "wait_and_observe", "wait_for", "close"})
                 _prune_props("site", "target_kind", "media_action", "expected_channel", "browser_channel", "value", "key", "tab_index", "press_enter", "submit", "headless", "context_hint")
             elif intent == "media_playback":
-                _prune_actions("action", keep={"navigate", "search_and_select", "media_control", "get_state", "click", "scroll", "wait_for", "close"})
-                _prune_props("site", "browser_channel", "headless", "max_results", "tab_index", "direction", "press_enter", "submit", "context_hint")
+                _prune_actions("action", keep={"navigate", "get_state", "click_ref", "click", "type_and_submit", "fill", "press_key", "press", "scroll", "wait_and_observe", "media_action", "media_control", "som_inspect", "som_click", "close"})
+                _prune_props("site", "target_kind", "browser_channel", "headless", "max_results", "tab_index", "submit", "context_hint")
             elif intent in ("browser_operation", "communication", "combined_workflow"):
-                drop_acts = {"open_url", "search_site"}
-                if not any(w in obj_low for w in ("video", "youtube", "spotify", "audio", "music", "play", "pause", "media")):
-                    drop_acts.add("media_control")
+                drop_acts = {"open_url", "search_site", "search_and_select"}
+                if not any(w in obj_low for w in ("video", "youtube", "spotify", "audio", "music", "play", "pause", "media", "stream", "song", "track")):
+                    drop_acts.update({"media_control", "media_action"})
                     _prune_props("media_action", "expected_channel")
                 if intent == "communication":
                     drop_acts.update({"search_extract", "extract_page"})
                     _prune_props("max_results")
                 _prune_actions("action", drop=drop_acts)
-                _prune_props("site", "browser_channel", "headless")
+                _prune_props("site", "target_kind", "browser_channel", "headless")
 
         elif spec.name == "desktop_automation":
             if intent != "communication":

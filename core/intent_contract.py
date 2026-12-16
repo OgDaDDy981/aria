@@ -616,11 +616,14 @@ def build_task_contract(
         aff_l
         and "open_browser" not in excl_set
         and re.search(r"\b(?:play|watch|stream|pause|resume|mute|unmute|search)\b", aff_l)
-        and any(w in aff_l for w in ("youtube", "youtu.be", "spotify", "video", "music", "song", "podcast", "channel", "track"))
+        and (
+            any(w in aff_l for w in ("youtube", "youtu.be", "spotify", "video", "music", "song", "podcast", "channel", "track"))
+            or (bool(sig["domain_or_url_spans"]) and bool(re.search(r"\b(?:play|watch|stream|pause|resume)\b", aff_l)))
+        )
     )
     if is_media_action and not any(w in aff_l for w in ("word", ".docx", ".pdf", "spreadsheet", "powerpoint")):
         app = next((e.raw_text for e in entities if e.entity_type == "application"), "")
-        svc = next((e.raw_text for e in entities if e.entity_type == "service"), "YouTube" if "youtube" in aff_l else "")
+        svc = next((e.raw_text for e in entities if e.entity_type in ("service", "domain", "url")), "YouTube" if "youtube" in aff_l else "")
         channel_ent = next((e for e in entities if e.entity_type == "youtube_channel"), None)
         title_ent = next((e for e in entities if e.entity_type == "media_title"), None)
         action_verb = "pause" if re.search(r"\bpause\b", aff_l) else ("resume" if re.search(r"\bresume\b", aff_l) else ("search" if re.search(r"\bsearch\b", aff_l) and not re.search(r"\bplay\b", aff_l) else "play"))
@@ -635,21 +638,30 @@ def build_task_contract(
             step_i += 1
         if svc:
             outcomes.append(OutcomeRequirement("site_loaded", f"{svc} loaded"))
-            plan.append(PlanStepContract(step_i, f"Navigate to {svc}", tool="browser_control", purpose="Load target service", expected_result=f"{svc} page loaded"))
+            plan.append(PlanStepContract(step_i, f"Navigate to {svc} and observe visible controls", tool="browser_control", purpose="Load target site and perceive interactive refs", expected_result=f"{svc} viewport controls observed"))
             step_i += 1
         if channel_ent:
             outcomes.append(OutcomeRequirement("channel_identified", f"Requested channel '{channel_ent.raw_text}' identified"))
-            plan.append(PlanStepContract(step_i, f"Search exact channel name '{channel_ent.raw_text}'", tool="browser_control", purpose="Preserve exact entity during search", expected_result="Matching channel found"))
+            plan.append(PlanStepContract(step_i, f"Perceive search box and search '{channel_ent.raw_text}'", tool="browser_control", purpose="Preserve exact entity during search", expected_result="Matching channel/item results observed"))
             step_i += 1
             outcomes.append(OutcomeRequirement("video_belongs_to_channel", f"Selected video belongs to '{channel_ent.raw_text}'"))
-            plan.append(PlanStepContract(step_i, f"Select a video from channel '{channel_ent.raw_text}'", tool="browser_control", purpose="Ensure channel ownership matches entity", expected_result="Video page on matching channel"))
+            plan.append(PlanStepContract(step_i, f"Navigate to a playable item from '{channel_ent.raw_text}' (via playable_item_link or channel Videos/Live tab until player loads)", tool="browser_control", purpose="Reach actual player view (never stop on intermediate channel/search page without <video>)", expected_result="Playable media player page active"))
+            step_i += 1
+        elif target_label or svc:
+            query_lbl = target_label or "requested media"
+            plan.append(PlanStepContract(step_i, f"Perceive search/results on screen and open playable item '{query_lbl}'", tool="browser_control", purpose="Navigate via playable_item_link refs until active player loads (never treat channel/search listing as done)", expected_result="Playable media player page active"))
             step_i += 1
         if action_verb == "play":
             outcomes.append(OutcomeRequirement("media_playing", "Active video playback started & verified"))
-            plan.append(PlanStepContract(step_i, "Start and verify active media playback", tool="browser_control", purpose="Verify HTML5 player unpaused & advancing", expected_result="currentTime advancing"))
+            plan.append(PlanStepContract(step_i, "Verify active media playback", tool="browser_control", purpose="Verify HTML5 player unpaused & advancing", expected_result="currentTime advancing"))
         elif action_verb == "pause":
             outcomes.append(OutcomeRequirement("media_paused", "Media playback paused"))
             plan.append(PlanStepContract(step_i, "Pause active media playback", tool="browser_control", purpose="Pause active media element", expected_result="player paused"))
+
+        # Only use bare 1-step media fast-path when toggling an already-open player (no site/search target);
+        # all multi-step web navigation/search/select tasks run through the perception-driven autonomous loop!
+        is_bare_toggle = action_verb in ("pause", "resume") and not svc and not target_label and not sig["domain_or_url_spans"]
+        fast_p = {"kind": "direct_media", "action": action_verb, "app": app, "service": svc, "channel": channel_ent.raw_text if channel_ent else "", "query": target_label} if is_bare_toggle else {}
 
         ctr = TaskContract(
             raw_command=raw,
@@ -658,21 +670,23 @@ def build_task_contract(
             response_mode=ResponseMode.ACTION_RESULT,
             objective=(
                 f"{action_verb.title()} a video from requested channel '{target_label}' on {svc or 'browser'}"
-                if channel_ent else f"{action_verb.title()} requested media '{target_label or svc}' using {app or 'browser'}"
+                if channel_ent else f"{action_verb.title()} requested media '{target_label or svc}' on {svc or app or 'browser'}"
             ),
             subject=target_label or svc,
+            target_resource=str(next((e.raw_text for e in entities if e.entity_type in ("url", "domain")), "") or svc or ""),
             requested_action=f"{action_verb}_media",
             action_mode="executable",
             application=app,
             service=svc,
             entities=entities,
+            protected_spans=protected_spans,
             exclusions=exclusions,
             constraints={"use_requested_application": bool(app), "preserve_exact_entities": True, "action": action_verb, "target": target_label},
             allowed_tools=(["desktop_automation", "browser_control"] if app else ["browser_control"]),
             forbidden_tools=([] if app else ["desktop_automation"]) + ["content_generator", "office_suite", "code_runner", "file_manager"],
             required_outcomes=outcomes,
             plan_steps=plan,
-            fast_path={"kind": "direct_media", "action": action_verb, "app": app, "service": svc, "channel": channel_ent.raw_text if channel_ent else "", "query": target_label},
+            fast_path=fast_p,
         )
         ctr.validate()
         return ctr

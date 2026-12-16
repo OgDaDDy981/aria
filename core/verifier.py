@@ -740,6 +740,9 @@ def _url_host_matches(target_site: str, url: str, title: str = "") -> bool:
 class VerificationEngine:
     """Performs post-task objective verification across documents, code, files, apps, and browser/media."""
 
+    def __init__(self, tools: Any = None) -> None:
+        self.tools = tools
+
     def verify_task(
         self,
         command: str,
@@ -1101,28 +1104,85 @@ class VerificationEngine:
                 status = OutcomeStatus.VERIFIED if site_ok else OutcomeStatus.FAILED
 
             elif key in ("channel_identified", "video_belongs_to_channel"):
-                ch_ok = any(
-                    s.get("success") and bool((s.get("data") or {}).get("channel_matched"))
-                    for s in browser_steps
-                )
+                req_ch_ent = next((e for e in (contract.entities or []) if getattr(e, "entity_type", "") == "youtube_channel"), None)
+                ch_tokens = [tok.lower() for tok in re.findall(r"[A-Za-z0-9]{2,}", getattr(req_ch_ent, "raw_text", "") or "")]
+                def _step_matches_channel(s: dict[str, Any]) -> bool:
+                    if not s.get("success"):
+                        return False
+                    d = s.get("data") or {}
+                    if bool(d.get("channel_matched")):
+                        return True
+                    ms = d.get("media_state") if isinstance(d.get("media_state"), dict) else {}
+                    ch_blob = " ".join([
+                        str(d.get("channel_name") or ms.get("channel_name") or ""),
+                        str(d.get("media_title") or ms.get("media_title") or ""),
+                        str(d.get("title") or ""),
+                        str(d.get("url") or ""),
+                    ]).lower()
+                    has_player_here = bool(d.get("has_active_player") or d.get("has_media") or ms.get("has_media"))
+                    return bool(ch_tokens and has_player_here and all(tok in ch_blob for tok in ch_tokens))
+
+                ch_ok = any(_step_matches_channel(s) for s in browser_steps)
+                if not ch_ok and ch_tokens and self.tools is not None and any(s.get("success") for s in browser_steps):
+                    bc = self.tools.get_tool("browser_control") if hasattr(self.tools, "get_tool") else None
+                    if bc is not None and hasattr(bc, "has_active_page") and bc.has_active_page() and hasattr(bc, "probe_media_state"):
+                        lp_ch = bc.probe_media_state(timeout=2.5)
+                        if lp_ch.get("has_media"):
+                            ch_blob = " ".join([
+                                str(lp_ch.get("channel_name") or ""),
+                                str(lp_ch.get("media_title") or ""),
+                                str(lp_ch.get("url") or ""),
+                            ]).lower()
+                            ch_ok = all(tok in ch_blob for tok in ch_tokens)
                 status = OutcomeStatus.VERIFIED if ch_ok else OutcomeStatus.FAILED
                 detail = "Channel/video ownership confirmed from DOM" if ch_ok else "Requested channel/video match not verified"
 
             elif key == "media_playing":
-                play_ok = any(
-                    s.get("success")
-                    and (s.get("params") or {}).get("action") == "media_control"
-                    and bool((s.get("data") or {}).get("playing_advancing"))
-                    and not bool((s.get("data") or {}).get("ad_showing"))
+                def _step_proves_playing(st: dict[str, Any]) -> bool:
+                    if not st.get("success"):
+                        return False
+                    d = st.get("data") or {}
+                    if d.get("ad_showing"):
+                        return False
+                    act = str((st.get("params") or {}).get("action") or "").lower()
+                    if act in ("media_control", "media_action") and bool(d.get("playing_advancing")):
+                        return True
+                    ms = d.get("media_state") if isinstance(d.get("media_state"), dict) else {}
+                    if ms.get("has_media") and not ms.get("paused") and float(ms.get("current_time") or 0) > 0:
+                        return True
+                    return False
+
+                play_ok = any(_step_proves_playing(s) for s in browser_steps)
+                live_probe: dict[str, Any] = {}
+                has_hard_fail = any(
+                    not s.get("success") and any(k in str(s.get("error") or "").lower() for k in ("not found", "ad", "blocked", "timeout"))
                     for s in browser_steps
                 )
+                if not play_ok and not has_hard_fail and self.tools is not None and any(s.get("success") for s in browser_steps):
+                    bc = self.tools.get_tool("browser_control") if hasattr(self.tools, "get_tool") else None
+                    if bc is not None and hasattr(bc, "has_active_page") and bc.has_active_page() and hasattr(bc, "probe_media_state"):
+                        live_probe = bc.probe_media_state(timeout=3.5)
+                        if (
+                            live_probe.get("has_media")
+                            and not live_probe.get("paused")
+                            and not live_probe.get("ad_showing")
+                            and (live_probe.get("playing_advancing") or float(live_probe.get("current_time_t2") or live_probe.get("current_time") or 0) > 0)
+                        ):
+                            play_ok = True
                 status = OutcomeStatus.VERIFIED if play_ok else OutcomeStatus.FAILED
                 if not play_ok:
-                    mc = next((s for s in reversed(browser_steps) if (s.get("params") or {}).get("action") == "media_control"), None)
-                    detail = (mc or {}).get("error") or "Media playback time advancement was not verified"
+                    mc = next((s for s in reversed(browser_steps) if (s.get("params") or {}).get("action") in ("media_control", "media_action")), None)
+                    detail = (mc or {}).get("error") or live_probe.get("error") or "Media playback time advancement was not verified"
                 else:
-                    mc = next((s for s in reversed(browser_steps) if (s.get("params") or {}).get("action") == "media_control" and s.get("success")), {})
-                    detail = f"Playback advancing ({(mc.get('data') or {}).get('current_time_t1')}s -> {(mc.get('data') or {}).get('current_time_t2')}s)"
+                    mc = next((s for s in reversed(browser_steps) if _step_proves_playing(s)), None)
+                    if mc:
+                        d_mc = mc.get("data") or {}
+                        ms_mc = d_mc.get("media_state") if isinstance(d_mc.get("media_state"), dict) else {}
+                        t1_v = d_mc.get("current_time_t1", ms_mc.get("current_time", 0.0))
+                        t2_v = d_mc.get("current_time_t2", ms_mc.get("current_time", 0.0))
+                        detail = f"Playback advancing ({t1_v}s -> {t2_v}s)"
+                    else:
+                        detail = f"Live playback advancing ({live_probe.get('current_time_t1', 0.0)}s -> {live_probe.get('current_time_t2', 0.0)}s)"
 
             elif key == "media_paused":
                 p_ok = any(

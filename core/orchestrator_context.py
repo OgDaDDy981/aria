@@ -510,6 +510,13 @@ class OrchestratorContextMixin:
                 ctx.op_context["window_title"] = str(data["window_title"])
             if params.get("recipient"):
                 ctx.op_context["recipient"] = str(params["recipient"])
+            if isinstance(data.get("elements"), list):
+                d_map: dict[str, dict[str, Any]] = {}
+                for el in data["elements"]:
+                    if isinstance(el, dict) and el.get("id"):
+                        d_map[str(el["id"])] = el
+                if d_map:
+                    ctx.op_context["desktop_controls"] = d_map
         if data.get("chat_state") and isinstance(data["chat_state"], dict):
             cs = data["chat_state"]
             hdr = cs.get("active_header") or cs.get("header")
@@ -527,6 +534,10 @@ class OrchestratorContextMixin:
                 if isinstance(el, dict) and el.get("id"):
                     eid = str(el["id"])
                     el_map[eid] = el
+                    if eid.startswith("e") and eid[1:].isdigit():
+                        el_map[f"el-{eid[1:]}"] = el
+                    elif eid.startswith("el-") and eid[3:].isdigit():
+                        el_map[f"e{eid[3:]}"] = el
                     ename = str(el.get("name") or "").lower()
                     erole = str(el.get("role") or "").lower()
                     if any(w in ename for w in ("send", "submit", "post", "publish", "reply")):
@@ -536,6 +547,27 @@ class OrchestratorContextMixin:
             ctx.op_context["interactive_elements"] = el_map
             if has_send_or_submit and has_textbox:
                 ctx.op_context["page_is_messaging_or_form"] = True
+        if isinstance(data.get("media_state"), dict):
+            ms_ctx = dict(data["media_state"])
+            ctx.op_context["media_state"] = ms_ctx
+            ctx.op_context["has_active_player"] = bool(ms_ctx.get("has_media"))
+        elif "has_active_player" in data:
+            ctx.op_context["has_active_player"] = bool(data["has_active_player"])
+        if data.get("page_kind"):
+            ctx.op_context["page_kind"] = str(data["page_kind"])
+        if isinstance(data.get("post_click_delta"), dict):
+            ctx.op_context["last_post_click_delta"] = dict(data["post_click_delta"])
+        if tool_name == "browser_control" and data.get("dead_click"):
+            u_dead = str(data.get("url_before") or data.get("url") or ctx.op_context.get("url") or "")
+            raw_ref = str(data.get("target_ref") or params.get("element_id") or "").strip().strip("[]")
+            if raw_ref.startswith("el-") and raw_ref[3:].isdigit():
+                raw_ref = "e" + raw_ref[3:]
+            if u_dead and raw_ref:
+                dead_map = ctx.op_context.setdefault("dead_browser_refs", {})
+                if isinstance(dead_map, dict):
+                    dead_map.setdefault(u_dead, set()).add(raw_ref)
+        if isinstance(data.get("marks"), list) or isinstance(data.get("som_marks"), list):
+            ctx.op_context["som_marks"] = list(data.get("marks") or data.get("som_marks") or [])
         foc = data.get("focused")
         if isinstance(foc, dict) and (foc.get("role") or foc.get("tag") or foc.get("id") or foc.get("name")):
             ctx.op_context["focused_known"] = True
@@ -548,9 +580,9 @@ class OrchestratorContextMixin:
                 bool(ctx.op_context.get("page_is_messaging_or_form"))
                 or any(w in fname for w in ("message", "chat", "reply", "comment", "post", "composer"))
             )
-        if tool_name == "browser_control" and str(params.get("action") or "").lower() == "fill" and params.get("value"):
+        if tool_name == "browser_control" and str(params.get("action") or "").lower() in ("fill", "type_and_submit") and params.get("value"):
             ctx.op_context["staged_payload"] = str(params["value"])
-            if data.get("readback_matched") or data.get("evidence_level") == "input_accepted":
+            if data.get("readback_matched") or data.get("evidence_level") in ("input_accepted", "app_state_achieved"):
                 ctx.op_context["message_prepared"] = True
         if data.get("auth_required") or (isinstance(data.get("auth_state"), dict) and any(data["auth_state"].get(k) for k in ("has_login_form", "has_2fa", "has_captcha", "session_expired"))):
             ctx.op_context["auth_state"] = dict(data.get("auth_state") or {})

@@ -499,6 +499,7 @@ class InferenceManager:
         requested_mode: str = "auto",
         task_demand: str = "normal",
         num_ctx_override: Optional[int] = None,
+        temperature: float = 0.0,
     ) -> LLMResponse:
         def _run(client: OllamaClient, cfg: dict[str, Any]) -> LLMResponse:
             use_think = self._resolve_selective_think(
@@ -513,7 +514,7 @@ class InferenceManager:
                 tools=tools,
                 num_ctx=cfg["num_ctx"],
                 max_tokens=max_tokens or cfg["max_tokens"],
-                temperature=0.2,
+                temperature=float(temperature),
                 think=use_think,
                 keep_alive=cfg["keep_alive"],
                 on_token=on_token,
