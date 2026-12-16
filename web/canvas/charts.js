@@ -2,7 +2,9 @@
 "use strict";
 
 (() => {
-  const PALETTE = ["#D2B48C", "#A5B69C", "#B77D65", "#9C8F7A", "#C4B49A", "#788B70", "#C5705D", "#A89B8C"];
+  const DARK_PALETTE = ["#D2B48C", "#88B094", "#CC836A", "#7AA6C2", "#B59C7A", "#689B78", "#C8736B", "#9A9185"];
+  const LIGHT_PALETTE = ["#8C6D3F", "#3B6E52", "#B44E3A", "#2E5E82", "#78573B", "#2F7A52", "#A33E4A", "#5B5449"];
+  const activePalette = () => (document.documentElement.dataset.theme === "ivory" ? LIGHT_PALETTE : DARK_PALETTE);
   const esc = (s) => (window.AriaMarkdown?.escapeHtml ? window.AriaMarkdown.escapeHtml(s) : String(s ?? ""));
 
   function niceTicks(minVal, maxVal, count = 5) {
@@ -38,8 +40,26 @@
     setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   }
 
+  function buildStandaloneChartSvg(svgEl) {
+    const clone = svgEl.cloneNode(true);
+    clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+    clone.querySelector(".chart-crosshair")?.remove();
+    const cs = getComputedStyle(document.documentElement);
+    const v = (name, fb) => (cs.getPropertyValue(name) || "").trim() || fb;
+    const styleEl = document.createElementNS("http://www.w3.org/2000/svg", "style");
+    styleEl.textContent =
+      `svg{background:${v("--bg-surface", "#141614")};font-family:Inter,system-ui,sans-serif;}` +
+      `.chart-grid{stroke:${v("--chart-grid", "rgba(255,255,255,0.08)")};stroke-width:1;}` +
+      `.chart-axis{stroke:${v("--border-strong", "#4a4e48")};stroke-width:1.4;}` +
+      `.chart-zero-axis{stroke:${v("--text-secondary", "#9b978d")};stroke-width:1.1;stroke-dasharray:4 3;}` +
+      `.chart-tick,.chart-axis-lbl,.chart-val-lbl{fill:${v("--text-secondary", "#9b978d")};font-size:11px;font-family:monospace;}` +
+      `.chart-axis-lbl{fill:${v("--text-primary", "#e9e5db")};font-weight:600;}`;
+    clone.insertBefore(styleEl, clone.firstChild);
+    return new XMLSerializer().serializeToString(clone);
+  }
+
   function exportSvgAsPng(svgEl, filename) {
-    const xml = new XMLSerializer().serializeToString(svgEl);
+    const xml = buildStandaloneChartSvg(svgEl);
     const img = new Image();
     const svgBlob = new Blob([xml], { type: "image/svg+xml;charset=utf-8" });
     const url = URL.createObjectURL(svgBlob);
@@ -57,6 +77,7 @@
         URL.revokeObjectURL(url);
       }, "image/png");
     };
+    img.onerror = () => URL.revokeObjectURL(url);
     img.src = url;
   }
 
@@ -84,7 +105,7 @@
     if (onReset) head.querySelector(".act-reset").onclick = onReset;
     if (onExpand) head.querySelector(".act-expand").onclick = onExpand;
     head.querySelector(".act-csv").onclick = () => { navigator.clipboard?.writeText(getDataCsv()); head.querySelector(".act-csv").textContent = "Copied"; setTimeout(() => (head.querySelector(".act-csv").textContent = "Copy Data"), 1300); };
-    head.querySelector(".act-svg").onclick = () => { const svg = getSvgEl(); if (svg) downloadBlob(new Blob([svg.outerHTML], { type: "image/svg+xml" }), "aria_chart.svg"); };
+    head.querySelector(".act-svg").onclick = () => { const svg = getSvgEl(); if (svg) downloadBlob(new Blob([buildStandaloneChartSvg(svg)], { type: "image/svg+xml;charset=utf-8" }), "aria_chart.svg"); };
     head.querySelector(".act-png").onclick = () => { const svg = getSvgEl(); if (svg) exportSvgAsPng(svg, "aria_chart.png"); };
     container.appendChild(head);
   }
@@ -249,9 +270,10 @@
       if (data.y_label) g += `<text x="14" y="${M.top + ph / 2}" text-anchor="middle" transform="rotate(-90 14 ${M.top + ph / 2})" class="chart-axis-lbl">${esc(cleanAxisTxt(data.y_label))}${data.y_unit || data.unit ? " (" + esc(cleanAxisTxt(data.y_unit || data.unit)) + ")" : ""}</text>`;
 
       if (type === "bar_chart" || type === "histogram") {
+        const pal = activePalette();
         const visibleIdx = series.map((_, i) => i).filter((i) => !hiddenSeries.has(i)), nCats = Math.max(labels.length, ...series.map((s) => (s.values || []).length)), slotW = pw / Math.max(1, nCats), barW = Math.max(8, (slotW * 0.72) / Math.max(1, visibleIdx.length));
         visibleIdx.forEach((si, vPos) => {
-          const s = series[si], col = PALETTE[si % PALETTE.length];
+          const s = series[si], col = pal[si % pal.length];
           (s.values || []).forEach((val, ci) => {
             const y = Number(val); if (!Number.isFinite(y)) return;
             const bx = M.left + ci * slotW + slotW * 0.14 + vPos * barW, by = y >= 0 ? sy(y) : sy(0), bh = Math.max(1, Math.abs(sy(0) - sy(y)));
@@ -260,10 +282,11 @@
           });
         });
       } else {
+        const pal = activePalette();
         const zy = sy(Math.max(yMin, Math.min(yMax, 0))).toFixed(1);
         series.forEach((s, si) => {
           if (hiddenSeries.has(si)) return;
-          const col = PALETTE[si % PALETTE.length];
+          const col = pal[si % pal.length];
           const isSeriesDiscrete = (s.discrete !== undefined ? Boolean(s.discrete) : Boolean(data.discrete));
           if (type === "scatter_plot" || isSeriesDiscrete) {
             eachPt(s, (x, y) => {
@@ -279,7 +302,10 @@
               if (y === null || y === undefined || !Number.isFinite(Number(y))) { if (cur.length > 1) segs.push(cur); cur = []; prevY = null; return; }
               const ny = Number(y);
               if (prevY !== null && Math.abs(ny - prevY) > (yMax - yMin) * 0.75) { if (cur.length > 1) segs.push(cur); cur = []; }
-              cur.push(`${sx(x).toFixed(1)},${sy(ny).toFixed(1)}`);
+              const pxNum = sx(x);
+              if (pxNum >= M.left - 4 && pxNum <= W - M.right + 4) {
+                cur.push(`${pxNum.toFixed(1)},${sy(ny).toFixed(1)}`);
+              } else if (cur.length > 1) { segs.push(cur); cur = []; }
               prevY = ny;
             });
             if (cur.length > 1) segs.push(cur);
@@ -289,13 +315,14 @@
         });
       }
 
-      svgEl.innerHTML = g;
+      svgEl.innerHTML = g + `<line class="chart-crosshair hidden" x1="${M.left}" y1="${M.top}" x2="${M.left}" y2="${H - M.bottom}"/>`;
 
       if (legEl) {
+        const pal = activePalette();
         legEl.innerHTML = series
           .map((s, si) => {
             const off = hiddenSeries.has(si);
-            return `<button type="button" class="leg-item leg-toggle ${off ? "is-hidden" : ""}" data-si="${si}" title="Click to toggle series visibility"><span class="leg-swatch" style="background:${PALETTE[si % PALETTE.length]}"></span>${esc(s.label || s.name || `Series ${si + 1}`)}</button>`;
+            return `<button type="button" class="leg-item leg-toggle ${off ? "is-hidden" : ""}" data-si="${si}" title="Click to toggle series visibility"><span class="leg-swatch" style="background:${pal[si % pal.length]}"></span>${esc(s.label || s.name || `Series ${si + 1}`)}</button>`;
           })
           .join("");
         legEl.querySelectorAll(".leg-toggle").forEach((btn) => {
@@ -311,18 +338,62 @@
 
     redraw();
 
-    // Interactive hover tooltip
+    // Interactive hover tooltip + crosshair guide + pan & zoom on numeric XY plots
+    const canPanZoom = type !== "bar_chart" && type !== "histogram";
+    let dragPan = null;
+    if (canPanZoom) {
+      svgEl.style.cursor = "grab";
+      svgEl.addEventListener("wheel", (ev) => {
+        ev.preventDefault();
+        const rect = svgEl.getBoundingClientRect();
+        const relX = Math.max(M.left, Math.min(W - M.right, ((ev.clientX - rect.left) / rect.width) * W));
+        const ratio = (relX - M.left) / pw;
+        const span = xMax - xMin;
+        const factor = ev.deltaY < 0 ? 0.82 : 1.22;
+        const nextSpan = Math.max((baseXMax - baseXMin) * 0.04, Math.min((baseXMax - baseXMin) * 4, span * factor));
+        const anchor = xMin + ratio * span;
+        xMin = anchor - ratio * nextSpan;
+        xMax = anchor + (1 - ratio) * nextSpan;
+        redraw();
+      }, { passive: false });
+      svgEl.addEventListener("mousedown", (ev) => {
+        if (ev.button !== 0) return;
+        dragPan = { startX: ev.clientX, x0: xMin, x1: xMax, width: svgEl.getBoundingClientRect().width || W };
+        svgEl.style.cursor = "grabbing";
+      });
+      window.addEventListener("mousemove", (ev) => {
+        if (!dragPan) return;
+        const dxSvg = ((ev.clientX - dragPan.startX) / dragPan.width) * pw;
+        const dxDomain = (dxSvg / pw) * (dragPan.x1 - dragPan.x0);
+        xMin = dragPan.x0 - dxDomain;
+        xMax = dragPan.x1 - dxDomain;
+        redraw();
+      });
+      window.addEventListener("mouseup", () => {
+        if (dragPan) {
+          dragPan = null;
+          svgEl.style.cursor = "grab";
+        }
+      });
+    }
+
     svgEl.addEventListener("mousemove", (ev) => {
+      const ch = svgEl.querySelector(".chart-crosshair");
       const target = ev.target.closest?.(".chart-hover-target");
       if (target && target.dataset.tip) {
         tip.textContent = target.dataset.tip;
         tip.classList.remove("hidden");
         return;
       }
-      if (type === "math_graph" || type === "line_chart") {
+      if (type === "math_graph" || type === "line_chart" || type === "scatter_plot") {
         const rect = svgEl.getBoundingClientRect();
         const relX = ((ev.clientX - rect.left) / rect.width) * W;
         if (relX >= M.left && relX <= W - M.right) {
+          if (ch) {
+            ch.setAttribute("x1", relX.toFixed(1));
+            ch.setAttribute("x2", relX.toFixed(1));
+            ch.classList.remove("hidden");
+          }
           const xVal = xMin + ((relX - M.left) / pw) * (xMax - xMin);
           const vals = series.map((s, si) => {
             if (hiddenSeries.has(si)) return "";
@@ -344,9 +415,13 @@
           }
         }
       }
+      ch?.classList.add("hidden");
       tip.classList.add("hidden");
     });
-    svgEl.addEventListener("mouseleave", () => tip.classList.add("hidden"));
+    svgEl.addEventListener("mouseleave", () => {
+      svgEl.querySelector(".chart-crosshair")?.classList.add("hidden");
+      tip.classList.add("hidden");
+    });
   }
 
   function renderPieChart(container, data, isDonut = false) {
@@ -369,7 +444,7 @@
     const cx = 115, cy = Math.round(H / 2), r = 82; let ang = -Math.PI / 2, body = "", rowIdx = 0;
     vals.forEach((v, i) => {
       if (v <= 0) return;
-      const frac = v / total, slice = frac * Math.PI * 2, x1 = cx + r * Math.cos(ang), y1 = cy + r * Math.sin(ang), x2 = cx + r * Math.cos(ang + slice), y2 = cy + r * Math.sin(ang + slice), col = PALETTE[i % PALETTE.length], ly = 30 + rowIdx * 24;
+      const frac = v / total, slice = frac * Math.PI * 2, x1 = cx + r * Math.cos(ang), y1 = cy + r * Math.sin(ang), x2 = cx + r * Math.cos(ang + slice), y2 = cy + r * Math.sin(ang + slice), col = activePalette()[i % activePalette().length], ly = 30 + rowIdx * 24;
       const lblRaw = String(labels[i] || `Item ${i + 1}`);
       const lblShow = lblRaw.length > 26 ? lblRaw.slice(0, 25) + "…" : lblRaw;
       body += `<path d="M ${cx} ${cy} L ${x1.toFixed(1)} ${y1.toFixed(1)} A ${r} ${r} 0 ${slice > Math.PI ? 1 : 0} 1 ${x2.toFixed(1)} ${y2.toFixed(1)} Z" fill="${col}" stroke="var(--bg-surface)" stroke-width="1.5" class="chart-hover-target" data-tip="${esc(lblRaw + ': ' + fmtNum(v) + ' (' + (frac * 100).toFixed(1) + '%)')}"/><rect x="226" y="${ly - 10}" width="11" height="11" rx="2" fill="${col}"/><title>${esc(lblRaw)}</title>` + sTx(244, ly, `${esc(lblShow)} (${(frac * 100).toFixed(1)}%)`, "chart-tick", "start");

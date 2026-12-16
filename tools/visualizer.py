@@ -17,6 +17,7 @@ from core.canvas_schema import (
     validate_response_blocks,
     validate_visual_component,
 )
+from core.visual_export import render_component_to_png as _render_component_to_png
 from tools.registry import ToolResult
 
 
@@ -400,3 +401,15 @@ class VisualizationTool:
             )
         except Exception as e:
             return ToolResult(success=False, error=f"Visualization generation error: {e}")
+
+    @staticmethod
+    def render_component_to_png(
+        component: dict[str, Any],
+        out_path: str | None = None,
+        *,
+        theme: str = "light",
+        width: int = 960,
+        height: int = 540,
+    ) -> str:
+        """Render a validated Canvas component into a standalone PNG image on disk."""
+        return _render_component_to_png(component, out_path=out_path, theme=theme, width=width, height=height)

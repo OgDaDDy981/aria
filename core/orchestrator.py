@@ -116,6 +116,15 @@ class _ExecutionContext:
     auth_block_reason: str = ""
     paused_for_disambiguation: bool = False
     disambiguation_data: dict[str, Any] = field(default_factory=dict)
+    had_takeover: bool = False
+    resumed_from_pause: bool = False
+    zero_diff_streak: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    prompt_eval_ms: int = 0
+    last_tps: float = 0.0
+    prefix_reused_turns: int = 0
+    routine_replayed_id: str = ""
 
 
 def _friendly_error_summary(raw_error: str, doc_type: str = "document") -> str:
@@ -216,18 +225,56 @@ class Orchestrator:
     def _wait_if_paused(self, ctx: _ExecutionContext, emit: Callable[[dict], None]) -> bool:
         if not ctx.pause_event.is_set():
             return not ctx.cancel_event.is_set()
+        was_takeover = bool(ctx.takeover_mode or self._takeover_mode)
         emit({
             "type": "execution_paused",
-            "takeover": ctx.takeover_mode or self._takeover_mode,
-            "message": "Manual take-over active — click Resume when ready." if (ctx.takeover_mode or self._takeover_mode) else "Execution paused by user.",
+            "takeover": was_takeover,
+            "message": "Manual take-over active — click Resume when ready." if was_takeover else "Execution paused by user.",
         })
         while ctx.pause_event.is_set():
             if ctx.cancel_event.is_set():
                 return False
             time.sleep(0.15)
         ctx.last_progress_at = time.perf_counter()
-        emit({"type": "execution_resumed", "message": "Execution resumed."})
+        ctx.resumed_from_pause = True
+        if was_takeover or ctx.takeover_mode or self._takeover_mode:
+            ctx.had_takeover = True
+        emit({
+            "type": "execution_resumed",
+            "takeover": bool(ctx.had_takeover),
+            "message": "Resuming and re-observing live environment state...",
+        })
         return not ctx.cancel_event.is_set()
+
+    def _reobserve_after_takeover(
+        self,
+        ctx: _ExecutionContext,
+        contract: TaskContract | None,
+        emit: Callable[[dict[str, Any]], None],
+    ) -> str:
+        """Safely re-observe live browser DOM or desktop window state after pause/user takeover."""
+        obs_parts: list[str] = []
+        allowed = set(getattr(contract, "allowed_tools", []) or []) if contract else set()
+        bc = self.tools.get_tool("browser_control")
+        if bc is not None and (not allowed or "browser_control" in allowed):
+            has_pg = bool(hasattr(bc, "has_active_page") and bc.has_active_page())
+            if has_pg:
+                t_meta = {"task_id": ctx.task_id, "origin": ctx.op_context.get("origin", ""), "url": ctx.op_context.get("url", "")}
+                res = self.tools.execute("browser_control", {"action": "get_state"}, trusted_meta=t_meta)
+                self._update_op_context(ctx, "browser_control", {"action": "get_state"}, res)
+                if res.output or res.error:
+                    obs_parts.append(f"[BROWSER LIVE STATE]\n{res.output or res.error}")
+        da = self.tools.get_tool("desktop_automation")
+        if da is not None and (not obs_parts) and (not allowed or "desktop_automation" in allowed):
+            app_target = str((contract.application if contract else "") or ctx.op_context.get("app_name") or "").strip()
+            params_d = {"action": "inspect_controls", "app_name": app_target} if app_target else {"action": "list_windows"}
+            res_d = self.tools.execute("desktop_automation", params_d, trusted_meta={"task_id": ctx.task_id})
+            self._update_op_context(ctx, "desktop_automation", params_d, res_d)
+            if res_d.output or res_d.error:
+                obs_parts.append(f"[DESKTOP LIVE STATE]\n{res_d.output or res_d.error}")
+        if obs_parts:
+            self._push_activity(ctx, emit, "Re-observed live UI state after resume", "completed")
+        return "\n\n".join(obs_parts)
 
     def _cleanup_temp_screenshots(self) -> None:
         try:
@@ -638,6 +685,36 @@ class Orchestrator:
                 ans = res.output if res.success else f"File operation failed: {res.error}"
                 return self._finalize_result(effective_command, ctx, step_rec, ans, emit=emit, timings={"inference_calls": 0}, explicit_error="" if res.success else res.error)
 
+            if contract.fast_path.get("kind") == "deterministic_code_run":
+                fp_c = contract.fast_path
+                cr_args = {"language": str(fp_c.get("language") or "python"), "code": str(fp_c.get("code") or "")}
+                lbl = f"Running {cr_args['language'].upper()} snippet in sandbox"
+                emit({"type": "task_stage", "stage": "executing", "message": lbl})
+                self._push_activity(ctx, emit, lbl, "running")
+                actual_tool, res, gate_status, exec_params, dur_step = self._execute_validated_tool(
+                    ctx=ctx,
+                    step_num=1,
+                    tool_name="code_runner",
+                    raw_args=cr_args,
+                    emit=emit,
+                    iteration=1,
+                    rec_engine=None,
+                    check_contract=True,
+                )
+                if gate_status in ("security_blocked", "permission_denied"):
+                    self._push_activity(ctx, emit, lbl, "failed", res.error)
+                    return ExecutionResult(command=effective_command, success=False, error=res.error, final_output=res.error, total_duration_ms=int((time.perf_counter() - t0) * 1000), activity=list(ctx.activity), contract=contract.to_dict())
+                step_rec = [{"step_number": 1, "tool_name": actual_tool, "params": exec_params, "success": res.success, "output": res.output, "error": res.error, "duration_ms": dur_step, "data": res.data or {}, "verified": res.verified}]
+                self._push_activity(ctx, emit, lbl, "completed" if res.success else "failed", res.error)
+                ans = f"### Sandbox Execution Output\n\n```\n{res.output or '(no stdout)'}\n```" if res.success else f"Execution failed: {res.error}"
+                return self._finalize_result(effective_command, ctx, step_rec, ans, emit=emit, timings={"inference_calls": 0}, explicit_error="" if res.success else res.error)
+
+            if contract.fast_path.get("kind") == "direct_export_prior":
+                return self._execute_direct_export_prior(effective_command, contract, ctx, emit=emit)
+
+            if contract.fast_path.get("kind") == "modify_pptx_slide":
+                return self._execute_modify_pptx_slide(effective_command, contract, ctx, emit=emit)
+
             # ── Direct Objective-Driven Media Playback Pipeline ───────────────
             if contract.fast_path.get("kind") == "direct_media":
                 return self._execute_direct_media_pipeline(
@@ -746,6 +823,21 @@ class Orchestrator:
                     emit=emit,
                 )
 
+            # ── Procedural Routine Replay (Verified SQLite Workflow Before LLM Loop) ─
+            routine_match = db.match_routine(effective_command) if hasattr(db, "match_routine") else None
+            initial_replay_steps: list[dict[str, Any]] = []
+            if routine_match and (routine_match.get("workflow") or {}).get("steps"):
+                done_replay, replay_res, initial_replay_steps = self._try_execute_procedural_routine(
+                    command=effective_command,
+                    match=routine_match,
+                    ctx=ctx,
+                    contract=contract,
+                    rec_engine=rec_engine,
+                    emit=emit,
+                )
+                if done_replay and replay_res is not None:
+                    return replay_res
+
             # ── Autonomous Constrained Tool Loop ──────────────────────────────
             return self._run_autonomous_loop(
                 command=effective_command,
@@ -753,9 +845,10 @@ class Orchestrator:
                 contract=contract,
                 attachments=effective_attachments,
                 ctx_snippet=reference_context,
-                history_messages=history_messages,
                 rec_engine=rec_engine,
                 emit=emit,
+                history_messages=history_messages,
+                initial_step_records=initial_replay_steps,
             )
         finally:
             self._cleanup_temp_screenshots()
@@ -1378,9 +1471,26 @@ class Orchestrator:
 
     @staticmethod
     def _format_non_authoritative_context(context_bundle: dict[str, Any] | None, att_ctx: str = "") -> str:
-        """Format clearly delimited, non-authoritative reference memory & artifact metadata (no chat history)."""
+        """Format clearly delimited, non-authoritative reference memory, compacted session state & artifacts."""
         parts: list[str] = []
         if context_bundle:
+            roll = context_bundle.get("compacted_session_state") if isinstance(context_bundle.get("compacted_session_state"), dict) else {}
+            if roll:
+                roll_lines: list[str] = []
+                if roll.get("active_topic"):
+                    roll_lines.append(f"- Active topic: {str(roll['active_topic'])[:100]}")
+                if roll.get("early_requirements"):
+                    roll_lines.append("- Prior requirements: " + "; ".join(str(x)[:110] for x in roll["early_requirements"][-3:]))
+                if roll.get("active_entities"):
+                    roll_lines.append("- Active entities/files: " + ", ".join(str(x)[:60] for x in roll["active_entities"][:6]))
+                if roll.get("active_attachments"):
+                    roll_lines.append("- Active attachments: " + ", ".join(str(x)[:60] for x in roll["active_attachments"][:4]))
+                if roll.get("recent_artifacts"):
+                    art_str = ", ".join(f"{a.get('name', '')}" for a in roll["recent_artifacts"][:4] if isinstance(a, dict) and a.get("name"))
+                    if art_str:
+                        roll_lines.append(f"- Recent artifacts: {art_str}")
+                if roll_lines:
+                    parts.append("[ROLLING SESSION STATE - REFERENCE ONLY]\n" + "\n".join(roll_lines))
             mems = context_bundle.get("memories") or []
             if mems:
                 mem_lines = [f"- [{m.get('category', 'note')}] {m.get('key', '')}: {str(m.get('content', ''))[:240]}" for m in mems]
@@ -1389,6 +1499,7 @@ class Orchestrator:
             if refs:
                 ref_lines = [
                     f"- [{r.get('kind', 'artifact')}] {r.get('title') or r.get('name') or r.get('type', '')}"
+                    + (f" ({r['path']})" if r.get("path") else "")
                     for r in refs
                 ]
                 parts.append("[RECENT CONVERSATION ARTIFACTS - REFERENCE ONLY]\n" + "\n".join(ref_lines))
@@ -1588,6 +1699,7 @@ class Orchestrator:
             bundle["history_messages"] = kept_hist
             bundle["referenced_artifacts"] = kept_refs
             bundle["memories"] = kept_mems
+            bundle["compacted_session_state"] = {}
             refs_recorded.append({
                 "kind": "operational_topic_isolated",
                 "kept_turns": len(kept_hist),
@@ -1598,8 +1710,10 @@ class Orchestrator:
         # Case 3: Pure conversational / knowledge / visual topic switch
         if not references_prior and not is_troubleshooting and raw_hist:
             cmd_tokens = _extract_tokens(f"{contract.topic} {contract.subject} {cmd}")
-            last_topic = str(bundle.get("last_valid_topic") or "").strip()
+            last_topic = str(bundle.get("last_valid_topic") or bundle.get("latest_assistant_topic") or "").strip()
             last_tokens = _extract_tokens(last_topic)
+            if not last_tokens and raw_hist:
+                last_tokens = _extract_tokens(str(raw_hist[-1].get("content") or "")[:300])
             topic_switched = bool(
                 cmd_tokens and last_tokens and not (cmd_tokens & last_tokens) and len(cmd.split()) >= 4
             )
@@ -1614,6 +1728,7 @@ class Orchestrator:
                 ]
                 bundle["history_messages"] = kept_hist
                 bundle["referenced_artifacts"] = kept_refs
+                bundle["compacted_session_state"] = {}
                 refs_recorded.append({
                     "kind": "chat_topic_switched",
                     "kept_turns": len(kept_hist),
@@ -1757,11 +1872,25 @@ class Orchestrator:
                     "type": "step_progress", "tool": t, "message": msg, "iteration": it,
                 })
 
+        # Resolve Set-of-Mark target metadata into security context so labeled consequential marks cannot bypass do_not_send/ASK
+        sec_ctx = dict(ctx.op_context)
+        if tool_inst is not None and str(validated_args.get("action") or "").lower() == "som_click":
+            try:
+                s_idx = int(validated_args.get("som_index") or 0)
+            except Exception:
+                s_idx = 0
+            s_mark = next((m for m in (getattr(tool_inst, "_last_som_marks", None) or []) if int(m.get("index", 0)) == s_idx), None)
+            if isinstance(s_mark, dict):
+                if s_mark.get("name"):
+                    sec_ctx["target_label"] = str(s_mark["name"])
+                elif s_mark.get("role"):
+                    sec_ctx["ambiguous_effect"] = True
+
         # Security / effect-boundary validation before emission of approval or execution
         sec = self.security.validate_tool_call(
             tool_name,
             validated_args,
-            context=ctx.op_context,
+            context=sec_ctx,
             contract=contract,
             auth_ledger=ctx.auth_ledger,
         )
@@ -3414,17 +3543,20 @@ class Orchestrator:
     ) -> ExecutionResult:
         t0 = ctx.started_at
         has_canvas = bool(contract.canvas_hint)
+        # Keep system prompt 100% static (free of dynamic per-turn session blobs) for KV-cache prefix stability
         sys_prompt = build_chat_system_prompt(contract.response_mode, needs_visual_note=has_canvas, contract=contract)
+        chat_msgs: list[dict[str, Any]] = []
         if combined_context:
-            sys_prompt = f"{sys_prompt}\n\n{combined_context}"
-        chat_msgs: list[dict[str, Any]] = [
+            chat_msgs.append({"role": "user", "content": f"Reference Session Context:\n{combined_context}", "_truncatable": True})
+            chat_msgs.append({"role": "assistant", "content": "Acknowledged.", "_truncatable": True})
+        chat_msgs.extend([
             *[
                 {"role": m["role"], "content": m["content"], "_truncatable": True}
                 for m in (history_messages or [])
                 if m.get("role") in ("user", "assistant") and m.get("content")
             ],
             {"role": "user", "content": command, "_protected": True},
-        ]
+        ])
         msg_id = f"msg-{ctx.task_id}"
         step_records: list[dict[str, Any]] = []
 
@@ -3459,10 +3591,8 @@ class Orchestrator:
 
         ctx.inference_calls += 1
         quick_mode = bool((contract.constraints or {}).get("concise_quick_mode"))
-        if quick_mode:
-            sys_prompt = f"{sys_prompt}\n\nUser selected Quick Answer mode: answer concisely and directly without long preambles."
         chat_max_tokens = (
-            640 if quick_mode
+            420 if quick_mode
             else (
                 2200 if contract.response_mode == ResponseMode.PROGRAMMING
                 else (1600 if contract.response_mode in (ResponseMode.DETAILED_EXPLANATION, ResponseMode.TUTORIAL, ResponseMode.COMPARISON) else 1024)
@@ -3474,7 +3604,7 @@ class Orchestrator:
         _min_chat_in = 520 if _eff_ctx <= 2500 else 900
         chat_max_tokens = min(
             chat_max_tokens,
-            max(520, _eff_ctx - _sys_toks - _min_chat_in - 96),
+            max(400 if quick_mode else 520, _eff_ctx - _sys_toks - _min_chat_in - 96),
         )
         _chat_budget = max(480, _eff_ctx - chat_max_tokens - _sys_toks - 96)
         trimmed_chat_msgs = self._trim_messages(chat_msgs, token_budget=_chat_budget)
@@ -3579,6 +3709,18 @@ class Orchestrator:
             "trace_id": ctx.task_id,
         }
         emit({"type": "verification_result", **v_dict})
+        if ok_final and ctx.conversation_id and hasattr(db, "update_conversation_rolling_state"):
+            try:
+                db.update_conversation_rolling_state(ctx.conversation_id, {
+                    "active_topic": contract.topic or contract.subject or "",
+                    "last_response_mode": contract.response_mode,
+                    "recent_artifacts": [
+                        {"name": c.get("title") or c.get("type") or "", "type": c.get("type") or ""}
+                        for c in (ctx.components or [])[:3] if isinstance(c, dict)
+                    ],
+                })
+            except Exception:
+                pass
         emit({"type": "answer_completed", "message_id": msg_id, "content": ans, "components": list(ctx.components)})
         emit({"type": "final_answer", "content": ans, "verified": ok_final, "verification": v_dict, "components": list(ctx.components)})
         return ExecutionResult(
@@ -3595,8 +3737,10 @@ class Orchestrator:
                 "total_ms": dur,
                 "inference_calls": ctx.inference_calls,
                 "tokens_used": resp.tokens_used,
+                "prompt_tokens": int(getattr(resp, "prompt_tokens", 0) or 0),
+                "completion_tokens": int(getattr(resp, "completion_tokens", 0) or resp.tokens_used),
+                "prompt_eval_ms": int(getattr(resp, "prompt_eval_ms", 0) or 0),
                 "tokens_per_sec": resp.tokens_per_sec,
-                "ttft_ms": resp.ttft_ms,
                 "truncated": was_truncated,
                 "done_reason": getattr(resp, "done_reason", ""),
             },
@@ -3923,17 +4067,40 @@ class Orchestrator:
             "open_app": spec.open_app,
             "mode": "edit_active_word" if spec.edit_active_word else "create",
         }
-        actual_off_tool, off_res, gate_status, exec_off_params, dur2 = self._execute_validated_tool(
-            ctx=ctx,
-            step_num=2,
-            tool_name="office_suite",
-            raw_args=off_params,
-            emit=emit,
-            iteration=2,
-            rec_engine=rec_engine,
-            check_contract=False,
-            skip_duplicate_check=True,
+        wants_vis = bool(
+            getattr(spec, "wants_visuals", False)
+            or (ctx.contract and ctx.contract.constraints.get("wants_visuals"))
         )
+        emb_comps: list[dict[str, Any]] = []
+        emb_images: list[dict[str, str]] = []
+        if wants_vis and spec.doc_type in ("docx", "pdf", "pptx") and not spec.edit_active_word:
+            emb_comps = self._build_inline_visuals_for_document(command, spec, cg_res.output or "")
+            if emb_comps:
+                emb_images = self._render_components_to_temp_images(
+                    emb_comps,
+                    theme="dark" if spec.doc_type == "pptx" else "light",
+                )
+                if emb_images:
+                    off_params["images"] = emb_images
+                    for c_emb in emb_comps:
+                        ctx.visual_components.append(c_emb)
+                        emit({"type": "visual_component", "component": c_emb})
+        try:
+            actual_off_tool, off_res, gate_status, exec_off_params, dur2 = self._execute_validated_tool(
+                ctx=ctx,
+                step_num=2,
+                tool_name="office_suite",
+                raw_args=off_params,
+                emit=emit,
+                iteration=2,
+                rec_engine=rec_engine,
+                check_contract=False,
+                skip_duplicate_check=True,
+            )
+        finally:
+            if emb_images:
+                from core.som import cleanup_temp_files
+                cleanup_temp_files([im.get("path", "") for im in emb_images if im.get("path")])
         if gate_status == "security_blocked":
             return self._finalize_result(command, ctx, [step1_rec], off_res.error, emit=emit, explicit_error=off_res.error)
         if gate_status == "permission_denied":
@@ -4006,6 +4173,366 @@ class Orchestrator:
         }
         return self._finalize_result(command, ctx, steps, final_msg, emit=emit, timings=timings)
 
+    # ── Direct Follow-Up Pipelines & Procedural Routine Memory ────────────────
+
+    def _build_inline_visuals_for_document(
+        self,
+        command: str,
+        spec: DocumentRequestSpec,
+        doc_markdown: str,
+    ) -> list[dict[str, Any]]:
+        """Synthesize verified Canvas diagrams/charts strictly relevant to document topic."""
+        from core.canvas_schema import (
+            COMPONENT_SCHEMA_VERSION,
+            compute_fourier_series,
+            sample_math_graph,
+            validate_visual_component,
+        )
+
+        candidates: list[dict[str, Any]] = []
+        # 1. Reuse any valid fenced mermaid/aria-canvas blocks produced by ContentGeneratorTool
+        for lang, blk in re.findall(r"```(mermaid|flowchart|aria-canvas)\s*\n([\s\S]*?)```", doc_markdown or "", re.IGNORECASE):
+            low_l = lang.lower()
+            if low_l in ("mermaid", "flowchart"):
+                fc = parse_mermaid_to_flowchart_spec(blk)
+                if fc:
+                    candidates.append({
+                        "version": COMPONENT_SCHEMA_VERSION,
+                        "type": "flowchart",
+                        "title": fc.get("title") or spec.topic.title(),
+                        "data": fc,
+                    })
+            else:
+                try:
+                    parsed = json.loads(blk)
+                    if isinstance(parsed, dict):
+                        candidates.append(parsed)
+                except Exception:
+                    pass
+            if len(candidates) >= 2:
+                break
+
+        # 2. If none present, deterministically synthesize a grounded visual matching topic
+        combined_q = f"{command} {spec.topic}".lower()
+        if not candidates:
+            if re.search(r"\b(?:fourier|square\s+wave|sawtooth|triangle\s+wave|harmonics)\b", combined_q):
+                wf = "sawtooth" if "sawtooth" in combined_q else ("triangle" if "triangle" in combined_q else "square")
+                f_data = compute_fourier_series(waveform=wf, harmonics=5)
+                candidates.append({
+                    "version": COMPONENT_SCHEMA_VERSION,
+                    "type": "math_graph",
+                    "title": f"Fourier Series Approximation ({wf.title()} Wave)",
+                    "data": {**f_data, "title": f"Fourier Series ({wf.title()} Wave)", "x_label": "x (rad)", "y_label": "f(x)"},
+                })
+            elif re.search(r"\b(?:normal\s+distribution|gaussian|bell\s+curve|probability\s+density)\b", combined_q):
+                mg = sample_math_graph([{"expr": "normpdf(x, 0, 1)", "label": "N(0, 1) PDF"}], x_min=-4.0, x_max=4.0)
+                candidates.append({
+                    "version": COMPONENT_SCHEMA_VERSION,
+                    "type": "math_graph",
+                    "title": "Standard Normal Distribution N(0, 1)",
+                    "data": {**mg, "title": "Standard Normal Distribution", "x_label": "x", "y_label": "f(x)"},
+                })
+            elif re.search(r"\b(?:sine|cosine|harmonic|oscillat|wave|signal|derivative|calculus|parabola)\b", combined_q):
+                expr_specs = [
+                    {"expr": "sin(x)", "label": "f(x) = sin(x)"},
+                    {"expr": "cos(x)", "label": "f'(x) = cos(x)"},
+                ] if "sin" in combined_q or "cosine" in combined_q or "derivative" in combined_q else [
+                    {"expr": "exp(-0.35 * x) * sin(2 * x)", "label": "Damped Response"},
+                ]
+                mg = sample_math_graph(expr_specs, x_min=-6.283, x_max=6.283)
+                candidates.append({
+                    "version": COMPONENT_SCHEMA_VERSION,
+                    "type": "math_graph",
+                    "title": f"{spec.topic[:50]} — Mathematical Plot",
+                    "data": {**mg, "title": spec.topic[:50], "x_label": "x", "y_label": "y"},
+                })
+            else:
+                headings = [
+                    re.sub(r"^[#*\d.\s]+", "", h).strip()
+                    for h in re.findall(r"^#{1,3}\s+(.+)$", doc_markdown or "", re.MULTILINE)
+                ]
+                steps_clean = [h[:48] for h in headings if h and h.lower() != spec.topic.lower()][:6]
+                if len(steps_clean) >= 2:
+                    nodes = [{"id": f"s{i + 1}", "label": lbl, "shape": "rect"} for i, lbl in enumerate(steps_clean)]
+                    edges = [{"from": f"s{i + 1}", "to": f"s{i + 2}", "label": ""} for i in range(len(nodes) - 1)]
+                    candidates.append({
+                        "version": COMPONENT_SCHEMA_VERSION,
+                        "type": "flowchart",
+                        "title": f"{spec.topic[:48]} — Architecture & Flow",
+                        "data": {"direction": "LR" if len(nodes) <= 4 else "TD", "nodes": nodes, "edges": edges},
+                    })
+
+        out: list[dict[str, Any]] = []
+        for rc in candidates[:2]:
+            ok, clean_c, _ = validate_visual_component(rc)
+            if ok:
+                out.append(clean_c)
+        return out
+
+    def _render_components_to_temp_images(
+        self,
+        components: list[dict[str, Any]],
+        *,
+        theme: str = "light",
+    ) -> list[dict[str, str]]:
+        """Render Canvas components into crisp PNG images for embedding in Word/PDF/PPTX."""
+        vis = self.tools.get_tool("visualizer")
+        if vis is None or not hasattr(vis, "render_component_to_png"):
+            return []
+        images: list[dict[str, str]] = []
+        for comp in (components or [])[:4]:
+            if not isinstance(comp, dict):
+                continue
+            try:
+                png_path = vis.render_component_to_png(comp, theme=theme)
+                if png_path and Path(png_path).is_file():
+                    images.append({
+                        "path": str(png_path),
+                        "title": str(comp.get("title") or comp.get("type") or "Visual"),
+                        "caption": str((comp.get("data") or {}).get("caption") or comp.get("title") or ""),
+                    })
+            except Exception:
+                pass
+        return images
+
+    def _execute_direct_export_prior(
+        self,
+        command: str,
+        contract: TaskContract,
+        ctx: _ExecutionContext,
+        emit: Callable[[dict[str, Any]], None],
+    ) -> ExecutionResult:
+        fp = contract.fast_path
+        doc_type = str(fp.get("doc_type") or "pdf").lower()
+        topic = str(fp.get("topic") or "ARIA Export").strip()
+        content = str(fp.get("content") or "").strip()
+        comps = list(fp.get("components") or [])
+        smart_name = generate_smart_filename(topic=topic, title=topic, doc_type=doc_type, style="report")
+        emb_images = self._render_components_to_temp_images(comps, theme="dark" if doc_type == "pptx" else "light")
+        off_args: dict[str, Any] = {
+            "doc_type": doc_type,
+            "filename": smart_name,
+            "title": topic,
+            "content": content,
+            "open_app": bool(re.search(r"\b(?:open|launch|show)\b", command.lower())),
+            "mode": "create",
+        }
+        if emb_images:
+            off_args["images"] = emb_images
+        lbl = f"Exporting previous response to {doc_type.upper()}"
+        emit({"type": "task_stage", "stage": "rendering", "message": lbl})
+        self._push_activity(ctx, emit, lbl, "running")
+        try:
+            actual_tool, off_res, gate_status, exec_params, dur_ms = self._execute_validated_tool(
+                ctx=ctx, step_num=1, tool_name="office_suite", raw_args=off_args, emit=emit, iteration=1, check_contract=True
+            )
+        finally:
+            if emb_images:
+                from core.som import cleanup_temp_files
+                cleanup_temp_files([im.get("path", "") for im in emb_images if im.get("path")])
+        if gate_status in ("security_blocked", "permission_denied"):
+            return self._finalize_result(command, ctx, [], off_res.error, emit=emit, explicit_error=off_res.error)
+        step_rec = [{
+            "step_number": 1, "tool_name": actual_tool,
+            "params": {k: v for k, v in exec_params.items() if k != "content"},
+            "success": off_res.success, "output": off_res.output or "", "error": off_res.error or "",
+            "duration_ms": dur_ms, "data": off_res.data or {}, "verified": off_res.verified,
+        }]
+        self._push_activity(ctx, emit, lbl, "completed" if off_res.success else "failed", off_res.error)
+        ans = f"Exported the prior content to **{smart_name}** (`{off_res.data.get('file_path', smart_name)}`)." if off_res.success else f"Export failed: {off_res.error}"
+        return self._finalize_result(command, ctx, step_rec, ans, emit=emit, timings={"inference_calls": 0}, explicit_error="" if off_res.success else off_res.error)
+
+    def _execute_modify_pptx_slide(
+        self,
+        command: str,
+        contract: TaskContract,
+        ctx: _ExecutionContext,
+        emit: Callable[[dict[str, Any]], None],
+    ) -> ExecutionResult:
+        fp = contract.fast_path
+        slide_num = int(fp.get("slide_number") or 1)
+        pptx_path = str(fp.get("pptx_path") or "").strip()
+        lbl = f"Updating slide {slide_num} in {Path(pptx_path).name}"
+        emit({"type": "task_stage", "stage": "generating", "message": f"Drafting updated content for slide {slide_num}..."})
+        self._push_activity(ctx, emit, lbl, "running")
+        cg_res: ToolResult = self.tools.execute(
+            "content_generator",
+            {
+                "topic": f"Slide {slide_num} revision for {Path(pptx_path).stem}: {command}",
+                "style": "summary",
+                "length": "short",
+                "_cancel_event": ctx.cancel_event,
+            },
+        )
+        cg_t = (cg_res.data or {}).get("timings") or {}
+        ctx.inference_calls += int(cg_t.get("inference_calls", 1) if cg_res.success else 1)
+        step1 = {
+            "step_number": 1, "tool_name": "content_generator",
+            "params": {"topic": f"Slide {slide_num} update", "style": "summary", "length": "short"},
+            "success": cg_res.success, "output": (cg_res.output or "")[:500], "error": cg_res.error or "",
+            "duration_ms": 0, "data": cg_res.data or {}, "verified": cg_res.verified,
+        }
+        if not cg_res.success:
+            return self._finalize_result(command, ctx, [step1], _friendly_error_summary(cg_res.error), emit=emit, explicit_error=cg_res.error)
+
+        lines = [re.sub(r"^[\-\*•#\d.\s]+", "", ln).strip() for ln in (cg_res.output or "").splitlines() if ln.strip()]
+        new_title = (lines[0] if lines else f"Slide {slide_num}")[:90]
+        new_bullets = [b for b in lines[1:7] if len(b) >= 4] or [command[:120]]
+        off_args = {
+            "doc_type": "pptx",
+            "filename": pptx_path,
+            "mode": "modify_slide",
+            "slide_number": slide_num,
+            "title": new_title,
+            "content": "\n".join(f"- {b}" for b in new_bullets),
+        }
+        actual_tool, off_res, gate_status, exec_params, dur_ms = self._execute_validated_tool(
+            ctx=ctx, step_num=2, tool_name="office_suite", raw_args=off_args, emit=emit, iteration=2, check_contract=True
+        )
+        if gate_status in ("security_blocked", "permission_denied"):
+            return self._finalize_result(command, ctx, [step1], off_res.error, emit=emit, explicit_error=off_res.error)
+        step2 = {
+            "step_number": 2, "tool_name": actual_tool,
+            "params": {k: v for k, v in exec_params.items() if k != "content"},
+            "success": off_res.success, "output": off_res.output or "", "error": off_res.error or "",
+            "duration_ms": dur_ms, "data": off_res.data or {}, "verified": off_res.verified,
+        }
+        self._push_activity(ctx, emit, lbl, "completed" if off_res.success else "failed", off_res.error)
+        ans = off_res.output if off_res.success else f"Could not update slide {slide_num}: {off_res.error}"
+        return self._finalize_result(command, ctx, [step1, step2], ans, emit=emit, explicit_error="" if off_res.success else off_res.error)
+
+    @staticmethod
+    def _substitute_routine_params(obj: Any, params: dict[str, str]) -> Any:
+        if isinstance(obj, str):
+            out = obj
+            for k, v in params.items():
+                out = out.replace("{" + str(k) + "}", str(v))
+            return out
+        if isinstance(obj, dict):
+            return {k: Orchestrator._substitute_routine_params(v, params) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [Orchestrator._substitute_routine_params(x, params) for x in obj]
+        return obj
+
+    def _try_execute_procedural_routine(
+        self,
+        command: str,
+        match: dict[str, Any],
+        ctx: _ExecutionContext,
+        contract: TaskContract,
+        rec_engine: RecoveryEngine,
+        emit: Callable[[dict[str, Any]], None],
+    ) -> tuple[bool, ExecutionResult | None, list[dict[str, Any]]]:
+        """Replay a saved verified procedural routine through SecurityEngine and VerificationEngine."""
+        wf = match.get("workflow") or {}
+        steps = [s for s in (wf.get("steps") or []) if isinstance(s, dict) and s.get("tool_name")]
+        if not steps:
+            return False, None, []
+        bind_params = dict(match.get("params") or {})
+        wf_name = str(wf.get("name") or "Saved Routine")
+        wf_id = str(wf.get("id") or "")
+        emit({"type": "task_stage", "stage": "executing", "message": f"Replaying verified routine: {wf_name} ({len(steps)} steps)..."})
+        self._push_activity(ctx, emit, f"Replaying routine '{wf_name}'", "running")
+
+        step_records: list[dict[str, Any]] = []
+        for idx, tmpl in enumerate(steps, start=1):
+            if ctx.cancel_event.is_set() or not self._wait_if_paused(ctx, emit):
+                return True, self._finalize_result(command, ctx, step_records, "", cancelled=True, emit=emit), step_records
+            t_name = str(tmpl.get("tool_name") or "").strip()
+            t_args = self._substitute_routine_params(dict(tmpl.get("params") or {}), bind_params)
+            lbl = self._friendly_step_label(t_name, t_args)
+            self._push_activity(ctx, emit, lbl, "running")
+            actual_tool, t_res, status_code, exec_params, dur_ms = self._execute_validated_tool(
+                ctx=ctx,
+                step_num=idx,
+                tool_name=t_name,
+                raw_args=t_args,
+                emit=emit,
+                iteration=idx,
+                rec_engine=rec_engine,
+                check_contract=True,
+            )
+            if status_code == "cancelled":
+                return True, self._finalize_result(command, ctx, step_records, "", cancelled=True, emit=emit), step_records
+            if status_code in ("security_blocked", "permission_denied"):
+                rec = {"step_number": idx, "tool_name": actual_tool, "params": exec_params, "success": False, "output": "", "error": t_res.error, "duration_ms": dur_ms, "data": t_res.data or {}, "verified": False}
+                step_records.append(rec)
+                if hasattr(db, "record_routine_run") and wf_id:
+                    db.record_routine_run(wf_id, verified_success=False)
+                return True, self._finalize_result(command, ctx, step_records, t_res.error, emit=emit, explicit_error=t_res.error), step_records
+            rec = {
+                "step_number": idx, "tool_name": actual_tool, "params": exec_params,
+                "success": t_res.success, "output": t_res.output or "", "error": t_res.error or "",
+                "duration_ms": dur_ms, "data": t_res.data or {}, "verified": t_res.verified,
+            }
+            step_records.append(rec)
+            emit({"type": "tool_call", "step": idx, "tool": actual_tool, "params": exec_params, "iteration": idx})
+            emit({"type": "tool_result", "step": idx, "tool": actual_tool, "success": t_res.success, "output": (t_res.output or "")[:600], "error": t_res.error or "", "duration_ms": dur_ms, "verified": t_res.verified})
+            self._push_activity(ctx, emit, lbl, "completed" if t_res.success else "failed", t_res.error)
+            if not t_res.success:
+                # Diverged at runtime -> hand off cleanly to autonomous loop from live state
+                if hasattr(db, "record_routine_run") and wf_id:
+                    db.record_routine_run(wf_id, verified_success=False)
+                return False, None, step_records
+
+        ctx.routine_replayed_id = wf_id
+        vrep = self.verifier.verify_task(
+            command, step_records, task_id=ctx.task_id, conversation_id=ctx.conversation_id, contract=contract, components=list(ctx.components), final_output=""
+        )
+        if vrep.verified:
+            if hasattr(db, "record_routine_run") and wf_id:
+                db.record_routine_run(wf_id, verified_success=True)
+            self._push_activity(ctx, emit, f"Routine '{wf_name}' completed & verified", "completed")
+            last_out = next((s["output"] for s in reversed(step_records) if s.get("output")), f"Completed verified routine '{wf_name}'.")
+            return True, self._finalize_result(command, ctx, step_records, last_out, emit=emit, timings={"inference_calls": 0, "routine_replayed": wf_name}), step_records
+        return False, None, step_records
+
+    @staticmethod
+    def _maybe_learn_procedural_routine(command: str, ctx: _ExecutionContext, step_records: list[dict[str, Any]], overall_ok: bool) -> None:
+        """Auto-save reusable multi-step verified operational workflows without storing sensitive values."""
+        if not overall_ok or ctx.routine_replayed_id or ctx.paused_for_auth or not hasattr(db, "save_routine"):
+            return
+        if len(step_records) < 2 or len(step_records) > 8:
+            return
+        if not all(s.get("success") for s in step_records):
+            return
+        safe_tools = {"file_manager", "desktop_automation", "office_suite", "code_runner", "browser_control"}
+        if any(s.get("tool_name") not in safe_tools for s in step_records):
+            return
+        # Never persist credential inputs, passwords, or literal messaging steps
+        for s in step_records:
+            p = s.get("params") or {}
+            tname = str(s.get("tool_name") or "")
+            act = str(p.get("action") or p.get("operation") or "").lower()
+            if act in ("whatsapp_message", "send_whatsapp", "type_password") or "password" in json.dumps(p).lower():
+                return
+            if tname == "browser_control" and act in ("fill", "press", "click") and any(k in str(p).lower() for k in ("send", "submit", "login", "password")):
+                return
+        # Must include at least 2 concrete non-trivial actions
+        saved_steps = []
+        for s in step_records:
+            clean_p = {
+                k: v for k, v in (s.get("params") or {}).items()
+                if not str(k).startswith("_") and (k != "content" or len(str(v)) <= 600)
+            }
+            saved_steps.append({"tool_name": s.get("tool_name"), "params": clean_p})
+        title_src = re.sub(r"\s+", " ", (command or "").strip())
+        if len(title_src) < 8:
+            return
+        r_name = (title_src[:52] + "…") if len(title_src) > 52 else title_src
+        try:
+            db.save_routine(
+                name=r_name,
+                description=f"Auto-learned verified {len(saved_steps)}-step routine",
+                command_template=title_src[:360],
+                steps=saved_steps,
+                params_schema=[],
+                trigger_pattern=title_src[:360],
+                auto_learned=True,
+            )
+        except Exception:
+            pass
+
     # ── Multi-Step Native Tool Loop ───────────────────────────────────────────
 
     def _run_autonomous_loop(
@@ -4018,6 +4545,7 @@ class Orchestrator:
         emit: Callable[[dict[str, Any]], None],
         contract: TaskContract | None = None,
         history_messages: list[dict[str, str]] | None = None,
+        initial_step_records: list[dict[str, Any]] | None = None,
     ) -> ExecutionResult:
         t0 = ctx.started_at
         if ctx.contract is None and contract is not None:
@@ -4055,7 +4583,7 @@ class Orchestrator:
         if planned_steps:
             emit({"type": "plan_ready", "steps": planned_steps})
 
-        step_records: list[dict[str, Any]] = []
+        step_records: list[dict[str, Any]] = list(initial_step_records or [])
         last_generated_content = ""
         consecutive_errors = 0
         missing_tool_recoveries = 0
@@ -4066,6 +4594,7 @@ class Orchestrator:
         tool_fail_counts: dict[str, int] = {}
         tool_last_error_class: dict[str, str] = {}
         blocked_tools: set[str] = set()
+        som_attempted = False
 
         def _has_unsatisfied_consequential_outcome() -> bool:
             if not contract:
@@ -4101,11 +4630,25 @@ class Orchestrator:
             if ctx.cancel_event.is_set() or not self._wait_if_paused(ctx, emit):
                 return self._finalize_result(command, ctx, step_records, "", cancelled=True, emit=emit)
 
+            if ctx.resumed_from_pause:
+                ctx.resumed_from_pause = False
+                live_obs = self._reobserve_after_takeover(ctx, contract, emit)
+                if live_obs:
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            "LIVE STATE AFTER USER PAUSE/TAKEOVER (inspect changes carefully and continue toward the original objective):\n"
+                            + live_obs[:3200]
+                        ),
+                    })
+
             emit({"type": "task_stage", "stage": "executing", "message": f"Planning next action (step {iteration})..." if iteration > 1 else "Analyzing task and selecting tools..."})
             _loop_cfg = self._inference_profile_dict()
             _loop_budget = max(1024, int(_loop_cfg.get("num_ctx") or 4096) - min(2048, int(_loop_cfg.get("num_predict") or _loop_cfg.get("max_tokens") or 1200)) - 250)
             est_toks = sum(max(8, (len(str(m.get("content") or "")) + len(str(m.get("tool_calls") or "")) + 3) // 4) for m in messages)
             if est_toks <= _loop_budget:
+                if iteration > 1:
+                    ctx.prefix_reused_turns += 1
                 # Preserve exact append-only message prefix so Ollama KV cache stays hot across turns
                 trimmed_messages = [
                     {k: v for k, v in m.items() if k not in ("_protected", "_truncatable")}
@@ -4123,6 +4666,11 @@ class Orchestrator:
                 cancel_event=ctx.cancel_event,
             )
             ctx.total_tokens += int(getattr(resp, "tokens_used", 0) or 0)
+            ctx.prompt_tokens += int(getattr(resp, "prompt_tokens", 0) or 0)
+            ctx.completion_tokens += int(getattr(resp, "completion_tokens", 0) or 0)
+            ctx.prompt_eval_ms += int(getattr(resp, "prompt_eval_ms", 0) or 0)
+            if getattr(resp, "tokens_per_sec", 0):
+                ctx.last_tps = float(resp.tokens_per_sec)
 
             if resp.user_cancelled or ctx.cancel_event.is_set():
                 return self._finalize_result(command, ctx, step_records, "", cancelled=True, emit=emit)
@@ -4389,6 +4937,37 @@ class Orchestrator:
                     obs = obs[:700] + f"\n[Full {len(t_res.output)} chars cached for office_suite auto-injection.]"
                 elif len(obs) > obs_cap:
                     obs = obs[:obs_cap] + "\n[... truncated ...]"
+
+                # Stall detection & loop-break strategy shift after 2 consecutive zero-diff interactive steps
+                act_lower = str(exec_params.get("action") or exec_params.get("operation") or "").lower()
+                is_interactive_step = actual_tool in ("browser_control", "desktop_automation") and act_lower not in (
+                    "get_state", "inspect_controls", "list_windows", "som_inspect", "screenshot", "capture_and_read"
+                )
+                if is_interactive_step:
+                    if t_res.success and t_data.get("state_changed") is True:
+                        ctx.zero_diff_streak = 0
+                    elif t_data.get("state_changed") is False or not t_res.success:
+                        ctx.zero_diff_streak += 1
+                    else:
+                        ctx.zero_diff_streak = 0
+                elif t_res.success and actual_tool not in ("browser_control", "desktop_automation"):
+                    ctx.zero_diff_streak = 0
+
+                if ctx.zero_diff_streak >= 2:
+                    stall_hint = ""
+                    if not som_attempted and actual_tool in ("browser_control", "desktop_automation"):
+                        som_attempted = True
+                        aspec_som = self.tools.get_action_spec(actual_tool, {"action": "som_inspect"})
+                        if aspec_som:
+                            som_res = self.tools.execute(actual_tool, {"action": "som_inspect", "objective": command[:160]}, trusted_meta={"task_id": ctx.task_id})
+                            if som_res.success and som_res.output:
+                                stall_hint = f"\nON-DEMAND SET-OF-MARK VISUAL GROUNDING:\n{som_res.output[:1200]}"
+                    obs += (
+                        "\n\nSTALL DETECTED (2+ consecutive zero-diff actions): Do NOT repeat the same target/action. "
+                        "Shift strategy immediately: try an exact keyboard shortcut, refresh element/control refs, use Set-of-Mark index targets, or escalate cleanly to the user."
+                        + stall_hint
+                    )
+
                 messages.append({"role": "tool", "content": obs})
 
             if halt_loop_now:
@@ -4400,6 +4979,11 @@ class Orchestrator:
             "total_ms": int((time.perf_counter() - t0) * 1000),
             "inference_calls": ctx.inference_calls,
             "tokens_used": ctx.total_tokens,
+            "prompt_tokens": ctx.prompt_tokens,
+            "completion_tokens": ctx.completion_tokens,
+            "prompt_eval_ms": ctx.prompt_eval_ms,
+            "tokens_per_sec": ctx.last_tps,
+            "prefix_reused_turns": ctx.prefix_reused_turns,
         }
         return self._finalize_result(command, ctx, step_records, final_answer, emit=emit, timings=timings)
 
@@ -4515,6 +5099,26 @@ class Orchestrator:
                 out_text = final_answer
 
         out_text = sanitize_model_output(out_text)
+        final_timings.setdefault("prompt_tokens", ctx.prompt_tokens)
+        final_timings.setdefault("completion_tokens", ctx.completion_tokens)
+        final_timings.setdefault("prompt_eval_ms", ctx.prompt_eval_ms)
+        final_timings.setdefault("tokens_per_sec", ctx.last_tps)
+        final_timings.setdefault("prefix_reused_turns", ctx.prefix_reused_turns)
+        if ctx.had_takeover:
+            final_timings["resumed_from_takeover"] = True
+        self._maybe_learn_procedural_routine(command, ctx, step_records, overall_ok)
+        if overall_ok and ctx.conversation_id and hasattr(db, "update_conversation_rolling_state"):
+            try:
+                db.update_conversation_rolling_state(ctx.conversation_id, {
+                    "active_topic": (ctx.contract.topic or ctx.contract.subject or "") if ctx.contract else "",
+                    "last_outcome": vrep.overall_status,
+                    "recent_artifacts": [
+                        {"name": a.get("name") or "", "path": a.get("file_path") or "", "type": a.get("artifact_type") or ""}
+                        for a in (vrep.artifacts or [])[:4] if isinstance(a, dict)
+                    ],
+                })
+            except Exception:
+                pass
         summary = vrep.summary if (vrep.checks or vrep.outcomes) else (out_text[:180] if overall_ok else "Task incomplete")
         err_text = "" if overall_ok else (explicit_error or "; ".join(vrep.failures) or "Task failed")
         emit({

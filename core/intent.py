@@ -257,6 +257,7 @@ class DocumentRequestSpec:
     edit_active_word: bool
     slide_count: Optional[int] = None
     filename_hint: str = ""
+    wants_visuals: bool = False
 
 
 _ACTION_VERBS_RE = re.compile(
@@ -965,6 +966,20 @@ def classify_intent(command: str, has_attachments: bool = False) -> IntentDecisi
                 payload={"operation": "search", "query": m_find.group("q"), "directory": m_find.group("dir").title(), "route_confidence": RouteConfidence.HIGH_DETERMINISTIC},
             )
 
+    # 4e. Deterministic Sandboxed Code Block Execution (Run in Sandbox button / explicit inline code block)
+    m_run_blk = re.match(
+        r"^(?:please\s+)?run\s+(?:this\s+)?(?P<lang>python|py|c\+\+|cpp|c)\s+(?:code|snippet|program)[^`\n]*:?\s*\n+```[a-zA-Z0-9_+#-]*\n(?P<code>[\s\S]+?)\n```\s*$",
+        raw,
+        re.IGNORECASE,
+    )
+    if m_run_blk and not has_attachments:
+        rl = m_run_blk.group("lang").lower()
+        norm_lang = "python" if rl in ("python", "py") else ("cpp" if rl in ("cpp", "c++") else "c")
+        return IntentDecision(
+            kind="deterministic_code_run",
+            payload={"language": norm_lang, "code": m_run_blk.group("code"), "route_confidence": RouteConfidence.HIGH_DETERMINISTIC},
+        )
+
     # 5. Pure Conversational Q&A / Knowledge Explanation / Educational Coding (NO external action signals)
     if not has_attachments and (sem["is_pure_explanatory"] or not aff):
         return IntentDecision(kind="chat", payload={"route_confidence": RouteConfidence.HIGH_DETERMINISTIC})
@@ -1253,6 +1268,10 @@ def detect_document_request(command: str, has_attachments: bool = False) -> Docu
     if len(topic) < 3:
         topic = cmd.strip(" .?!")
 
+    wants_visuals = bool(
+        re.search(r"\b(?:with|including|include|add)\s+(?:\w+\s+){0,2}(?:diagrams?|charts?|graphs?|plots?|visuals?|figures?)\b", cmd_l)
+    )
+
     return DocumentRequestSpec(
         doc_type=doc_type,
         topic=topic,
@@ -1261,6 +1280,7 @@ def detect_document_request(command: str, has_attachments: bool = False) -> Docu
         open_app=open_app,
         edit_active_word=edit_active_word,
         filename_hint=filename_hint,
+        wants_visuals=wants_visuals,
     )
 
 
@@ -3292,13 +3312,14 @@ def build_task_contract(
             raw_command=raw,
             normalized_command=cmd,
             intent=IntentCategory.MATHEMATICAL_COMPUTATION,
-            response_mode=ResponseMode.MATH_SOLUTION,
+            response_mode=ResponseMode.SHORT_ANSWER if mode_hint == "quick" else ResponseMode.MATH_SOLUTION,
             objective=f"Compute expression: {decision.payload.get('expression')}",
             subject=str(decision.payload.get("expression") or "arithmetic"),
             requested_action="evaluate_math",
             action_mode="analytical",
             entities=entities,
             exclusions=exclusions,
+            constraints={"requested_mode": mode_hint, "concise_quick_mode": mode_hint == "quick"},
             required_outcomes=[OutcomeRequirement("math_eval", "Evaluate arithmetic accurately")],
             fast_path={"kind": "deterministic_math", **decision.payload},
         )
@@ -3420,6 +3441,167 @@ def build_task_contract(
         )
         ctr.validate()
         return ctr
+    if decision.kind == "deterministic_code_run":
+        lang_c = decision.payload["language"]
+        ctr = TaskContract(
+            raw_command=raw,
+            normalized_command=cmd,
+            intent=IntentCategory.CODE_EXECUTION,
+            response_mode=ResponseMode.PROGRAMMING,
+            objective=f"Execute {lang_c} snippet in sandboxed code_runner",
+            subject=f"{lang_c} sandbox execution",
+            requested_action="execute_code",
+            action_mode="executable",
+            code_requested=True,
+            allowed_tools=["code_runner"],
+            forbidden_tools=["browser_control", "desktop_automation", "content_generator", "office_suite", "file_manager", "system_info", "visualizer"],
+            required_outcomes=[OutcomeRequirement("code_ran", "Code compiled and ran cleanly in sandbox")],
+            fast_path={"kind": "deterministic_code_run", **decision.payload},
+            authorization_required=True,
+        )
+        ctr.validate()
+        return ctr
+
+    # 1b. Anaphoric Follow-Up Fast Resolvers ("plot its derivative", "export that as a PDF", "modify slide 3")
+    if isinstance(context_bundle, dict) and aff_l:
+        # Plot derivative of previous equation / function
+        if re.search(r"\b(?:plot|graph|draw|show|visuali[sz]e)\b.*\b(?:its|the|that)\s+derivative\b|\bderivative\s+of\s+(?:that|it|the\s+(?:above|previous|prior)\s+(?:function|curve|equation|plot|graph))\b", cmd_l):
+            prior_expr = ""
+            prior_var = "x"
+            for anc in reversed(list(context_bundle.get("structured_anchors") or [])):
+                for eq in (anc.get("equations") or []):
+                    eq_s = re.sub(r"[$`.\s]+$", "", str(eq or "")).strip()
+                    if eq_s and not eq_s.startswith("template:"):
+                        eq_rhs = re.sub(r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*(?:\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\))?)\s*=\s*", "", eq_s).strip()
+                        eq_rhs = re.sub(r"[$`.\s]+$", "", eq_rhs).strip()
+                        m_var = re.search(r"\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*=", eq_s)
+                        if m_var:
+                            prior_var = m_var.group(1)
+                        prior_expr = eq_rhs or eq_s
+                        break
+                if prior_expr:
+                    break
+            if prior_expr:
+                try:
+                    from core.canvas_schema import differentiate_math_expr
+                    deriv_expr = differentiate_math_expr(prior_expr, variable=prior_var)
+                    comp_deriv = {
+                        "version": 1,
+                        "type": "math_graph",
+                        "title": f"Function & Derivative: f({prior_var}) = {prior_expr}",
+                        "data": {
+                            "title": f"Function & Derivative: f({prior_var}) = {prior_expr}",
+                            "variable": prior_var,
+                            "expressions": [
+                                {"expr": prior_expr, "label": f"f({prior_var}) = {prior_expr}"},
+                                {"expr": deriv_expr, "label": f"f'({prior_var}) = {deriv_expr}"},
+                            ],
+                            "x_min": -6.0,
+                            "x_max": 6.0,
+                            "samples": 360,
+                            "discrete": False,
+                            "x_label": prior_var,
+                            "y_label": "y",
+                            "source_mode": "deterministic_derivative",
+                        },
+                    }
+                    ctr = TaskContract(
+                        raw_command=raw,
+                        normalized_command=cmd,
+                        intent=IntentCategory.VISUALIZATION,
+                        response_mode=ResponseMode.MATH_SOLUTION,
+                        objective=f"Plot f({prior_var}) = {prior_expr} and its derivative f'({prior_var}) = {deriv_expr}",
+                        topic=f"Derivative of {prior_expr}",
+                        subject=f"Derivative of {prior_expr}",
+                        requested_action="visualize_derivative",
+                        action_mode="analytical",
+                        deliverables=[DeliverableSpec(type=DeliverableType.MATHEMATICAL_GRAPH, required=True, equation_or_dataset=deriv_expr, detail="Original curve and symbolic/numeric derivative")],
+                        allowed_tools=["visualizer"],
+                        forbidden_tools=["office_suite", "desktop_automation", "browser_control", "code_runner"],
+                        required_outcomes=[OutcomeRequirement("visual_rendered", "Derivative math graph rendered cleanly in ARIA Canvas")],
+                        canvas_hint={"component": comp_deriv, "response_mode": ResponseMode.MATH_SOLUTION},
+                        visualization={"family": "continuous_function", "exact_component_type": "math_graph", "subject": f"Derivative of {prior_expr}", "equation_or_dataset": deriv_expr},
+                        resolved_context_topic=prior_expr,
+                        route_confidence=RouteConfidence.HIGH_DETERMINISTIC,
+                    )
+                    ctr.validate()
+                    return ctr
+                except Exception:
+                    pass
+
+        # Export prior substantive assistant reply/visual directly as PDF / DOCX / PPTX
+        m_exp = re.search(
+            r"\b(?:export|save|convert|turn|put)\s+(?:that|this|it|the\s+(?:above|previous|last)\s+(?:answer|response|output|explanation|summary|notes|result))\s+(?:to|into|as)\s+(?:a\s+)?(?P<fmt>pdf|docx?|word(?:\s+document)?|pptx?|powerpoint|presentation)\b",
+            aff_l,
+        )
+        prior_txt = str(context_bundle.get("latest_assistant_output") or "").strip()
+        if m_exp and prior_txt and not sig["has_domain_nav"] and not sig["has_comm"]:
+            fmt_raw = m_exp.group("fmt").lower()
+            doc_ext = "pdf" if "pdf" in fmt_raw else ("pptx" if ("ppt" in fmt_raw or "powerpoint" in fmt_raw or "presentation" in fmt_raw) else "docx")
+            prior_topic = str(context_bundle.get("latest_assistant_topic") or context_bundle.get("last_valid_topic") or "ARIA Export").strip()
+            prior_comps = list(context_bundle.get("latest_assistant_components") or [])
+            ctr = TaskContract(
+                raw_command=raw,
+                normalized_command=cmd,
+                intent=IntentCategory.DOCUMENT_CREATION,
+                response_mode=ResponseMode.ARTIFACT_RESULT,
+                objective=f"Export previous response/content on '{prior_topic}' as verified {doc_ext.upper()} artifact",
+                topic=prior_topic,
+                subject=prior_topic,
+                requested_action=f"export_{doc_ext}",
+                action_mode="creative",
+                deliverables=[DeliverableSpec(type=DeliverableType.DOCUMENT, required=True, detail=f"{doc_ext.upper()} export")],
+                allowed_tools=["office_suite"],
+                forbidden_tools=["browser_control", "desktop_automation", "code_runner"],
+                required_outcomes=[OutcomeRequirement("file_verified", f"Exported {doc_ext.upper()} verified on disk")],
+                fast_path={
+                    "kind": "direct_export_prior",
+                    "doc_type": doc_ext,
+                    "topic": prior_topic,
+                    "content": prior_txt,
+                    "components": prior_comps,
+                },
+                resolved_context_topic=prior_topic,
+                route_confidence=RouteConfidence.HIGH_DETERMINISTIC,
+            )
+            ctr.validate()
+            return ctr
+
+        # Modify specific slide N on recent/named PPTX presentation
+        m_mod_slide = re.search(r"\b(?:modify|edit|update|change|revise|replace)\s+slide\s+#?(?P<num>\d+)\b", aff_l)
+        if m_mod_slide and not sig["has_domain_nav"] and not sig["has_comm"]:
+            slide_num = int(m_mod_slide.group("num"))
+            pptx_path = ""
+            m_fname = re.search(r"([A-Za-z0-9_.\-/\\:]+\.pptx)\b", cmd, re.IGNORECASE)
+            if m_fname:
+                pptx_path = m_fname.group(1)
+            if not pptx_path:
+                for art in (context_bundle.get("referenced_artifacts") or []):
+                    ap = str(art.get("path") or art.get("name") or "")
+                    if ap.lower().endswith(".pptx"):
+                        pptx_path = ap
+                        break
+            if pptx_path:
+                ctr = TaskContract(
+                    raw_command=raw,
+                    normalized_command=cmd,
+                    intent=IntentCategory.DOCUMENT_MODIFICATION,
+                    response_mode=ResponseMode.ARTIFACT_RESULT,
+                    objective=f"Modify slide {slide_num} in {Path(pptx_path).name}",
+                    target_resource=pptx_path,
+                    subject=f"Slide {slide_num} update",
+                    requested_action="modify_pptx_slide",
+                    action_mode="creative",
+                    deliverables=[DeliverableSpec(type=DeliverableType.DOCUMENT, required=True, detail="Updated PPTX file")],
+                    allowed_tools=["office_suite", "content_generator"],
+                    forbidden_tools=["browser_control", "desktop_automation", "code_runner"],
+                    required_outcomes=[OutcomeRequirement("file_verified", f"Updated {Path(pptx_path).name} verified on disk")],
+                    fast_path={"kind": "modify_pptx_slide", "slide_number": slide_num, "pptx_path": pptx_path, "instruction": raw},
+                    resolved_context_topic=Path(pptx_path).stem,
+                    route_confidence=RouteConfidence.HIGH_DETERMINISTIC,
+                )
+                ctr.validate()
+                return ctr
 
     # 2. Media Playback & Combined Browser-Media Operations (only on affirmative non-explanatory clauses!)
     is_media_action = bool(
@@ -3487,8 +3669,11 @@ def build_task_contract(
         ctr.validate()
         return ctr
 
-    # 3. Document Creation & Modification (Direct pipeline; respects negations & explanatory clauses)
+    # 3. Document Creation & Modification (Direct pipeline; Create mode also catches implicit artifact briefs)
     doc_spec = detect_document_request(raw, has_attachments=has_att)
+    if doc_spec is None and mode_hint == "create" and not has_att and aff_l and not sig["has_domain_nav"] and not sig["has_comm"] and not sig["has_exec"]:
+        if re.search(r"\b(?:word(?:\s+doc(?:ument)?)?|\.docx|pdf|notes|report|essay|summary|brief|guide|proposal|article|whitepaper)\b", aff_l) and not re.search(r"\b(?:excel|spreadsheet|powerpoint|slides|presentation|\.xlsx|\.pptx)\b", aff_l):
+            doc_spec = detect_document_request(f"create a {'pdf' if 'pdf' in aff_l else 'word document'} on {raw}", has_attachments=False)
     if doc_spec is not None:
         ctr = TaskContract(
             raw_command=raw,
@@ -3502,6 +3687,7 @@ def build_task_contract(
             application="Microsoft Word" if doc_spec.doc_type == "docx" and doc_spec.open_app else "",
             entities=entities,
             exclusions=exclusions,
+            constraints={"requested_mode": mode_hint, "wants_visuals": bool(doc_spec.wants_visuals or "diagram" in aff_l or "chart" in aff_l or "graph" in aff_l)},
             deliverables=[DeliverableSpec(type=DeliverableType.DOCUMENT, required=True, detail=f"{doc_spec.doc_type.upper()} artifact")],
             allowed_tools=["content_generator", "office_suite", "desktop_automation"],
             forbidden_tools=["browser_control", "code_runner"],
@@ -3525,8 +3711,8 @@ def build_task_contract(
         )
         and not re.search(r"\b(?:plot|bar\s+chart|line\s+chart|pie\s+chart|donut\s+chart|scatter\s+plot|histogram|flowchart)\b", cmd_l)
     )
-    has_visual_deliverable = (not is_doc_solve_request) and any(d.required and d.type in VISUAL_DELIVERABLE_TYPES for d in deliverables)
-    canvas_req = None if (code_only_visual or is_doc_solve_request) else detect_canvas_request(raw, resolved_topic, attachments=eff_attachments)
+    has_visual_deliverable = (mode_hint != "quick") and (not is_doc_solve_request) and any(d.required and d.type in VISUAL_DELIVERABLE_TYPES for d in deliverables)
+    canvas_req = None if (mode_hint == "quick" or code_only_visual or is_doc_solve_request) else detect_canvas_request(raw, resolved_topic, attachments=eff_attachments)
     is_desktop_doc_or_file = (
         _has_explicit_office_creation_intent(aff_l, has_attachments=has_att, exclusions=excl_set)
         or bool(aff_l and re.search(r"\b(?:save\s+file|organize)\b", aff_l))
@@ -3631,7 +3817,7 @@ def build_task_contract(
         or sig["domain_or_url_spans"]
     )
     if (
-        (decision.kind == "chat" or (code_only_visual and not has_exec))
+        (decision.kind == "chat" or (code_only_visual and not has_exec) or (mode_hint == "quick" and not has_any_operational_signal and not has_att))
         and not has_any_operational_signal
         and not has_att
         and mode_hint != "operate"
@@ -3653,11 +3839,13 @@ def build_task_contract(
 
         if mode_hint == "quick":
             rmode = ResponseMode.SHORT_ANSWER
-        elif mode_hint == "explain" and rmode == ResponseMode.SHORT_ANSWER:
-            rmode = ResponseMode.DETAILED_EXPLANATION
-            intent_cat = IntentCategory.KNOWLEDGE_EXPLANATION
-        elif mode_hint == "create" and intent_cat == IntentCategory.KNOWLEDGE_EXPLANATION and not code_requested:
-            rmode = ResponseMode.MIXED_RICH
+        elif mode_hint == "explain":
+            if rmode == ResponseMode.SHORT_ANSWER:
+                rmode = ResponseMode.DETAILED_EXPLANATION
+            intent_cat = IntentCategory.KNOWLEDGE_EXPLANATION if intent_cat == IntentCategory.GENERAL_CONVERSATION else intent_cat
+        elif mode_hint == "create":
+            if intent_cat == IntentCategory.KNOWLEDGE_EXPLANATION and not code_requested:
+                rmode = ResponseMode.MIXED_RICH
 
         vis_meta = (
             {
@@ -3670,7 +3858,7 @@ def build_task_contract(
                 "source_provenance": "local_knowledge",
                 "necessity": "educational",
             }
-            if (intent_cat == IntentCategory.KNOWLEDGE_EXPLANATION and not code_requested and rmode != ResponseMode.SHORT_ANSWER and mode_hint != "quick")
+            if (intent_cat in (IntentCategory.KNOWLEDGE_EXPLANATION, IntentCategory.MATHEMATICAL_COMPUTATION) and not code_requested and rmode != ResponseMode.SHORT_ANSWER and mode_hint != "quick")
             else {}
         )
 
@@ -3695,6 +3883,11 @@ def build_task_contract(
             constraints={
                 "requested_mode": mode_hint,
                 "concise_quick_mode": mode_hint == "quick",
+                **(
+                    {"explanation_style": "first_principles"}
+                    if mode_hint == "explain"
+                    else {}
+                ),
             },
             allowed_tools=[],
             forbidden_tools=[
@@ -3951,7 +4144,14 @@ def build_task_contract(
         return ctr
 
     # 9. PowerPoint / Excel / Document Creation (including compound attached-PDF-to-presentation!)
-    if _has_explicit_office_creation_intent(aff_l, has_attachments=has_att, exclusions=excl_set) and not sig["has_domain_nav"] and not sig["has_comm"]:
+    create_mode_office = bool(
+        mode_hint == "create"
+        and not has_att
+        and aff_l
+        and "create_document" not in excl_set
+        and re.search(r"\b(?:powerpoint|presentation|\.pptx|slide\s*deck|slides|excel|spreadsheet|\.xlsx|workbook|tracker)\b", aff_l)
+    )
+    if (_has_explicit_office_creation_intent(aff_l, has_attachments=has_att, exclusions=excl_set) or create_mode_office) and not sig["has_domain_nav"] and not sig["has_comm"]:
         att_sources = [
             {
                 "kind": "attached_file",

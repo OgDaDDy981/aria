@@ -852,6 +852,42 @@
       if (body) card.insertBefore(strip, body);
     }
 
+    // Collapsible Execution Trace Drawer (tool steps, timing, token speed, KV reuse, verification)
+    const oldTrace = card.querySelector(".exec-trace-drawer");
+    if (oldTrace) oldTrace.remove();
+    const timings = (richOpts.timings && typeof richOpts.timings === "object") ? richOpts.timings : {};
+    const actList = Array.isArray(richOpts.activity) ? richOpts.activity : [];
+    const totalMs = Number(timings.total_ms || 0);
+    const tps = Number(timings.tokens_per_sec || 0);
+    const kvReuse = Number(timings.prefix_reused_turns || 0);
+    const routineName = String(timings.routine_replayed || "");
+    const hasTraceData = actList.length > 0 || totalMs > 0 || tps > 0 || kvReuse > 0 || Boolean(routineName);
+    if (hasTraceData) {
+      const pills = [];
+      if (actList.length > 0) pills.push(`${actList.length} step${actList.length > 1 ? "s" : ""}`);
+      if (totalMs > 0) pills.push(`${totalMs < 1000 ? `${totalMs} ms` : `${(totalMs / 1000).toFixed(2)} s`}`);
+      if (tps > 0) pills.push(`${tps.toFixed(1)} tok/s`);
+      if (kvReuse > 0) pills.push(`KV cache ×${kvReuse}`);
+      if (routineName) pills.push(`Routine: ${routineName}`);
+      if (timings.resumed_from_takeover) pills.push("Resumed after takeover");
+
+      const traceEl = document.createElement("details");
+      traceEl.className = "exec-trace-drawer";
+      const pillHtml = pills.map((p) => `<span class="trace-pill">${esc(p)}</span>`).join("");
+      const stepsHtml = actList.map((a) => {
+        const st = String(a?.status || "completed").toLowerCase();
+        const mark = st === "failed" ? "✕" : (st === "running" ? "…" : "✓");
+        const det = a?.detail ? ` — ${a.detail}` : "";
+        return `<li class="trace-step status-${esc(st)}"><span class="trace-mark">${mark}</span><span>${esc(a?.label || "Step")}${esc(det)}</span></li>`;
+      }).join("");
+      const verSummaryHtml = ver?.summary ? `<div class="trace-verdict"><strong>Verdict:</strong> ${esc(ver.summary)}</div>` : "";
+      traceEl.innerHTML = `<summary><span>Execution Trace</span><span class="trace-pills-row">${pillHtml}</span></summary>` +
+        `<div class="trace-body">${stepsHtml ? `<ul class="trace-step-list">${stepsHtml}</ul>` : ""}${verSummaryHtml}</div>`;
+      const body = card.querySelector(".msg-body");
+      if (body && body.nextSibling) card.insertBefore(traceEl, body.nextSibling);
+      else card.appendChild(traceEl);
+    }
+
     // Source Inspector (concise grounded provenance disclosure)
     const oldSrc = card.querySelector(".source-inspector-strip");
     if (oldSrc) oldSrc.remove();

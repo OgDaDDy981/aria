@@ -111,7 +111,7 @@ class AriaBackend:
         self.tools.register("office_suite", OfficeSuiteTool(self.security.sandbox))
         self.tools.register("content_generator", ContentGeneratorTool(self.inference))
         self.tools.register("code_runner", CodeRunnerTool(self.security.sandbox))
-        self.tools.register("browser_control", BrowserControlTool(self.security.sandbox))
+        self.tools.register("browser_control", BrowserControlTool(self.security.sandbox, inference_manager=self.inference))
         self.tools.register("desktop_automation", DesktopAutomationTool(self.inference))
         self.tools.register("system_info", SystemInfoTool())
         self.tools.register("visualizer", VisualizationTool())
@@ -1292,6 +1292,67 @@ def api_code_save():
     return jsonify({"success": True, "file_path": str(dst), "filename": dst.name})
 
 
+@app.route("/api/code/run", methods=["POST"])
+def api_code_run():
+    """Execute Python/C/C++ code snippet directly inside the security-gated workspace sandbox."""
+    from safety.security import PermissionLevel
+    from tools.code_runner import CodeRunnerTool
+
+    data = request.json or {}
+    code = str(data.get("code") or "")
+    if not code.strip():
+        return jsonify({"success": False, "error": "No source code provided."}), 400
+    raw_lang = str(data.get("language") or "python").lower().strip()
+    lang_map = {"py": "python", "python": "python", "c": "c", "c++": "cpp", "cpp": "cpp"}
+    lang = lang_map.get(raw_lang, "")
+    if not lang:
+        return jsonify({"success": False, "unsupported": True, "error": f"Direct sandbox execution only supports Python, C, and C++ (got '{raw_lang}')."}), 400
+
+    confirmed = bool(data.get("confirmed", False))
+    vr = backend.security.validate_tool_call(
+        "code_runner",
+        {"language": lang, "code": code, "stdin": data.get("stdin"), "args": data.get("args")},
+    )
+    if vr.permission == PermissionLevel.BLOCK or not vr.allowed:
+        return jsonify({"success": False, "blocked": True, "error": vr.reason or "Blocked by security policy."}), 403
+    if vr.permission == PermissionLevel.ASK and not confirmed:
+        return jsonify({
+            "success": False,
+            "requires_approval": True,
+            "reason": vr.reason or "Confirm executing code snippet inside sandbox",
+            "risk_level": vr.risk_level,
+        })
+
+    runner = CodeRunnerTool(backend.security.sandbox)
+    ext_map = {"python": ".py", "c": ".c", "cpp": ".cpp"}
+    raw_name = str(data.get("filename") or "").strip()
+    if raw_name:
+        raw_name = Path(raw_name).name
+    else:
+        raw_name = f"aria_snippet_{uuid.uuid4().hex[:6]}{ext_map[lang]}"
+    res = runner.execute({
+        "language": lang,
+        "code": code,
+        "script_name": raw_name,
+        "stdin": data.get("stdin"),
+        "args": data.get("args"),
+    })
+    db.log_audit(
+        "code_sandbox_run",
+        f"{lang} ({raw_name})",
+        "success" if res.success else "error",
+        res.error or "Executed cleanly",
+    )
+    return jsonify({
+        "success": bool(res.success),
+        "language": lang,
+        "output": res.output,
+        "error": res.error,
+        "verified": bool(res.verified),
+        "data": res.data or {},
+    })
+
+
 @app.route("/api/artifacts/prune", methods=["POST"])
 def api_artifacts_prune():
     removed = db.prune_missing_artifacts()
@@ -1609,7 +1670,16 @@ def api_workflows():
     cmd = str(data.get("command_template") or "").strip()
     if not name or not cmd:
         return jsonify({"success": False, "error": "Workflow name and command template are required"}), 400
-    wf = db.save_workflow(name, desc, cmd)
+    steps = data.get("steps") if isinstance(data.get("steps"), list) else None
+    params_schema = data.get("params_schema") if isinstance(data.get("params_schema"), list) else None
+    trigger_pattern = str(data.get("trigger_pattern") or "").strip()
+    wf = db.save_workflow(
+        name, desc, cmd,
+        steps=steps,
+        params_schema=params_schema,
+        trigger_pattern=trigger_pattern,
+        auto_learned=False,
+    )
     return jsonify({"success": True, "workflow": wf})
 
 
@@ -1617,6 +1687,21 @@ def api_workflows():
 def api_workflow_delete(wf_id: str):
     ok = db.delete_workflow(wf_id)
     return jsonify({"success": ok}), (200 if ok else 404)
+
+
+@app.route("/api/workflows/<wf_id>/run", methods=["POST"])
+def api_workflow_prepare_run(wf_id: str):
+    """Resolve parameterized template for a saved workflow cleanly before task dispatch."""
+    wfs = {w.get("id"): w for w in db.list_workflows()}
+    wf = wfs.get(wf_id)
+    if not wf:
+        return jsonify({"success": False, "error": "Workflow not found"}), 404
+    data = request.json or {}
+    params = data.get("params") if isinstance(data.get("params"), dict) else {}
+    cmd = str(wf.get("command_template") or "")
+    for k, v in params.items():
+        cmd = cmd.replace("{" + str(k) + "}", str(v))
+    return jsonify({"success": True, "workflow": wf, "command": cmd})
 
 
 @app.route("/api/audit", methods=["GET"])

@@ -152,6 +152,43 @@
     setTimeout(() => URL.revokeObjectURL(a.href), 1800);
   }
 
+  function downloadPng(svgEl, filename) {
+    if (!svgEl) return;
+    const markup = buildStandaloneSvgMarkup(svgEl);
+    const origW = Math.max(320, Number(svgEl.dataset.origW || svgEl.getAttribute("width") || 800));
+    const origH = Math.max(200, Number(svgEl.dataset.origH || svgEl.getAttribute("height") || 500));
+    const scale = origW < 760 ? 2 : 1.5;
+    const blob = new Blob([markup], { type: "image/svg+xml;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const c = document.createElement("canvas");
+        c.width = Math.round(origW * scale);
+        c.height = Math.round(origH * scale);
+        const ctx = c.getContext("2d");
+        const bg = getComputedStyle(document.documentElement).getPropertyValue("--bg-surface").trim() || "#141614";
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, c.width, c.height);
+        ctx.drawImage(img, 0, 0, c.width, c.height);
+        c.toBlob((png) => {
+          if (png) {
+            const a = document.createElement("a");
+            a.href = URL.createObjectURL(png);
+            a.download = filename;
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(a.href), 1800);
+          }
+          URL.revokeObjectURL(url);
+        }, "image/png");
+      } catch (_) {
+        URL.revokeObjectURL(url);
+      }
+    };
+    img.onerror = () => URL.revokeObjectURL(url);
+    img.src = url;
+  }
+
   function makeSvg(w, h, lbl) {
     const rw = Math.ceil(w);
     const rh = Math.ceil(h);
@@ -195,6 +232,7 @@
       `<span class="diagram-zoom-pct m-zpct">100%</span>` +
       `<button type="button" class="tiny-btn m-zin">+</button>` +
       `<button type="button" class="tiny-btn m-svg">Export SVG</button>` +
+      `<button type="button" class="tiny-btn m-png">Export PNG</button>` +
       `<button type="button" class="tiny-btn chart-expand-close">Close (Esc)</button>` +
       `</div></div>` +
       `<div class="diagram-viewport diagram-expand-vp"><div class="diagram-stage"></div></div>` +
@@ -220,6 +258,10 @@
     ov.querySelector(".m-svg").onclick = () => {
       const safe = String(title || "diagram").toLowerCase().replace(/[^a-z0-9]+/g, "_").slice(0, 32);
       downloadSvg(svgEl, `aria_${safe || "diagram"}.svg`);
+    };
+    ov.querySelector(".m-png").onclick = () => {
+      const safe = String(title || "diagram").toLowerCase().replace(/[^a-z0-9]+/g, "_").slice(0, 32);
+      downloadPng(svgEl, `aria_${safe || "diagram"}.png`);
     };
 
     const close = () => { document.removeEventListener("keydown", onEsc); ov.remove(); };
@@ -248,6 +290,7 @@
       `<button type="button" class="tiny-btn act-zreset" title="Reset to crisp 100% scale">Reset</button>` +
       `<button type="button" class="tiny-btn act-expand" title="Expand fullscreen inspector">Expand</button>` +
       `<button type="button" class="tiny-btn act-svg">Export SVG</button>` +
+      `<button type="button" class="tiny-btn act-png">Export PNG</button>` +
       `</div>`;
 
     const vp = document.createElement("div");
@@ -283,6 +326,15 @@
       const safe = String(title || "diagram").toLowerCase().replace(/[^a-z0-9]+/g, "_").slice(0, 32);
       downloadSvg(svg, `aria_${safe || "diagram"}.svg`);
     };
+    head.querySelector(".act-png").onclick = () => {
+      const safe = String(title || "diagram").toLowerCase().replace(/[^a-z0-9]+/g, "_").slice(0, 32);
+      downloadPng(svg, `aria_${safe || "diagram"}.png`);
+    };
+    vp.addEventListener("wheel", (ev) => {
+      if (!ev.ctrlKey) return;
+      ev.preventDefault();
+      setZoom(zoom + (ev.deltaY < 0 ? 0.12 : -0.12));
+    }, { passive: false });
 
     // Drag-to-pan on background viewport (leaving nodes clickable)
     let panState = null;
@@ -383,24 +435,59 @@
     let root = null;
     if (kind === "bst" || kind === "avl_tree") rawVals.forEach((v) => { root = insertBst(root, v); });
     else root = buildLevelTree(rawVals, 0);
-    const depth = Math.max(2, Math.min(5, treeDepth(root)));
-    const W = Math.max(620, Math.min(960, Math.pow(2, depth - 1) * 104));
-    const lH = 78;
-    const svg = makeSvg(W, depth * lH + 54, data.title || kind);
+
+    // Assign collision-free inorder horizontal slots across all reachable nodes
+    const laidOut = [];
+    let slotCursor = 0;
+    const assignSlots = (n, lvl) => {
+      if (!n || lvl > 5) return null;
+      const leftRec = assignSlots(n.left, lvl + 1);
+      const lbl = String(n.val);
+      const disp = lbl.length <= 16 ? lbl : (lbl.slice(0, 15) + "…");
+      const tw = measureTextPx(disp, 13);
+      const w = Math.max(46, Math.min(132, Math.ceil(tw + 24)));
+      const h = 44;
+      const rec = { n, lbl, disp, lvl, slot: slotCursor++, w, h, leftRec, rightRec: null };
+      laidOut.push(rec);
+      rec.rightRec = assignSlots(n.right, lvl + 1);
+      return rec;
+    };
+    const rootRec = assignSlots(root, 1);
+    const maxWNode = laidOut.reduce((m, r) => Math.max(m, r.w), 48);
+    const slotW = Math.max(60, maxWNode + 16);
+    const padX = 44;
+    const lH = 82;
+    const maxLvl = laidOut.reduce((m, r) => Math.max(m, r.lvl), 1);
+    const W = Math.max(540, padX * 2 + Math.max(1, laidOut.length) * slotW);
+    const H = Math.max(240, maxLvl * lH + 56);
+    laidOut.forEach((r) => {
+      r.x = padX + r.slot * slotW + slotW / 2;
+      r.y = 52 + (r.lvl - 1) * lH;
+    });
+
+    const svg = makeSvg(W, H, data.title || kind);
     let eS = "", nS = "";
     const hl = String(data.highlight || "").trim();
-    const walk = (n, x, y, sp, lvl) => {
-      if (!n || lvl > 5) return;
-      const ny = y + lH, nsp = Math.max(48, sp * 0.52);
-      if (n.left) { eS += svgLn(x, y, x - sp, ny); walk(n.left, x - sp, ny, nsp, lvl + 1); }
-      if (n.right) { eS += svgLn(x, y, x + sp, ny); walk(n.right, x + sp, ny, nsp, lvl + 1); }
-      const cls = hl && String(n.val) === hl ? "diag-node-circle active" : lvl === 1 ? "diag-node-circle root" : "diag-node-circle";
-      const lbl = String(n.val);
-      const r = Math.max(22, Math.min(42, Math.round(measureTextPx(lbl, 13) / 2 + 12)));
-      const disp = measureTextPx(lbl, 13) <= r * 1.75 ? lbl : (lbl.slice(0, 16) + "…");
-      nS += `<circle cx="${x}" cy="${y}" r="${r}" class="${cls}"/><title>${esc(lbl)}</title>` + svgTxt(x, y + 4.5, esc(disp), "diag-node-text") + (lvl === 1 ? svgTxt(x, y - r - 8, "root") : "");
+    const drawEdges = (r) => {
+      if (!r) return;
+      if (r.leftRec) { eS += svgLn(r.x, r.y, r.leftRec.x, r.leftRec.y); drawEdges(r.leftRec); }
+      if (r.rightRec) { eS += svgLn(r.x, r.y, r.rightRec.x, r.rightRec.y); drawEdges(r.rightRec); }
     };
-    walk(root, W / 2, 48, W / 4.2, 1);
+    drawEdges(rootRec);
+    laidOut.forEach((r) => {
+      const cls = hl && r.lbl === hl ? "diag-node-circle active" : r.lvl === 1 ? "diag-node-circle root" : "diag-node-circle";
+      if (r.w <= 56) {
+        const rad = Math.round(r.w / 2);
+        nS += `<circle cx="${r.x.toFixed(1)}" cy="${r.y.toFixed(1)}" r="${rad}" class="${cls}"/><title>${esc(r.lbl)}</title>` +
+          svgTxt(r.x, r.y + 4.5, esc(r.disp), "diag-node-text") +
+          (r.lvl === 1 ? svgTxt(r.x, r.y - rad - 8, "root") : "");
+      } else {
+        const bx = r.x - r.w / 2, by = r.y - r.h / 2;
+        nS += `<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${r.w}" height="${r.h}" rx="20" class="${cls}"/><title>${esc(r.lbl)}</title>` +
+          svgTxt(r.x, r.y + 4.5, esc(r.disp), "diag-node-text") +
+          (r.lvl === 1 ? svgTxt(r.x, by - 8, "root") : "");
+      }
+    });
     svg.innerHTML = `<g>${eS}</g><g>${nS}</g>`;
     return { svg, alt: `${data.title || kind}: nodes [${rawVals.join(", ")}]` };
   }
@@ -474,11 +561,12 @@
       const tw = Math.max(...lines.map((l) => measureTextPx(l, 13)), 64);
       return { lines, w: Math.max(118, Math.ceil(tw + 28)), h: Math.max(42, lines.length * 18 + 18) };
     });
+    const perimNeed = boxSizes.reduce((s, b) => s + Math.hypot(b.w, b.h) + 36, 0);
     const maxBW = Math.max(...boxSizes.map((b) => b.w));
     const maxBH = Math.max(...boxSizes.map((b) => b.h));
-    const radius = Math.max(150, Math.round((nodes.length * Math.max(maxBW, maxBH + 20)) / (2 * Math.PI) * 1.18));
-    const W = Math.max(660, Math.round(radius * 2 + maxBW + 120));
-    const H = Math.max(360, Math.round(radius * 1.65 + maxBH + 110));
+    const radius = Math.max(165, Math.round(perimNeed / (2 * Math.PI)));
+    const W = Math.max(680, Math.round(radius * 2 + maxBW + 140));
+    const H = Math.max(380, Math.round(radius * 1.65 + maxBH + 130));
     const svg = makeSvg(W, H, data.title || "Relationship Graph"), cx = W / 2, cy = H / 2, pos = {};
     nodes.forEach((n, idx) => {
       const ang = -Math.PI / 2 + (idx / nodes.length) * Math.PI * 2;
@@ -492,26 +580,191 @@
         label: n.label || n.id || `N${idx + 1}`,
       };
     });
+
+    const nodeRects = Object.values(pos).map((p) => ({
+      x1: p.x - p.w / 2 - 4, y1: p.y - p.h / 2 - 4, x2: p.x + p.w / 2 + 4, y2: p.y + p.h / 2 + 4,
+    }));
+    const placedPills = [];
+    const hitsObstacle = (rx, ry, rw, rh) => {
+      const ax1 = rx - rw / 2, ay1 = ry - rh / 2, ax2 = rx + rw / 2, ay2 = ry + rh / 2;
+      return nodeRects.some((r) => ax1 < r.x2 && ax2 > r.x1 && ay1 < r.y2 && ay2 > r.y1) ||
+        placedPills.some((r) => ax1 < r.x2 + 4 && ax2 > r.x1 - 4 && ay1 < r.y2 + 4 && ay2 > r.y1 - 4);
+    };
+
+    const edgeCounts = new Map();
+    edges.forEach((e) => {
+      const key = [e.from, e.to].sort().join("<->");
+      edgeCounts.set(key, (edgeCounts.get(key) || 0) + 1);
+    });
+    const edgeSeen = new Map();
+
     let out = arrowDef("grArrow");
+    let labelsOut = "";
     edges.forEach((e) => {
       const a = pos[e.from], b = pos[e.to];
       if (!a || !b) return;
-      const dx = b.x - a.x, dy = b.y - a.y, adx = Math.abs(dx), ady = Math.abs(dy);
+      const pairKey = [e.from, e.to].sort().join("<->");
+      const occ = edgeSeen.get(pairKey) || 0;
+      edgeSeen.set(pairKey, occ + 1);
+      const multi = (edgeCounts.get(pairKey) || 1) > 1;
+      const dirMarker = e.directed === false ? "" : ' marker-end="url(#grArrow)"';
+      const dash = e.dashed ? ' stroke-dasharray="5 4"' : "";
+
+      if (e.from === e.to) {
+        const lx = a.x + a.w / 2 - 6, ly = a.y - a.h / 2;
+        out += `<path d="M ${lx},${ly} C ${lx + 42},${ly - 44} ${lx - 42},${ly - 44} ${lx - 18},${ly}" class="diag-edge"${dash}${dirMarker}/>`;
+        return;
+      }
+
+      const dx = b.x - a.x, dy = b.y - a.y, dist = Math.hypot(dx, dy) || 1;
+      const adx = Math.abs(dx), ady = Math.abs(dy);
       const t = Math.min(adx > 1 ? (a.w / 2 + 4) / adx : 0.4, ady > 1 ? (a.h / 2 + 4) / ady : 0.4, 0.42);
       const x1 = a.x + dx * t, y1 = a.y + dy * t, x2 = b.x - dx * t, y2 = b.y - dy * t;
-      out += `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" class="diag-edge" marker-end="url(#grArrow)"/>`;
+      const nx = -dy / dist, ny = dx / dist;
+      const curveMag = multi ? ((occ % 2 === 0 ? 1 : -1) * (28 + Math.floor(occ / 2) * 20)) : 14;
+      const ctrlX = (x1 + x2) / 2 + nx * curveMag;
+      const ctrlY = (y1 + y2) / 2 + ny * curveMag;
+      out += `<path d="M ${x1.toFixed(1)},${y1.toFixed(1)} Q ${ctrlX.toFixed(1)},${ctrlY.toFixed(1)} ${x2.toFixed(1)},${y2.toFixed(1)}" class="diag-edge"${dash}${dirMarker}/>`;
+
       if (e.label) {
-        const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
         const lw = Math.ceil(measureTextPx(e.label, 11.5) + 14);
-        out += `<rect x="${(mx - lw / 2).toFixed(1)}" y="${(my - 10).toFixed(1)}" width="${lw}" height="20" rx="4" class="diag-edge-pill"/>` + svgTxt(mx, my + 3.5, esc(e.label), "diag-accent-label");
+        const lh = 20;
+        const candidates = [0.5, 0.36, 0.64].flatMap((u) => {
+          const bx = (1 - u) * (1 - u) * x1 + 2 * (1 - u) * u * ctrlX + u * u * x2;
+          const by = (1 - u) * (1 - u) * y1 + 2 * (1 - u) * u * ctrlY + u * u * y2;
+          return [[bx, by], [bx + nx * 16, by + ny * 16], [bx - nx * 16, by - ny * 16]];
+        });
+        let pick = candidates[0];
+        for (const [cxp, cyp] of candidates) {
+          if (!hitsObstacle(cxp, cyp, lw, lh)) { pick = [cxp, cyp]; break; }
+        }
+        const [mx, my] = pick;
+        placedPills.push({ x1: mx - lw / 2, y1: my - lh / 2, x2: mx + lw / 2, y2: my + lh / 2 });
+        labelsOut += `<rect x="${(mx - lw / 2).toFixed(1)}" y="${(my - lh / 2).toFixed(1)}" width="${lw}" height="${lh}" rx="4" class="diag-edge-pill"/>` + svgTxt(mx, my + 3.5, esc(e.label), "diag-accent-label");
       }
     });
     Object.values(pos).forEach((p) => {
       const x = p.x - p.w / 2, y = p.y - p.h / 2;
       out += `<g><rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${p.w}" height="${p.h}" rx="8" class="diag-box"/><title>${esc(p.label)}</title>${svgMultilineText(p.x, p.y, p.lines, "diag-node-text", 17.5)}</g>`;
     });
-    svg.innerHTML = out;
+    svg.innerHTML = out + labelsOut;
     return { svg, alt: `Graph diagram with ${nodes.length} nodes and ${edges.length} edges` };
+  }
+
+  function renderBlockDiagramSvg(data) {
+    const nodes = Array.isArray(data.nodes) ? data.nodes.slice(0, 20) : [];
+    const edges = Array.isArray(data.edges) ? data.edges.slice(0, 36) : [];
+    if (!nodes.length) return renderProcessOrPipelineSvg(data, "block_diagram");
+
+    const map = new Map();
+    nodes.forEach((n, idx) => {
+      const id = String(n.id || `b${idx + 1}`);
+      const lbl = String(n.label || id);
+      const shape = String(n.shape || "rect").toLowerCase();
+      const isJunc = shape === "junction" || shape === "circle" || /^[Σ+\-sum]$/i.test(lbl.trim());
+      const lines = isJunc ? [lbl.trim() || "Σ"] : wrapLabelLines(lbl, 160, 12.5, 3);
+      const tw = isJunc ? 24 : Math.max(...lines.map((l) => measureTextPx(l, 12.5)), 56);
+      map.set(id, {
+        id, lbl, shape: isJunc ? "junction" : "rect", lines,
+        w: isJunc ? 44 : Math.max(108, Math.ceil(tw + 26)),
+        h: isJunc ? 44 : Math.max(44, lines.length * 17 + 16),
+        rank: 0, row: 0,
+      });
+    });
+
+    const backEdges = new Set();
+    const adj = new Map([...map.keys()].map((id) => [id, []]));
+    edges.forEach((e) => { if (map.has(e.from) && map.has(e.to)) adj.get(e.from).push(e.to); });
+    const vis = new Set(), stk = new Set();
+    const dfs = (u) => {
+      vis.add(u); stk.add(u);
+      for (const v of (adj.get(u) || [])) {
+        if (!vis.has(v)) dfs(v);
+        else if (stk.has(v)) backEdges.add(`${u}=>${v}`);
+      }
+      stk.delete(u);
+    };
+    map.forEach((_, id) => { if (!vis.has(id)) dfs(id); });
+    for (let pass = 0; pass < map.size; pass++) {
+      edges.forEach((e) => {
+        if (!map.has(e.from) || !map.has(e.to) || backEdges.has(`${e.from}=>${e.to}`)) return;
+        const a = map.get(e.from), b = map.get(e.to);
+        if (b.rank <= a.rank) b.rank = a.rank + 1;
+      });
+    }
+    const maxR = Math.max(0, ...[...map.values()].map((n) => n.rank));
+    const cols = new Map();
+    map.forEach((n) => {
+      if (!cols.has(n.rank)) cols.set(n.rank, []);
+      n.row = cols.get(n.rank).length;
+      cols.get(n.rank).push(n);
+    });
+
+    const gapX = 64, padX = 48, padY = 48;
+    const rankW = [], rankCX = [];
+    let curX = padX;
+    for (let r = 0; r <= maxR; r++) {
+      const col = cols.get(r) || [];
+      rankW[r] = Math.max(...col.map((n) => n.w), 80);
+      rankCX[r] = curX + rankW[r] / 2;
+      curX += rankW[r] + (r < maxR ? gapX : 0);
+    }
+    const maxRows = Math.max(1, ...[...cols.values()].map((c) => c.length));
+    const fbCount = backEdges.size;
+    const W = Math.max(600, curX + padX);
+    const H = Math.max(230, padY * 2 + maxRows * 74 + (fbCount ? 64 : 0));
+    const baseY = padY + 34;
+
+    map.forEach((n) => {
+      n.cx = rankCX[n.rank];
+      n.cy = baseY + n.row * 76;
+    });
+
+    let out = arrowDef("bdArrow"), lblSvg = "", fbLane = 0;
+    edges.forEach((e) => {
+      const a = map.get(e.from), b = map.get(e.to);
+      if (!a || !b) return;
+      const isBack = backEdges.has(`${e.from}=>${e.to}`) || a.rank >= b.rank;
+      const dash = e.dashed ? ' stroke-dasharray="5 4"' : "";
+      const marker = e.directed === false ? "" : ' marker-end="url(#bdArrow)"';
+      if (!isBack && a.row === b.row) {
+        const x1 = a.cx + a.w / 2, x2 = b.cx - b.w / 2 - 2;
+        out += `<line x1="${x1.toFixed(1)}" y1="${a.cy.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${b.cy.toFixed(1)}" class="diag-edge"${dash}${marker}/>`;
+        if (e.label) {
+          const mx = (x1 + x2) / 2, my = a.cy - 18, lw = Math.ceil(measureTextPx(e.label, 11) + 12);
+          lblSvg += `<rect x="${(mx - lw / 2).toFixed(1)}" y="${(my - 10).toFixed(1)}" width="${lw}" height="18" rx="4" class="diag-edge-pill"/>` + svgTxt(mx, my + 2.5, esc(e.label), "diag-accent-label");
+        }
+      } else if (isBack) {
+        const dropY = baseY + maxRows * 72 + 24 + fbLane * 36;
+        fbLane++;
+        const x1 = a.cx, y1 = a.cy + a.h / 2, x2 = b.cx, y2 = b.cy + b.h / 2 + 2;
+        out += `<path d="M ${x1.toFixed(1)},${y1.toFixed(1)} L ${x1.toFixed(1)},${dropY.toFixed(1)} L ${x2.toFixed(1)},${dropY.toFixed(1)} L ${x2.toFixed(1)},${y2.toFixed(1)}" class="diag-edge"${dash}${marker}/>`;
+        if (e.label) {
+          const mx = (x1 + x2) / 2, lw = Math.ceil(measureTextPx(e.label, 11) + 12);
+          lblSvg += `<rect x="${(mx - lw / 2).toFixed(1)}" y="${(dropY - 10).toFixed(1)}" width="${lw}" height="19" rx="4" class="diag-edge-pill"/>` + svgTxt(mx, dropY + 3, esc(e.label), "diag-accent-label");
+        }
+      } else {
+        const x1 = a.cx + a.w / 2, y1 = a.cy, x2 = b.cx - b.w / 2 - 2, y2 = b.cy, mx = (x1 + x2) / 2;
+        out += `<path d="M ${x1.toFixed(1)},${y1.toFixed(1)} L ${mx.toFixed(1)},${y1.toFixed(1)} L ${mx.toFixed(1)},${y2.toFixed(1)} L ${x2.toFixed(1)},${y2.toFixed(1)}" class="diag-edge"${dash}${marker}/>`;
+        if (e.label) {
+          const ly = (y1 + y2) / 2, lw = Math.ceil(measureTextPx(e.label, 11) + 12);
+          lblSvg += `<rect x="${(mx - lw / 2).toFixed(1)}" y="${(ly - 10).toFixed(1)}" width="${lw}" height="18" rx="4" class="diag-edge-pill"/>` + svgTxt(mx, ly + 2.5, esc(e.label), "diag-accent-label");
+        }
+      }
+    });
+
+    map.forEach((n) => {
+      if (n.shape === "junction") {
+        out += `<g><circle cx="${n.cx.toFixed(1)}" cy="${n.cy.toFixed(1)}" r="20" class="diag-node-circle active"/><title>${esc(n.lbl)}</title>${svgTxt(n.cx, n.cy + 4.5, esc(n.lines[0]), "diag-node-text")}</g>`;
+      } else {
+        const x = n.cx - n.w / 2, y = n.cy - n.h / 2;
+        out += `<g><rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${n.w}" height="${n.h}" rx="7" class="diag-box"/><title>${esc(n.lbl)}</title>${svgMultilineText(n.cx, n.cy, n.lines, "diag-node-text", 17)}</g>`;
+      }
+    });
+
+    const svg = makeSvg(W, H, data.title || "Block Diagram");
+    svg.innerHTML = out + lblSvg;
+    return { svg, alt: `Block diagram with ${nodes.length} blocks and ${edges.length} connections` };
   }
 
   function renderHashTableSvg(data) {
@@ -641,9 +894,11 @@
       cache_mapping: () => renderCacheMappingSvg(data), cpu_datapath: () => renderCpuDatapathSvg(data),
       continuous_signal: () => renderSignalSvg(data, false), discrete_signal: () => renderSignalSvg(data, true), time_shift: () => renderSignalSvg(data, false),
     };
-    const built = ((kind === "graph" || kind === "block_diagram") && Array.isArray(data.nodes) && data.nodes.length)
-      ? renderGraphSvg(data)
-      : (BUILT[kind] ? BUILT[kind]() : renderProcessOrPipelineSvg(data, kind));
+    const built = (kind === "block_diagram" && Array.isArray(data.nodes) && data.nodes.length)
+      ? renderBlockDiagramSvg(data)
+      : (kind === "graph" && Array.isArray(data.nodes) && data.nodes.length)
+        ? renderGraphSvg(data)
+        : (BUILT[kind] ? BUILT[kind]() : renderProcessOrPipelineSvg(data, kind));
     mountDiagramViewport(container, data.title || kind.replace(/_/g, " "), data.caption, built.svg, built.alt);
   }
 
@@ -1042,7 +1297,7 @@
     const groups = Array.isArray(data?.groups) ? data.groups : [];
     const rankGroupExtraTop = new Map();
     groups.forEach((g) => {
-      const gNodes = (g.nodes || []).map((id) => nodeMap.get(id)).filter(Boolean);
+      const gNodes = (g.node_ids || g.nodes || []).map((id) => nodeMap.get(id)).filter(Boolean);
       if (gNodes.length) {
         const minR = Math.min(...gNodes.map((n) => n.rank));
         rankGroupExtraTop.set(minR, 28);
@@ -1118,7 +1373,7 @@
     let groupsSvg = "";
     const groupRects = [];
     groups.forEach((g) => {
-      const gNodes = (g.nodes || []).map((id) => nodeMap.get(id)).filter(Boolean);
+      const gNodes = (g.node_ids || g.nodes || []).map((id) => nodeMap.get(id)).filter(Boolean);
       if (!gNodes.length) return;
       const gx1 = Math.min(...gNodes.map((n) => n.cx - n.w / 2)) - 22;
       const gy1 = Math.min(...gNodes.map((n) => n.cy - n.h / 2)) - 34;

@@ -42,6 +42,7 @@ class OfficeSuiteTool:
     ACTION_SPECS = {
         "create": {"summary": "Create Office/PDF artifact", "required_params": ["doc_type", "filename"], "effect_category": SideEffectCategory.FILE_WRITE, "side_effects": "local_file_write", "risk_level": "medium", "permission_level": "auto", "safe_to_retry": False, "idempotency": "pre_commit_only"},
         "append": {"summary": "Append content to existing Word document", "required_params": ["doc_type", "filename"], "effect_category": SideEffectCategory.FILE_WRITE, "side_effects": "local_file_modify", "risk_level": "medium", "permission_level": "ask", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
+        "modify_slide": {"summary": "Modify a specific slide in an existing PowerPoint presentation", "required_params": ["doc_type", "filename"], "effect_category": SideEffectCategory.FILE_WRITE, "side_effects": "local_file_modify", "risk_level": "medium", "permission_level": "ask", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
         "edit_active_word": {"summary": "Edit currently open Word document via COM", "required_params": ["content"], "effect_category": SideEffectCategory.FILE_WRITE, "side_effects": "active_document_modify", "risk_level": "medium", "permission_level": "ask", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
     }
     PARAMETERS_SCHEMA = {
@@ -50,10 +51,23 @@ class OfficeSuiteTool:
         "properties": {
             "doc_type": {"type": "string", "enum": ["docx", "xlsx", "pptx", "pdf"]},
             "filename": {"type": "string", "description": "Output file path."},
-            "mode": {"type": "string", "enum": ["create", "append", "edit_active_word"]},
+            "mode": {"type": "string", "enum": ["create", "append", "modify_slide", "edit_active_word"]},
             "title": {"type": "string"},
             "content": {"type": "string", "description": "Full Markdown/table/slide content (no placeholders)."},
             "slide_count": {"type": "integer", "description": "Exact slide count for pptx."},
+            "slide_number": {"type": "integer", "description": "1-based slide index for modify_slide."},
+            "images": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "title": {"type": "string"},
+                        "caption": {"type": "string"},
+                    },
+                },
+                "description": "Validated rendered image files to embed.",
+            },
             "slides": {
                 "type": "array",
                 "items": {
@@ -82,6 +96,41 @@ class OfficeSuiteTool:
 
     def __init__(self, sandbox: Sandbox) -> None:
         self.sandbox = sandbox
+
+    def _collect_valid_images(self, raw_images: Any) -> list[dict[str, Any]]:
+        """Validate local image paths through sandbox rules before embedding into documents."""
+        if not isinstance(raw_images, list):
+            return []
+        valid: list[dict[str, Any]] = []
+        for item in raw_images[:6]:
+            if not isinstance(item, dict):
+                continue
+            raw_p = str(item.get("path") or "").strip()
+            if not raw_p:
+                continue
+            p = Path(raw_p)
+            if not p.is_absolute():
+                p = self.sandbox.resolve_safe_path(raw_p, default_dir=DOCUMENTS_DIR)
+            ok, _ = self.sandbox.validate_path(str(p), "read")
+            if not ok or not p.is_file() or p.stat().st_size <= 0:
+                continue
+            try:
+                from PIL import Image as PILImage
+
+                with PILImage.open(p) as im:
+                    w, h = im.size
+                if w <= 0 or h <= 0:
+                    continue
+            except Exception:
+                continue
+            valid.append({
+                "path": str(p),
+                "width": w,
+                "height": h,
+                "title": str(item.get("title") or p.stem)[:90],
+                "caption": str(item.get("caption") or item.get("title") or "")[:160],
+            })
+        return valid
 
     def execute(self, params: dict[str, Any]) -> ToolResult:
         doc_type = str(params.get("doc_type", "docx")).lower().strip()
@@ -383,11 +432,28 @@ class OfficeSuiteTool:
                 fr.font.color.rgb = RGBColor(120, 125, 118)
             self._render_structured_to_docx(doc, sdoc, include_title=True)
 
+        valid_imgs = self._collect_valid_images(params.get("images"))
+        if valid_imgs:
+            doc.add_heading("Visuals & Diagrams", level=2)
+            for im in valid_imgs:
+                cap = im.get("caption") or im.get("title")
+                if cap:
+                    cp = doc.add_paragraph()
+                    cp.paragraph_format.space_before = Pt(6)
+                    cp.paragraph_format.space_after = Pt(2)
+                    cr = cp.add_run(cap)
+                    cr.font.name = "Segoe UI"
+                    cr.font.size = Pt(10)
+                    cr.bold = True
+                    cr.font.color.rgb = RGBColor(46, 52, 46)
+                doc.add_picture(im["path"], width=Inches(6.1))
+
         doc.save(str(path))
         file_size = path.stat().st_size
 
         # Independent disk verification
         verify_doc = Document(str(path))
+        embedded_count = len(verify_doc.inline_shapes)
         body_texts = [p.text.strip() for p in verify_doc.paragraphs[2:] if p.text.strip()]
         for t in verify_doc.tables:
             for row in t.rows:
@@ -426,6 +492,7 @@ class OfficeSuiteTool:
                 "word_count": word_count,
                 "section_count": heading_count,
                 "table_count": len(verify_doc.tables),
+                "embedded_images": embedded_count,
                 "validation_status": "PASSED",
                 "app_opened": app_opened,
                 "window_title": window_title,
@@ -739,6 +806,8 @@ class OfficeSuiteTool:
         filename = str(params.get("filename") or "presentation.pptx").strip()
         if not filename.lower().endswith(".pptx"):
             filename += ".pptx"
+        if str(params.get("mode") or "").lower().strip() == "modify_slide":
+            return self._modify_pptx_slide(filename, params)
         title = str(params.get("title") or "").strip() or Path(filename).stem.replace("_", " ").title()
         content = str(params.get("content") or "")
         slides_input = params.get("slides")
@@ -902,16 +971,54 @@ class OfficeSuiteTool:
             if s_data.get("notes"):
                 slide.notes_slide.notes_text_frame.text = s_data["notes"]
 
+        valid_imgs = self._collect_valid_images(params.get("images"))
+        for img_idx, im in enumerate(valid_imgs, start=1):
+            v_slide = prs.slides.add_slide(blank)
+            v_bg = v_slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, 0, 0, Inches(13.333), Inches(7.5))
+            v_bg.fill.solid()
+            v_bg.fill.fore_color.rgb = BG
+            v_bg.line.fill.background()
+
+            vh = v_slide.shapes.add_textbox(Inches(1.0), Inches(0.5), Inches(11.3), Inches(0.65))
+            vhp = vh.text_frame.paragraphs[0]
+            vhp.text = im.get("title") or f"Figure {img_idx}"
+            vhp.font.name = "Segoe UI"
+            vhp.font.size = Pt(22)
+            vhp.font.bold = True
+            vhp.font.color.rgb = IVORY
+
+            max_w_in, max_h_in = 10.6, 5.2
+            asp = float(im["width"]) / float(max(1, im["height"]))
+            pic_w_in = max_w_in
+            pic_h_in = pic_w_in / asp
+            if pic_h_in > max_h_in:
+                pic_h_in = max_h_in
+                pic_w_in = pic_h_in * asp
+            pic_left = (13.333 - pic_w_in) / 2.0
+            pic_top = 1.35 + (max_h_in - pic_h_in) / 2.0
+            v_slide.shapes.add_picture(im["path"], Inches(pic_left), Inches(pic_top), width=Inches(pic_w_in), height=Inches(pic_h_in))
+
+            if im.get("caption"):
+                cap_box = v_slide.shapes.add_textbox(Inches(1.0), Inches(6.75), Inches(11.3), Inches(0.4))
+                cp = cap_box.text_frame.paragraphs[0]
+                cp.text = im["caption"]
+                cp.font.name = "Segoe UI"
+                cp.font.size = Pt(11)
+                cp.font.color.rgb = MUTED
+
         prs.save(str(path))
         file_size = path.stat().st_size
 
         verify_prs = Presentation(str(path))
         total_slides = len(verify_prs.slides)
+        pic_shapes = 0
         all_slide_text = []
         empty_slides = 0
         for s in verify_prs.slides:
             texts = [sh.text_frame.text.strip() for sh in s.shapes if sh.has_text_frame and sh.text_frame.text.strip()]
-            if not texts:
+            pics = sum(1 for sh in s.shapes if sh.shape_type == 13)
+            pic_shapes += pics
+            if not texts and pics == 0:
                 empty_slides += 1
             all_slide_text.extend(texts)
         joined = " ".join(all_slide_text)
@@ -936,6 +1043,7 @@ class OfficeSuiteTool:
                 "file_path": str(path),
                 "filename": path.name,
                 "slides": total_slides,
+                "embedded_images": pic_shapes,
                 "size": file_size,
                 "validation_status": "PASSED",
                 "app_opened": app_opened,
@@ -945,6 +1053,69 @@ class OfficeSuiteTool:
             verified=True,
             verification_summary=f"Reopened PPTX on disk: {total_slides} verified non-empty slides.",
             source_role="created_artifact",
+        )
+
+    def _modify_pptx_slide(self, filename: str, params: dict[str, Any]) -> ToolResult:
+        """Modify a specific slide in an existing PowerPoint presentation cleanly and verify on disk."""
+        from pptx import Presentation
+        from pptx.dml.color import RGBColor
+        from pptx.util import Pt
+
+        path = self.sandbox.resolve_safe_path(filename, default_dir=DOCUMENTS_DIR)
+        if not path.is_file():
+            return ToolResult(success=False, error=f"Presentation '{path.name}' not found on disk.")
+        slide_num = int(params.get("slide_number") or 1)
+        new_title = strip_inline_markdown(str(params.get("title") or "").strip())
+        raw_content = str(params.get("content") or "")
+        bullets = [
+            strip_inline_markdown(re.sub(r"^[\-\*•\d.\s]+", "", ln).strip())
+            for ln in raw_content.splitlines()
+            if ln.strip()
+        ]
+        prs = Presentation(str(path))
+        if slide_num < 1 or slide_num > len(prs.slides):
+            return ToolResult(success=False, error=f"Slide {slide_num} out of bounds (deck has {len(prs.slides)} slides).")
+
+        slide = prs.slides[slide_num - 1]
+        txt_shapes = [sh for sh in slide.shapes if sh.has_text_frame]
+        body_shapes = [sh for sh in txt_shapes if not sh.text_frame.text.strip().startswith(tuple(f"0{i}" for i in range(1, 10)))]
+        target_hdr = body_shapes[0] if body_shapes else (txt_shapes[0] if txt_shapes else None)
+        target_body = body_shapes[1] if len(body_shapes) > 1 else None
+
+        if target_hdr is not None and new_title:
+            hp = target_hdr.text_frame.paragraphs[0]
+            hp.text = new_title
+            hp.font.name = "Segoe UI"
+            hp.font.size = Pt(24)
+            hp.font.bold = True
+            hp.font.color.rgb = RGBColor(233, 229, 219)
+        if target_body is not None and bullets:
+            tf = target_body.text_frame
+            tf.clear()
+            for bi, b in enumerate(bullets[:7]):
+                cp = tf.paragraphs[0] if bi == 0 else tf.add_paragraph()
+                cp.text = f"•  {b}"
+                cp.font.name = "Segoe UI"
+                cp.font.size = Pt(15)
+                cp.font.color.rgb = RGBColor(233, 229, 219)
+
+        prs.save(str(path))
+        verify_prs = Presentation(str(path))
+        upd_texts = " ".join(sh.text_frame.text.strip() for sh in verify_prs.slides[slide_num - 1].shapes if sh.has_text_frame)
+        return ToolResult(
+            success=True,
+            output=f"Updated slide {slide_num} of '{path.name}' on disk.",
+            data={
+                "file_path": str(path),
+                "filename": path.name,
+                "slide_number": slide_num,
+                "slides": len(verify_prs.slides),
+                "updated_preview": upd_texts[:200],
+                "source_role": "modified_artifact",
+            },
+            verified=bool(upd_texts.strip()),
+            verification_summary=f"Reopened PPTX and verified updated text on slide {slide_num}.",
+            source_role="modified_artifact",
         )
 
     # ── PDF (.pdf) via ReportLab ──────────────────────────────────────────────
@@ -964,7 +1135,7 @@ class OfficeSuiteTool:
             from reportlab.lib.pagesizes import letter
             from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
             from reportlab.lib.units import inch
-            from reportlab.platypus import Paragraph, Preformatted, SimpleDocTemplate, Spacer, Table, TableStyle
+            from reportlab.platypus import Image as RLImage, Paragraph, Preformatted, SimpleDocTemplate, Spacer, Table, TableStyle
         except ImportError:
             return ToolResult(success=False, error="reportlab is not installed.")
 
@@ -1038,6 +1209,25 @@ class OfficeSuiteTool:
                     story.append(t)
                     story.append(Spacer(1, 0.12 * inch))
 
+        valid_imgs = self._collect_valid_images(params.get("images"))
+        if valid_imgs:
+            story.append(Spacer(1, 0.12 * inch))
+            story.append(safe_para("Visuals &amp; Diagrams", h2_style))
+            for im in valid_imgs:
+                cap = im.get("caption") or im.get("title")
+                if cap:
+                    story.append(safe_para(f"<b>{cap}</b>", body_style))
+                max_w = 6.2 * inch
+                max_h = 4.2 * inch
+                asp = float(im["width"]) / float(max(1, im["height"]))
+                draw_w = max_w
+                draw_h = draw_w / asp
+                if draw_h > max_h:
+                    draw_h = max_h
+                    draw_w = draw_h * asp
+                story.append(RLImage(im["path"], width=draw_w, height=draw_h))
+                story.append(Spacer(1, 0.14 * inch))
+
         doc = SimpleDocTemplate(str(path), pagesize=letter, title=sdoc.title)
         doc.build(story)
         file_size = path.stat().st_size
@@ -1061,7 +1251,7 @@ class OfficeSuiteTool:
         return ToolResult(
             success=True,
             output=f"Created and verified PDF '{path.name}' at {path} ({pages} pages, {len(extracted.split())} words, {file_size:,} bytes).",
-            data={"file_path": str(path), "filename": path.name, "pages": pages, "size": file_size, "validation_status": "PASSED", "app_opened": app_opened, "source_role": "created_artifact"},
+            data={"file_path": str(path), "filename": path.name, "pages": pages, "embedded_images": len(valid_imgs), "size": file_size, "validation_status": "PASSED", "app_opened": app_opened, "source_role": "created_artifact"},
             verified=True,
             verification_summary=f"Reopened PDF on disk: {pages} pages, {len(extracted.split())} words.",
             source_role="created_artifact",

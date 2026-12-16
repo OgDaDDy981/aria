@@ -159,7 +159,7 @@ def classify_action_effect(
     if tool_name == "office_suite":
         return SideEffectCategory.FILE_WRITE
     if tool_name in ("app_launcher", "desktop_automation"):
-        if act in ("list_windows", "inspect_controls", "capture_and_read"):
+        if act in ("list_windows", "inspect_controls", "capture_and_read", "som_inspect"):
             return SideEffectCategory.READ_ONLY
         if act in ("open_app", "focus_window", "arrange_window"):
             return SideEffectCategory.NAVIGATION
@@ -167,8 +167,8 @@ def classify_action_effect(
             return SideEffectCategory.PROCESS_CONTROL
         if act in ("whatsapp_message", "send_whatsapp"):
             return SideEffectCategory.EXTERNAL_TRANSMIT if p.get("send_now", False) else SideEffectCategory.UI_INPUT
-        if act == "click_control":
-            ctrl = str(p.get("control_name") or "").strip()
+        if act in ("click_control", "som_click"):
+            ctrl = str(p.get("control_name") or p.get("name") or ctx.get("target_label") or "").strip()
             if _CONSEQUENTIAL_CONTROL_RE.search(ctrl):
                 return SideEffectCategory.EXTERNAL_TRANSMIT
             if not ctrl or _AMBIGUOUS_CONTROL_RE.match(ctrl):
@@ -188,7 +188,7 @@ def classify_action_effect(
         if act == "dismiss_dialog":
             return SideEffectCategory.UI_INPUT
     if tool_name == "browser_control":
-        if act in ("search_extract", "extract_page", "get_state", "screenshot"):
+        if act in ("search_extract", "extract_page", "get_state", "screenshot", "som_inspect"):
             return SideEffectCategory.READ_ONLY
         if act in ("navigate", "open_url", "search_site", "scroll", "wait_for", "switch_tab", "search_and_select", "close"):
             return SideEffectCategory.NAVIGATION
@@ -202,7 +202,7 @@ def classify_action_effect(
             return SideEffectCategory.UI_INPUT
         if act == "fill":
             return SideEffectCategory.EXTERNAL_TRANSMIT if (p.get("submit") or p.get("press_enter")) and not ctx.get("focused_is_search") else SideEffectCategory.UI_INPUT
-        if act == "click":
+        if act in ("click", "som_click"):
             el_id = str(p.get("element_id") or "").strip()
             el_map = ctx.get("interactive_elements") if isinstance(ctx.get("interactive_elements"), dict) else {}
             el_meta = el_map.get(el_id) if el_id else {}
@@ -697,7 +697,8 @@ class SecurityEngine:
                 vr = self.validate_app_launch(app)
                 vr.effect_category = SideEffectCategory.NAVIGATION
                 return vr
-            if action == "click_control":
+            if action in ("click_control", "som_click"):
+                ctrl = str(params.get("control_name") or params.get("name") or ctx.get("target_label") or "").strip()
                 is_conseq_ctrl = bool(_CONSEQUENTIAL_CONTROL_RE.search(ctrl))
                 is_ambig_ctrl = (not ctrl) or bool(_AMBIGUOUS_CONTROL_RE.match(ctrl))
                 if is_conseq_ctrl or is_ambig_ctrl:
@@ -760,7 +761,7 @@ class SecurityEngine:
                     effect_category=SideEffectCategory.EXTERNAL_TRANSMIT,
                 )
 
-            if action == "click":
+            if action in ("click", "som_click"):
                 is_conseq = bool(params.get("submit")) or bool(_CONSEQUENTIAL_CONTROL_RE.search(target_desc))
                 unknown_ref = bool(el_id and el_map and el_id not in el_map)
                 is_unlabeled = not resolved_name

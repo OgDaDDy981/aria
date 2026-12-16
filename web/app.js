@@ -97,7 +97,60 @@
     }
   }
 
-  function runCodeSnippetInAria(codeText, lang) {
+  async function runCodeSnippetInAria(codeText, lang, wrapEl = null) {
+    const cleanLang = String(lang || "python").toLowerCase().trim();
+    const runnable = ["python", "py", "c", "c++", "cpp"].includes(cleanLang);
+    if (runnable) {
+      let outBox = wrapEl?.querySelector(".code-run-output");
+      if (wrapEl && !outBox) {
+        outBox = document.createElement("div");
+        outBox.className = "code-run-output";
+        wrapEl.appendChild(outBox);
+      }
+      if (outBox) outBox.innerHTML = `<span class="code-run-status running">Running in sandbox…</span>`;
+      try {
+        let res = await api("/api/code/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code: codeText, language: cleanLang }),
+        });
+        if (res?.requires_approval) {
+          const ok = await confirmDialog(
+            "Sandbox Code Execution",
+            res.reason || "Allow executing this code snippet inside ARIA's workspace sandbox?"
+          );
+          if (!ok) {
+            if (outBox) outBox.innerHTML = `<span class="code-run-status err">Execution cancelled by user.</span>`;
+            return;
+          }
+          res = await api("/api/code/run", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ code: codeText, language: cleanLang, confirmed: true }),
+          });
+        }
+        const statusCls = res.success ? "ok" : "err";
+        const statusTxt = res.success ? "Exit 0 (Sandbox)" : "Failed";
+        const bodyTxt = res.success ? (res.output || "(no stdout)") : (res.error || res.output || "Execution failed.");
+        if (outBox) {
+          outBox.innerHTML =
+            `<div class="code-run-head"><span class="code-run-status ${statusCls}">${esc(statusTxt)}</span>` +
+            `<button type="button" class="tiny-btn act-dismiss-run">Hide</button></div>` +
+            `<pre class="code-run-pre">${esc(bodyTxt)}</pre>`;
+          outBox.querySelector(".act-dismiss-run")?.addEventListener("click", () => outBox.remove());
+        } else {
+          toast(res.success ? "Code ran cleanly." : (res.error || "Execution failed."), res.success ? "ok" : "err");
+        }
+        return;
+      } catch (e) {
+        if (outBox) {
+          outBox.innerHTML = `<span class="code-run-status err">${esc(e.message || "Sandbox run failed")}</span>`;
+          return;
+        }
+        toast(e.message || "Sandbox run failed", "err");
+        return;
+      }
+    }
     if (state.isExecuting) {
       toast("A task is already running. Wait or stop it first.", "err");
       return;
@@ -1056,7 +1109,14 @@
     state.activeEventSource = es;
 
     let streamTimer = null;
+    let streamRafId = 0;
+    let lastStreamFlushMs = 0;
     let completed = false;
+
+    function cancelStreamSchedule() {
+      if (streamTimer) { clearTimeout(streamTimer); streamTimer = null; }
+      if (streamRafId) { cancelAnimationFrame(streamRafId); streamRafId = 0; }
+    }
 
     function flushStreamMarkdown(isStreaming) {
       const convId = st.convId || state.activeTask?.conversation_id || "";
@@ -1162,15 +1222,28 @@
         st.text += evt.delta || "";
         if (isViewingThisConv) {
           ensureLiveAssistantCardForTask(taskId, convId);
-          if (!streamTimer) {
-            streamTimer = setTimeout(() => {
-              streamTimer = null;
-              flushStreamMarkdown(true);
-            }, 80);
+          if (!streamRafId && !streamTimer) {
+            const elapsed = performance.now() - lastStreamFlushMs;
+            if (elapsed >= 45) {
+              streamRafId = requestAnimationFrame(() => {
+                streamRafId = 0;
+                lastStreamFlushMs = performance.now();
+                flushStreamMarkdown(true);
+              });
+            } else {
+              streamTimer = setTimeout(() => {
+                streamTimer = null;
+                streamRafId = requestAnimationFrame(() => {
+                  streamRafId = 0;
+                  lastStreamFlushMs = performance.now();
+                  flushStreamMarkdown(true);
+                });
+              }, Math.max(16, 45 - elapsed));
+            }
           }
         }
       } else if (evt.type === "answer_completed") {
-        if (streamTimer) { clearTimeout(streamTimer); streamTimer = null; }
+        cancelStreamSchedule();
         st.finalAnswer = evt.content || st.text;
         if (st.finalAnswer) st.text = st.finalAnswer;
         if (Array.isArray(evt.components) && evt.components.length && !st.components.length) {
@@ -1242,7 +1315,7 @@
         }
       } else if (evt.type === "complete" || evt.type === "task_cancelled") {
         completed = true;
-        if (streamTimer) { clearTimeout(streamTimer); streamTimer = null; }
+        cancelStreamSchedule();
         es.close();
         if (state.activeStreamTaskId !== taskId) return;
         const modelLabel = evt.model || st.model || state.activeTask?.model_used || "ARIA";
@@ -1319,6 +1392,7 @@
               attachments: attList,
               contract: evt.contract || null,
               verification: evt.verification || null,
+              timings: evt.timings || null,
               sources: evt.verification?.sources || evt.contract?.sources || [],
               coverage: evt.verification?.coverage || evt.contract?.coverage || null,
               command: cmdLabel,
@@ -1338,6 +1412,7 @@
               attachments: attList,
               contract: evt.contract || null,
               verification: evt.verification || null,
+              timings: evt.timings || null,
               sources: evt.verification?.sources || evt.contract?.sources || [],
               coverage: evt.verification?.coverage || evt.contract?.coverage || null,
               command: cmdLabel,
@@ -1699,6 +1774,7 @@
               widgetState: meta.widget_state || null,
               contract: meta.contract || null,
               verification: meta.verification || null,
+              timings: meta.timings || null,
               renderAck: meta.render_ack || null,
               sources: meta.verification?.sources || meta.contract?.sources || [],
               coverage: meta.verification?.coverage || meta.contract?.coverage || null,
@@ -1806,10 +1882,25 @@
         return;
       }
       el.innerHTML = state.workflows
-        .map((w) => `<div class="rail-item"><button type="button" class="rail-item-title run-wf" style="background:none;border:none;color:inherit;text-align:left;cursor:pointer" data-cmd="${esc(w.command_template)}" title="${esc(w.description || w.command_template)}">${esc(w.name)}</button><button type="button" class="tiny-btn del-wf" data-id="${esc(w.id)}" data-name="${esc(w.name)}" title="Delete">✕</button></div>`)
+        .map((w) => {
+          const stepCnt = Array.isArray(w.steps) ? w.steps.length : 0;
+          const badge = stepCnt > 0
+            ? `<span class="wf-badge" title="${w.auto_learned ? "Learned verified routine" : "Saved routine"}">${stepCnt} step${stepCnt > 1 ? "s" : ""}${Number(w.success_count || 0) > 1 ? ` · ${w.success_count}×` : ""}</span>`
+            : "";
+          return `<div class="rail-item"><button type="button" class="rail-item-title run-wf" style="background:none;border:none;color:inherit;text-align:left;cursor:pointer" data-id="${esc(w.id)}" data-cmd="${esc(w.command_template)}" title="${esc(w.description || w.command_template)}">${esc(w.name)}</button>${badge}<button type="button" class="tiny-btn del-wf" data-id="${esc(w.id)}" data-name="${esc(w.name)}" title="Delete">✕</button></div>`;
+        })
         .join("");
       el.querySelectorAll(".run-wf").forEach((b) => {
-        b.onclick = () => executeCommand(b.dataset.cmd);
+        b.onclick = () => {
+          const cmd = b.dataset.cmd || "";
+          if (/\{[a-zA-Z0-9_]+\}/.test(cmd)) {
+            $("#command-input").value = cmd;
+            $("#command-input").focus();
+            toast("Fill bracketed parameter(s) and press Send.");
+          } else {
+            executeCommand(cmd);
+          }
+        };
       });
       el.querySelectorAll(".del-wf").forEach((b) => {
         b.onclick = async () => {

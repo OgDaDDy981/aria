@@ -42,11 +42,13 @@ class DesktopAutomationTool:
         "list_windows": {"read_only": True, "effect_category": SideEffectCategory.READ_ONLY, "safe_to_retry": True, "idempotent": True},
         "inspect_controls": {"read_only": True, "effect_category": SideEffectCategory.READ_ONLY, "safe_to_retry": True, "idempotent": True, "required_params": ["app_name"]},
         "capture_and_read": {"read_only": True, "effect_category": SideEffectCategory.READ_ONLY, "safe_to_retry": True, "idempotent": True},
+        "som_inspect": {"read_only": True, "effect_category": SideEffectCategory.READ_ONLY, "safe_to_retry": True, "idempotent": True},
         "open_app": {"read_only": False, "effect_category": SideEffectCategory.NAVIGATION, "safe_to_retry": True, "idempotent": True, "required_params": ["app_name"]},
         "focus_window": {"read_only": False, "effect_category": SideEffectCategory.NAVIGATION, "safe_to_retry": True, "idempotent": True, "required_params": ["app_name"]},
         "arrange_window": {"read_only": False, "effect_category": SideEffectCategory.NAVIGATION, "safe_to_retry": True, "idempotent": True, "required_params": ["arrangement"]},
         "close_app": {"read_only": False, "effect_category": SideEffectCategory.PROCESS_CONTROL, "safe_to_retry": False, "idempotent": False, "required_params": ["app_name"]},
         "click_control": {"read_only": False, "effect_category": SideEffectCategory.AMBIGUOUS_INTERACTIVE, "safe_to_retry": False, "idempotent": False, "required_params": ["app_name", "control_name"]},
+        "som_click": {"read_only": False, "effect_category": SideEffectCategory.AMBIGUOUS_INTERACTIVE, "safe_to_retry": False, "idempotent": False, "required_params": ["som_index"]},
         "type_text": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "safe_to_retry": False, "idempotent": False, "required_params": ["content"]},
         "shortcut": {"read_only": False, "effect_category": SideEffectCategory.AMBIGUOUS_INTERACTIVE, "safe_to_retry": False, "idempotent": False, "required_params": ["shortcut"]},
         "dismiss_dialog": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "safe_to_retry": False, "idempotent": False},
@@ -61,6 +63,7 @@ class DesktopAutomationTool:
                 "enum": [
                     "open_app", "close_app", "list_windows", "focus_window",
                     "arrange_window", "inspect_controls", "click_control",
+                    "som_inspect", "som_click",
                     "type_text", "shortcut", "dismiss_dialog",
                     "capture_and_read", "whatsapp_message",
                 ],
@@ -68,6 +71,7 @@ class DesktopAutomationTool:
             },
             "app_name": {"type": "string", "description": "App name (notepad, calc, winword, chrome)."},
             "control_name": {"type": "string", "description": "UIA control name."},
+            "som_index": {"type": "integer", "description": "Set-of-Mark target index (#N) from som_inspect."},
             "content": {"type": "string", "description": "Text to type/paste."},
             "shortcut": {"type": "string", "description": "Shortcut (e.g. 'ctrl+s')."},
             "arrangement": {"type": "string", "enum": ["maximize", "minimize", "restore", "left", "right"]},
@@ -83,6 +87,7 @@ class DesktopAutomationTool:
         self._cancel_event: Optional[threading.Event] = None
         self._app_cache: dict[str, str] = self._load_cache()
         self._last_uia_snapshots: dict[str, dict[str, Any]] = {}
+        self._last_som_marks: list[dict[str, Any]] = []
 
     @staticmethod
     def _load_cache() -> dict[str, str]:
@@ -110,6 +115,8 @@ class DesktopAutomationTool:
             "arrange_window": self._arrange_window,
             "inspect_controls": self._inspect_controls,
             "click_control": self._click_control,
+            "som_inspect": self._som_inspect,
+            "som_click": self._som_click,
             "type_text": self._type_text,
             "shortcut": self._send_shortcut,
             "dismiss_dialog": self._dismiss_dialog,
@@ -613,6 +620,30 @@ class DesktopAutomationTool:
 
     # ── Priority 5: On-Demand Cropped Screen Inspection (Temp Screenshot Deleted) ─
 
+    def _grab_window_crop(self, app_name: str) -> tuple[Any, tuple[int, int, int, int] | None, tuple[float, float], int, int]:
+        """Capture window-cropped PIL RGB image and coordinate mapping cleanly in memory."""
+        from PIL import ImageGrab
+
+        bbox = None
+        if app_name:
+            w = find_window_by_pattern(app_name)
+            if w:
+                force_activate_window(w)
+                time.sleep(0.2)
+                if w.width > 50 and w.height > 50:
+                    bbox = (max(0, int(w.left)), max(0, int(w.top)), int(w.left + w.width), int(w.top + w.height))
+        img = ImageGrab.grab(bbox=bbox)
+        orig_w, orig_h = img.size
+        img.thumbnail((1280, 720))
+        new_w, new_h = img.size
+        if img.mode in ("RGBA", "P"):
+            img = img.convert("RGB")
+        off_x = bbox[0] if bbox else 0
+        off_y = bbox[1] if bbox else 0
+        scale_x = (new_w / float(orig_w)) if orig_w > 0 else 1.0
+        scale_y = (new_h / float(orig_h)) if orig_h > 0 else 1.0
+        return img, bbox, (scale_x, scale_y), off_x, off_y
+
     def _capture_and_read(self, params: dict[str, Any]) -> ToolResult:
         app_name = str(params.get("app_name") or "").strip()
         objective = str(params.get("objective") or "Describe the visible UI controls and text.").strip()
@@ -620,24 +651,9 @@ class DesktopAutomationTool:
             return ToolResult(success=False, error="InferenceManager unavailable for visual inspection.")
 
         try:
-            from PIL import ImageGrab
             import io
 
-            bbox = None
-            if app_name:
-                w = find_window_by_pattern(app_name)
-                if w:
-                    force_activate_window(w)
-                    time.sleep(0.25)
-                    if w.width > 50 and w.height > 50:
-                        bbox = (max(0, w.left), max(0, w.top), w.left + w.width, w.top + w.height)
-
-            img = ImageGrab.grab(bbox=bbox)
-            img.thumbnail((1280, 720))
-            if img.mode in ("RGBA", "P"):
-                img = img.convert("RGB")
-
-            # Save briefly only if debugging, delete immediately after encoding
+            img, bbox, _, _, _ = self._grab_window_crop(app_name)
             buf = io.BytesIO()
             img.save(buf, format="JPEG", quality=82)
             resp = self.inference.generate_vision(objective, buf.getvalue(), cancel_event=self._cancel_event)
@@ -646,6 +662,122 @@ class DesktopAutomationTool:
             return ToolResult(success=True, output=resp.text.strip(), data={"cropped": bbox is not None}, verified=True)
         except Exception as e:
             return ToolResult(success=False, error=f"Screen capture failed: {e}")
+
+    def _som_inspect(self, params: dict[str, Any]) -> ToolResult:
+        """On-demand Set-of-Mark numbered overlay for UIA/custom desktop controls without persistent files."""
+        app_name = str(params.get("app_name") or "").strip()
+        objective = str(params.get("objective") or "").strip()
+        try:
+            import io
+            from core.som import format_som_legend, query_som_recommendation, render_som_overlay
+
+            img, bbox, (sx, sy), off_x, off_y = self._grab_window_crop(app_name)
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            regions: list[dict[str, Any]] = []
+
+            try:
+                uia_win = None
+                if app_name:
+                    uia_win, _ = self._connect_uia_window(app_name)
+                if uia_win:
+                    for ch in uia_win.descendants()[:120]:
+                        if len(regions) >= 36:
+                            break
+                        if not self._is_uia_visible_enabled(ch):
+                            continue
+                        ctype = getattr(ch.element_info, "control_type", "") or "control"
+                        if ctype not in ("Button", "MenuItem", "TabItem", "Edit", "Document", "CheckBox", "RadioButton", "ComboBox", "Hyperlink", "ListItem", "Custom"):
+                            continue
+                        rect = ch.rectangle()
+                        rx1 = (rect.left - off_x) * sx
+                        ry1 = (rect.top - off_y) * sy
+                        rx2 = (rect.right - off_x) * sx
+                        ry2 = (rect.bottom - off_y) * sy
+                        if (rx2 - rx1) < 6 or (ry2 - ry1) < 6:
+                            continue
+                        regions.append({
+                            "id": f"uia-{len(regions) + 1}",
+                            "role": str(ctype),
+                            "name": self._safe_uia_text(ch),
+                            "bbox": [rx1, ry1, rx2, ry2],
+                            "screen_center": [int((rect.left + rect.right) / 2), int((rect.top + rect.bottom) / 2)],
+                        })
+            except Exception:
+                pass
+
+            annotated_png, marks = render_som_overlay(buf.getvalue(), regions)
+            for m, r in zip(marks, regions):
+                if "screen_center" in r:
+                    m["screen_center"] = r["screen_center"]
+                else:
+                    cx, cy = m["center"]
+                    m["screen_center"] = [int(off_x + cx / (sx or 1.0)), int(off_y + cy / (sy or 1.0))]
+                m["app_name"] = app_name
+            self._last_som_marks = marks
+
+            rec = {"index": None, "reason": ""}
+            if self.inference and objective and marks:
+                rec = query_som_recommendation(self.inference, annotated_png, marks, objective, cancel_event=self._cancel_event)
+            legend = format_som_legend(marks)
+            head = f"Desktop Set-of-Mark targets ({len(marks)} regions)" + (f" for {app_name}" if app_name else "") + ":"
+            if rec.get("index"):
+                head += f"\nRecommended Mark: [{rec['index']}]" + (f" ({rec['reason']})" if rec.get("reason") else "")
+            return ToolResult(
+                success=True,
+                output=f"{head}\n{legend or '(No clickable UIA rectangles captured in view.)'}",
+                data={
+                    "app_name": app_name,
+                    "cropped": bbox is not None,
+                    "marks": marks,
+                    "mark_count": len(marks),
+                    "recommended_index": rec.get("index"),
+                    "recommended_reason": rec.get("reason", ""),
+                    "temporary_in_memory": True,
+                },
+                verified=bool(marks),
+            )
+        except Exception as e:
+            return ToolResult(success=False, error=f"Desktop Set-of-Mark inspection failed: {e}")
+
+    def _som_click(self, params: dict[str, Any]) -> ToolResult:
+        """Click a desktop control selected by Set-of-Mark index #N from som_inspect."""
+        try:
+            idx = int(params.get("som_index") or 0)
+        except Exception:
+            return ToolResult(success=False, error="Valid integer 'som_index' is required.")
+        mark = next((m for m in self._last_som_marks if int(m.get("index", 0)) == idx), None)
+        if not mark:
+            return ToolResult(success=False, error=f"Set-of-Mark index [{idx}] not found; call som_inspect first.")
+
+        app_name = str(params.get("app_name") or mark.get("app_name") or "").strip()
+        if app_name and mark.get("name"):
+            res = self._click_control({"app_name": app_name, "control_name": mark["name"]})
+            if res.success:
+                res.data["som_index"] = idx
+                return res
+
+        try:
+            if app_name:
+                w = find_window_by_pattern(app_name)
+                if w and not self._verify_foreground_window(w):
+                    return ToolResult(success=False, error=f"Could not verify foreground focus on '{app_name}' before Set-of-Mark click.")
+            import pyautogui
+            sx, sy = mark.get("screen_center") or mark["center"]
+            pyautogui.click(int(sx), int(sy))
+            return ToolResult(
+                success=True,
+                output=f"Clicked desktop SoM [{idx}] ({mark.get('name') or mark.get('role')}) @({sx},{sy}).",
+                data={
+                    "som_index": idx,
+                    "control_name": mark.get("name") or "",
+                    "state_changed": True,
+                    "evidence_level": "input_issued",
+                },
+                verified=False,
+            )
+        except Exception as e:
+            return ToolResult(success=False, error=f"Desktop SoM click failed: {e}")
 
     # ── Priority 6: Verified Keyboard/Mouse Fallback ──────────────────────────
 

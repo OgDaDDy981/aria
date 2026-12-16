@@ -588,6 +588,13 @@ class AriaDatabase:
             self._ensure_column(conn, "conversations", "draft_text", "TEXT DEFAULT ''")
             self._ensure_column(conn, "conversations", "parent_conv_id", "TEXT DEFAULT ''")
             self._ensure_column(conn, "conversations", "branch_point_msg_id", "INTEGER DEFAULT 0")
+            self._ensure_column(conn, "conversations", "rolling_state_json", "TEXT DEFAULT '{}'")
+            self._ensure_column(conn, "workflows", "steps_json", "TEXT DEFAULT '[]'")
+            self._ensure_column(conn, "workflows", "params_schema_json", "TEXT DEFAULT '[]'")
+            self._ensure_column(conn, "workflows", "trigger_pattern", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "workflows", "last_verified_at", "REAL DEFAULT 0")
+            self._ensure_column(conn, "workflows", "success_count", "INTEGER DEFAULT 0")
+            self._ensure_column(conn, "workflows", "auto_learned", "INTEGER DEFAULT 0")
             self._ensure_column(conn, "tasks", "conversation_id", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "tasks", "current_operation", "TEXT DEFAULT ''")
             self._ensure_column(conn, "tasks", "verification_json", "TEXT DEFAULT '{}'")
@@ -1556,6 +1563,10 @@ class AriaDatabase:
                 return slice_txt[:nl].rstrip() + "\n[...]"
             return slice_txt.rstrip() + "..."
 
+        compacted_session_state: dict[str, Any] = {}
+        latest_assistant_output = ""
+        latest_assistant_topic = ""
+        latest_assistant_components: list[dict[str, Any]] = []
         if conversation_id:
             with self._lock:
                 conn = self._connect()
@@ -1567,10 +1578,26 @@ class AriaDatabase:
                         "LEFT JOIN tasks t ON m.task_id = t.id "
                         "WHERE m.conversation_id = ? "
                         "ORDER BY m.id DESC LIMIT ?",
-                        (conversation_id, max_history_turns * 4 + 8),
+                        (conversation_id, max(48, max_history_turns * 6 + 12)),
+                    ).fetchall()
+                    conv_row = conn.execute(
+                        "SELECT rolling_state_json FROM conversations WHERE id = ?",
+                        (conversation_id,),
+                    ).fetchone()
+                    conv_arts = conn.execute(
+                        "SELECT name, file_path, artifact_type, verified FROM artifacts "
+                        "WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 12",
+                        (conversation_id,),
                     ).fetchall()
                 finally:
                     conn.close()
+            if conv_row:
+                try:
+                    persisted_roll = json.loads(conv_row["rolling_state_json"] or "{}")
+                    if isinstance(persisted_roll, dict):
+                        compacted_session_state.update(persisted_roll)
+                except Exception:
+                    pass
 
             ordered = list(reversed(rows))
             failed_task_ids: set[str] = set()
@@ -1703,7 +1730,7 @@ class AriaDatabase:
                     break
                 meta = item["metadata"]
                 ctr = meta.get("contract") or {}
-                topic_hint = str(ctr.get("topic") or "").strip() if isinstance(ctr, dict) else ""
+                topic_hint = str((ctr.get("topic") if isinstance(ctr, dict) else "") or meta.get("topic") or "").strip()
                 comp_anchors: list[dict[str, str]] = []
                 equations: list[str] = []
                 for comp in (meta.get("components") or [])[:4]:
@@ -1728,8 +1755,8 @@ class AriaDatabase:
                         if isinstance(sr, dict) and sr.get("expression"):
                             equations.append(str(sr["expression"])[:120])
 
-                for m_eq in re.findall(r"(?:[A-Za-z_][A-Za-z0-9_]*\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\s*\)|[yY])\s*=\s*[^\n,;]{2,80}", snippet)[:3]:
-                    eq_clean = m_eq.strip()
+                for m_eq in re.findall(r"(?:[A-Za-z_][A-Za-z0-9_]*\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\s*\)|[yY])\s*=\s*[^\n,;`$]{2,80}", snippet)[:3]:
+                    eq_clean = re.sub(r"[$`.\s]+$", "", m_eq).strip()
                     if eq_clean and eq_clean not in equations:
                         equations.append(eq_clean[:120])
 
@@ -1793,6 +1820,13 @@ class AriaDatabase:
                     }
                 )
 
+                if item["role"] == "assistant" and not latest_assistant_output:
+                    latest_assistant_output = str(item["content"] or "")[:2400]
+                    latest_assistant_topic = topic_hint or str(ctr.get("subject") or "").strip() if isinstance(ctr, dict) else ""
+                    latest_assistant_components = [
+                        c for c in (meta.get("components") or [])[:3] if isinstance(c, dict)
+                    ]
+
                 if item["role"] == "assistant" and not referenced_artifacts:
                     for comp in (meta.get("components") or [])[:2]:
                         if isinstance(comp, dict) and comp.get("type"):
@@ -1804,17 +1838,78 @@ class AriaDatabase:
                                     "topic": topic_hint,
                                 }
                             )
-                    for art in (meta.get("artifacts") or [])[:2]:
-                        if isinstance(art, dict) and (art.get("name") or art.get("path")):
+                    for art in (meta.get("artifacts") or [])[:3]:
+                        if isinstance(art, dict) and (art.get("name") or art.get("path") or art.get("file_path")):
+                            ap_val = str(art.get("path") or art.get("file_path") or "")
                             referenced_artifacts.append(
                                 {
                                     "kind": "file",
-                                    "name": str(art.get("name") or art.get("path") or ""),
+                                    "name": str(art.get("name") or (Path(ap_val).name if ap_val else "") or ""),
+                                    "path": ap_val,
+                                    "artifact_type": str(art.get("artifact_type") or (Path(ap_val).suffix.lstrip(".") if ap_val else "")),
                                 }
                             )
 
             history_messages = list(reversed(selected_rev))
             structured_anchors = list(reversed(anchors_rev))
+
+            # Populate missing disk artifact paths from conversation artifacts table
+            existing_paths = {str(r.get("path") or "") for r in referenced_artifacts if r.get("path")}
+            for ar in locals().get("conv_arts", []) or []:
+                fpath = str(ar["file_path"] or "")
+                if fpath and fpath not in existing_paths:
+                    referenced_artifacts.append({
+                        "kind": "file",
+                        "name": str(ar["name"] or Path(fpath).name),
+                        "path": fpath,
+                        "artifact_type": str(ar["artifact_type"] or ""),
+                        "verified": bool(ar["verified"]),
+                    })
+                    existing_paths.add(fpath)
+
+            # Rolling compaction for older clean turns omitted by recent turn/token cap
+            kept_ids = {int(m["id"]) for m in history_messages}
+            older_rows = [it for it in clean_rows if int(it["id"]) not in kept_ids]
+            if older_rows:
+                early_reqs: list[str] = []
+                early_entities: list[str] = []
+                early_topics: list[str] = []
+                for oit in older_rows:
+                    txt = re.sub(r"\s+", " ", str(oit.get("content") or "")).strip()
+                    if oit["role"] == "user" and txt:
+                        early_reqs.append(txt[:160])
+                        for ent_tok in re.findall(r"(?:[A-Za-z0-9_.\-]+\.(?:py|c|cpp|pdf|docx|xlsx|pptx|csv|json)|https?://\S+)", txt):
+                            if ent_tok not in early_entities:
+                                early_entities.append(ent_tok[:80])
+                    ometa = oit.get("metadata") or {}
+                    octr = ometa.get("contract") if isinstance(ometa.get("contract"), dict) else {}
+                    otop = str(octr.get("topic") or octr.get("subject") or "").strip()
+                    if otop and otop not in early_topics:
+                        early_topics.append(otop[:64])
+                    for art in (ometa.get("artifacts") or [])[:2]:
+                        if isinstance(art, dict) and (art.get("path") or art.get("name")):
+                            ap_val = str(art.get("path") or "")
+                            if ap_val and ap_val not in existing_paths:
+                                referenced_artifacts.append({
+                                    "kind": "file",
+                                    "name": str(art.get("name") or Path(ap_val).name),
+                                    "path": ap_val,
+                                })
+                                existing_paths.add(ap_val)
+                compacted_session_state.update({
+                    "compacted_turns_count": len(older_rows),
+                    "early_requirements": early_reqs[-4:],
+                    "active_entities": early_entities[:8],
+                    "prior_topics": early_topics[-4:],
+                })
+
+            if compacted_session_state or latest_assistant_output:
+                compacted_session_state.setdefault("active_topic", last_valid_topic)
+                compacted_session_state.setdefault("active_attachments", [a.get("name") or a.get("path") for a in active_attachments[:4]])
+                compacted_session_state.setdefault("recent_artifacts", [
+                    {"name": r.get("name") or r.get("title") or "", "path": r.get("path") or ""}
+                    for r in referenced_artifacts[:4]
+                ])
 
         return {
             "memories": memories,
@@ -1823,9 +1918,35 @@ class AriaDatabase:
             "active_attachments": active_attachments,
             "prior_document_context": prior_document_context,
             "structured_anchors": structured_anchors,
+            "compacted_session_state": compacted_session_state,
+            "latest_assistant_output": locals().get("latest_assistant_output", ""),
+            "latest_assistant_topic": locals().get("latest_assistant_topic", ""),
+            "latest_assistant_components": locals().get("latest_assistant_components", []),
             "last_valid_topic": last_valid_topic,
             "token_budget": token_budget,
         }
+
+    def update_conversation_rolling_state(self, conversation_id: str, state: dict[str, Any]) -> None:
+        """Persist compact rolling session state on a conversation without touching existing history rows."""
+        if not conversation_id or not isinstance(state, dict):
+            return
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT rolling_state_json FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+            if not row:
+                return
+            try:
+                cur = json.loads(row["rolling_state_json"] or "{}")
+                if not isinstance(cur, dict):
+                    cur = {}
+            except Exception:
+                cur = {}
+            for k, v in state.items():
+                if v not in (None, "", [], {}):
+                    cur[k] = v
+            conn.execute(
+                "UPDATE conversations SET rolling_state_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(cur)[:6000], time.time(), conversation_id),
+            )
 
     def get_selective_prompt_context(
         self,
@@ -2087,22 +2208,169 @@ class AriaDatabase:
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM memories")
 
-    # ── Workflows ─────────────────────────────────────────────────────────────
+    # ── Workflows & Procedural Routine Memory ─────────────────────────────────
+
+    @staticmethod
+    def _decode_workflow_row(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            d["steps"] = json.loads(d.get("steps_json") or "[]")
+            if not isinstance(d["steps"], list):
+                d["steps"] = []
+        except Exception:
+            d["steps"] = []
+        try:
+            d["params_schema"] = json.loads(d.get("params_schema_json") or "[]")
+            if not isinstance(d["params_schema"], list):
+                d["params_schema"] = []
+        except Exception:
+            d["params_schema"] = []
+        d["auto_learned"] = bool(d.get("auto_learned"))
+        d["success_count"] = int(d.get("success_count") or 0)
+        return d
 
     def list_workflows(self) -> list[dict]:
         with self._lock, self._connect() as conn:
-            rows = conn.execute("SELECT * FROM workflows ORDER BY usage_count DESC, created_at DESC").fetchall()
-            return [dict(r) for r in rows]
+            rows = conn.execute(
+                "SELECT * FROM workflows ORDER BY success_count DESC, usage_count DESC, created_at DESC"
+            ).fetchall()
+            return [self._decode_workflow_row(r) for r in rows]
 
-    def save_workflow(self, name: str, description: str, command_template: str) -> dict:
-        wf_id = f"wf-{uuid.uuid4().hex[:8]}"
+    def save_workflow(
+        self,
+        name: str,
+        description: str,
+        command_template: str,
+        *,
+        steps: list[dict[str, Any]] | None = None,
+        params_schema: list[str] | None = None,
+        trigger_pattern: str = "",
+        auto_learned: bool = False,
+    ) -> dict:
+        now = time.time()
+        clean_name = (name or "Routine").strip()[:80]
+        clean_desc = (description or "").strip()[:300]
+        clean_tpl = (command_template or "").strip()[:400]
+        clean_trig = (trigger_pattern or clean_tpl).strip()[:400]
+        steps_list = [s for s in (steps or []) if isinstance(s, dict)][:12]
+        p_schema = [str(p).strip() for p in (params_schema or []) if str(p).strip()][:10]
+        steps_s = json.dumps(steps_list)
+        ps_s = json.dumps(p_schema)
+        with self._lock, self._connect() as conn:
+            existing = conn.execute(
+                "SELECT id FROM workflows WHERE lower(command_template) = lower(?) OR (trigger_pattern != '' AND lower(trigger_pattern) = lower(?)) LIMIT 1",
+                (clean_tpl, clean_trig),
+            ).fetchone()
+            if existing:
+                wf_id = existing["id"]
+                conn.execute(
+                    "UPDATE workflows SET name = ?, description = ?, steps_json = CASE WHEN ? != '[]' THEN ? ELSE steps_json END, "
+                    "params_schema_json = CASE WHEN ? != '[]' THEN ? ELSE params_schema_json END, "
+                    "trigger_pattern = CASE WHEN ? != '' THEN ? ELSE trigger_pattern END, "
+                    "last_verified_at = ?, success_count = success_count + 1 WHERE id = ?",
+                    (clean_name, clean_desc, steps_s, steps_s, ps_s, ps_s, clean_trig, clean_trig, now if steps_list else 0.0, wf_id),
+                )
+                row = conn.execute("SELECT * FROM workflows WHERE id = ?", (wf_id,)).fetchone()
+                return self._decode_workflow_row(row) if row else {"id": wf_id, "name": clean_name}
+
+            wf_id = f"wf-{uuid.uuid4().hex[:8]}"
+            conn.execute(
+                "INSERT INTO workflows(id, name, description, command_template, usage_count, created_at, "
+                "steps_json, params_schema_json, trigger_pattern, last_verified_at, success_count, auto_learned) "
+                "VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    wf_id, clean_name, clean_desc, clean_tpl, now,
+                    steps_s, ps_s, clean_trig, now if steps_list else 0.0, 1 if steps_list else 0, 1 if auto_learned else 0,
+                ),
+            )
+            row = conn.execute("SELECT * FROM workflows WHERE id = ?", (wf_id,)).fetchone()
+            return self._decode_workflow_row(row) if row else {
+                "id": wf_id, "name": clean_name, "description": clean_desc,
+                "command_template": clean_tpl, "steps": steps_list, "params_schema": p_schema,
+            }
+
+    def save_routine(
+        self,
+        name: str,
+        description: str,
+        command_template: str,
+        steps: list[dict[str, Any]],
+        params_schema: list[str] | None = None,
+        trigger_pattern: str = "",
+        auto_learned: bool = True,
+    ) -> dict[str, Any]:
+        return self.save_workflow(
+            name=name,
+            description=description,
+            command_template=command_template,
+            steps=steps,
+            params_schema=params_schema,
+            trigger_pattern=trigger_pattern,
+            auto_learned=auto_learned,
+        )
+
+    def match_routine(self, command: str) -> dict[str, Any] | None:
+        """Match an incoming command against saved verified procedural routines cleanly."""
+        raw = re.sub(r"\s+", " ", (command or "").strip())
+        if not raw or len(raw) < 4:
+            return None
+        low = raw.lower()
+        routines = [r for r in self.list_workflows() if r.get("steps")]
+        if not routines:
+            return None
+
+        best: dict[str, Any] | None = None
+        best_score = 0.0
+        raw_toks = {t for t in re.findall(r"[a-z0-9_.\-]{2,}", low)}
+
+        for rt in routines:
+            tpl = str(rt.get("trigger_pattern") or rt.get("command_template") or "").strip()
+            if not tpl:
+                continue
+            # Parameterized placeholder matching, e.g. "organize {directory}"
+            placeholders = re.findall(r"\{([a-zA-Z0-9_]+)\}", tpl)
+            if placeholders:
+                esc_parts = []
+                last = 0
+                for m in re.finditer(r"\{([a-zA-Z0-9_]+)\}", tpl):
+                    esc_parts.append(re.escape(tpl[last:m.start()]))
+                    esc_parts.append(rf"(?P<{m.group(1)}>.+?)")
+                    last = m.end()
+                esc_parts.append(re.escape(tpl[last:]))
+                pat = "^" + "".join(esc_parts).replace(r"\ ", r"\s+") + "$"
+                try:
+                    m_exact = re.match(pat, raw, re.IGNORECASE)
+                    if m_exact:
+                        return {"workflow": rt, "params": {k: v.strip(" \"'") for k, v in m_exact.groupdict().items()}, "score": 1.0}
+                except re.error:
+                    pass
+
+            tpl_clean = re.sub(r"\{[a-zA-Z0-9_]+\}", "", tpl).strip().lower()
+            if tpl_clean == low:
+                return {"workflow": rt, "params": {}, "score": 1.0}
+            tpl_toks = {t for t in re.findall(r"[a-z0-9_.\-]{2,}", tpl_clean)}
+            if not raw_toks or not tpl_toks:
+                continue
+            inter = raw_toks & tpl_toks
+            union = raw_toks | tpl_toks
+            jacc = len(inter) / len(union)
+            if len(inter) >= 2 and jacc >= 0.78 and jacc > best_score:
+                best_score = jacc
+                best = {"workflow": rt, "params": {}, "score": round(jacc, 3)}
+        return best
+
+    def record_routine_run(self, wf_id: str, *, verified_success: bool) -> None:
+        if not wf_id:
+            return
         now = time.time()
         with self._lock, self._connect() as conn:
-            conn.execute(
-                "INSERT INTO workflows(id, name, description, command_template, usage_count, created_at) VALUES (?, ?, ?, ?, 0, ?)",
-                (wf_id, name.strip(), description.strip(), command_template.strip(), now),
-            )
-        return {"id": wf_id, "name": name, "description": description, "command_template": command_template}
+            if verified_success:
+                conn.execute(
+                    "UPDATE workflows SET usage_count = usage_count + 1, success_count = success_count + 1, last_verified_at = ? WHERE id = ?",
+                    (now, wf_id),
+                )
+            else:
+                conn.execute("UPDATE workflows SET usage_count = usage_count + 1 WHERE id = ?", (wf_id,))
 
     def delete_workflow(self, wf_id: str) -> bool:
         with self._lock, self._connect() as conn:

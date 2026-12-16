@@ -60,11 +60,11 @@ where $a_n$ and $b_n$ capture the amplitude of each cosine and sine harmonic, an
 3. **Why We Use It**: Highlight practical uses (audio/image compression MP3 & JPEG, radio filtering, vibration diagnostics, solving differential equations)."""
 
 _MODE_GUIDANCE: dict[str, str] = {
-    ResponseMode.SHORT_ANSWER: "Respond clearly and concisely in 1-4 short paragraphs without unnecessary boilerplate headings.",
-    ResponseMode.DETAILED_EXPLANATION: "Structure the explanation cleanly with ## headings, concrete intuitive examples, key takeaways, and formulas/code where helpful.",
-    ResponseMode.TUTORIAL: "Present step-by-step progressive lessons with numbered steps, a worked example, and common pitfalls.",
+    ResponseMode.SHORT_ANSWER: "Answer directly in the VERY FIRST sentence with crisp facts, minimal prose (1-3 short paragraphs), and zero conversational preambles.",
+    ResponseMode.DETAILED_EXPLANATION: "Explain from first principles: intuitive core idea, formal definitions and KaTeX equations ($...$ / $$...$$), worked step-by-step calculation or concrete example, and key takeaways.",
+    ResponseMode.TUTORIAL: "Present step-by-step progressive lessons with intuition, KaTeX notation where relevant, a concrete worked example, and common pitfalls.",
     ResponseMode.COMPARISON: "Highlight key trade-offs clearly alongside a concise Markdown comparison table and practical guidance on when to pick each option.",
-    ResponseMode.MATH_SOLUTION: "Show step-by-step algebraic derivation with clean LaTeX (`$...$` and `$$...$$`) and state the final simplified result clearly.",
+    ResponseMode.MATH_SOLUTION: "Show step-by-step algebraic derivation with clean KaTeX (`$...$` and `$$...$$`), worked numerical check, and state the final simplified result clearly.",
     ResponseMode.PROGRAMMING: (
         "Open with a concise 2-4 sentence intuition summary, then IMMEDIATELY present the complete, clean, "
         "well-tagged fenced code block (` ```c`, ` ```python`, etc.) BEFORE deep walkthroughs, followed by concise logic notes and time/space complexity."
@@ -72,7 +72,7 @@ _MODE_GUIDANCE: dict[str, str] = {
     ResponseMode.CHART_EXPLANATION: "Reference the interactive visual graph displayed directly above in the chat. Explain key patterns, axes, and intuition clearly.",
     ResponseMode.DIAGRAM_EXPLANATION: "Reference the diagram/flowchart displayed directly in the chat and walk through each node or stage clearly.",
     ResponseMode.INTERACTIVE_EXPLANATION: "Invite the user to adjust the interactive controls above (sliders/waveform selectors) and explain how each parameter changes the result.",
-    ResponseMode.MIXED_RICH: "Combine clear intuition, formatted LaTeX equations (`$...$` / `$$...$$`), and grounded insights tied directly to the accompanying visual component.",
+    ResponseMode.MIXED_RICH: "Combine clear first-principles intuition, formatted KaTeX equations (`$...$` / `$$...$$`), and grounded insights tied directly to the accompanying visual component.",
     ResponseMode.RESEARCH_REPORT: "Synthesize retrieved verified sources clearly with inline markdown links preserving exact source URLs without fabricating unvisited details.",
 }
 
@@ -101,12 +101,28 @@ def build_chat_system_prompt(
 
     vstat = visual_status or {}
     if contract is not None:
+        cons = getattr(contract, "constraints", {}) or {}
+        req_mode_hint = str(cons.get("requested_mode") or "auto").lower()
+        quick_mode = bool(cons.get("concise_quick_mode")) or req_mode_hint == "quick"
         code_req = bool(getattr(contract, "code_requested", False))
         topic_low = (getattr(contract, "topic", "") or getattr(contract, "raw_command", "") or "").lower()
         deliverables = getattr(contract, "deliverables", []) or []
-        has_visual = any(getattr(d, "type", "") in VISUAL_DELIVERABLE_TYPES for d in deliverables) or needs_visual_note
+        has_visual = (not quick_mode) and (any(getattr(d, "type", "") in VISUAL_DELIVERABLE_TYPES for d in deliverables) or needs_visual_note)
         interactive_failed = bool(vstat.get("interactive_missing", False))
         offline_data_missing = bool(vstat.get("offline_data_missing", False))
+
+        if quick_mode:
+            parts.append(
+                "\nQUICK ANSWER MODE: Deliver the direct answer in the very first sentence with tight token economy, no preamble, and no speculative visuals."
+            )
+        elif req_mode_hint == "explain":
+            parts.append(
+                "\nEXPLAIN MODE: Structure cleanly from first principles (core intuition, formal KaTeX equations where relevant, worked calculation/example, and key takeaways)."
+            )
+        elif req_mode_hint == "create":
+            parts.append(
+                "\nCREATE MODE: Produce complete, ready-to-use deliverable content (code, structured document/slides, or visual spec) rather than explaining how to create it."
+            )
 
         if offline_data_missing:
             parts.append(
@@ -148,17 +164,18 @@ def build_chat_system_prompt(
                 "\nDeliverable note: BOTH the inline visual component AND the user-requested clean code block are required."
             )
         elif (
-            getattr(contract, "intent", "") == IntentCategory.KNOWLEDGE_EXPLANATION
+            not quick_mode
+            and getattr(contract, "intent", "") in (IntentCategory.KNOWLEDGE_EXPLANATION, IntentCategory.MATHEMATICAL_COMPUTATION)
             and response_mode != ResponseMode.SHORT_ANSWER
             and not code_req
         ):
             parts.append(
-                "\nOptional visual composition (use ONLY when a visual genuinely improves understanding; skip for simple verbal/factual questions):\n"
+                "\nOptional visual composition (use automatically in Explain mode whenever a graph or diagram clarifies math, algorithms, signals, or architecture; skip for simple factual Q&A):\n"
                 "- You may include AT MOST ONE fenced ```aria-canvas block with single-line JSON matching ARIA's component schema:\n"
                 '  * Curves / probability distributions: {"type":"math_graph","title":"...","data":{"variable":"x","x_min":-4,"x_max":4,"x_label":"x","y_label":"f(x)","expressions":[{"expr":"normpdf(x,0,1)","label":"..."}]}}\n'
                 '  * Numerical charts (only with user-supplied or clearly "illustrative":true sample values): {"type":"bar_chart","title":"...","data":{"illustrative":true,"labels":[...],"series":[{"name":"...","values":[...]}]}}\n'
                 '  * Process/decision workflows ONLY (never for curves or distributions): {"type":"flowchart","title":"...","data":{"direction":"TD","nodes":[{"id":"n1","label":"...","shape":"pill|rect|diamond"}],"edges":[{"from":"n1","to":"n2","label":""}]}}\n'
-                '  * Data structures/architectures: {"type":"educational_diagram","title":"...","data":{"kind":"array|stack|queue|linked_list|bst|avl_tree|heap|graph|hash_table|pipeline|memory_hierarchy",...}}\n'
+                '  * Data structures/architectures/signals: {"type":"educational_diagram","title":"...","data":{"kind":"array|stack|queue|linked_list|bst|avl_tree|heap|graph|hash_table|pipeline|memory_hierarchy|block_diagram",...}}\n'
                 "- NEVER output mermaid xychart-beta, ASCII charts, or Python matplotlib plotting scripts."
             )
 

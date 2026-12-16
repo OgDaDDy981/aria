@@ -735,6 +735,166 @@ class SafeMathExpression:
             return None
 
 
+def _ast_is_zero(n: ast.AST) -> bool:
+    return isinstance(n, ast.Constant) and isinstance(n.value, (int, float)) and float(n.value) == 0.0
+
+
+def _ast_is_one(n: ast.AST) -> bool:
+    return isinstance(n, ast.Constant) and isinstance(n.value, (int, float)) and float(n.value) == 1.0
+
+
+def _ast_contains_var(n: ast.AST, var: str) -> bool:
+    return any(isinstance(sub, ast.Name) and sub.id == var for sub in ast.walk(n))
+
+
+def _diff_ast(node: ast.AST, var: str) -> ast.AST:
+    """Symbolic differentiation on SafeMathExpression ASTs (chain/product/quotient/elementary rules)."""
+    if isinstance(node, ast.Expression):
+        return _diff_ast(node.body, var)
+    if isinstance(node, ast.Constant):
+        return ast.Constant(0)
+    if isinstance(node, ast.Name):
+        return ast.Constant(1 if node.id == var else 0)
+    if isinstance(node, ast.UnaryOp):
+        if isinstance(node.op, ast.USub):
+            return ast.UnaryOp(op=ast.USub(), operand=_diff_ast(node.operand, var))
+        if isinstance(node.op, ast.UAdd):
+            return _diff_ast(node.operand, var)
+    if isinstance(node, ast.BinOp):
+        u, v = node.left, node.right
+        du, dv = _diff_ast(u, var), _diff_ast(v, var)
+        if isinstance(node.op, ast.Add):
+            return ast.BinOp(du, ast.Add(), dv)
+        if isinstance(node.op, ast.Sub):
+            return ast.BinOp(du, ast.Sub(), dv)
+        if isinstance(node.op, ast.Mult):
+            return ast.BinOp(
+                ast.BinOp(du, ast.Mult(), v),
+                ast.Add(),
+                ast.BinOp(u, ast.Mult(), dv),
+            )
+        if isinstance(node.op, ast.Div):
+            num = ast.BinOp(
+                ast.BinOp(du, ast.Mult(), v),
+                ast.Sub(),
+                ast.BinOp(u, ast.Mult(), dv),
+            )
+            den = ast.BinOp(v, ast.Pow(), ast.Constant(2))
+            return ast.BinOp(num, ast.Div(), den)
+        if isinstance(node.op, ast.Pow):
+            if not _ast_contains_var(v, var):
+                new_exp = ast.Constant(v.value - 1) if isinstance(v, ast.Constant) and isinstance(v.value, (int, float)) else ast.BinOp(v, ast.Sub(), ast.Constant(1))
+                return ast.BinOp(
+                    ast.BinOp(v, ast.Mult(), ast.BinOp(u, ast.Pow(), new_exp)),
+                    ast.Mult(),
+                    du,
+                )
+            if not _ast_contains_var(u, var):
+                return ast.BinOp(
+                    ast.BinOp(node, ast.Mult(), ast.Call(func=ast.Name("log", ctx=ast.Load()), args=[u], keywords=[])),
+                    ast.Mult(),
+                    dv,
+                )
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and len(node.args) == 1:
+        fn = node.func.id
+        u = node.args[0]
+        du = _diff_ast(u, var)
+        outer: ast.AST | None = None
+        if fn == "sin":
+            outer = ast.Call(ast.Name("cos", ctx=ast.Load()), [u], [])
+        elif fn == "cos":
+            outer = ast.UnaryOp(ast.USub(), ast.Call(ast.Name("sin", ctx=ast.Load()), [u], []))
+        elif fn == "tan":
+            outer = ast.BinOp(
+                ast.Constant(1),
+                ast.Div(),
+                ast.BinOp(ast.Call(ast.Name("cos", ctx=ast.Load()), [u], []), ast.Pow(), ast.Constant(2)),
+            )
+        elif fn == "exp":
+            outer = ast.Call(ast.Name("exp", ctx=ast.Load()), [u], [])
+        elif fn in ("log", "ln"):
+            outer = ast.BinOp(ast.Constant(1), ast.Div(), u)
+        elif fn == "sqrt":
+            outer = ast.BinOp(ast.Constant(1), ast.Div(), ast.BinOp(ast.Constant(2), ast.Mult(), node))
+        if outer is not None:
+            return ast.BinOp(outer, ast.Mult(), du)
+    raise ValueError("Unsupported symbolic node")
+
+
+def _simplify_diff_ast(node: ast.AST) -> ast.AST:
+    if isinstance(node, ast.UnaryOp):
+        inner = _simplify_diff_ast(node.operand)
+        if isinstance(node.op, ast.UAdd):
+            return inner
+        if _ast_is_zero(inner):
+            return ast.Constant(0)
+        if isinstance(node.op, ast.USub) and isinstance(inner, ast.Constant) and isinstance(inner.value, (int, float)):
+            return ast.Constant(-inner.value)
+        return ast.UnaryOp(node.op, inner)
+    if isinstance(node, ast.BinOp):
+        l = _simplify_diff_ast(node.left)
+        r = _simplify_diff_ast(node.right)
+        if isinstance(l, ast.Constant) and isinstance(r, ast.Constant) and isinstance(l.value, (int, float)) and isinstance(r.value, (int, float)):
+            try:
+                if isinstance(node.op, ast.Add):
+                    return ast.Constant(l.value + r.value)
+                if isinstance(node.op, ast.Sub):
+                    return ast.Constant(l.value - r.value)
+                if isinstance(node.op, ast.Mult):
+                    return ast.Constant(l.value * r.value)
+            except Exception:
+                pass
+        if isinstance(node.op, ast.Add):
+            if _ast_is_zero(l):
+                return r
+            if _ast_is_zero(r):
+                return l
+        elif isinstance(node.op, ast.Sub):
+            if _ast_is_zero(r):
+                return l
+            if _ast_is_zero(l):
+                return _simplify_diff_ast(ast.UnaryOp(ast.USub(), r))
+        elif isinstance(node.op, ast.Mult):
+            if _ast_is_zero(l) or _ast_is_zero(r):
+                return ast.Constant(0)
+            if _ast_is_one(l):
+                return r
+            if _ast_is_one(r):
+                return l
+        elif isinstance(node.op, ast.Div):
+            if _ast_is_zero(l):
+                return ast.Constant(0)
+            if _ast_is_one(r):
+                return l
+        elif isinstance(node.op, ast.Pow):
+            if _ast_is_zero(r):
+                return ast.Constant(1)
+            if _ast_is_one(r):
+                return l
+        return ast.BinOp(l, node.op, r)
+    if isinstance(node, ast.Call):
+        return ast.Call(node.func, [_simplify_diff_ast(a) for a in node.args], [])
+    return node
+
+
+def differentiate_math_expr(expr: str, variable: str = "x", constants: set[str] | None = None) -> str:
+    """Compute a clean symbolic derivative expression string (with central-difference fallback)."""
+    var = variable if re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,15}$", variable or "") else "x"
+    sm = SafeMathExpression(expr, variable=var, extra_vars=constants)
+    try:
+        d_tree = _simplify_diff_ast(_diff_ast(sm._tree, var))
+        out = ast.unparse(d_tree).replace("**", "^")
+        # Normalize float constants ending in .0 when exact integer
+        out = re.sub(r"\b(\d+)\.0\b", r"\1", out)
+        SafeMathExpression(out, variable=var, extra_vars=constants)
+        return out
+    except Exception:
+        prep = _preprocess_math_expr(expr, extra_vars=constants, variable=var)
+        p_hi = re.sub(rf"\b{re.escape(var)}\b", f"({var}+0.0001)", prep)
+        p_lo = re.sub(rf"\b{re.escape(var)}\b", f"({var}-0.0001)", prep)
+        return f"(({p_hi}) - ({p_lo})) / 0.0002"
+
+
 def sample_math_graph(
     expressions: list[dict[str, Any]],
     x_min: float = -6.283185,
@@ -1652,11 +1812,15 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
                 if isinstance(n, str):
                     clean_nodes.append({"id": f"n{idx}", "label": sanitize_plain_text(n, 120)})
                 elif isinstance(n, dict):
-                    clean_nodes.append({
+                    n_obj: dict[str, Any] = {
                         "id": sanitize_plain_text(n.get("id") or f"n{idx}", 32),
                         "label": sanitize_plain_text(n.get("label") or n.get("id") or f"N{idx}", 120),
                         **({"detail": sanitize_plain_text(n.get("detail"), 240)} if n.get("detail") else {}),
-                    })
+                    }
+                    shp = str(n.get("shape") or "").lower().strip()
+                    if shp in ("rect", "rounded", "circle", "junction", "pill", "diamond"):
+                        n_obj["shape"] = shp
+                    clean_nodes.append(n_obj)
         clean_edges = []
         if isinstance(raw_edges, list):
             for e in raw_edges:
@@ -1665,6 +1829,8 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
                         "from": sanitize_plain_text(e.get("from"), 32),
                         "to": sanitize_plain_text(e.get("to"), 32),
                         "label": sanitize_plain_text(e.get("label") or "", 48),
+                        "directed": bool(e.get("directed", True)),
+                        **({"dashed": True} if e.get("dashed") else {}),
                     })
         hl_indices = []
         for idx in (data.get("highlighted_indices") or [])[:24]:
@@ -1751,12 +1917,14 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
             for idx_g, g in enumerate(groups_in[:12], 1):
                 if not isinstance(g, dict):
                     continue
-                g_nodes = [sanitize_plain_text(nid, 32) for nid in (g.get("node_ids") or []) if sanitize_plain_text(nid, 32) in seen_ids]
+                raw_g_nodes = g.get("node_ids") if isinstance(g.get("node_ids"), list) else (g.get("nodes") or [])
+                g_nodes = [sanitize_plain_text(nid, 32) for nid in raw_g_nodes if sanitize_plain_text(nid, 32) in seen_ids]
                 if g_nodes:
                     clean_groups.append({
                         "id": sanitize_plain_text(g.get("id") or f"g{idx_g}", 32),
                         "label": sanitize_plain_text(g.get("label") or f"Group {idx_g}", 80),
                         "node_ids": g_nodes,
+                        "nodes": g_nodes,
                     })
         clean_data = {
             "title": title or "Workflow Flowchart",

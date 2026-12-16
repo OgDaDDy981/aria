@@ -199,10 +199,11 @@ def verify_visual_contract_alignment(
         or bool(re.search(r"\b(?:flow\s*chart|process\s+flow|procedure|algorithm|steps\s+to\s+(?:calculate|compute|derive|find)|workflow|decision\s+tree)\b", cmd_low))
     )
     if ctype == "flowchart" and not explicit_flow_intent and re.search(
-        r"\b(?:probability\s+distribution|probability\s+density|bell\s+curve|normal\s+distribution|gaussian|\bpdf\b|\bcdf\b)\b",
+        r"\b(?:probability\s+distribution|probability\s+density|bell\s+curve|normal\s+distribution|gaussian|\bpdf\b|\bcdf\b|"
+        r"derivative|integral|plot\s+(?:of|its)|graph\s+of\s+[a-z0-9(\\]|fourier\s+series|sine\s+wave|cosine\s+wave|polynomial\s+curve)\b",
         cmd_low,
     ):
-        return False, "A flowchart cannot satisfy a probability distribution / density curve explanation."
+        return False, "A flowchart cannot satisfy a mathematical plot, distribution curve, or waveform visualization request."
 
     # 3b. Discrete vs Continuous mathematical distribution, PMF vs CDF, and mixed comparison invariants
     is_discrete_dist_req = bool(re.search(

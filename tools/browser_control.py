@@ -54,6 +54,8 @@ class BrowserControlTool:
         "media_control": {"summary": "Control and verify HTML5 media playback", "required_params": [], "preconditions": ["active_page"], "effect_category": SideEffectCategory.MEDIA_CONTROL, "side_effects": "media_playback", "risk_level": "low", "permission_level": "auto", "safe_to_retry": False, "idempotency": "pre_commit_only"},
         "download_file": {"summary": "Download file to sandbox", "required_params": ["url"], "effect_category": SideEffectCategory.FILE_WRITE, "side_effects": "local_file_write", "risk_level": "medium", "permission_level": "ask", "safe_to_retry": False, "idempotency": "pre_commit_only"},
         "screenshot": {"summary": "Capture temporary page screenshot on demand", "required_params": [], "preconditions": ["active_page"], "effect_category": SideEffectCategory.READ_ONLY, "side_effects": "temp_file", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "som_inspect": {"summary": "On-demand Set-of-Mark numbered overlay for unlabeled/custom controls", "required_params": [], "preconditions": ["active_page"], "effect_category": SideEffectCategory.READ_ONLY, "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "som_click": {"summary": "Click control identified by Set-of-Mark index #N", "required_params": ["som_index"], "preconditions": ["active_page"], "effect_category": SideEffectCategory.AMBIGUOUS_INTERACTIVE, "side_effects": "ui_click_or_submit", "risk_level": "medium", "permission_level": "context", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
         "close": {"summary": "Close Playwright browser session", "required_params": [], "effect_category": SideEffectCategory.NAVIGATION, "side_effects": "session_close", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
     }
 
@@ -66,7 +68,8 @@ class BrowserControlTool:
                 "enum": [
                     "navigate", "get_state", "click", "fill", "press",
                     "select_option", "scroll", "wait_for", "switch_tab",
-                    "search_and_select", "media_control", "download_file", "screenshot", "close",
+                    "search_and_select", "media_control", "download_file",
+                    "screenshot", "som_inspect", "som_click", "close",
                     "search_extract", "extract_page", "open_url", "search_site",
                 ],
                 "description": "Browser action ('navigate' for interactive pages).",
@@ -79,6 +82,8 @@ class BrowserControlTool:
             "expected_channel": {"type": "string", "description": "Expected channel/owner to verify."},
             "browser_channel": {"type": "string", "description": "Browser channel (chrome, msedge)."},
             "element_id": {"type": "string", "description": "Stable ref from observation (e.g. 'el-3')."},
+            "som_index": {"type": "integer", "description": "Set-of-Mark target index (#N) from som_inspect."},
+            "objective": {"type": "string", "description": "Goal hint for Set-of-Mark targeting."},
             "locator_type": {"type": "string", "enum": ["role", "text", "label", "placeholder", "selector"]},
             "role": {"type": "string", "description": "ARIA role (button, link, textbox, combobox)."},
             "name": {"type": "string", "description": "Accessible label or text."},
@@ -95,8 +100,9 @@ class BrowserControlTool:
         },
     }
 
-    def __init__(self, sandbox: Sandbox | None = None) -> None:
+    def __init__(self, sandbox: Sandbox | None = None, inference_manager: Any = None) -> None:
         self.sandbox = sandbox or Sandbox()
+        self.inference = inference_manager
         self._lock = threading.Lock()
         self._playwright = None
         self._context = None
@@ -106,6 +112,7 @@ class BrowserControlTool:
         self._pw_queue: queue.Queue | None = None
         self._pw_thread: threading.Thread | None = None
         self._last_obs: dict[str, Any] | None = None
+        self._last_som_marks: list[dict[str, Any]] = []
 
     def has_active_page(self) -> bool:
         return self._page is not None
@@ -168,6 +175,8 @@ class BrowserControlTool:
             "media_control": self._media_control,
             "download_file": self._download_file,
             "screenshot": self._screenshot,
+            "som_inspect": self._som_inspect,
+            "som_click": self._som_click,
             "close": self._close_browser,
         }
         handler = dispatch.get(action)
@@ -1722,6 +1731,138 @@ class BrowserControlTool:
             return self._run_pw(_do, timeout=20.0)
         except Exception as e:
             return ToolResult(success=False, error=f"Screenshot failed: {e}")
+
+    def _som_inspect(self, params: dict[str, Any]) -> ToolResult:
+        """On-demand Set-of-Mark visual grounding fallback for unlabeled/canvas controls (zero persistent screenshots)."""
+        if self._page is None:
+            return ToolResult(success=False, error="No active Playwright page. Call 'navigate' first.")
+        objective = str(params.get("objective") or "").strip()
+
+        def _do() -> ToolResult:
+            from core.som import format_som_legend, query_som_recommendation, render_som_overlay
+
+            page = self._page
+            if page is None or page.is_closed():
+                return ToolResult(success=False, error="No active Playwright page.")
+            raw_regions = page.evaluate(
+                """() => {
+                    const out = [];
+                    const seen = new Set();
+                    const vw = window.innerWidth || 1280;
+                    const vh = window.innerHeight || 800;
+                    const q = 'button, a[href], input:not([type="hidden"]), textarea, select, canvas, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [onclick], [tabindex]:not([tabindex="-1"])';
+                    let seq = Number(window.__ariaElSeq || 1);
+                    document.querySelectorAll(q).forEach((el) => {
+                        if (out.length >= 36 || seen.has(el)) return;
+                        seen.add(el);
+                        const st = window.getComputedStyle(el);
+                        if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return;
+                        const r = el.getBoundingClientRect();
+                        if (r.width < 6 || r.height < 6 || r.right < 0 || r.bottom < 0 || r.left > vw || r.top > vh) return;
+                        let aid = el.getAttribute('data-aria-id') || '';
+                        if (!aid) {
+                            aid = 'el-' + (seq++);
+                            el.setAttribute('data-aria-id', aid);
+                        }
+                        const name = String(
+                            el.getAttribute('aria-label') || el.getAttribute('title') ||
+                            el.getAttribute('placeholder') || el.innerText || el.value || ''
+                        ).replace(/\\s+/g, ' ').trim().slice(0, 80);
+                        out.push({
+                            id: aid,
+                            role: (el.getAttribute('role') || el.tagName || 'control').toLowerCase(),
+                            name,
+                            bbox: [r.left, r.top, r.right, r.bottom],
+                        });
+                    });
+                    window.__ariaElSeq = seq;
+                    return out;
+                }"""
+            )
+            png_bytes = page.screenshot(type="png")
+            annotated_png, marks = render_som_overlay(png_bytes, list(raw_regions or []))
+            self._last_som_marks = marks
+            rec = query_som_recommendation(self.inference, annotated_png, marks, objective) if objective else {"index": None, "reason": ""}
+            legend = format_som_legend(marks)
+            header = f"Set-of-Mark targets ({len(marks)} regions) on {page.url}:"
+            if rec.get("index"):
+                header += f"\nRecommended Mark: [{rec['index']}]" + (f" ({rec['reason']})" if rec.get("reason") else "")
+            return ToolResult(
+                success=True,
+                output=f"{header}\n{legend or '(No visible interactive regions found.)'}",
+                data={
+                    "url": page.url,
+                    "marks": marks,
+                    "mark_count": len(marks),
+                    "recommended_index": rec.get("index"),
+                    "recommended_reason": rec.get("reason", ""),
+                    "temporary_in_memory": True,
+                },
+                verified=bool(marks),
+                source_role="read_only",
+            )
+
+        try:
+            return self._run_pw(_do, timeout=25.0)
+        except Exception as e:
+            return ToolResult(success=False, error=f"Browser Set-of-Mark inspection failed: {e}")
+
+    def _som_click(self, params: dict[str, Any]) -> ToolResult:
+        """Click a target selected by Set-of-Mark index #N from the latest som_inspect capture."""
+        if self._page is None:
+            return ToolResult(success=False, error="No active Playwright page. Call 'navigate' first.")
+        try:
+            idx = int(params.get("som_index") or 0)
+        except Exception:
+            return ToolResult(success=False, error="Valid integer 'som_index' is required.")
+        mark = next((m for m in self._last_som_marks if int(m.get("index", 0)) == idx), None)
+        if not mark:
+            return ToolResult(success=False, error=f"Set-of-Mark index [{idx}] not found; call som_inspect first.")
+
+        if mark.get("id"):
+            el_params = dict(params)
+            el_params["element_id"] = mark["id"]
+            if mark.get("name") and not el_params.get("name"):
+                el_params["name"] = mark["name"]
+            res = self._click(el_params)
+            if res.success:
+                res.data["som_index"] = idx
+                return res
+
+        def _do_xy() -> ToolResult:
+            page = self._page
+            if page is None or page.is_closed():
+                return ToolResult(success=False, error="No active Playwright page.")
+            before_obs = self._collect_structured_observation(page)
+            cx, cy = mark["center"]
+            page.mouse.click(cx, cy)
+            time.sleep(0.25)
+            after_obs = self._collect_structured_observation(self._page or page)
+            self._last_obs = after_obs
+            diff = self._compute_observation_diff(before_obs, after_obs)
+            wrapped, flags = self._format_observation_text(after_obs, prev_obs=before_obs, diff_only=True)
+            state_changed = bool(diff["state_changed"])
+            return ToolResult(
+                success=True,
+                output=f"Clicked SoM [{idx}] ({mark.get('name') or mark.get('role')}) @({cx},{cy})\n\n{wrapped}",
+                data={
+                    "som_index": idx,
+                    "url": after_obs["url"],
+                    "origin": after_obs["origin"],
+                    "title": after_obs["title"],
+                    "state_changed": state_changed,
+                    "added_lines": diff["added_lines"],
+                    "interactive_elements": after_obs["interactive_elements"],
+                    "evidence_level": "app_state_achieved" if state_changed else "input_issued",
+                    "injection_flags": flags,
+                },
+                verified=state_changed,
+            )
+
+        try:
+            return self._run_pw(_do_xy, timeout=20.0)
+        except Exception as e:
+            return ToolResult(success=False, error=f"Browser SoM click failed: {e}")
 
     def _close_browser_on_worker(self) -> None:
         for obj_name in ("_page", "_context", "_playwright"):

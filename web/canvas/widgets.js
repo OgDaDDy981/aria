@@ -24,7 +24,7 @@
   const rngIn = (c, v, mn, mx, st, ex = "") => `<input type="range" class="${c}" value="${v}" min="${mn}" max="${mx}" step="${st}"${ex ? " " + ex : ""}/>`;
   const selOpts = (arr, cur) => arr.map((it) => { const [v, l] = Array.isArray(it) ? it : [it, it]; return `<option value="${esc(v)}"${v === cur ? " selected" : ""}>${esc(l)}</option>`; }).join("");
   const stepBtns = (p) =>
-    `<div class="widget-btns">${["Prev", "Step", "Auto", "Reset"]
+    `<div class="widget-btns">${["Prev", "Step", "Play", "Reset"]
       .map((t, i) => `<button type="button" class="tiny-btn${i === 1 ? " primary" : ""} ${p}-${["prev", "step", "play", "reset"][i]}">${t}</button>`)
       .join("")}</div>`;
 
@@ -46,14 +46,78 @@
 
   function bindStepper(root, pfx, lenFn, getIdx, setIdx, draw, ms = 750) {
     let tmr = null;
-    const stop = () => { if (tmr) { clearInterval(tmr); tmr = null; } };
-    root.querySelector(`.${pfx}-prev`).onclick = () => { if (getIdx() > 0) { setIdx(getIdx() - 1); draw(); } };
-    root.querySelector(`.${pfx}-step`).onclick = () => { if (getIdx() < lenFn() - 1) { setIdx(getIdx() + 1); draw(); } };
-    root.querySelector(`.${pfx}-reset`).onclick = () => { stop(); setIdx(0); draw(); };
-    root.querySelector(`.${pfx}-play`).onclick = () => {
-      if (tmr) return stop();
-      tmr = setInterval(() => { if (getIdx() < lenFn() - 1) { setIdx(getIdx() + 1); draw(); } else stop(); }, ms);
+    const playBtn = root.querySelector(`.${pfx}-play`);
+    const stop = () => {
+      if (tmr) { clearInterval(tmr); tmr = null; }
+      if (playBtn) playBtn.textContent = "Play";
     };
+    root.querySelector(`.${pfx}-prev`).onclick = () => { stop(); if (getIdx() > 0) { setIdx(getIdx() - 1); draw(); } };
+    root.querySelector(`.${pfx}-step`).onclick = () => { stop(); if (getIdx() < lenFn() - 1) { setIdx(getIdx() + 1); draw(); } };
+    root.querySelector(`.${pfx}-reset`).onclick = () => { stop(); setIdx(0); draw(); };
+    if (playBtn) {
+      playBtn.onclick = () => {
+        if (tmr) return stop();
+        if (getIdx() >= lenFn() - 1) { setIdx(0); draw(); }
+        playBtn.textContent = "Pause";
+        tmr = setInterval(() => {
+          if (getIdx() < lenFn() - 1) { setIdx(getIdx() + 1); draw(); }
+          else stop();
+        }, ms);
+      };
+    }
+  }
+
+  function exportWidgetSvg(svgEl, baseName, asPng = false) {
+    if (!svgEl) return;
+    const clone = svgEl.cloneNode(true);
+    clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+    const cs = getComputedStyle(document.documentElement);
+    const v = (name, fb) => (cs.getPropertyValue(name) || "").trim() || fb;
+    const styleEl = document.createElementNS("http://www.w3.org/2000/svg", "style");
+    styleEl.textContent =
+      `svg{background:${v("--bg-surface", "#141614")};font-family:Inter,system-ui,sans-serif;}` +
+      `.chart-grid{stroke:${v("--chart-grid", "rgba(255,255,255,0.08)")};stroke-width:1;}` +
+      `.chart-axis{stroke:${v("--border-strong", "#4a4e48")};stroke-width:1.4;}` +
+      `.chart-tick{fill:${v("--text-secondary", "#9b978d")};font-size:11px;font-family:monospace;}` +
+      `.diag-box,.diag-node-circle{fill:${v("--bg-inset", "#1b1e1b")};stroke:${v("--border-strong", "#4a4e48")};stroke-width:1.6;}` +
+      `.diag-node-circle.root{stroke:${v("--sage", "#7e9a81")};stroke-width:2;}` +
+      `.diag-node-circle.active{stroke:${v("--accent", "#c8aa76")};fill:${v("--accent-soft", "rgba(200,170,118,0.16)")};stroke-width:2.3;}` +
+      `.diag-node-text{fill:${v("--text-primary", "#e9e5db")};font-size:13px;font-weight:600;font-family:monospace;}` +
+      `.diag-edge{stroke:${v("--text-secondary", "#9b978d")};stroke-width:1.7;}`;
+    clone.insertBefore(styleEl, clone.firstChild);
+    const xml = new XMLSerializer().serializeToString(clone);
+    const svgBlob = new Blob([xml], { type: "image/svg+xml;charset=utf-8" });
+    const url = URL.createObjectURL(svgBlob);
+    if (!asPng) {
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${baseName}.svg`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1800);
+      return;
+    }
+    const img = new Image();
+    img.onload = () => {
+      const c = document.createElement("canvas");
+      c.width = 1280;
+      c.height = 560;
+      const ctx = c.getContext("2d");
+      ctx.fillStyle = v("--bg-surface", "#141614");
+      ctx.fillRect(0, 0, c.width, c.height);
+      ctx.drawImage(img, 0, 0, c.width, c.height);
+      c.toBlob((png) => {
+        if (png) {
+          const a = document.createElement("a");
+          a.href = URL.createObjectURL(png);
+          a.download = `${baseName}.png`;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(a.href), 1800);
+        }
+        URL.revokeObjectURL(url);
+      }, "image/png");
+    };
+    img.onerror = () => URL.revokeObjectURL(url);
+    img.src = url;
   }
 
   // Safe recursive-descent AST evaluator (zero eval(), zero new Function())
@@ -499,7 +563,9 @@
       fld(`Frequency (f): <strong class="fe-f-lbl">${s.frequency.toFixed(1)}</strong>`, rngIn("fe-f", s.frequency, 0.5, 3, 0.1)) +
       fld(`Amplitude (A): <strong class="fe-a-lbl">${s.amplitude.toFixed(1)}</strong>`, rngIn("fe-a", s.amplitude, 0.4, 2.5, 0.1)) +
       `</div><div class="fourier-toggles">${togPill("fe-tog-target", s.showTarget, "Target Wave")}${togPill("fe-tog-fund", s.showFundamental, "Fundamental (k=1)")}` +
-      `<span class="chart-toggle-pill active legend-static"><i class="leg-dot" style="background:var(--accent)"></i> S<sub>N</sub>(x)</span></div><svg class="aria-svg-chart fourier-svg" viewBox="0 0 640 240"></svg><div class="widget-formula fe-eq"></div>`;
+      `<span class="chart-toggle-pill active legend-static"><i class="leg-dot" style="background:var(--accent)"></i> S<sub>N</sub>(x)</span>` +
+      `${btn("fe-reset", "Reset")}${btn("fe-svg", "SVG")}${btn("fe-png", "PNG")}</div>` +
+      `<div style="position:relative"><svg class="aria-svg-chart fourier-svg" viewBox="0 0 640 240"></svg><div class="fe-hover-tip"></div></div><div class="widget-formula fe-eq"></div>`;
 
     const evalT = (w, u, a) => w === "sawtooth" ? a * ((((u / Math.PI) % 2 + 2) % 2) - 1) : w === "triangle" ? a * (2 / Math.PI) * Math.asin(Math.sin(u)) : w === "pulse" ? (Math.sin(u) >= 0.4 ? a : 0) : (Math.sin(u) >= 0 ? a : -a);
     const evalP = (w, u, n, a) => {
@@ -532,6 +598,26 @@
     bindNums(root, [[".fe-n", "harmonics", 1, 15, null], [".fe-f", "frequency", 0.5, 3, null], [".fe-a", "amplitude", 0.4, 2.5, null]], s, draw, saveState);
     qEl(root, ".fe-tog-target").onchange = (e) => { s.showTarget = e.target.checked; draw(); };
     qEl(root, ".fe-tog-fund").onchange = (e) => { s.showFundamental = e.target.checked; draw(); };
+    qEl(root, ".fe-reset").onclick = () => {
+      s.waveform = "square"; s.harmonics = 5; s.frequency = 1.0; s.amplitude = 1.0;
+      s.showTarget = true; s.showFundamental = true;
+      qEl(root, ".fe-wf").value = s.waveform; qEl(root, ".fe-n").value = "5"; qEl(root, ".fe-f").value = "1"; qEl(root, ".fe-a").value = "1";
+      qEl(root, ".fe-tog-target").checked = true; qEl(root, ".fe-tog-fund").checked = true;
+      draw();
+    };
+    const fSvg = qEl(root, ".fourier-svg");
+    const fTip = qEl(root, ".fe-hover-tip");
+    qEl(root, ".fe-svg").onclick = () => exportWidgetSvg(fSvg, `aria_fourier_${s.waveform}`, false);
+    qEl(root, ".fe-png").onclick = () => exportWidgetSvg(fSvg, `aria_fourier_${s.waveform}`, true);
+    fSvg.onmousemove = (ev) => {
+      const r = fSvg.getBoundingClientRect();
+      const sx = Math.max(40, Math.min(616, ((ev.clientX - r.left) / r.width) * 640));
+      const x = -Math.PI + ((sx - 40) / 576) * (Math.PI * 2);
+      const y = evalP(s.waveform, s.frequency * x, s.harmonics, s.amplitude);
+      fTip.textContent = `x=${fmtN(x)} rad | S_${s.harmonics}(x)=${fmtN(y)}`;
+      fTip.classList.add("active");
+    };
+    fSvg.onmouseleave = () => fTip.classList.remove("active");
     draw();
   }
 
@@ -611,10 +697,72 @@
     draw();
   }
   function renderTreeTraversalDemo(root, state, saveState) {
-    const order = ["50", "30", "20", "40", "70", "60", "80"]; let idx = Number(state.idx ?? 0);
-    root.innerHTML = `<div class="widget-controls inline-row"><span class="canvas-sub">Pre-Order BST</span>${btn("primary tt-step", "Next Visit")}${btn("tt-reset", "Reset")}</div><div class="algo-cells tt-cells"></div>`;
-    const draw = () => { qEl(root, ".tt-cells").innerHTML = order.map((v, i) => `<div class="algo-cell ${i === idx ? "mid" : i < idx ? "found" : ""}"><div class="algo-val">${v}</div><div class="algo-idx">#${i + 1}</div></div>`).join(""); saveState({ idx }); };
-    qEl(root, ".tt-step").onclick = () => { if (idx < order.length - 1) { idx++; draw(); } }; qEl(root, ".tt-reset").onclick = () => { idx = 0; draw(); };
+    const vals = Array.isArray(state.values) && state.values.length ? state.values.slice(0, 15) : [50, 30, 70, 20, 40, 60, 80];
+    let mode = ["preorder", "inorder", "postorder", "bfs"].includes(String(state.order_mode || "")) ? String(state.order_mode) : "preorder";
+    const ins = (r, v) => {
+      if (!r) return { val: v, left: null, right: null };
+      const nv = Number(v), rv = Number(r.val);
+      const goL = (!Number.isNaN(nv) && !Number.isNaN(rv)) ? nv < rv : String(v) < String(r.val);
+      if (goL) r.left = ins(r.left, v); else r.right = ins(r.right, v);
+      return r;
+    };
+    let tree = null;
+    vals.forEach((v) => { tree = ins(tree, v); });
+    const computeOrder = (m) => {
+      const seq = [];
+      if (m === "bfs") {
+        const q = tree ? [tree] : [];
+        while (q.length) { const c = q.shift(); seq.push(String(c.val)); if (c.left) q.push(c.left); if (c.right) q.push(c.right); }
+      } else {
+        const walk = (n) => {
+          if (!n) return;
+          if (m === "preorder") seq.push(String(n.val));
+          walk(n.left);
+          if (m === "inorder") seq.push(String(n.val));
+          walk(n.right);
+          if (m === "postorder") seq.push(String(n.val));
+        };
+        walk(tree);
+      }
+      return seq;
+    };
+    const posNodes = [];
+    let slot = 0;
+    const layout = (n, lvl) => {
+      if (!n) return null;
+      const lr = layout(n.left, lvl + 1);
+      const rec = { val: String(n.val), lvl, x: 40 + (slot++) * 66, y: 36 + (lvl - 1) * 66, left: lr, right: null };
+      posNodes.push(rec);
+      rec.right = layout(n.right, lvl + 1);
+      return rec;
+    };
+    const rootPos = layout(tree, 1);
+    const svgW = Math.max(360, 80 + posNodes.length * 66);
+    const svgH = Math.max(170, 56 + (posNodes.reduce((a, b) => Math.max(a, b.lvl), 1) - 1) * 66);
+    let order = computeOrder(mode);
+    let idx = Math.max(0, Math.min(Number(state.idx ?? 0), Math.max(0, order.length - 1)));
+    root.innerHTML = `<div class="widget-controls inline-row"><select class="tt-order">${selOpts([["preorder", "Pre-Order (N-L-R)"], ["inorder", "In-Order (L-N-R)"], ["postorder", "Post-Order (L-R-N)"], ["bfs", "Level-Order (BFS)"]], mode)}</select>${stepBtns("tt")}</div>` +
+      `<svg class="aria-svg-diagram tt-tree-svg" viewBox="0 0 ${svgW} ${svgH}"></svg><div class="algo-cells tt-cells"></div>`;
+    const draw = () => {
+      const visited = new Set(order.slice(0, idx));
+      const curVal = order[idx];
+      let eS = "", nS = "";
+      const walkEdge = (r) => {
+        if (!r) return;
+        if (r.left) { eS += `<line x1="${r.x}" y1="${r.y}" x2="${r.left.x}" y2="${r.left.y}" class="diag-edge"/>`; walkEdge(r.left); }
+        if (r.right) { eS += `<line x1="${r.x}" y1="${r.y}" x2="${r.right.x}" y2="${r.right.y}" class="diag-edge"/>`; walkEdge(r.right); }
+      };
+      walkEdge(rootPos);
+      posNodes.forEach((p) => {
+        const cls = p.val === curVal ? "diag-node-circle active" : (visited.has(p.val) ? "diag-node-circle root" : "diag-node-circle");
+        nS += `<circle cx="${p.x}" cy="${p.y}" r="20" class="${cls}"/><text x="${p.x}" y="${p.y + 4.5}" text-anchor="middle" class="diag-node-text">${esc(p.val)}</text>`;
+      });
+      qEl(root, ".tt-tree-svg").innerHTML = eS + nS;
+      qEl(root, ".tt-cells").innerHTML = order.map((v, i) => `<div class="algo-cell ${i === idx ? "mid" : i < idx ? "found" : ""}"><div class="algo-val">${esc(v)}</div><div class="algo-idx">#${i + 1}</div></div>`).join("");
+      saveState({ order_mode: mode, idx });
+    };
+    qEl(root, ".tt-order").onchange = (e) => { mode = e.target.value; order = computeOrder(mode); idx = 0; draw(); };
+    bindStepper(root, "tt", () => order.length, () => idx, (v) => { idx = v; }, draw, 680);
     draw();
   }
   const fEx = (m) => (r, st, sv) => renderFunctionExplorer(r, st, sv, m);

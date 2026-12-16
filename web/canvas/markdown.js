@@ -91,6 +91,17 @@
     if (openP > closeP) {
       out = out.slice(0, openP);
     }
+    // Defer unclosed trailing inline $...$ inside the active paragraph while streaming
+    const paraStart = Math.max(0, out.lastIndexOf("\n\n"));
+    const tail = out.slice(paraStart).replace(/\$\$/g, "  ");
+    const singleDollars = [...tail.matchAll(/(?<![\\$])\$(?!\$)/g)];
+    if (singleDollars.length % 2 === 1) {
+      const relIdx = singleDollars[singleDollars.length - 1].index ?? -1;
+      const tailAfter = relIdx >= 0 ? tail.slice(relIdx + 1) : "";
+      if (relIdx >= 0 && !/^\d[\d,.]*(?:\s|$)/.test(tailAfter)) {
+        out = out.slice(0, paraStart + relIdx);
+      }
+    }
     // Defer unclosed trailing markdown link [label](url... cleanly while streaming
     out = out.replace(/\[([^\]]{1,80})\]\([^)\n]*$/, "$1");
     return out;
@@ -399,7 +410,7 @@
       });
 
       wrap.querySelector(".run-code-btn")?.addEventListener("click", () => {
-        if (options.onRunCode) options.onRunCode(rawCode, lang);
+        if (options.onRunCode) options.onRunCode(rawCode, lang, wrap);
       });
 
       // Defer syntax highlighting until stream finishes so tokens render instantaneously without flicker
