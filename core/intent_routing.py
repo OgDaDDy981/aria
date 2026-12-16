@@ -36,6 +36,8 @@ from core.intent_spans import (
     mask_protected_spans,
     restore_protected_spans,
     normalize_informal_command,
+    normalize_visual_terms,
+    strip_visual_modifiers,
     IntentDecision,
     DocumentRequestSpec,
 )
@@ -244,7 +246,7 @@ def _apply_typo_replacements(masked_text: str) -> str:
     out = masked_text
     for pat, repl in _TYPO_NORMALIZATIONS:
         out = re.sub(rf"(?<!\.){pat}(?!\.)", repl, out, flags=re.IGNORECASE)
-    return out
+    return normalize_visual_terms(out)
 
 
 _COMM_ACTION_RE = re.compile(
@@ -1428,6 +1430,7 @@ def _extract_subject_from_turn(text: str) -> str:
         topic,
         flags=re.IGNORECASE,
     ).strip(" .,!?;:")
+    topic = strip_visual_modifiers(topic) or topic
     if not topic or topic.lower() in ("this", "that", "it", "this stuff", "assistant", "user", "system"):
         return ""
     return topic[:100]
@@ -1435,9 +1438,10 @@ def _extract_subject_from_turn(text: str) -> str:
 
 _TOPIC_ACTION_STRIP_RE = re.compile(
     r"\b(?:yes|yeah|ok|okay|please|pls|plz|can|could|would|will|you|u|me|us|i|want|need|like|to|do|show|tell|"
-    r"explain|teach|help|understand|give|make|create|build|generate|render|draw|plot|graph|chart|diagram|"
-    r"flowchart|visuali[sz]e|illustrate|sketch|represent|representation|interactive|dynamic|slider|sliders|widget|explorer|simulator|"
-    r"example|sample|simple|basic|easy|ez|an|a|the|of|for|on|about|with|using|via|from|in|and|or|"
+    r"explain|teach|help|understand|give|make|create|build|generate|render|draw|plot|graph|chart|diagrams?|diagrammatic(?:ally)?|"
+    r"flowchart|visual(?:ly)?|visuali[sz](?:e|ation|ations)|illustrat(?:e|es|ed|ing|ions?|ive)|schematics?(?:ally)?|"
+    r"pictorial(?:ly)?|sketch(?:es)?|figures?|represent|representation|aids?|interactive|dynamic|slider|sliders|widget|explorer|simulator|"
+    r"example|sample|simple|basic|easy|ez|an|a|the|of|for|on|about|with|using|via|from|in|and|or|too|"
     r"another|new|previous|prior|earlier|same|above|this|that|these|those|it|its|stuff|thing|one|version|mode|"
     r"change|adjust|modify|update|increase|decrease|double|halve|tune|set|solve|answer|summar(?:y|ize)|read|extract)\b",
     re.IGNORECASE,
@@ -1445,7 +1449,9 @@ _TOPIC_ACTION_STRIP_RE = re.compile(
 
 _ANAPHORIC_FOLLOWUP_TOKENS = frozenset({
     "this", "that", "these", "those", "it", "its", "stuff", "thing", "same", "previous", "prior", "earlier", "above", "one",
-    "graph", "plot", "chart", "curve", "diagram", "flowchart", "widget", "explorer", "interactive", "representation", "visual", "visualization",
+    "graph", "plot", "chart", "curve", "diagram", "diagrams", "diagrammatic", "diagrammatically",
+    "flowchart", "widget", "explorer", "interactive", "representation", "visual", "visually", "visualization",
+    "illustration", "illustrations", "illustrate", "illustrative", "schematic", "sketch", "figure", "figures",
     "version", "example", "frequency", "amplitude", "phase", "rate", "parameter", "parameters", "slider",
     "sliders", "range", "domain", "color", "scale", "axes", "axis",
 })
@@ -1532,7 +1538,8 @@ def resolve_contextual_topic(
             return ""
 
     anchors = list((context_bundle or {}).get("structured_anchors") or [])
-    if not (context_text or "").strip() and not anchors:
+    ctx_str = context_text if isinstance(context_text, str) else ""
+    if not ctx_str.strip() and not anchors:
         return ""
 
     # 2. Explicit subject or formula in current request NEVER gets replaced by old context

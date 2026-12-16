@@ -13,8 +13,10 @@ from typing import Any, Callable, Optional
 from config import DOCUMENTS_DIR, REACT_MAX_CONSECUTIVE_ERRORS, REACT_MAX_ITERATIONS, SCREENSHOT_TEMP_DIR
 from core.canvas_schema import (
     COMPONENT_REGISTRY,
+    coerce_diagram_nodes_and_edges,
     get_component_capabilities,
     normalize_component_type,
+    normalize_diagram_kind,
     parse_mermaid_pie_spec,
     parse_mermaid_to_flowchart_spec,
     validate_response_blocks,
@@ -199,7 +201,7 @@ class OrchestratorVisualsMixin:
                 'Schema (process flowchart): {"type":"flowchart","title":"...","data":{"direction":"TD","groups":[{"id":"g1","label":"Phase 1"}],"nodes":[{"id":"n1","label":"Clear concise step","shape":"pill|rect|diamond","group":"g1"}],"edges":[{"from":"n1","to":"n2","label":"condition"}]}}'
             ),
             "educational_diagram": (
-                'Schema (structural diagram): {"type":"educational_diagram","title":"...","data":{"kind":"array|bst|avl_tree|linked_list|stack|queue|graph|block_diagram|pipeline|hash_table|memory_hierarchy","values":[...],"items":[...],"nodes":[{"id":"n1","label":"..."}],"edges":[{"from":"n1","to":"n2","label":""}]}}'
+                'Schema (diagram / concept map / schematic): {"type":"educational_diagram","title":"...","data":{"kind":"concept_map|schematic|block_diagram|architecture|process|array|bst|avl_tree|linked_list|stack|queue|graph|pipeline|hash_table|memory_hierarchy","values":[...],"items":[...],"nodes":[{"id":"n1","label":"..."}],"edges":[{"from":"n1","to":"n2","label":""}]}}'
             ),
             "comparison": (
                 'Schema (structured comparison): {"type":"comparison","title":"...","data":{"title":"...","summary":"...","items":[{"title":"Option A","badge":"...","attributes":{"Key":"Val"},"pros":["..."],"cons":["..."]}]}}'
@@ -253,8 +255,8 @@ class OrchestratorVisualsMixin:
             if DeliverableType.FLOWCHART in deliv_types:
                 specs.append(SCHEMA_BANK["flowchart"])
             if DeliverableType.DIAGRAM in deliv_types:
-                # Open educational illustration: choose the representation best suited to the underlying relationship
-                specs.extend([SCHEMA_BANK["educational_diagram"], SCHEMA_BANK["math_graph"], SCHEMA_BANK["bar_chart"], SCHEMA_BANK["flowchart"]])
+                # Open educational/conceptual illustration: allow concept/block diagrams, flowcharts, math plots, or comparisons
+                specs.extend([SCHEMA_BANK["educational_diagram"], SCHEMA_BANK["flowchart"], SCHEMA_BANK["math_graph"], SCHEMA_BANK["comparison"]])
             if DeliverableType.COMPARISON in deliv_types:
                 specs.append(SCHEMA_BANK["comparison"])
             if DeliverableType.QUIZ in deliv_types:
@@ -600,9 +602,22 @@ class OrchestratorVisualsMixin:
     def _normalize_visual_candidate(cls, rc: dict[str, Any]) -> dict[str, Any]:
         """Deterministically repair structural omissions/symbol mismatches in raw AI visual candidates without topic heuristics."""
         cand = dict(rc)
-        cand_type = normalize_component_type(cand.get("type"))
-        cand["type"] = cand_type
         d = dict(cand.get("data") or {}) if isinstance(cand.get("data"), dict) else {}
+        for _fk in (
+            "kind", "diagram_type", "nodes", "edges", "blocks", "concepts", "elements",
+            "steps", "items", "values", "levels", "series", "expressions", "expression",
+            "x_min", "x_max", "variable", "groups", "mermaid", "connections", "links",
+        ):
+            if _fk not in d and _fk in cand:
+                d[_fk] = cand[_fk]
+        raw_type = cand.get("type")
+        if not raw_type:
+            if d.get("kind") or d.get("diagram_type") or d.get("nodes") or d.get("blocks") or d.get("concepts"):
+                raw_type = "educational_diagram"
+            elif d.get("expressions") or d.get("expression"):
+                raw_type = "interactive_widget" if d.get("parameters") else "math_graph"
+        cand_type = normalize_component_type(raw_type)
+        cand["type"] = cand_type
         if cand_type in ("interactive_widget", "interactive_demo"):
             tpl = str(d.get("widget_type") or d.get("template") or "").strip().lower()
             if not tpl and (d.get("expression") or d.get("expressions")):
@@ -710,6 +725,18 @@ class OrchestratorVisualsMixin:
                 parsed_fc = parse_mermaid_to_flowchart_spec(d["mermaid"])
                 if parsed_fc and isinstance(parsed_fc.get("data"), dict):
                     d = parsed_fc["data"]
+            coerced_nodes, coerced_edges = coerce_diagram_nodes_and_edges(d, ctype="flowchart")
+            if coerced_nodes:
+                d["nodes"] = coerced_nodes
+            if coerced_edges:
+                d["edges"] = coerced_edges
+        elif cand_type == "educational_diagram":
+            d["kind"] = normalize_diagram_kind(d.get("kind") or d.get("diagram_type") or "concept_map")
+            coerced_nodes, coerced_edges = coerce_diagram_nodes_and_edges(d, ctype="educational_diagram")
+            if coerced_nodes:
+                d["nodes"] = coerced_nodes
+            if coerced_edges:
+                d["edges"] = coerced_edges
         cand["data"] = d
         return cand
 
@@ -1029,38 +1056,29 @@ class OrchestratorVisualsMixin:
             # Phase 1.5: Bounded validation & recovery before prose generation
             self._recover_visual_deliverables(command, contract, ctx, step_records, raw_candidates, msg_id, emit)
 
-        if not ctx.components and not offline_data_missing:
-            self._push_activity(ctx, emit, f"Could not generate {subj} visualization", "failed", "Visualizer produced no valid component")
-            vrep = self.verifier.verify_task(
-                command, step_records, task_id=ctx.task_id, conversation_id=ctx.conversation_id,
-                contract=contract, components=[], final_output="",
-            )
-            err_msg = (
-                "I couldn't render the requested visual component cleanly:\n\n"
-                + "\n".join(f"- {f}" for f in (vrep.failures or ["No valid chart/diagram specification could be produced."]))
-                + "\n\nPlease refine the expression, numeric values, or diagram structure and try again."
-            )
-            emit({"type": "verification_result", "verified": False, "summary": vrep.summary, "checks": vrep.checks, "outcomes": vrep.outcomes, "overall_status": vrep.overall_status})
-            emit({"type": "final_answer", "content": err_msg, "verified": False, "components": [], "activity": list(ctx.activity)})
-            return ExecutionResult(
-                command=command,
-                success=False,
-                steps=step_records,
-                summary=vrep.summary,
-                final_output=err_msg,
-                error="; ".join(vrep.failures) or "Visual deliverable missing",
-                verification={"verified": False, "summary": vrep.summary, "checks": vrep.checks, "outcomes": vrep.outcomes, "overall_status": vrep.overall_status},
-                total_duration_ms=int((time.perf_counter() - t0) * 1000),
-                timings={"total_ms": int((time.perf_counter() - t0) * 1000), "inference_calls": ctx.inference_calls, "tokens_used": ctx.total_tokens},
-                components=[],
-                activity=list(ctx.activity),
-                contract=contract.to_dict(),
-                response_mode=contract.response_mode,
-            )
-
+        req_vis_all = contract.required_visual_deliverables() if hasattr(contract, "required_visual_deliverables") else []
+        visual_is_optional = bool(req_vis_all) and all(
+            getattr(dv, "necessity", "explicit") in ("optional", "educational")
+            for dv in req_vis_all
+        )
         missing_vis, has_interactive = self._inspect_visual_deliverables(contract, ctx.components)
         if offline_data_missing:
             missing_vis = []
+        elif not ctx.components:
+            if visual_is_optional:
+                self._push_activity(
+                    ctx, emit,
+                    f"Skipped optional diagram for {subj}; delivering explanation",
+                    "completed",
+                    "Visual component could not be validated cleanly; delivering structured Markdown/KaTeX explanation.",
+                )
+            else:
+                self._push_activity(
+                    ctx, emit,
+                    f"Visual for {subj} unavailable; generating explanation",
+                    "failed",
+                    f"Visualizer produced no valid component after bounded recovery ({', '.join(missing_vis) or 'diagram'})",
+                )
         elif missing_vis:
             self._push_activity(
                 ctx, emit,
@@ -1175,6 +1193,8 @@ class OrchestratorVisualsMixin:
                 ans = f"Could not generate explanation for **{subj}** — {resp.error or 'model unavailable'}."
         else:
             ans = sanitize_model_output(resp.text)
+            if ans.strip().lower() in ("assistant", "user", "system", "model"):
+                ans = ""
             if not contract.code_requested:
                 ans = self._strip_unrequested_plotting_code(ans)
             if (not ans or len(ans.strip()) < 25) and ctx.components:
@@ -1193,17 +1213,23 @@ class OrchestratorVisualsMixin:
             components=list(ctx.components),
             final_output=ans,
         )
+        false_claim_re = re.compile(
+            r"[^.!?\n]*(?:\b(?:use|adjust|drag|move|try|manipulate)\s+(?:the\s+)?(?:interactive\s+)?(?:sliders?|controls?|handles?|knobs?)\b|"
+            r"\b(?:interactive\s+(?:graph|chart|widget)|chart\s+above|graph\s+above|diagram\s+above|figure\s+above|visual\s+above)\s+(?:above|has\s+been\s+rendered|is\s+shown|is\s+displayed)\b|"
+            r"\bas\s+shown\s+(?:in\s+the\s+)?(?:diagram|figure|chart|graph)\s+above\b)[^.!?\n]*[.!?]?",
+            re.IGNORECASE,
+        )
+        if not ctx.components and ans:
+            ans = false_claim_re.sub("", ans).strip()
         if not vrep.verified:
-            # Never claim interactive sliders/controls or rendered visuals succeeded if verification failed or data was unavailable
-            false_claim_re = re.compile(
-                r"[^.!?\n]*(?:\b(?:use|adjust|drag|move|try|manipulate)\s+(?:the\s+)?(?:interactive\s+)?(?:sliders?|controls?|handles?|knobs?)\b|"
-                r"\b(?:interactive\s+(?:graph|chart|widget)|chart\s+above|graph\s+above|visual\s+above)\s+(?:above|has\s+been\s+rendered|is\s+shown|is\s+displayed)\b)[^.!?\n]*[.!?]?",
-                re.IGNORECASE,
-            )
             cleaned_ans = false_claim_re.sub("", ans).strip()
-            status_lbl = "Offline Data Unavailable" if offline_data_missing else f"Verification Incomplete ({vrep.overall_status})"
+            status_lbl = "Offline Data Unavailable" if offline_data_missing else (
+                "Visual Fallback" if cleaned_ans else f"Verification Incomplete ({vrep.overall_status})"
+            )
             fail_banner = f"> **{status_lbl}:** {'; '.join(vrep.failures) or vrep.summary}"
             ans = f"{fail_banner}\n\n{cleaned_ans}".strip()
+        elif not ctx.components and not offline_data_missing and visual_is_optional and ans:
+            ans = "> *Visual Note: An inline diagram could not be structured automatically; clear explanation follows.*\n\n" + ans
 
         emit({"type": "verification_result", "verified": vrep.verified, "summary": vrep.summary, "checks": vrep.checks, "outcomes": vrep.outcomes, "overall_status": vrep.overall_status, "verified_basis": vrep.verified_basis, "delivery_stage": vrep.delivery_stage})
         emit({"type": "answer_completed", "message_id": msg_id, "content": ans, "components": list(ctx.components)})

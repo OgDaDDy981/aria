@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import csv
 import datetime
+import difflib
 import operator
 import re
 from dataclasses import dataclass
@@ -233,7 +234,126 @@ def normalize_informal_command(command: str) -> str:
     for pat, repl in replacements:
         out = re.sub(rf"(?<!\.){pat}(?!\.)", repl, out, flags=re.IGNORECASE)
 
+    out = normalize_visual_terms(out)
     return restore_protected_spans(out, spans)
+
+
+_VISUAL_CANONICAL_VOCAB: tuple[str, ...] = (
+    "diagrammatic",
+    "diagrammatically",
+    "diagram",
+    "diagrams",
+    "illustration",
+    "illustrations",
+    "illustrate",
+    "illustrative",
+    "schematic",
+    "schematically",
+    "pictorial",
+    "visualize",
+    "visualise",
+    "visualization",
+    "visualisation",
+    "flowchart",
+    "histogram",
+    "timeline",
+    "architecture",
+)
+
+_NON_VISUAL_LOOKALIKES: frozenset[str] = frozenset({
+    "diagonal", "diagonals", "diagonally", "diameter", "diameters", "digital", "digitally",
+    "dialogue", "dialogues", "dialysis", "diamond", "diamonds", "illusion", "illusions",
+    "signal", "signals", "significant", "signature", "simulation", "simulations",
+    "archive", "archives", "scheme", "schemes", "schedule", "scheduled", "scholar",
+})
+
+_CONDITIONAL_VISUAL_RE = re.compile(
+    r"\b(?:if\s+possible|if\s+(?:helpful|useful|needed|appropriate)|when\s+(?:helpful|possible)|"
+    r"optionally|preferably|try\s+to\s+(?:show|include|add|draw|illustrate)|can\s+also\s+(?:show|include|add))\b",
+    re.IGNORECASE,
+)
+
+
+def normalize_visual_terms(masked_text: str) -> str:
+    """
+    Universally normalize morphological visual words and common spelling typos
+    (e.g., diagramatic/digramatic -> diagrammatic, ilustration -> illustration,
+    visulize -> visualize, schematik -> schematic) while keeping protected spans intact.
+    """
+    s = masked_text or ""
+    if not s:
+        return s
+
+    def _fix_tok(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        low = tok.lower()
+        if len(low) < 6 or low in _NON_VISUAL_LOOKALIKES or low in _VISUAL_CANONICAL_VOCAB:
+            return tok
+        # Targeted morphological stem normalization for doubled/dropped characters
+        if re.fullmatch(r"d[ia]+g+r+a*m+(?:a*t+i*c+(?:a*l+)?)?(?:l+y+)?", low):
+            if "tic" in low or "at" in low:
+                return "diagrammatically" if low.endswith("ly") else "diagrammatic"
+            return "diagrams" if low.endswith("s") else "diagram"
+        if re.fullmatch(r"i+l+u+s+t+r+a*t+(?:e|ed|es|ing|i*o*n*s*|i*v*e*)", low):
+            if low.endswith("ive"):
+                return "illustrative"
+            if low.endswith("ions"):
+                return "illustrations"
+            if low.endswith("ion"):
+                return "illustration"
+            return "illustrate"
+        if re.fullmatch(r"v+i+s+u*a+l+i+[sz]+(?:e|ed|ing|a+t+i+o+n*s*)", low):
+            if "tion" in low:
+                return "visualization"
+            return "visualize"
+        if re.fullmatch(r"s+c+h+e+m+a+t+i+[ck]+(?:a*l*l*y+)?", low):
+            return "schematically" if low.endswith("ly") else "schematic"
+        first = low[0]
+        if first not in ("d", "i", "s", "p", "v", "f", "h", "t", "a"):
+            return tok
+        best = ""
+        best_score = 0.0
+        for cand in _VISUAL_CANONICAL_VOCAB:
+            if cand[0] != first or abs(len(cand) - len(low)) > 2:
+                continue
+            ratio = difflib.SequenceMatcher(None, low, cand).ratio()
+            if ratio >= 0.84 and ratio > best_score:
+                best_score = ratio
+                best = cand
+        return best or tok
+
+    return re.sub(r"\b[A-Za-z]{6,22}\b", _fix_tok, s)
+
+
+def strip_visual_modifiers(text: str) -> str:
+    """
+    Remove conditional fillers and visual-delivery phrases cleanly from a prompt
+    so the underlying conceptual or mathematical subject stays unpolluted.
+    """
+    masked, spans = mask_protected_spans(text or "")
+    s = normalize_visual_terms(masked)
+    s = _CONDITIONAL_VISUAL_RE.sub(" ", s)
+    # Strip trailing or inline delivery clauses requesting diagrams/illustrations/figures/visuals
+    s = re.sub(
+        r"\b(?:(?:and\s+)?(?:also\s+)?(?:please\s+)?(?:show|include|add|give|draw|render|create|make|generate|provide|display)\s+)?"
+        r"(?:with\s+|using\s+|via\s+|through\s+|as\s+|having\s+|showing\s+|the\s+|a\s+|an\s+)*"
+        r"(?:neat|simple|clear|brief|helpful|basic|relevant|appropriate|clean|conceptual|mathematical)?\s*"
+        r"(?:(?:diagrammatic|illustrative|pictorial|schematic|visual|graphic(?:al)?)\s+)*"
+        r"(?:diagrams?|illustrations?|figures?|sketches?|schematics?|visuals?|visualizations?|visualisations?|aids?|representations?)"
+        r"(?:\s+(?:too|as\s+well|for\s+it|here|please))*\b",
+        " ",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(
+        r"\b(?:diagrammatically|schematically|pictorially|visually)\b(?:\s+(?:too|as\s+well))?",
+        " ",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(r"\b(?:too|as\s+well)\s*$", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s+", " ", s).strip(" .,!?;:-")
+    return restore_protected_spans(s, spans).strip(" .,!?;:-")
 
 
 @dataclass

@@ -243,7 +243,7 @@
     stage.appendChild(clone);
 
     const applyModalZoom = (z) => {
-      modalZoom = Math.max(0.35, Math.min(2.4, z));
+      modalZoom = Math.max(0.25, Math.min(2.4, z));
       clone.setAttribute("width", String(Math.round(origW * modalZoom)));
       clone.setAttribute("height", String(Math.round(origH * modalZoom)));
       pctEl.textContent = `${Math.round(modalZoom * 100)}%`;
@@ -251,8 +251,8 @@
     ov.querySelector(".m-zout").onclick = () => applyModalZoom(modalZoom - 0.15);
     ov.querySelector(".m-zin").onclick = () => applyModalZoom(modalZoom + 0.15);
     ov.querySelector(".m-fit").onclick = () => {
-      const vw = Math.max(300, vp.clientWidth - 28);
-      const vh = Math.max(240, vp.clientHeight - 28);
+      const vw = Math.max(220, vp.clientWidth - 20);
+      const vh = Math.max(180, vp.clientHeight - 20);
       applyModalZoom(Math.min(1.0, vw / origW, vh / origH));
     };
     ov.querySelector(".m-svg").onclick = () => {
@@ -303,7 +303,7 @@
 
     const pctEl = head.querySelector(".diagram-zoom-pct");
     const setZoom = (nextZ) => {
-      zoom = Math.max(0.4, Math.min(2.2, Number(nextZ) || 1.0));
+      zoom = Math.max(0.25, Math.min(2.2, Number(nextZ) || 1.0));
       svg.setAttribute("width", String(Math.round(origW * zoom)));
       svg.setAttribute("height", String(Math.round(origH * zoom)));
       pctEl.textContent = `${Math.round(zoom * 100)}%`;
@@ -317,8 +317,8 @@
       vp.scrollTop = 0;
     };
     head.querySelector(".act-fit").onclick = () => {
-      const availW = Math.max(320, (vp.clientWidth || container.clientWidth || 640) - 24);
-      const availH = Math.max(240, (vp.clientHeight || 480) - 20);
+      const availW = Math.max(220, (vp.clientWidth || container.clientWidth || 320) - 16);
+      const availH = Math.max(180, (vp.clientHeight || 420) - 16);
       setZoom(Math.min(1.0, availW / origW, availH / origH));
     };
     head.querySelector(".act-expand").onclick = () => openDiagramExpandModal(title, svg, subtitle);
@@ -412,9 +412,10 @@
     setZoom(1.0);
     // Auto-fit oversized wide diagrams to initial container width on mount so labels never start clipped offscreen
     requestAnimationFrame(() => {
-      const availW = Math.max(320, (vp.clientWidth || container.clientWidth || 640) - 20);
+      const availW = Math.max(220, (vp.clientWidth || container.clientWidth || 320) - 16);
       if (origW > availW * 1.04) {
-        setZoom(Math.max(0.55, Math.min(1.0, availW / origW)));
+        const minFit = window.innerWidth <= 768 ? 0.25 : 0.55;
+        setZoom(Math.max(minFit, Math.min(1.0, availW / origW)));
       }
     });
   }

@@ -48,6 +48,11 @@
       tools.classList.add("hidden");
       $("#btn-composer-plus")?.setAttribute("aria-expanded", "false");
     }
+    const mobMore = $("#mobile-more-menu");
+    if (mobMore && !mobMore.classList.contains("hidden")) {
+      mobMore.classList.add("hidden");
+      $("#btn-mobile-more")?.setAttribute("aria-expanded", "false");
+    }
   }
 
   // ── Motion & Focus Mode ────────────────────────────────────────────────────
@@ -1649,6 +1654,18 @@
     $("#btn-menu-attach")?.addEventListener("click", () => {
       closeFloatingMenus();
       $("#btn-attach")?.click();
+    });
+    $("#btn-menu-voice")?.addEventListener("click", () => {
+      closeFloatingMenus();
+      $("#btn-voice-mic")?.click();
+    });
+    $("#btn-menu-cite-vault")?.addEventListener("click", () => {
+      closeFloatingMenus();
+      $("#btn-cite-vault")?.click();
+    });
+    $("#btn-menu-dry-run")?.addEventListener("click", () => {
+      closeFloatingMenus();
+      $("#btn-dry-run")?.click();
     });
     $("#btn-menu-paste")?.addEventListener("click", pasteClipboardIntoComposer);
     $("#btn-menu-vault")?.addEventListener("click", () => {

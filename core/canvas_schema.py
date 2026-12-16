@@ -41,6 +41,36 @@ ALLOWED_DIAGRAM_KINDS = {
     "memory_hierarchy", "cache_mapping", "cpu_datapath", "pipeline", "registers",
     "continuous_signal", "discrete_signal", "block_diagram", "time_shift", "convolution",
     "process", "timeline", "layers", "comparison",
+    "concept_map", "schematic", "architecture", "network", "workflow", "state_machine",
+}
+
+_DIAGRAM_KIND_ALIASES: dict[str, str] = {
+    "concept_diagram": "concept_map",
+    "conceptmap": "concept_map",
+    "concept": "concept_map",
+    "conceptual": "concept_map",
+    "mind_map": "concept_map",
+    "mindmap": "concept_map",
+    "diagram": "concept_map",
+    "diagrammatic": "concept_map",
+    "diagramatic": "concept_map",
+    "digramatic": "concept_map",
+    "illustration": "concept_map",
+    "visual": "concept_map",
+    "schematically": "schematic",
+    "schematic_diagram": "schematic",
+    "circuit_diagram": "schematic",
+    "system_architecture": "architecture",
+    "architecture_diagram": "architecture",
+    "arch": "architecture",
+    "block": "block_diagram",
+    "blocks": "block_diagram",
+    "flow": "process",
+    "flowchart": "process",
+    "tree": "binary_tree",
+    "linkedlist": "linked_list",
+    "hashtable": "hash_table",
+    "stack_queue": "stack",
 }
 
 ALLOWED_WIDGET_TEMPLATES = {
@@ -171,7 +201,7 @@ COMPONENT_REGISTRY: dict[str, dict[str, Any]] = {
     },
     "math_graph": {
         "type": "math_graph",
-        "capabilities": ["mathematical_graph"],
+        "capabilities": ["mathematical_graph", "diagram"],
         "required_fields": ["series|expressions"],
         "limits": {"max_points": MAX_CHART_POINTS, "max_series": MAX_CHART_SERIES},
         "persistence": "static",
@@ -179,7 +209,16 @@ COMPONENT_REGISTRY: dict[str, dict[str, Any]] = {
     },
     "educational_diagram": {
         "type": "educational_diagram",
-        "aliases": ["diagram"],
+        "aliases": [
+            "diagram",
+            "concept_diagram",
+            "concept_map",
+            "mind_map",
+            "schematic",
+            "diagrammatic",
+            "illustration",
+            "architecture_diagram",
+        ],
         "capabilities": ["diagram"],
         "required_fields": ["kind"],
         "limits": {"max_nodes": MAX_DIAGRAM_NODES, "max_edges": MAX_DIAGRAM_EDGES},
@@ -188,7 +227,8 @@ COMPONENT_REGISTRY: dict[str, dict[str, Any]] = {
     },
     "flowchart": {
         "type": "flowchart",
-        "capabilities": ["flowchart"],
+        "aliases": ["process_diagram", "workflow_diagram"],
+        "capabilities": ["flowchart", "diagram"],
         "required_fields": ["nodes"],
         "limits": {"max_nodes": MAX_DIAGRAM_NODES, "max_edges": MAX_DIAGRAM_EDGES},
         "persistence": "static",
@@ -278,6 +318,139 @@ for _canon_type, _spec in COMPONENT_REGISTRY.items():
     _TYPE_ALIASES[_canon_type] = _canon_type
     for _alias in _spec.get("aliases", []):
         _TYPE_ALIASES[str(_alias).lower()] = _canon_type
+
+
+def normalize_diagram_kind(raw_kind: Any) -> str:
+    """Resolve raw or LLM-coined diagram kinds onto ALLOWED_DIAGRAM_KINDS."""
+    k = re.sub(r"[\s\-]+", "_", str(raw_kind or "process").strip().lower())
+    k = _DIAGRAM_KIND_ALIASES.get(k, k)
+    return k if k in ALLOWED_DIAGRAM_KINDS else "process"
+
+
+def coerce_diagram_nodes_and_edges(
+    data: dict[str, Any],
+    *,
+    ctype: str = "educational_diagram",
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """
+    Deterministically coerce 4B-generated node/edge variants into clean
+    Canvas node & edge lists:
+      - node lists from `nodes|blocks|concepts|elements|states` (or `steps` for flowcharts/with edges)
+      - string nodes -> {"id": "n1", "label": ...}
+      - node labels from `label|name|title|text`
+      - edges from `edges|connections|links` using `from|source|src|start` & `to|target|dst|end` or `[u, v]`
+      - resolves label-based edge references onto node IDs and synthesizes nodes from orphaned edges if needed
+    """
+    if not isinstance(data, dict):
+        return [], []
+
+    raw_nodes = (
+        data.get("nodes")
+        or data.get("blocks")
+        or data.get("concepts")
+        or data.get("elements")
+        or data.get("states")
+        or []
+    )
+    raw_edges = (
+        data.get("edges")
+        or data.get("connections")
+        or data.get("links")
+        or []
+    )
+    if not raw_nodes and data.get("steps") and (ctype == "flowchart" or bool(raw_edges)):
+        raw_nodes = data.get("steps")
+
+    clean_nodes: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    label_to_id: dict[str, str] = {}
+    default_shape = "rect" if ctype == "flowchart" else ""
+    valid_shapes = ("rect", "rounded", "diamond", "pill") if ctype == "flowchart" else ("rect", "rounded", "circle", "junction", "pill", "diamond")
+    label_max = 160 if ctype == "flowchart" else 120
+
+    if isinstance(raw_nodes, list):
+        for idx, n in enumerate(raw_nodes, 1):
+            if isinstance(n, str):
+                lbl = sanitize_plain_text(n, label_max)
+                if not lbl:
+                    continue
+                nid = f"n{idx}"
+                while nid in seen_ids:
+                    nid = f"{nid}_x"
+                seen_ids.add(nid)
+                n_obj: dict[str, Any] = {"id": nid, "label": lbl}
+                if default_shape:
+                    n_obj["shape"] = default_shape
+                clean_nodes.append(n_obj)
+                label_to_id.setdefault(lbl.lower(), nid)
+            elif isinstance(n, dict):
+                base_nid = sanitize_plain_text(n.get("id") or n.get("key") or f"n{idx}", 32) or f"n{idx}"
+                nid = base_nid
+                if nid in seen_ids:
+                    suf = 2
+                    while f"{base_nid}_{suf}" in seen_ids:
+                        suf += 1
+                    nid = f"{base_nid}_{suf}"
+                seen_ids.add(nid)
+                raw_lbl = n.get("label") or n.get("name") or n.get("title") or n.get("text") or nid
+                lbl = sanitize_plain_text(raw_lbl, label_max) or nid
+                n_obj = {"id": nid, "label": lbl}
+                if n.get("detail"):
+                    n_obj["detail"] = sanitize_plain_text(n.get("detail"), 240)
+                if n.get("group") and ctype == "flowchart":
+                    n_obj["group"] = sanitize_plain_text(n.get("group"), 32)
+                shp = str(n.get("shape") or default_shape).lower().strip()
+                if shp in valid_shapes:
+                    n_obj["shape"] = shp
+                clean_nodes.append(n_obj)
+                label_to_id.setdefault(lbl.lower(), nid)
+
+    raw_edge_tuples: list[tuple[str, str, str, bool, bool]] = []
+    if isinstance(raw_edges, list):
+        for e in raw_edges:
+            if isinstance(e, dict):
+                fr = sanitize_plain_text(e.get("from") or e.get("source") or e.get("src") or e.get("start") or "", 120)
+                to = sanitize_plain_text(e.get("to") or e.get("target") or e.get("dst") or e.get("end") or "", 120)
+                elbl = sanitize_plain_text(e.get("label") or "", 64 if ctype == "flowchart" else 48)
+                directed = bool(e.get("directed", True))
+                dashed = bool(e.get("dashed", False))
+            elif isinstance(e, (list, tuple)) and len(e) >= 2:
+                fr = sanitize_plain_text(e[0], 120)
+                to = sanitize_plain_text(e[1], 120)
+                elbl = sanitize_plain_text(e[2] if len(e) >= 3 else "", 64 if ctype == "flowchart" else 48)
+                directed = True
+                dashed = False
+            else:
+                continue
+            if fr and to:
+                raw_edge_tuples.append((fr, to, elbl, directed, dashed))
+
+    if not clean_nodes and raw_edge_tuples:
+        for fr, to, _, _, _ in raw_edge_tuples:
+            for endpoint in (fr, to):
+                if endpoint not in seen_ids and endpoint.lower() not in label_to_id:
+                    nid = sanitize_plain_text(f"n{len(clean_nodes) + 1}", 32)
+                    seen_ids.add(nid)
+                    label_to_id[endpoint.lower()] = nid
+                    n_obj = {"id": nid, "label": sanitize_plain_text(endpoint, label_max)}
+                    if default_shape:
+                        n_obj["shape"] = default_shape
+                    clean_nodes.append(n_obj)
+
+    clean_edges: list[dict[str, Any]] = []
+    for fr, to, elbl, directed, dashed in raw_edge_tuples:
+        fr_id = fr[:32] if fr[:32] in seen_ids else label_to_id.get(fr.lower(), fr[:32])
+        to_id = to[:32] if to[:32] in seen_ids else label_to_id.get(to.lower(), to[:32])
+        if ctype == "flowchart" and (fr_id not in seen_ids or to_id not in seen_ids):
+            continue
+        edge_obj: dict[str, Any] = {"from": fr_id, "to": to_id, "label": elbl}
+        if ctype != "flowchart":
+            edge_obj["directed"] = directed
+            if dashed:
+                edge_obj["dashed"] = True
+        clean_edges.append(edge_obj)
+
+    return clean_nodes, clean_edges
 
 
 def normalize_component_type(raw_type: Any) -> str:
@@ -1654,9 +1827,15 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
     if ctype not in ALLOWED_COMPONENT_TYPES:
         return False, {}, f"Unsupported component type: '{ctype}'"
 
-    data = raw.get("data")
-    if not isinstance(data, dict):
-        data = {}
+    raw_data = raw.get("data")
+    data: dict[str, Any] = dict(raw_data) if isinstance(raw_data, dict) else {}
+    for _fallback_k in (
+        "kind", "diagram_type", "nodes", "edges", "blocks", "concepts", "elements",
+        "steps", "items", "values", "levels", "series", "expressions", "expression",
+        "x_min", "x_max", "variable", "groups", "mermaid", "connections", "links",
+    ):
+        if _fallback_k not in data and _fallback_k in raw:
+            data[_fallback_k] = raw[_fallback_k]
 
     title = sanitize_plain_text(raw.get("title") or data.get("title") or "", 120)
 
@@ -1791,11 +1970,9 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
         return True, {"version": COMPONENT_SCHEMA_VERSION, "type": ctype, "title": clean_data["title"], "data": clean_data}, ""
 
     if ctype == "educational_diagram":
-        kind = str(data.get("kind") or data.get("diagram_type") or "process").strip().lower()
-        if kind not in ALLOWED_DIAGRAM_KINDS:
-            kind = "process"
-        raw_nodes = data.get("nodes") or []
-        raw_edges = data.get("edges") or []
+        kind = normalize_diagram_kind(data.get("kind") or data.get("diagram_type") or "process")
+        raw_nodes = data.get("nodes") or data.get("blocks") or data.get("concepts") or data.get("elements") or data.get("states") or []
+        raw_edges = data.get("edges") or data.get("connections") or data.get("links") or []
         if isinstance(raw_nodes, list) and len(raw_nodes) > MAX_DIAGRAM_NODES:
             return False, {}, (
                 f"Diagram has {len(raw_nodes)} nodes (max {MAX_DIAGRAM_NODES}). "
@@ -1806,32 +1983,7 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
                 f"Diagram has {len(raw_edges)} edges (max {MAX_DIAGRAM_EDGES}). "
                 "Split into logically grouped sub-diagrams instead of dropping edges."
             )
-        clean_nodes = []
-        if isinstance(raw_nodes, list):
-            for idx, n in enumerate(raw_nodes, 1):
-                if isinstance(n, str):
-                    clean_nodes.append({"id": f"n{idx}", "label": sanitize_plain_text(n, 120)})
-                elif isinstance(n, dict):
-                    n_obj: dict[str, Any] = {
-                        "id": sanitize_plain_text(n.get("id") or f"n{idx}", 32),
-                        "label": sanitize_plain_text(n.get("label") or n.get("id") or f"N{idx}", 120),
-                        **({"detail": sanitize_plain_text(n.get("detail"), 240)} if n.get("detail") else {}),
-                    }
-                    shp = str(n.get("shape") or "").lower().strip()
-                    if shp in ("rect", "rounded", "circle", "junction", "pill", "diamond"):
-                        n_obj["shape"] = shp
-                    clean_nodes.append(n_obj)
-        clean_edges = []
-        if isinstance(raw_edges, list):
-            for e in raw_edges:
-                if isinstance(e, dict) and e.get("from") and e.get("to"):
-                    clean_edges.append({
-                        "from": sanitize_plain_text(e.get("from"), 32),
-                        "to": sanitize_plain_text(e.get("to"), 32),
-                        "label": sanitize_plain_text(e.get("label") or "", 48),
-                        "directed": bool(e.get("directed", True)),
-                        **({"dashed": True} if e.get("dashed") else {}),
-                    })
+        clean_nodes, clean_edges = coerce_diagram_nodes_and_edges(data, ctype="educational_diagram")
         hl_indices = []
         for idx in (data.get("highlighted_indices") or [])[:24]:
             try:
@@ -1857,8 +2009,8 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
         return True, {"version": COMPONENT_SCHEMA_VERSION, "type": ctype, "title": clean_data["title"], "data": clean_data}, ""
 
     if ctype == "flowchart":
-        nodes_in = data.get("nodes") or []
-        edges_in = data.get("edges") or []
+        nodes_in = data.get("nodes") or data.get("blocks") or data.get("steps") or data.get("concepts") or data.get("elements") or []
+        edges_in = data.get("edges") or data.get("connections") or data.get("links") or []
         groups_in = data.get("groups") or []
         if isinstance(data.get("mermaid"), str) and not nodes_in:
             parsed = parse_mermaid_to_flowchart_spec(data["mermaid"])
@@ -1868,9 +2020,7 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
             edges_in = parsed["edges"]
             groups_in = parsed.get("groups") or []
             data["direction"] = parsed["direction"]
-        if not isinstance(nodes_in, list) or not nodes_in:
-            return False, {}, "Flowchart requires non-empty nodes."
-        if len(nodes_in) > MAX_DIAGRAM_NODES:
+        if isinstance(nodes_in, list) and len(nodes_in) > MAX_DIAGRAM_NODES:
             return False, {}, (
                 f"Flowchart has {len(nodes_in)} nodes (safe rendering budget is {MAX_DIAGRAM_NODES}). "
                 "Create a high-level overview with logically grouped subflows instead of dropping steps."
@@ -1880,38 +2030,11 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
                 f"Flowchart has {len(edges_in)} edges (safe rendering budget is {MAX_DIAGRAM_EDGES}). "
                 "Split into logically grouped sections instead of dropping edges."
             )
-        clean_nodes = []
-        seen_ids: set[str] = set()
-        for idx, n in enumerate(nodes_in, 1):
-            if not isinstance(n, dict):
-                continue
-            nid = sanitize_plain_text(n.get("id") or f"n{idx}", 32)
-            if not nid or nid in seen_ids:
-                base_nid = nid or f"n{idx}"
-                suf = 2
-                while f"{base_nid}_{suf}" in seen_ids:
-                    suf += 1
-                nid = f"{base_nid}_{suf}"
-            seen_ids.add(nid)
-            shape = str(n.get("shape") or "rect").lower()
-            if shape not in ("rect", "rounded", "diamond", "pill"):
-                shape = "rect"
-            node_obj: dict[str, Any] = {
-                "id": nid,
-                "label": sanitize_plain_text(n.get("label") or nid, 160),
-                "shape": shape,
-            }
-            if n.get("detail"):
-                node_obj["detail"] = sanitize_plain_text(n.get("detail"), 240)
-            clean_nodes.append(node_obj)
-        clean_edges = []
-        for e in (edges_in or []):
-            if not isinstance(e, dict):
-                continue
-            fr = sanitize_plain_text(e.get("from"), 32)
-            to = sanitize_plain_text(e.get("to"), 32)
-            if fr in seen_ids and to in seen_ids:
-                clean_edges.append({"from": fr, "to": to, "label": sanitize_plain_text(e.get("label") or "", 64)})
+        coerced_in = {**data, "nodes": nodes_in, "edges": edges_in}
+        clean_nodes, clean_edges = coerce_diagram_nodes_and_edges(coerced_in, ctype="flowchart")
+        if not clean_nodes:
+            return False, {}, "Flowchart requires non-empty nodes."
+        seen_ids = {str(n.get("id") or "") for n in clean_nodes}
         clean_groups = []
         if isinstance(groups_in, list):
             for idx_g, g in enumerate(groups_in[:12], 1):

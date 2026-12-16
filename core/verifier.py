@@ -6,6 +6,7 @@ and browser navigation using real on-disk / OS inspection — never trusting mod
 
 from __future__ import annotations
 
+import difflib
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -582,9 +583,16 @@ def verify_visual_contract_alignment(
                     return False, f"Explanation states {matched_k}={stated_v:g} while graph plotted {matched_k}={comp_consts[matched_k]:g}."
 
     if subj_tokens and len(corpus) > 0:
+        corpus_words = re.findall(r"[a-zA-Z0-9]{4,}", corpus)
         matched = False
         for tok in subj_tokens:
             if tok in corpus or (len(tok) >= 5 and tok[:4] in corpus):
+                matched = True
+                break
+            if len(tok) >= 5 and any(
+                abs(len(cw) - len(tok)) <= 3 and difflib.SequenceMatcher(None, tok, cw).ratio() >= 0.78
+                for cw in corpus_words
+            ):
                 matched = True
                 break
             for eq in _NOTATION_EQUIVS.get(tok, ()):
@@ -622,7 +630,9 @@ def _component_has_valid_payload(comp: dict[str, Any]) -> bool:
     if ctype == "flowchart":
         return len(data.get("nodes") or []) >= 1
     if ctype == "educational_diagram":
-        return bool(data.get("kind"))
+        return bool(data.get("kind")) and any(
+            bool(data.get(k)) for k in ("nodes", "items", "values", "levels")
+        )
     if ctype in ("interactive_calculator", "interactive_demo", "interactive_widget"):
         tpl = str(data.get("widget_type") or data.get("template") or "").strip().lower()
         return tpl in ALLOWED_WIDGET_TEMPLATES
@@ -1170,9 +1180,18 @@ class VerificationEngine:
                     (not getattr(contract, "code_requested", False))
                     and bool(_PLOTTING_CODE_SUBSTITUTION_RE.search(final_output or ""))
                 )
+                vis_nec = str((getattr(contract, "visualization", {}) or {}).get("necessity") or "").strip().lower()
+                visual_is_optional = (
+                    (bool(req_visuals) and all(getattr(dv, "necessity", "explicit") in ("optional", "educational") for dv in req_visuals))
+                    or (not req_visuals and vis_nec in ("optional", "educational"))
+                )
+                has_clean_prose = bool((final_output or "").strip()) and (final_output or "").strip().lower() not in ("assistant", "user", "system", "model")
                 if frontend_render_ok is False:
                     status = OutcomeStatus.FAILED
                     detail = "Frontend failed to render the visual component cleanly in ARIA Canvas."
+                elif (not valid_comps or missing_types) and visual_is_optional and has_clean_prose and not has_unrequested_plot_code:
+                    status = OutcomeStatus.NOT_APPLICABLE
+                    detail = "Optional visual illustration could not be structured cleanly; explanation delivered."
                 elif not valid_comps or missing_types:
                     status = OutcomeStatus.FAILED
                     if has_unrequested_plot_code:
@@ -1668,8 +1687,8 @@ class VerificationEngine:
                 detail = f"Unrecognized verification outcome '{key}'; cannot claim verification from generic step execution."
 
             report.outcomes.append({"key": req.key, "name": req.name, "status": status, "detail": detail})
-            report.checks.append({"target": req.name, "passed": status == OutcomeStatus.VERIFIED, "detail": detail})
-            if req.required and status != OutcomeStatus.VERIFIED:
+            report.checks.append({"target": req.name, "passed": status in (OutcomeStatus.VERIFIED, OutcomeStatus.NOT_APPLICABLE), "detail": detail})
+            if req.required and status not in (OutcomeStatus.VERIFIED, OutcomeStatus.NOT_APPLICABLE):
                 report.verified = False
                 if detail not in report.failures:
                     report.failures.append(detail)

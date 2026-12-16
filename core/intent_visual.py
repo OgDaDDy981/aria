@@ -36,6 +36,9 @@ from core.intent_spans import (
     mask_protected_spans,
     restore_protected_spans,
     normalize_informal_command,
+    normalize_visual_terms,
+    strip_visual_modifiers,
+    _CONDITIONAL_VISUAL_RE,
     IntentDecision,
     DocumentRequestSpec,
 )
@@ -407,6 +410,62 @@ def _extract_required_labels_and_units(cmd: str, dataset: dict[str, Any] | None)
     return out
 
 
+_GENERIC_DIAGRAM_VISUAL_RE = re.compile(
+    r"\b(?:diagrams?|diagrammatic(?:ally)?|schematics?(?:ally)?|pictorial(?:ly)?|sketch(?:es)?|concept\s+maps?|mind\s*maps?|visual\s+diagrams?)\b",
+    re.IGNORECASE,
+)
+_OPEN_ILLUSTRATION_VISUAL_RE = re.compile(
+    r"\b(?:illustrat(?:e|es|ed|ing|ions?|ive)|figures?|relevant\s+(?:visual|illustration|figure)|"
+    r"visual(?:ly)?\s+(?:explanation|aid|aids|representation|guide|example|intuition)|"
+    r"(?:show|draw|depict|render|include|add)\s+(?:a\s+|an\s+|the\s+|some\s+)?(?:visuals?|figures?|sketches?|illustrations?)|"
+    r"visuali[sz](?:e|es|ed|ing|ation|ations))\b",
+    re.IGNORECASE,
+)
+
+
+def parse_visual_intent(
+    command: str,
+    resolved_topic: str = "",
+    attachments: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """
+    Single authoritative visual-intent normalizer and analyzer used across
+    deliverable classification, signal routing, and topic extraction.
+    """
+    cmd = normalize_visual_terms(normalize_informal_command((command or "").strip()))
+    low = cmd.lower()
+    res_norm = normalize_visual_terms(resolved_topic or "").lower()
+    eff_low = f"{low} {res_norm}".strip()
+    raw_stripped = strip_visual_modifiers(cmd)
+    fallback_subj = _extract_subject_from_turn(raw_stripped) or _extract_subject_from_turn(cmd)
+    clean_subj = resolved_topic or fallback_subj or raw_stripped or cmd[:80]
+    clean_subj = strip_visual_modifiers(clean_subj) or fallback_subj or clean_subj
+    has_generic = bool(_GENERIC_DIAGRAM_VISUAL_RE.search(low))
+    has_illust = bool(_OPEN_ILLUSTRATION_VISUAL_RE.search(low))
+    has_plot_math = bool(
+        re.search(
+            r"\b(?:plots?|plotting|graphs?|sine|cosine|fourier|waveforms?|harmonics|spectrum|curves?|equations?|formulas?|x\^|sin\(|cos\()\b",
+            low,
+        )
+    )
+    wants_visual = bool(
+        has_generic
+        or has_illust
+        or re.search(r"\b(?:flow\s*chart|bar\s+chart|line\s+chart|pie\s+chart|donut\s+chart|scatter\s+plot|histogram|plot\s+(?:of|its)|graph\s+of)\b", low)
+    )
+    return {
+        "normalized_cmd": cmd,
+        "low": low,
+        "eff_low": eff_low,
+        "wants_visual": wants_visual,
+        "is_optional": bool(_CONDITIONAL_VISUAL_RE.search(low)),
+        "has_generic_diagram": has_generic,
+        "has_illustration": has_illust,
+        "has_plot_or_math_cue": has_plot_math,
+        "clean_topic": clean_subj,
+    }
+
+
 def classify_deliverables(
     command: str,
     resolved_topic: str = "",
@@ -414,12 +473,13 @@ def classify_deliverables(
 ) -> tuple[list[DeliverableSpec], bool, str, bool]:
     """
     Classify exact user-expected deliverables using a unified visualization taxonomy
-    rather than generic keyword collisions or fixed academic topic lists.
+    and single authoritative visual-intent normalization layer.
     Returns (deliverables, code_requested, clean_topic, code_only_visual).
     """
-    cmd = normalize_informal_command((command or "").strip())
-    low = cmd.lower()
-    eff_low = f"{low} {(resolved_topic or '').lower()}".strip()
+    vi = parse_visual_intent(command, resolved_topic=resolved_topic, attachments=attachments)
+    cmd = vi["normalized_cmd"]
+    low = vi["low"]
+    eff_low = vi["eff_low"]
     att_exts = {
         Path(str(a.get("path") or a.get("name") or "")).suffix.lower()
         for a in (attachments or [])
@@ -519,16 +579,23 @@ def classify_deliverables(
     has_struct_diagram_cue = bool(_EXPLICIT_STRUCT_DIAGRAM_RE.search(low)) or (
         not _has_explicit_new_subject(cmd) and bool(_EXPLICIT_STRUCT_DIAGRAM_RE.search(eff_low))
     )
-    has_generic_diagram_word = bool(re.search(r"\b(?:diagrams?|schematic)\b", low))
-    has_illustration_word = bool(
-        re.search(r"\b(?:illustrate|illustrations?|relevant\s+(?:visual|illustration|figure)|visual\s+(?:explanation|aid|representation)|visuali[sz](?:e|ation))\b", low)
+    has_strict_cs_struct = bool(
+        re.search(
+            r"\b(?:binary\s+search\s+tree|\bbst\b|avl\s+tree|linked\s+list|hash\s+table|memory\s+hierarchy|cache\s+mapping|datapath)\b",
+            low,
+        )
     )
+    has_generic_diagram_word = bool(vi["has_generic_diagram"])
+    has_illustration_word = bool(vi["has_illustration"])
+    vis_necessity = "optional" if vi["is_optional"] else "explicit"
 
     is_empirical_data_graph = bool(
         re.search(r"\b(?:plots?|graphs?|charts?|visuali[sz]e|show|draw|create|make|generate)\b", low)
         and (_EMPIRICAL_DATA_CUE_RE.search(low) or inline_dataset is not None)
         and not inline_formula
         and not is_prob_dist
+        and not has_struct_diagram_cue
+        and not has_strict_cs_struct
         and not re.search(r"\b(?:fourier|sine|cosine|waveform|harmonic|equation|formula)\b", low)
     )
 
@@ -552,7 +619,7 @@ def classify_deliverables(
         and (not is_prob_dist)
         and (not inline_formula)
         and bool(
-            (has_struct_diagram_cue and re.search(r"\b(?:diagrams?|illustrate|visuali[sz]e|draw|sketch|schematic|show)\b", eff_low))
+            (has_struct_diagram_cue and (has_generic_diagram_word or has_illustration_word or re.search(r"\b(?:draw|show|explain)\b", eff_low)))
             or has_generic_diagram_word
             or (has_illustration_word and not re.search(r"\b(?:plots?|graphs?|curves?|waveforms?|harmonics|spectrum|equations?|formulas?)\b", low))
         )
@@ -565,7 +632,7 @@ def classify_deliverables(
         and (not is_comparison)
         and bool(
             inline_formula
-            or (is_prob_dist and re.search(r"\b(?:plots?|graphs?|curves?|visuali[sz]e|draw|render|illustrate|illustrations?|diagrams?|show|with\s+a)\b", low))
+            or (is_prob_dist and (has_generic_diagram_word or has_illustration_word or re.search(r"\b(?:plots?|graphs?|curves?|draw|render|show|with\s+a)\b", low)))
             or re.search(r"\b(?:plots?|plotting|graphs?|curves?|waveforms?|harmonics|spectrum)\b", low)
             or (re.search(r"\bvisuali[sz](?:e|ation)\b", low) and not is_diagram)
             or re.search(r"\b(?:draw|render)\s+(?:a\s+|an\s+|the\s+)?(?:example\s+)?(?:graph|plot|curve|wave|function|distribution|signal)\b", low)
@@ -578,7 +645,7 @@ def classify_deliverables(
         re.search(r"\b(?:explain|understand|why\s+(?:do|to)\s+we\s+use|what\s+is|what\s+are|concept|teach|compare|tutorial|simple\s+way|easy\s+way|\bez\b|logic|summary|how\s+does|how\s+is)\b", low)
     )
 
-    clean_topic = resolved_topic or _extract_subject_from_turn(cmd) or cmd[:80]
+    clean_topic = vi["clean_topic"] or resolved_topic or _extract_subject_from_turn(cmd) or cmd[:80]
 
     # Source provenance determination:
     # - Attached/inline/illustrative take priority.
@@ -670,9 +737,10 @@ def classify_deliverables(
             labels_units=req_labels_units,
             inter_req=True,
             prov=provenance,
+            necessity=vis_necessity,
         )
     if is_image_gallery:
-        _add(DeliverableType.IMAGE_GALLERY, True, "Offline local image gallery", exact_type="image_gallery", prov="attached_file")
+        _add(DeliverableType.IMAGE_GALLERY, True, "Offline local image gallery", exact_type="image_gallery", prov="attached_file", necessity=vis_necessity)
     if is_comparison:
         _add(
             DeliverableType.COMPARISON,
@@ -681,6 +749,7 @@ def classify_deliverables(
             vis_family=VisualizationFamily.CATEGORICAL_COMPARISON,
             exact_type="comparison",
             prov="local_knowledge",
+            necessity=vis_necessity,
         )
     if is_quiz:
         _add(
@@ -691,6 +760,7 @@ def classify_deliverables(
             exact_type="quiz",
             inter_req=True,
             prov="local_knowledge",
+            necessity=vis_necessity,
         )
     if is_flashcards:
         _add(
@@ -701,6 +771,7 @@ def classify_deliverables(
             exact_type="flashcards",
             inter_req=True,
             prov="local_knowledge",
+            necessity=vis_necessity,
         )
     is_discrete_seq_req = bool(
         re.search(r"\b(?:discrete\s+(?:sequence|signal|function|plot)|sequence\s+[a-zA-Z]|x\[[nk]\]|a_[nk]|a\([nk]\))\b", low)
@@ -720,6 +791,7 @@ def classify_deliverables(
             labels_units=req_labels_units,
             inter_req=is_interactive,
             prov=provenance,
+            necessity=vis_necessity,
         )
     if is_data_chart:
         d_family = explicit_chart_family or (
@@ -737,6 +809,7 @@ def classify_deliverables(
             labels_units=req_labels_units,
             inter_req=is_interactive,
             prov=provenance,
+            necessity=vis_necessity,
         )
     if is_flowchart:
         _add(
@@ -747,24 +820,23 @@ def classify_deliverables(
             exact_type="flowchart",
             labels_units=req_labels_units,
             prov="local_knowledge",
+            necessity=vis_necessity,
         )
     if is_diagram:
-        # Only lock exact_component_type='educational_diagram' when explicit structural/CS diagram requested;
-        # generic "relevant illustration" allows AI semantic selection across math_graph / diagram / flowchart!
-        is_explicit_struct = has_struct_diagram_cue or has_generic_diagram_word
         d_fam = (
             VisualizationFamily.HIERARCHICAL_DIAGRAM
             if re.search(r"\b(?:tree|bst|avl|heap|hierarchy|layers|org)\b", eff_low)
-            else (VisualizationFamily.STRUCTURAL_DIAGRAM if has_struct_diagram_cue else "")
+            else (VisualizationFamily.STRUCTURAL_DIAGRAM if has_strict_cs_struct else "")
         )
         _add(
             DeliverableType.DIAGRAM,
             True,
             "Rendered educational visual/diagram",
             vis_family=d_fam,
-            exact_type="educational_diagram" if (has_struct_diagram_cue or (has_generic_diagram_word and not has_illustration_word)) else "",
+            exact_type="educational_diagram" if has_strict_cs_struct else "",
             labels_units=req_labels_units,
             prov=provenance,
+            necessity=vis_necessity,
         )
     if has_math and not code_only_visual:
         _add(DeliverableType.MATHEMATICS, True, "Formatted LaTeX equations")
@@ -1146,14 +1218,14 @@ def detect_canvas_request(
     """
     from core.canvas_schema import SafeMathExpression, compute_fourier_series
 
-    cmd = (command or "").strip()
+    cmd = normalize_visual_terms(normalize_informal_command((command or "").strip()))
     low = cmd.lower()
     topic_low = (resolved_topic or "").lower()
     eff_low = f"{low} {topic_low}".strip()
 
     # Negative guard: educational coding questions OR negated/document-solving requests without explicit visual cues
     _explicit_canvas_word = re.search(
-        r"\b(?:plot|graph|chart|diagram|flowchart|interactive(?:ly)?|sliders?|widget|explorer|visuali[sz](?:e|ation)|illustrate|draw)\b",
+        r"\b(?:plot|graph|chart|diagrams?|diagrammatic(?:ally)?|schematics?|flowchart|interactive(?:ly)?|sliders?|widget|explorer|visuali[sz](?:e|ation)|illustrat(?:e|ions?|ive)|figures?|sketch(?:es)?|draw)\b",
         low,
     )
     if (

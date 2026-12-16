@@ -208,6 +208,7 @@
     if (res.status === 401 && !url.includes("/api/companion/pair/") && !url.includes("/api/companion/session")) {
       if (savedTok) localStorage.removeItem("aria_companion_token");
       $("#btn-companion-logout")?.classList.add("hidden");
+      $("#btn-mobile-logout")?.classList.add("hidden");
       $("#modal-pair")?.classList.remove("hidden");
     }
     if (!res.ok) {
@@ -278,7 +279,36 @@
     if (sel) sel.value = state.theme;
   }
 
+  const isMobileViewport = () => Boolean(window.matchMedia && window.matchMedia("(max-width: 900px)").matches);
+
+  function syncMobileDrawers() {
+    const grid = $("#workspace-grid");
+    const backdrop = $("#mobile-drawer-backdrop");
+    if (!grid || !backdrop) return;
+    if (!isMobileViewport()) {
+      backdrop.classList.add("hidden");
+      return;
+    }
+    const navOpen = !grid.classList.contains("nav-collapsed");
+    const inspOpen = !grid.classList.contains("insp-collapsed");
+    backdrop.classList.toggle("hidden", !(navOpen || inspOpen));
+  }
+
+  function closeMobileDrawers() {
+    const menu = $("#mobile-more-menu");
+    if (menu && !menu.classList.contains("hidden")) {
+      menu.classList.add("hidden");
+      $("#btn-mobile-more")?.setAttribute("aria-expanded", "false");
+    }
+    if (!isMobileViewport()) return;
+    const grid = $("#workspace-grid");
+    grid?.classList.add("nav-collapsed", "insp-collapsed");
+    state.inspectorPinned = false;
+    syncMobileDrawers();
+  }
+
   function switchView(view) {
+    closeMobileDrawers();
     state.view = view;
     $$(".nav-tab").forEach((b) => {
       const act = b.dataset.view === view;
@@ -686,10 +716,14 @@
     const grid = $("#workspace-grid");
     if (!grid) return;
     if (mode === "open_action") {
-      grid.classList.remove("insp-collapsed");
+      if (!isMobileViewport() || state.inspectorPinned) {
+        grid.classList.remove("insp-collapsed");
+        if (isMobileViewport()) grid.classList.add("nav-collapsed");
+      }
     } else if (mode === "collapse_unless_pinned") {
       if (!state.inspectorPinned) grid.classList.add("insp-collapsed");
     }
+    syncMobileDrawers();
   }
 
   function sendRenderAck(taskId, messageId, rendered, count, errors = [], msgCard = null, totalCount = null, failedComponents = [], componentResults = []) {
@@ -942,6 +976,7 @@
     $("#btn-send").classList.toggle("hidden", running);
     $("#running-controls").classList.toggle("hidden", !running);
     $("#mobile-sticky-stop")?.classList.toggle("hidden", !state.isExecuting);
+    $("#btn-topbar-stop")?.classList.toggle("hidden", !state.isExecuting);
     const badge = $("#insp-state-badge");
     badge.textContent = badgeText;
     badge.className = `state-badge ${badgeClass}`;
@@ -1771,6 +1806,8 @@
 
       if (switchToCommand && state.view !== "command") {
         switchView("command");
+      } else if (switchToCommand) {
+        closeMobileDrawers();
       }
 
       $("#messages-list").innerHTML = "";
@@ -2576,12 +2613,48 @@
       };
     });
 
-    $("#btn-toggle-nav").onclick = () => $("#workspace-grid").classList.toggle("nav-collapsed");
+    $("#btn-toggle-nav").onclick = () => {
+      const grid = $("#workspace-grid");
+      if (!grid) return;
+      const opening = grid.classList.contains("nav-collapsed");
+      grid.classList.toggle("nav-collapsed");
+      if (opening && isMobileViewport()) grid.classList.add("insp-collapsed");
+      syncMobileDrawers();
+    };
     $("#btn-toggle-inspector").onclick = () => {
       const grid = $("#workspace-grid");
+      if (!grid) return;
+      const opening = grid.classList.contains("insp-collapsed");
       grid.classList.toggle("insp-collapsed");
+      if (opening && isMobileViewport()) grid.classList.add("nav-collapsed");
       state.inspectorPinned = !grid.classList.contains("insp-collapsed");
+      syncMobileDrawers();
     };
+    $("#mobile-drawer-backdrop")?.addEventListener("click", closeMobileDrawers);
+    $("#btn-mobile-more")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const menu = $("#mobile-more-menu");
+      if (!menu) return;
+      const open = menu.classList.toggle("hidden") === false;
+      e.currentTarget.setAttribute("aria-expanded", String(open));
+    });
+    document.addEventListener("click", (e) => {
+      const menu = $("#mobile-more-menu");
+      if (menu && !menu.classList.contains("hidden") && !e.target.closest?.(".mobile-more-wrap")) {
+        menu.classList.add("hidden");
+        $("#btn-mobile-more")?.setAttribute("aria-expanded", "false");
+      }
+    });
+    $$("[data-mobile-nav]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const view = btn.dataset.mobileNav;
+        if (view) switchView(view);
+      });
+    });
+    $("#btn-mobile-undo")?.addEventListener("click", () => { closeMobileDrawers(); $("#btn-quick-undo")?.click(); });
+    $("#btn-mobile-theme")?.addEventListener("click", () => { closeMobileDrawers(); $("#btn-theme")?.click(); });
+    $("#btn-mobile-palette")?.addEventListener("click", () => { closeMobileDrawers(); $("#btn-palette")?.click(); });
+    $("#btn-mobile-logout")?.addEventListener("click", () => { closeMobileDrawers(); $("#btn-companion-logout")?.click(); });
     $("#btn-quick-storage").onclick = () => { switchView("settings"); switchSettingsSection("sec-storage"); };
     $("#btn-palette").onclick = openPalette;
 
@@ -2687,6 +2760,7 @@
 
     $("#btn-send").onclick = () => executeCommand();
     $("#btn-stop").onclick = handleStop;
+    $("#btn-topbar-stop")?.addEventListener("click", handleStop);
     $("#mobile-sticky-stop")?.addEventListener("click", handleStop);
     $("#btn-pause").onclick = handlePause;
     $("#btn-resume").onclick = handleResume;
@@ -2925,6 +2999,7 @@
         state._companionEs = null;
       }
       $("#btn-companion-logout")?.classList.add("hidden");
+      $("#btn-mobile-logout")?.classList.add("hidden");
       $("#modal-pair")?.classList.remove("hidden");
       toast("Logged out from this phone", "ok");
     });
@@ -3065,6 +3140,13 @@
       else if (e.altKey && e.key.toLowerCase() === "i") { $("#btn-toggle-inspector").click(); }
       else if (e.key === "Escape") {
         if (!$("#modal-palette").classList.contains("hidden")) $("#modal-palette").classList.add("hidden");
+        else if ($("#mobile-more-menu") && !$("#mobile-more-menu").classList.contains("hidden")) {
+          $("#mobile-more-menu").classList.add("hidden");
+          $("#btn-mobile-more")?.setAttribute("aria-expanded", "false");
+        }
+        else if (isMobileViewport() && (!$("#workspace-grid")?.classList.contains("nav-collapsed") || !$("#workspace-grid")?.classList.contains("insp-collapsed"))) {
+          closeMobileDrawers();
+        }
         else if (!$("#modal-input-dialog").classList.contains("hidden")) closeInputDialog(null);
         else if (!$("#modal-preview").classList.contains("hidden")) $("#modal-preview").classList.add("hidden");
         else if (!$("#modal-workflow").classList.contains("hidden")) $("#modal-workflow").classList.add("hidden");
@@ -3150,6 +3232,7 @@
 
     if (sess && sess.is_companion) {
       $("#btn-companion-logout")?.classList.toggle("hidden", !sess.authenticated);
+      $("#btn-mobile-logout")?.classList.toggle("hidden", !sess.authenticated);
       if (!sess.authenticated) {
         $("#modal-pair")?.classList.remove("hidden");
         return false;
@@ -3157,6 +3240,7 @@
       $("#modal-pair")?.classList.add("hidden");
     } else {
       $("#btn-companion-logout")?.classList.add("hidden");
+      $("#btn-mobile-logout")?.classList.add("hidden");
     }
 
     const [st] = await Promise.all([refreshStatus(), loadConversations()]);
@@ -3186,6 +3270,11 @@
   async function init() {
     if (!state._eventsBound) {
       state._eventsBound = true;
+      if (isMobileViewport()) {
+        $("#workspace-grid")?.classList.add("nav-collapsed", "insp-collapsed");
+        syncMobileDrawers();
+      }
+      window.addEventListener("resize", syncMobileDrawers);
       bindEvents();
       window.AriaAtelier?.init?.({
         state,
