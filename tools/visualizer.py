@@ -410,6 +410,9 @@ class VisualizationTool:
         theme: str = "light",
         width: int = 960,
         height: int = 540,
+        design_dna: dict[str, Any] | None = None,
     ) -> str:
         """Render a validated Canvas component into a standalone PNG image on disk."""
-        return _render_component_to_png(component, out_path=out_path, theme=theme, width=width, height=height)
+        return _render_component_to_png(
+            component, out_path=out_path, theme=theme, width=width, height=height, design_dna=design_dna
+        )

@@ -21,7 +21,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from flask import Flask, Response, jsonify, request, send_from_directory
+from flask import Flask, Response, g, jsonify, make_response, redirect, request, send_file, send_from_directory
 from flask_cors import CORS
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -67,6 +67,11 @@ from tools.visualizer import VisualizationTool
 
 app = Flask(__name__, static_folder=str(WEB_DIR))
 CORS(app, resources={r"/api/*": {"origins": ["http://127.0.0.1:*", "http://localhost:*"]}})
+try:
+    from safety.companion_auth import companion_auth as _init_companion_auth
+    app.secret_key = _init_companion_auth.get_signing_key(db)
+except Exception:
+    app.secret_key = secrets.token_hex(32)
 
 
 def _clean_stale_temp_files() -> int:
@@ -99,6 +104,13 @@ class AriaBackend:
 
     def __init__(self) -> None:
         _clean_stale_temp_files()
+        try:
+            from safety.secrets import register_secrets_from_db
+            from safety.rollback import prune_rollback_storage
+            register_secrets_from_db(db)
+            prune_rollback_storage()
+        except Exception:
+            pass
         reconciled = db.reconcile_interrupted_tasks()
         if reconciled:
             logger.info(f"Reconciled {reconciled} interrupted task(s) from prior session.", "SYSTEM")
@@ -118,15 +130,75 @@ class AriaBackend:
 
         self.orchestrator = Orchestrator(self.tools, self.inference, self.security)
         self._pending_permissions: dict[str, dict[str, Any]] = {}
+        self._companion_subs: list[queue.Queue[dict[str, Any]]] = []
+        self._companion_lock = threading.Lock()
         self.orchestrator.set_permission_callback(self._ask_permission_web)
 
         self.is_executing = False
         self._current_task_id: str | None = None
         self._active_worker: threading.Thread | None = None
         self._exec_lock = threading.Lock()
+        self._hotkey_focus_cb: Any = None
+
+        from core.ambient_hotkey import GlobalHotkeyManager
+        from core.scheduler import RoutineScheduler
+        from core.task_queue import BackgroundTaskQueue, send_windows_desktop_notification
+        from tools.mcp_client import MCPAdapterManager
+
+        self.mcp_mgr = MCPAdapterManager()
+        self.hotkey_mgr = GlobalHotkeyManager(on_trigger=self._on_global_hotkey)
+        self.task_queue = BackgroundTaskQueue(
+            runner_fn=self._execute_queued_job,
+            notify_fn=self._on_queue_or_schedule_notify,
+        )
+        self.scheduler = RoutineScheduler(
+            db_obj=db,
+            security_engine=self.security,
+            tools_registry=self.tools,
+            approval_cb=self._ask_permission_web,
+        )
 
         self._ensure_ollama_running()
         self._reconcile_model_selection()
+
+        try:
+            prefs = db.get_all_prefs()
+            if prefs.get("mcp_enabled", False):
+                self.mcp_mgr.sync_with_registry(db, self.tools, mcp_enabled=True)
+            if prefs.get("global_hotkey_enabled", False):
+                self.hotkey_mgr.apply_config(True, str(prefs.get("global_hotkey", "Alt+Space")))
+            self.task_queue.start()
+            self.scheduler.start()
+        except Exception:
+            pass
+
+    def set_hotkey_focus_callback(self, cb: Any) -> None:
+        self._hotkey_focus_cb = cb
+
+    def _on_global_hotkey(self) -> None:
+        self.publish_companion_event("quick_command_trigger", {})
+        if self._hotkey_focus_cb:
+            try:
+                self._hotkey_focus_cb()
+            except Exception:
+                pass
+
+    def _on_queue_or_schedule_notify(self, title: str, msg: str, payload: dict[str, Any]) -> None:
+        from core.task_queue import send_windows_desktop_notification
+        send_windows_desktop_notification(title, msg)
+        self.publish_companion_event("task_completed", {"title": title, "message": msg, **payload})
+
+    def _execute_queued_job(self, job: dict[str, Any]) -> dict[str, Any]:
+        # Wait briefly if user foreground execution is active so single-model VRAM stays respected
+        while self.is_executing:
+            time.sleep(0.5)
+        with self._exec_lock:
+            res = self.orchestrator.execute_command(
+                job.get("command", ""),
+                conversation_id=job.get("conversation_id", ""),
+                requested_mode=job.get("response_mode", "auto"),
+            )
+            return {"success": res.success, "summary": res.summary or res.final_output, "error": res.error}
 
     def _ensure_ollama_running(self) -> None:
         if self.inference.is_online(force_refresh=True):
@@ -137,7 +209,8 @@ class AriaBackend:
             if exe and os.path.exists(exe):
                 flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
                 env = os.environ.copy()
-                env["OLLAMA_NO_CLOUD"] = "1"
+                from config import validate_ollama_runtime_env
+                validate_ollama_runtime_env(env=env, apply=True)
                 subprocess.Popen([exe, "serve"], env=env, creationflags=flags)
                 for _ in range(10):
                     time.sleep(0.4)
@@ -159,17 +232,46 @@ class AriaBackend:
                 )
                 self.inference.set_preferred("ollama", preferred)
 
+    def publish_companion_event(self, evt_type: str, data: dict[str, Any] | None = None) -> None:
+        """Broadcast compact real-time state/approval notifications to subscribed paired companion SSE clients."""
+        payload = {"type": evt_type, "timestamp": round(time.time(), 2), **(data or {})}
+        with self._companion_lock:
+            subs = list(self._companion_subs)
+        for q in subs:
+            try:
+                q.put_nowait(payload)
+            except Exception:
+                pass
+
+    def subscribe_companion(self) -> queue.Queue[dict[str, Any]]:
+        q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=64)
+        with self._companion_lock:
+            self._companion_subs.append(q)
+        return q
+
+    def unsubscribe_companion(self, q: queue.Queue[dict[str, Any]]) -> None:
+        with self._companion_lock:
+            if q in self._companion_subs:
+                self._companion_subs.remove(q)
+
     def _ask_permission_web(self, title: str, message: str, risk_level: str = "high") -> bool:
         req_id = uuid.uuid4().hex[:8]
         ev = threading.Event()
-        self._pending_permissions[req_id] = {
+        task = task_manager.get_active_task() or task_manager.get_current_task()
+        perm_payload = {
+            "id": req_id,
             "title": title,
             "message": message,
             "risk_level": risk_level,
+            "task_id": task.task_id if task else "",
+            "created_at": time.time(),
+        }
+        self._pending_permissions[req_id] = {
+            **perm_payload,
             "event": ev,
             "approved": False,
         }
-        task = task_manager.get_active_task() or task_manager.get_current_task()
+        self.publish_companion_event("permission_request", perm_payload)
         if task:
             task.emit_event(
                 "permission_request",
@@ -187,6 +289,7 @@ class AriaBackend:
         ev.wait(timeout=120)
         perm = self._pending_permissions.pop(req_id, {})
         approved = bool(perm.get("approved", False))
+        self.publish_companion_event("permission_resolved", {"id": req_id, "approved": approved})
         if task and task.state == TaskState.AWAITING_APPROVAL:
             task.emit_event(
                 "permission_resolved",
@@ -205,6 +308,7 @@ class AriaBackend:
             req["event"].set()
         self._pending_permissions.clear()
         cancelled = task_manager.cancel_active_task("Stopped by user.")
+        self.publish_companion_event("emergency_stop", {"task_id": tid or "", "cancelled": bool(cancelled)})
         if task:
             db.save_task_record(
                 task_id=task.task_id,
@@ -227,6 +331,13 @@ class AriaBackend:
     def shutdown(self) -> None:
         self.emergency_stop(wait_timeout=1.0)
         try:
+            self.task_queue.stop()
+            self.scheduler.stop()
+            self.hotkey_mgr.stop()
+            self.mcp_mgr.shutdown()
+        except Exception:
+            pass
+        try:
             browser = self.tools.get_tool("browser_control")
             if browser:
                 browser._close_browser()
@@ -239,29 +350,196 @@ class AriaBackend:
 backend = AriaBackend()
 
 
-# ── Loopback & Optional Remote Auth Guard ─────────────────────────────────────
+# ── Loopback & Paired Companion Zero-Exposure Auth Guard ─────────────────────
+
+_PUBLIC_COMPANION_SHELL_PATHS = frozenset({
+    "/",
+    "/index.html",
+    "/pair",
+    "/style.css",
+    "/app.js",
+    "/atelier.js",
+    "/manifest.webmanifest",
+    "/sw.js",
+    "/aria_logo.svg",
+    "/aria_icon.ico",
+    "/favicon.ico",
+    "/api/companion/pair/exchange",
+    "/api/companion/session",
+})
+
+_SERVER_CTRL: dict[str, Any] = {"get_host": None, "rebind": None, "port": SERVER_PORT}
+
+
+def register_server_controller(get_host_fn: Any, rebind_fn: Any, port: int = SERVER_PORT) -> None:
+    _SERVER_CTRL["get_host"] = get_host_fn
+    _SERVER_CTRL["rebind"] = rebind_fn
+    _SERVER_CTRL["port"] = int(port or SERVER_PORT)
+
+
+def resolve_desired_bind_host(prefs: dict[str, Any] | None = None) -> str:
+    """
+    Bind 127.0.0.1 by default (safe local-only or Tailscale Serve reverse-proxy mode).
+    Bind 0.0.0.0 ONLY when remote companion AND Same-Network Access (Phone Hotspot / Home Wi-Fi) are enabled.
+    """
+    p = prefs if prefs is not None else db.get_all_prefs()
+    if not bool(p.get("remote_access_enabled", False)):
+        return SERVER_HOST
+    if bool(p.get("companion_same_network", True)):
+        return "0.0.0.0"
+    return SERVER_HOST
+
+
+def _sync_server_listener_binding() -> None:
+    rebind = _SERVER_CTRL.get("rebind")
+    get_host = _SERVER_CTRL.get("get_host")
+    if not callable(rebind):
+        return
+    desired = resolve_desired_bind_host()
+    current = get_host() if callable(get_host) else SERVER_HOST
+    if desired != current:
+        def _delayed_rebind() -> None:
+            time.sleep(0.06)
+            try:
+                rebind(desired)
+            except Exception as exc:
+                logger.warning(f"Companion listener rebind failed ({desired}): {exc}", "SERVER")
+        threading.Thread(target=_delayed_rebind, daemon=True, name="ARIA-Rebind").start()
+
+
+def _set_persistent_companion_cookie(resp: Any, cookie_val: str, req: Any) -> Any:
+    from safety.companion_auth import SESSION_COOKIE_NAME, SESSION_MAX_AGE_SECONDS, is_https_request
+
+    if not cookie_val:
+        return resp
+    resp.set_cookie(
+        SESSION_COOKIE_NAME,
+        cookie_val,
+        max_age=SESSION_MAX_AGE_SECONDS,
+        path="/",
+        httponly=True,
+        samesite="Lax",
+        secure=is_https_request(req),
+    )
+    return resp
+
+
+def _clear_companion_cookie(resp: Any, req: Any) -> Any:
+    from safety.companion_auth import SESSION_COOKIE_NAME, is_https_request
+
+    resp.set_cookie(
+        SESSION_COOKIE_NAME,
+        "",
+        max_age=0,
+        expires=0,
+        path="/",
+        httponly=True,
+        samesite="Lax",
+        secure=is_https_request(req),
+    )
+    return resp
+
 
 @app.before_request
 def enforce_access_policy():
-    client_ip = request.remote_addr or ""
-    if client_ip in ("127.0.0.1", "localhost", "::1"):
+    from safety.companion_auth import companion_auth, is_direct_loopback_request
+
+    g.companion_auth = None
+    g.companion_logout = False
+    if is_direct_loopback_request(request):
         return None
-    prefs = db.get_all_prefs()
-    if not prefs.get("remote_access_enabled", False):
-        return jsonify({"error": "Remote access is disabled."}), 403
-    token = db.get_secret("remote_token", "")
-    auth = request.headers.get("Authorization", "")
-    supplied = auth[7:] if auth.startswith("Bearer ") else request.args.get("token", "")
-    if not token or not secrets.compare_digest(supplied, token):
-        return jsonify({"error": "Unauthorized"}), 401
+
+    # Allow ONLY static PWA shell, one-scan /pair landing, session probe, and pairing exchange
+    p = request.path or "/"
+    if p in _PUBLIC_COMPANION_SHELL_PATHS or p.startswith(("/icons/", "/vendor/", "/canvas/")):
+        return None
+
+    # Pairing creation & device list/revocation remain strict local-laptop-only operations!
+    if p.startswith("/api/companion/pair/create") or p.startswith("/api/companion/devices"):
+        return jsonify({"error": "Pairing management requires direct local laptop access."}), 403
+
+    ok, info, status_code = companion_auth.authorize_remote_request(request, db)
+    if not ok:
+        return jsonify(info), status_code
+    g.companion_auth = info
     return None
 
 
-# ── Static UI Routes ──────────────────────────────────────────────────────────
+@app.after_request
+def refresh_persistent_companion_session(resp: Any):
+    """Rolling cookie lifetime refresh on active paired sessions so phones never silently expire."""
+    try:
+        if getattr(g, "companion_logout", False):
+            return resp
+        info = getattr(g, "companion_auth", None)
+        if info and info.get("signed_cookie") and request.path in ("/api/status", "/api/companion/session", "/api/conversations"):
+            _set_persistent_companion_cookie(resp, str(info["signed_cookie"]), request)
+    except Exception:
+        pass
+    return resp
+
+
+# ── Static UI & One-Scan Mobile Pairing Routes ────────────────────────────────
 
 @app.route("/")
 def index():
     return send_from_directory(str(WEB_DIR), "index.html")
+
+
+@app.route("/pair", methods=["GET", "HEAD"])
+def pair_landing_redeem():
+    """
+    One-scan mobile camera landing route (`<base>/pair?code=XXXX`):
+    Redeems the single-use code, sets the persistent signed HttpOnly cookie, and redirects
+    cleanly into the logged-in mobile Atelier chat with zero manual code re-entry.
+    """
+    from safety.companion_auth import (
+        companion_auth,
+        get_effective_client_ip,
+        is_direct_loopback_request,
+    )
+
+    purpose = (request.headers.get("Sec-Purpose") or request.headers.get("Purpose") or request.headers.get("X-Moz") or "").lower()
+    if request.method == "HEAD" or "prefetch" in purpose or "preview" in purpose:
+        return ("", 204)
+
+    want_json = (
+        "application/json" in str(request.headers.get("Accept") or "").lower()
+        or str(request.args.get("format") or "").lower() == "json"
+    )
+    code = str(request.args.get("code") or request.args.get("pair_code") or "").strip()
+    if is_direct_loopback_request(request):
+        return (jsonify({"success": True, "loopback": True}) if want_json else redirect("/"))
+
+    prefs = db.get_all_prefs()
+    if not prefs.get("remote_access_enabled", False):
+        msg = "Remote companion mode is disabled in ARIA Laptop Settings."
+        return (jsonify({"success": False, "error": msg}), 403) if want_json else (redirect("/?pair_error=disabled"))
+
+    if not code:
+        return (jsonify({"success": False, "error": "Missing pairing code."}), 400) if want_json else redirect("/?pair_error=missing")
+
+    ok, payload, status_code = companion_auth.exchange_pairing_code(
+        code=code,
+        client_ip=get_effective_client_ip(request),
+        user_agent=request.headers.get("User-Agent", ""),
+        device_name=str(request.args.get("device_name") or ""),
+        db_obj=db,
+    )
+    if not ok:
+        if want_json:
+            return jsonify({"success": False, **payload}), status_code
+        resp = make_response(redirect("/?pair_error=expired"))
+        resp.headers["Cache-Control"] = "no-store, max-age=0"
+        return resp
+
+    if want_json:
+        resp = make_response(jsonify({"success": True, **payload}))
+    else:
+        resp = make_response(redirect("/?paired=1"))
+    resp.headers["Cache-Control"] = "no-store, max-age=0"
+    _set_persistent_companion_cookie(resp, payload["cookie_token"], request)
+    return resp
 
 
 @app.route("/<path:path>")
@@ -273,15 +551,20 @@ def serve_static(path: str):
 
 @app.route("/api/status", methods=["GET"])
 def api_status():
+    from safety.companion_auth import is_direct_loopback_request
+
     inf = backend.inference.get_diagnostics()
     installed = backend.inference.get_installed_models_detailed()
     prefs = db.get_all_prefs()
     active_task = task_manager.get_active_task()
+    is_loopback = is_direct_loopback_request(request)
     return jsonify({
         "app_name": APP_NAME,
         "version": APP_VERSION,
         "ready": not backend.is_executing,
         "is_executing": backend.is_executing,
+        "is_loopback": is_loopback,
+        "is_companion": not is_loopback,
         "is_paused": active_task.pause_event.is_set() if active_task else backend.orchestrator.is_paused(),
         "active_conversation_id": prefs.get("active_conversation_id", ""),
         "active_task": active_task.to_dict() if active_task else None,
@@ -320,6 +603,13 @@ def api_diagnostics():
         "inference": backend.inference.get_diagnostics(),
         "voice": voice_manager.get_voice_status(),
     })
+
+
+@app.route("/api/eval/scorecard", methods=["GET"])
+def api_eval_scorecard():
+    live = str(request.args.get("live", "0")).strip().lower() in ("1", "true", "yes")
+    from core.eval_scorecard import run_eval_scorecard
+    return jsonify(run_eval_scorecard(live=live))
 
 
 # ── Conversation Management ───────────────────────────────────────────────────
@@ -478,6 +768,20 @@ def api_chat():
     if not command:
         return jsonify({"success": False, "error": "Please enter a command."}), 400
 
+    if bool(data.get("dry_run", False)):
+        from core.task_queue import build_dry_run_preview
+        return jsonify(build_dry_run_preview(command, backend.tools, backend.security, requested_mode=requested_mode))
+
+    if bool(data.get("queue_if_busy", False)) and backend.is_executing:
+        q_rec = db.enqueue_task(
+            command,
+            conversation_id=conv_id,
+            project_id=req_project_id or str(db.get_pref("active_project_id", "") or ""),
+            response_mode=requested_mode,
+        )
+        backend.task_queue.wake()
+        return jsonify({"success": True, "queued": True, "queue_task": q_rec}), 202
+
     with backend._exec_lock:
         if backend.is_executing:
             return jsonify({"success": False, "error": "A task is currently running. Wait, pause, or stop it first."}), 409
@@ -512,6 +816,13 @@ def api_chat():
                 if proj.get("folder_path"):
                     p_lines.append(f"Linked Folder: {proj['folder_path']}")
                 extra_ctx_parts.append("\n".join(p_lines))
+            try:
+                from core.workspace_rag import retrieve_workspace_passages
+                ws_rag = retrieve_workspace_passages(command, db, project_id=eff_proj_id, top_k=4)
+                if ws_rag.get("context_block"):
+                    extra_ctx_parts.append(ws_rag["context_block"])
+            except Exception:
+                pass
 
         if vault_doc_ids:
             for vr in db.get_vault_docs_by_ids(vault_doc_ids[:5]):
@@ -1047,8 +1358,84 @@ def api_upload_attachment():
         safe_name = Path(f.filename).name
         dst = upload_dir / f"{uuid.uuid4().hex[:6]}_{safe_name}"
         f.save(str(dst))
-        saved.append({"name": safe_name, "path": str(dst), "size": dst.stat().st_size})
+        rec = {"name": safe_name, "path": str(dst), "size": dst.stat().st_size}
+        if dst.suffix.lower() in (".pptx", ".docx", ".pdf") and str(request.form.get("as_template", "")).lower() in ("1", "true", "yes"):
+            try:
+                from core.template_intel import compile_template_blueprint
+                tpl_dir = APP_DATA_DIR / "templates"
+                tpl_dir.mkdir(parents=True, exist_ok=True)
+                perm_p = tpl_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
+                shutil.copy2(dst, perm_p)
+                bp = compile_template_blueprint(perm_p, name=Path(safe_name).stem)
+                tid = db.save_template(name=bp["name"], doc_type=bp["doc_type"], file_path=str(perm_p), blueprint=bp)
+                rec["template_id"] = tid
+                rec["template_mode"] = bp.get("template_mode")
+            except Exception as ex:
+                rec["template_error"] = str(ex)
+        saved.append(rec)
     return jsonify({"success": True, "files": saved})
+
+
+@app.route("/api/templates", methods=["GET", "POST"])
+def api_templates():
+    from core.template_intel import DESIGNER_THEMES, compile_template_blueprint
+
+    if request.method == "GET":
+        doc_type = request.args.get("doc_type", "")
+        return jsonify({
+            "templates": db.list_templates(doc_type=doc_type),
+            "designer_themes": [
+                {"name": k, "label": v["label"], "polarity": v["polarity"], "accent_hex": v["accent_hex"]}
+                for k, v in DESIGNER_THEMES.items()
+            ],
+        })
+
+    tpl_dir = APP_DATA_DIR / "templates"
+    tpl_dir.mkdir(parents=True, exist_ok=True)
+    custom_name = str(request.form.get("name") or (request.json or {}).get("name") or "").strip() if request.files or request.is_json else ""
+    if "file" in request.files:
+        f = request.files["file"]
+        if not f.filename:
+            return jsonify({"success": False, "error": "Empty filename"}), 400
+        safe_name = Path(f.filename).name
+        if Path(safe_name).suffix.lower() not in (".pptx", ".docx", ".pdf"):
+            return jsonify({"success": False, "error": "Unsupported template format (use .pptx, .docx, or .pdf)"}), 400
+        dst = tpl_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
+        f.save(str(dst))
+        bp = compile_template_blueprint(dst, name=custom_name or Path(safe_name).stem)
+        tid = db.save_template(name=bp["name"], doc_type=bp["doc_type"], file_path=str(dst), blueprint=bp)
+        return jsonify({"success": True, "template": db.get_template(tid)}), 201
+
+    data = dict(request.json or {})
+    src_path_raw = str(data.get("file_path") or "").strip()
+    if not src_path_raw:
+        return jsonify({"success": False, "error": "file or file_path is required"}), 400
+    src_p = Path(src_path_raw)
+    ok_read, reason = backend.security.sandbox.validate_path(str(src_p), "read")
+    if not ok_read or not src_p.is_file():
+        return jsonify({"success": False, "error": reason or "Template file not found"}), 400
+    dst = tpl_dir / f"{uuid.uuid4().hex[:8]}_{src_p.name}"
+    shutil.copy2(src_p, dst)
+    bp = compile_template_blueprint(dst, name=str(data.get("name") or src_p.stem))
+    tid = db.save_template(name=bp["name"], doc_type=bp["doc_type"], file_path=str(dst), blueprint=bp)
+    return jsonify({"success": True, "template": db.get_template(tid)}), 201
+
+
+@app.route("/api/templates/<tpl_id>", methods=["GET", "DELETE"])
+def api_template_detail(tpl_id: str):
+    if request.method == "DELETE":
+        rec = db.get_template(tpl_id)
+        ok = db.delete_template(tpl_id)
+        if ok and rec and rec.get("file_path"):
+            try:
+                Path(rec["file_path"]).unlink(missing_ok=True)
+            except OSError:
+                pass
+        return jsonify({"success": ok}), (200 if ok else 404)
+    rec = db.get_template(tpl_id)
+    if not rec:
+        return jsonify({"success": False, "error": "Template not found"}), 404
+    return jsonify({"template": rec})
 
 
 @app.route("/api/artifacts", methods=["GET"])
@@ -1389,6 +1776,315 @@ def api_artifact_reveal():
         return jsonify({"success": False, "error": str(e)}), 500
 
 
+@app.route("/api/artifacts/download/<artifact_id>", methods=["GET"])
+def api_artifact_download(artifact_id: str):
+    items = db.list_artifacts(limit=300)
+    art = next((a for a in items if a["id"] == artifact_id), None)
+    if not art:
+        return jsonify({"success": False, "error": "Artifact not found"}), 404
+    raw_fp = str(art.get("file_path") or "").strip()
+    if ".." in Path(raw_fp).parts:
+        return jsonify({"success": False, "error": "Access denied: invalid artifact path"}), 403
+    p = Path(raw_fp)
+    if not _is_authorized_artifact_path(p):
+        return jsonify({"success": False, "error": "Access denied: outside sandbox"}), 403
+    if not p.is_file():
+        return jsonify({"success": False, "error": "File missing on disk"}), 404
+    safe_dl = Path(art.get("name") or p.name).name
+    return send_file(str(p.resolve()), as_attachment=True, download_name=safe_dl)
+
+
+def _effective_request_port() -> int:
+    if ":" in str(request.host or ""):
+        try:
+            return int(str(request.host).rsplit(":", 1)[1])
+        except ValueError:
+            pass
+    return int(_SERVER_CTRL.get("port") or SERVER_PORT)
+
+
+@app.route("/api/companion/session", methods=["GET"])
+def api_companion_session():
+    """Safe session bootstrap check (no private data exposed, no failure rate-limit penalty)."""
+    from safety.companion_auth import companion_auth, is_direct_loopback_request
+
+    prefs = db.get_all_prefs()
+    if is_direct_loopback_request(request):
+        return jsonify({
+            "authenticated": True,
+            "is_loopback": True,
+            "is_companion": False,
+            "remote_access_enabled": bool(prefs.get("remote_access_enabled", False)),
+            "device": None,
+        })
+    ok, info, _ = companion_auth.authorize_remote_request(request, db, record_failure=False)
+    if ok:
+        resp = make_response(jsonify({
+            "authenticated": True,
+            "is_loopback": False,
+            "is_companion": True,
+            "remote_access_enabled": True,
+            "device": info.get("device"),
+        }))
+        if info.get("signed_cookie"):
+            _set_persistent_companion_cookie(resp, str(info["signed_cookie"]), request)
+        return resp
+    return jsonify({
+        "authenticated": False,
+        "is_loopback": False,
+        "is_companion": True,
+        "remote_access_enabled": bool(prefs.get("remote_access_enabled", False)),
+        "device": None,
+    })
+
+
+@app.route("/api/companion/logout", methods=["POST"])
+def api_companion_logout():
+    """Explicit mobile logout: revokes the calling device's persistent token and clears its cookie."""
+    from safety.companion_auth import companion_auth
+
+    g.companion_logout = True
+    auth_info = getattr(g, "companion_auth", None) or {}
+    dev = auth_info.get("device") if isinstance(auth_info, dict) else None
+    if not dev:
+        ok, info, _ = companion_auth.authorize_remote_request(request, db, record_failure=False)
+        if ok:
+            dev = info.get("device")
+    revoked_id = ""
+    if dev and dev.get("id"):
+        if companion_auth.revoke_device(dev["id"], db):
+            revoked_id = dev["id"]
+            db.log_audit("SECURITY", "companion_logout", "low", "REVOKED", f"Mobile device logged out ({revoked_id})")
+    resp = make_response(jsonify({"success": True, "revoked_device_id": revoked_id}))
+    _clear_companion_cookie(resp, request)
+    return resp
+
+
+@app.route("/api/companion/info", methods=["GET"])
+def api_companion_info():
+    from safety.companion_auth import (
+        check_companion_firewall_and_binding,
+        is_direct_loopback_request,
+        resolve_companion_endpoints,
+    )
+
+    prefs = db.get_all_prefs()
+    same_net = bool(prefs.get("companion_same_network", True))
+    remote_en = bool(prefs.get("remote_access_enabled", False))
+    port = _effective_request_port()
+    ep = resolve_companion_endpoints(
+        port,
+        preferred_mode=str(prefs.get("companion_mode", "")),
+        same_network=same_net,
+    )
+    get_host = _SERVER_CTRL.get("get_host")
+    listener_host = get_host() if callable(get_host) else SERVER_HOST
+    expected_host = resolve_desired_bind_host(prefs)
+    loopback = is_direct_loopback_request(request)
+    force_fw = str(request.args.get("refresh") or "") in ("1", "true")
+    connectivity = (
+        check_companion_firewall_and_binding(
+            port=port,
+            listener_host=listener_host,
+            expected_host=expected_host,
+            same_network=same_net,
+            remote_enabled=remote_en,
+            tailscale_serve_active=bool((ep.get("tailscale") or {}).get("serve_active")),
+            force_refresh=force_fw,
+        )
+        if loopback
+        else {"status": "ok"}
+    )
+    return jsonify({
+        "is_loopback": loopback,
+        "remote_access_enabled": remote_en,
+        "companion_same_network": same_net,
+        "remote_screen_peek_enabled": bool(prefs.get("remote_screen_peek_enabled", False)),
+        "companion_mode": str(prefs.get("companion_mode", "tailscale_serve")),
+        "tailscale": ep["tailscale"],
+        "lan_ip": ep["lan_ip"],
+        "lan_url": ep["lan_url"],
+        "tailscale_url": ep["tailscale_url"],
+        "preferred_base_url": ep["preferred_base_url"],
+        "active_transport": ep["active_transport"],
+        "network_note": ep["network_note"],
+        "listener_host": listener_host,
+        "expected_host": expected_host,
+        "connectivity": connectivity,
+        "paired_devices": db.list_paired_devices() if loopback else [],
+    })
+
+
+@app.route("/api/companion/pair/create", methods=["POST"])
+def api_companion_pair_create():
+    from safety.companion_auth import (
+        _is_loopback_url,
+        check_companion_firewall_and_binding,
+        companion_auth,
+        is_direct_loopback_request,
+        resolve_companion_endpoints,
+    )
+
+    if not is_direct_loopback_request(request):
+        return jsonify({"error": "Pairing codes can only be generated locally on the laptop."}), 403
+    data = dict(request.json or {})
+    prefs = db.get_all_prefs()
+    if not prefs.get("remote_access_enabled", False):
+        prefs = db.update_prefs({"remote_access_enabled": True})
+    same_net = bool(prefs.get("companion_same_network", True))
+    port = _effective_request_port()
+    ep = resolve_companion_endpoints(
+        port,
+        preferred_mode=str(data.get("transport") or prefs.get("companion_mode", "")),
+        same_network=same_net,
+    )
+    _sync_server_listener_binding()
+
+    req_base = str(data.get("base_url") or "").strip().rstrip("/")
+    if req_base and not _is_loopback_url(req_base):
+        chosen_base = req_base
+    else:
+        chosen_base = ep["preferred_base_url"] or f"http://127.0.0.1:{port}"
+    ch = companion_auth.create_pairing_challenge(
+        chosen_base,
+        device_label=str(data.get("device_label") or "Mobile Phone"),
+    )
+    get_host = _SERVER_CTRL.get("get_host")
+    listener_host = get_host() if callable(get_host) else resolve_desired_bind_host(prefs)
+    expected_host = resolve_desired_bind_host(prefs)
+    connectivity = check_companion_firewall_and_binding(
+        port=port,
+        listener_host=listener_host,
+        expected_host=expected_host,
+        same_network=same_net,
+        remote_enabled=True,
+        tailscale_serve_active=bool((ep.get("tailscale") or {}).get("serve_active")),
+    )
+    return jsonify({
+        "success": True,
+        **ch,
+        "lan_ip": ep["lan_ip"],
+        "lan_url": ep["lan_url"],
+        "tailscale_url": ep["tailscale_url"],
+        "active_transport": ep["active_transport"],
+        "network_note": ep["network_note"],
+        "connectivity": connectivity,
+    })
+
+
+@app.route("/api/companion/pair/exchange", methods=["POST"])
+def api_companion_pair_exchange():
+    from safety.companion_auth import companion_auth, get_effective_client_ip
+
+    prefs = db.get_all_prefs()
+    if not prefs.get("remote_access_enabled", False):
+        return jsonify({"success": False, "error": "Remote companion mode is disabled in laptop Settings."}), 403
+    data = dict(request.json or {})
+    ok, payload, status_code = companion_auth.exchange_pairing_code(
+        code=str(data.get("code") or ""),
+        client_ip=get_effective_client_ip(request),
+        user_agent=request.headers.get("User-Agent", ""),
+        device_name=str(data.get("device_name") or ""),
+        db_obj=db,
+    )
+    if not ok:
+        return jsonify({"success": False, **payload}), status_code
+    resp = make_response(jsonify({"success": True, **payload}))
+    _set_persistent_companion_cookie(resp, payload["cookie_token"], request)
+    return resp
+
+
+@app.route("/api/companion/devices", methods=["GET"])
+def api_companion_devices():
+    from safety.companion_auth import is_direct_loopback_request
+
+    if not is_direct_loopback_request(request):
+        return jsonify({"error": "Local laptop access required."}), 403
+    return jsonify({"devices": db.list_paired_devices()})
+
+
+@app.route("/api/companion/devices/<device_id>/revoke", methods=["POST"])
+def api_companion_device_revoke(device_id: str):
+    from safety.companion_auth import companion_auth, is_direct_loopback_request
+
+    if not is_direct_loopback_request(request):
+        return jsonify({"error": "Local laptop access required."}), 403
+    ok = companion_auth.revoke_device(device_id, db)
+    if ok:
+        db.log_audit("SECURITY", "companion_revoke", "low", "REVOKED", f"Revoked paired device {device_id}")
+    return jsonify({"success": ok}), (200 if ok else 404)
+
+
+@app.route("/api/companion/devices/revoke_all", methods=["POST"])
+def api_companion_devices_revoke_all():
+    from safety.companion_auth import companion_auth, is_direct_loopback_request
+
+    if not is_direct_loopback_request(request):
+        return jsonify({"error": "Local laptop access required."}), 403
+    cnt = companion_auth.revoke_all_devices(db)
+    db.log_audit("SECURITY", "companion_revoke_all", "medium", "REVOKED", f"Revoked {cnt} paired device(s)")
+    return jsonify({"success": True, "revoked_count": cnt})
+
+
+@app.route("/api/companion/pending", methods=["GET"])
+def api_companion_pending():
+    active_task = task_manager.get_active_task()
+    pending = [
+        {
+            "id": k,
+            "title": v.get("title", ""),
+            "message": v.get("message", ""),
+            "risk_level": v.get("risk_level", "high"),
+            "task_id": v.get("task_id", ""),
+        }
+        for k, v in list(backend._pending_permissions.items())
+    ]
+    return jsonify({
+        "is_executing": backend.is_executing,
+        "active_task": active_task.to_dict() if active_task else None,
+        "pending_permissions": pending,
+        "screen_peek_enabled": bool(db.get_pref("remote_screen_peek_enabled", False)),
+    })
+
+
+@app.route("/api/companion/screen_peek", methods=["GET"])
+def api_companion_screen_peek():
+    from safety.companion_auth import capture_remote_screen_peek_jpeg, is_direct_loopback_request
+
+    if not db.get_pref("remote_screen_peek_enabled", False):
+        return jsonify({"error": "On-demand remote screen peek is disabled (opt-in inside Settings)."}), 403
+    try:
+        jpeg_bytes = capture_remote_screen_peek_jpeg(max_width=960)
+        db.log_audit(
+            "COMPANION",
+            "screen_peek",
+            "medium",
+            "CAPTURED",
+            f"On-demand screen peek served ({len(jpeg_bytes):,} bytes, loopback={is_direct_loopback_request(request)})",
+        )
+        return Response(jpeg_bytes, mimetype="image/jpeg", headers={"Cache-Control": "no-store, max-age=0"})
+    except Exception as e:
+        return jsonify({"error": f"Screen capture failed: {e}"}), 500
+
+
+@app.route("/api/companion/events", methods=["GET"])
+def api_companion_events():
+    def _stream():
+        q = backend.subscribe_companion()
+        try:
+            yield f"data: {json.dumps({'type': 'connected', 'is_executing': backend.is_executing})}\n\n"
+            while True:
+                try:
+                    evt = q.get(timeout=15.0)
+                    yield f"data: {json.dumps(evt)}\n\n"
+                except queue.Empty:
+                    yield ": keepalive\n\n"
+        finally:
+            backend.unsubscribe_companion(q)
+
+    return Response(_stream(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+
 @app.route("/api/artifacts/preview/<artifact_id>", methods=["GET"])
 def api_artifact_preview(artifact_id: str):
     items = db.list_artifacts(limit=200)
@@ -1506,6 +2202,8 @@ def api_test_connection():
 def api_get_settings():
     prefs = db.get_all_prefs()
     prefs["remote_token_configured"] = bool(db.get_secret("remote_token", ""))
+    prefs["pexels_api_key_configured"] = bool(db.get_secret("pexels_api_key", ""))
+    prefs["unsplash_api_key_configured"] = bool(db.get_secret("unsplash_api_key", ""))
     prefs["models_detailed"] = backend.inference.get_installed_models_detailed()
     prefs["profiles"] = PERFORMANCE_PROFILES
     return jsonify(prefs)
@@ -1514,10 +2212,11 @@ def api_get_settings():
 @app.route("/api/settings", methods=["POST"])
 def api_update_settings():
     data = dict(request.json or {})
-    if "remote_token" in data:
-        tok = str(data.pop("remote_token") or "").strip()
-        if tok:
-            db.set_secret("remote_token", tok)
+    for secret_key in ("remote_token", "pexels_api_key", "unsplash_api_key"):
+        if secret_key in data:
+            val = str(data.pop(secret_key) or "").strip()
+            if val:
+                db.set_secret(secret_key, val)
     if data.pop("generate_remote_token", False):
         new_tok = secrets.token_urlsafe(24)
         db.set_secret("remote_token", new_tok)
@@ -1531,6 +2230,18 @@ def api_update_settings():
             str(updated.get("performance_profile", "balanced")),
             auto_adapt=bool(updated.get("auto_adapt_profile", True)),
         )
+    if "global_hotkey_enabled" in data or "global_hotkey" in data:
+        from core.ambient_hotkey import validate_hotkey_config
+        hk_res = backend.hotkey_mgr.apply_config(
+            bool(updated.get("global_hotkey_enabled", False)),
+            str(updated.get("global_hotkey", "Alt+Space")),
+        )
+        updated["global_hotkey"] = hk_res["hotkey"]
+        db.set_pref("global_hotkey", hk_res["hotkey"])
+    if "mcp_enabled" in data:
+        backend.mcp_mgr.sync_with_registry(db, backend.tools, mcp_enabled=bool(updated.get("mcp_enabled", False)))
+    if "remote_access_enabled" in data or "companion_mode" in data or "companion_same_network" in data:
+        _sync_server_listener_binding()
     return jsonify({"success": True, "settings": updated})
 
 
@@ -2130,31 +2841,37 @@ def api_artifact_save_text():
 
 @app.route("/api/vault/folders", methods=["GET", "POST"])
 def api_vault_folders():
+    from core.workspace_rag import index_workspace_folder, is_safe_workspace_folder
+
     if request.method == "GET":
-        return jsonify({"folders": db.list_vault_folders()})
+        pid = request.args.get("project_id", "").strip()
+        return jsonify({"folders": db.list_vault_folders(project_id=pid)})
     data = request.json or {}
     raw_path = str(data.get("folder_path") or "").strip()
     label = str(data.get("label") or "").strip()
+    pid = str(data.get("project_id") or "").strip()
     if not raw_path:
         return jsonify({"success": False, "error": "Folder path is required."}), 400
     p = Path(os.path.expandvars(os.path.expanduser(raw_path))).resolve()
-    ok, err = _is_safe_vault_dir(p)
+    ok, err = is_safe_workspace_folder(p)
     if not ok:
         return jsonify({"success": False, "error": err}), 400
-    folder = db.register_vault_folder(str(p), label=label or p.name)
-    stats = _index_vault_folder(folder["id"], str(p))
-    folders = db.list_vault_folders()
+    folder = db.register_vault_folder(str(p), label=label or p.name, project_id=pid)
+    stats = index_workspace_folder(folder["id"], str(p), db)
+    folders = db.list_vault_folders(project_id=pid)
     updated = next((f for f in folders if f["id"] == folder["id"]), folder)
     return jsonify({"success": True, "folder": updated, "stats": stats})
 
 
 @app.route("/api/vault/folders/<folder_id>/reindex", methods=["POST"])
 def api_vault_reindex(folder_id: str):
+    from core.workspace_rag import index_workspace_folder
+
     folders = {f["id"]: f for f in db.list_vault_folders()}
     f = folders.get(folder_id)
     if not f:
         return jsonify({"success": False, "error": "Vault folder not found."}), 404
-    stats = _index_vault_folder(folder_id, f["folder_path"])
+    stats = index_workspace_folder(folder_id, f["folder_path"], db)
     return jsonify({"success": not stats.get("error"), "stats": stats})
 
 
@@ -2165,8 +2882,126 @@ def api_vault_delete(folder_id: str):
 
 @app.route("/api/vault/search", methods=["GET"])
 def api_vault_search():
+    from core.workspace_rag import retrieve_workspace_passages
+
     q = request.args.get("q", "").strip()
-    return jsonify({"results": db.search_vault_fts(q, limit=12)})
+    pid = request.args.get("project_id", "").strip()
+    fid = request.args.get("folder_id", "").strip()
+    rag = retrieve_workspace_passages(q, db, project_id=pid, folder_id=fid, top_k=10)
+    return jsonify({"results": rag["hits"], "citations": rag["citations"]})
+
+
+# ── Phase 4: Dry-Run, Queue, Scheduler & Opt-In MCP Endpoints ────────────────
+
+@app.route("/api/chat/dry_run", methods=["POST"])
+def api_chat_dry_run():
+    from core.task_queue import build_dry_run_preview
+
+    data = request.json or {}
+    cmd = str(data.get("command") or "").strip()
+    if not cmd:
+        return jsonify({"success": False, "error": "command is required"}), 400
+    mode = str(data.get("response_mode") or "auto").strip().lower()
+    return jsonify({"success": True, **build_dry_run_preview(cmd, backend.tools, backend.security, requested_mode=mode)})
+
+
+@app.route("/api/queue", methods=["GET", "POST"])
+def api_queue():
+    if request.method == "GET":
+        return jsonify({"items": db.list_queued_tasks()})
+    data = request.json or {}
+    cmd = str(data.get("command") or "").strip()
+    if not cmd:
+        return jsonify({"success": False, "error": "command is required"}), 400
+    rec = db.enqueue_task(
+        cmd,
+        conversation_id=str(data.get("conversation_id") or ""),
+        project_id=str(data.get("project_id") or ""),
+        response_mode=str(data.get("response_mode") or "auto"),
+    )
+    backend.task_queue.wake()
+    return jsonify({"success": True, "item": rec}), 201
+
+
+@app.route("/api/queue/<qid>/cancel", methods=["POST"])
+def api_queue_cancel(qid: str):
+    ok = db.cancel_queued_task(qid)
+    return jsonify({"success": ok}), (200 if ok else 404)
+
+
+@app.route("/api/schedules", methods=["GET", "POST"])
+def api_schedules():
+    if request.method == "GET":
+        return jsonify({"schedules": db.list_schedules()})
+    data = request.json or {}
+    rid = str(data.get("routine_id") or "").strip()
+    name = str(data.get("name") or "").strip() or "Scheduled Routine"
+    if not rid:
+        return jsonify({"success": False, "error": "routine_id is required"}), 400
+    sch = db.create_schedule(
+        routine_id=rid,
+        name=name,
+        interval_minutes=int(data.get("interval_minutes") or 60),
+        run_on_battery=bool(data.get("run_on_battery", False)),
+        require_idle=bool(data.get("require_idle", True)),
+        enabled=bool(data.get("enabled", True)),
+    )
+    return jsonify({"success": True, "schedule": sch}), 201
+
+
+@app.route("/api/schedules/<sid>", methods=["PATCH", "DELETE"])
+def api_schedule_detail(sid: str):
+    if request.method == "DELETE":
+        ok = db.delete_schedule(sid)
+        return jsonify({"success": ok}), (200 if ok else 404)
+    data = request.json or {}
+    db.update_schedule_state(
+        sid,
+        last_status=str(data.get("last_status") or ""),
+        enabled=bool(data["enabled"]) if "enabled" in data else None,
+    )
+    return jsonify({"success": True})
+
+
+@app.route("/api/mcp/servers", methods=["GET", "POST"])
+def api_mcp_servers():
+    if request.method == "GET":
+        return jsonify({
+            "mcp_enabled": bool(db.get_pref("mcp_enabled", False)),
+            "servers": db.list_mcp_servers(),
+            "registered_tools": backend.mcp_mgr.list_registered_tools(),
+        })
+    data = request.json or {}
+    name = str(data.get("name") or "").strip()
+    cmd = str(data.get("command") or "").strip()
+    if not name or not cmd:
+        return jsonify({"success": False, "error": "name and command are required"}), 400
+    srv = db.save_mcp_server(
+        name=name,
+        command=cmd,
+        args=list(data.get("args") or []),
+        env=dict(data.get("env") or {}),
+        enabled=bool(data.get("enabled", False)),
+        trust_level=str(data.get("trust_level") or "ask"),
+    )
+    if db.get_pref("mcp_enabled", False):
+        backend.mcp_mgr.sync_with_registry(db, backend.tools, mcp_enabled=True)
+    return jsonify({"success": True, "server": srv}), 201
+
+
+@app.route("/api/mcp/servers/<server_id>", methods=["DELETE"])
+def api_mcp_server_delete(server_id: str):
+    ok = db.delete_mcp_server(server_id)
+    if ok and db.get_pref("mcp_enabled", False):
+        backend.mcp_mgr.sync_with_registry(db, backend.tools, mcp_enabled=True)
+    return jsonify({"success": ok}), (200 if ok else 404)
+
+
+@app.route("/api/mcp/sync", methods=["POST"])
+def api_mcp_sync():
+    enabled = bool(db.get_pref("mcp_enabled", False))
+    tools = backend.mcp_mgr.sync_with_registry(db, backend.tools, mcp_enabled=enabled)
+    return jsonify({"success": True, "mcp_enabled": enabled, "registered_tools": tools})
 
 
 @app.route("/api/todos", methods=["GET", "POST"])
@@ -2199,7 +3034,24 @@ def api_todo_detail(todo_id: str):
 
 @app.route("/api/undo", methods=["GET"])
 def api_undo_list():
-    return jsonify({"operations": db.list_file_ops(limit=30)})
+    ops = db.list_file_ops(limit=30)
+    latest_rev = next((op for op in ops if not op.get("undone") and op.get("reversible")), None)
+    return jsonify({
+        "operations": ops,
+        "has_reversible": latest_rev is not None,
+        "latest_reversible": latest_rev,
+    })
+
+
+@app.route("/api/undo/latest/revert", methods=["POST"])
+def api_undo_latest_revert():
+    from safety.rollback import revert_latest_reversible_op
+
+    ops = db.list_file_ops(limit=30)
+    rec = next((op for op in ops if not op.get("undone") and op.get("reversible")), None)
+    if not rec:
+        return jsonify({"success": False, "error": "No recent reversible file operations to undo."}), 404
+    return api_undo_revert(rec["id"])
 
 
 @app.route("/api/undo/<op_id>/revert", methods=["POST"])
@@ -2215,64 +3067,19 @@ def api_undo_revert(op_id: str):
             "error": "This operation is not reversible automatically (no backup available or external OS action).",
         }), 400
 
-    op_type = str(rec.get("op_type") or "")
     src = Path(rec["source_path"]) if rec.get("source_path") else None
     dst = Path(rec["target_path"]) if rec.get("target_path") else None
-    bak = Path(rec["backup_path"]) if rec.get("backup_path") else None
-
     for check_p in (src, dst):
         if check_p is not None:
             ok, reason = backend.security.sandbox.validate_path(str(check_p), "move")
             if not ok:
                 return jsonify({"success": False, "error": reason}), 403
 
-    try:
-        if op_type == "move" and src is not None and dst is not None:
-            if not dst.exists() or src.exists():
-                return jsonify({"success": False, "error": "Cannot revert move safely: target missing or source already exists."}), 400
-            src.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(dst), str(src))
-        elif op_type == "copy" and dst is not None:
-            if dst.exists() and dst.is_file():
-                dst.unlink()
-            else:
-                return jsonify({"success": False, "error": "Copied file no longer present."}), 400
-        elif op_type == "create" and src is not None:
-            if src.exists() and src.is_file():
-                src.unlink()
-            else:
-                return jsonify({"success": False, "error": "Created file no longer present."}), 400
-        elif op_type in ("delete", "overwrite") and src is not None and bak is not None:
-            if not bak.exists():
-                return jsonify({"success": False, "error": "Backup file missing; cannot restore."}), 400
-            src.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(bak, src)
-        elif op_type == "organize" and bak is not None:
-            if not bak.exists():
-                return jsonify({"success": False, "error": "Organization manifest missing; cannot revert."}), 400
-            moves = json.loads(bak.read_text(encoding="utf-8"))
-            restored = 0
-            for m in reversed(moves):
-                m_src = Path(m["src"])
-                m_dst = Path(m["dst"])
-                if m_dst.exists() and not m_src.exists():
-                    m_src.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(m_dst), str(m_src))
-                    restored += 1
-                    try:
-                        if m_dst.parent.exists() and not any(m_dst.parent.iterdir()):
-                            m_dst.parent.rmdir()
-                    except OSError:
-                        pass
-            if restored == 0:
-                return jsonify({"success": False, "error": "No moved files could be restored (files changed externally)."}), 400
-        else:
-            return jsonify({"success": False, "error": "Unsupported undo entry."}), 400
-
-        db.mark_file_op_undone(op_id)
-        return jsonify({"success": True, "message": f"Reverted {op_type}: {rec.get('detail', '')}"})
-    except Exception as e:
-        return jsonify({"success": False, "error": f"Undo failed: {e}"}), 500
+    from safety.rollback import revert_rollback_op
+    ok, msg = revert_rollback_op(rec)
+    if not ok:
+        return jsonify({"success": False, "error": msg}), 400
+    return jsonify({"success": True, "message": msg, "op_id": op_id})
 
 
 @app.route("/api/logs", methods=["GET"])
@@ -2309,11 +3116,12 @@ def find_available_port(preferred: int = SERVER_PORT) -> int:
 
 
 def start_server(port: int | None = None) -> None:
-    prefs = db.get_all_prefs()
-    host = "0.0.0.0" if prefs.get("remote_access_enabled", False) else SERVER_HOST
     chosen = port or SERVER_PORT
+    host = resolve_desired_bind_host()
+    register_server_controller(lambda: host, None, chosen)
     from werkzeug.serving import make_server
     srv = make_server(host, chosen, app, threaded=True)
+    srv.allow_reuse_address = True
     logger.info(f"ARIA server listening on http://{host}:{chosen}", "SERVER")
     srv.serve_forever()
 

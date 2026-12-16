@@ -1,0 +1,1171 @@
+"""ARIA Orchestrator Deterministic Media, Document & Takeover Pipelines Mixin (Phase 1 Modular)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from config import DOCUMENTS_DIR, REACT_MAX_CONSECUTIVE_ERRORS, REACT_MAX_ITERATIONS, SCREENSHOT_TEMP_DIR
+from core.canvas_schema import (
+    COMPONENT_REGISTRY,
+    get_component_capabilities,
+    normalize_component_type,
+    parse_mermaid_pie_spec,
+    parse_mermaid_to_flowchart_spec,
+    validate_response_blocks,
+    validate_visual_component,
+)
+from core.content_validator import ContentValidator, sanitize_model_output
+from core.contracts import (
+    DeliverableType,
+    FailureCategory,
+    IntentCategory,
+    OutcomeStatus,
+    ResponseMode,
+    RouteConfidence,
+    TaskContract,
+    VISUAL_DELIVERABLE_TYPES,
+    VisualizationFamily,
+)
+from core.intent import (
+    DocumentRequestSpec,
+    IntentDecision,
+    build_task_contract,
+    classify_intent,
+    detect_document_request,
+    detect_domain_ambiguity,
+    generate_smart_filename,
+    is_document_followup,
+    normalize_informal_command,
+)
+from core.orchestrator_types import (
+    CHAT_SYSTEM_PROMPT,
+    ORCHESTRATOR_SYSTEM_PROMPT,
+    ExecutionResult,
+    _ExecutionContext,
+    _friendly_error_summary,
+    _orch_db_proxy as db,
+)
+from core.prompts import EXECUTION_ORCHESTRATOR_PROMPT, build_chat_system_prompt
+from core.recovery import RecoveryEngine, classify_failure
+from core.task_manager import TaskState
+from core.verifier import (
+    VerificationEngine,
+    VerificationReport,
+    _component_has_valid_payload,
+    verify_visual_contract_alignment,
+)
+from memory.logger import logger
+from models.base_client import LLMResponse
+from safety.secrets import redact_secrets, redact_structured
+from safety.security import AuthorizationLedger, PermissionLevel, SecurityEngine, SideEffectCategory, classify_action_effect
+from tools.registry import ToolRegistry, ToolResult
+
+
+class OrchestratorPipelinesMixin:
+    """ARIA Orchestrator Deterministic Media, Document & Takeover Pipelines Mixin (Phase 1 Modular)."""
+
+    def _reobserve_after_takeover(
+        self,
+        ctx: _ExecutionContext,
+        contract: TaskContract | None,
+        emit: Callable[[dict[str, Any]], None],
+    ) -> str:
+        """Safely re-observe live browser DOM or desktop window state after pause/user takeover."""
+        obs_parts: list[str] = []
+        allowed = set(getattr(contract, "allowed_tools", []) or []) if contract else set()
+        bc = self.tools.get_tool("browser_control")
+        if bc is not None and (not allowed or "browser_control" in allowed):
+            has_pg = bool(hasattr(bc, "has_active_page") and bc.has_active_page())
+            if has_pg:
+                t_meta = {"task_id": ctx.task_id, "origin": ctx.op_context.get("origin", ""), "url": ctx.op_context.get("url", "")}
+                res = self.tools.execute("browser_control", {"action": "get_state"}, trusted_meta=t_meta)
+                self._update_op_context(ctx, "browser_control", {"action": "get_state"}, res)
+                if res.output or res.error:
+                    obs_parts.append(f"[BROWSER LIVE STATE]\n{res.output or res.error}")
+        da = self.tools.get_tool("desktop_automation")
+        if da is not None and (not obs_parts) and (not allowed or "desktop_automation" in allowed):
+            app_target = str((contract.application if contract else "") or ctx.op_context.get("app_name") or "").strip()
+            params_d = {"action": "inspect_controls", "app_name": app_target} if app_target else {"action": "list_windows"}
+            res_d = self.tools.execute("desktop_automation", params_d, trusted_meta={"task_id": ctx.task_id})
+            self._update_op_context(ctx, "desktop_automation", params_d, res_d)
+            if res_d.output or res_d.error:
+                obs_parts.append(f"[DESKTOP LIVE STATE]\n{res_d.output or res_d.error}")
+        if obs_parts:
+            self._push_activity(ctx, emit, "Re-observed live UI state after resume", "completed")
+        return "\n\n".join(obs_parts)
+
+
+    def _execute_grounded_document_pipeline(
+        self,
+        *,
+        command: str,
+        contract: TaskContract,
+        ctx: _ExecutionContext,
+        att_bundle: dict[str, Any],
+        reference_context: str,
+        history_messages: list[dict[str, str]] | None,
+        emit: Callable[[dict[str, Any]], None],
+    ) -> ExecutionResult:
+        """
+        Answer questions / solve problems strictly grounded in extracted attachment structure,
+        honestly failing on unreadable/missing scans and executing bounded batch continuations
+        when multi-item tutorials exceed a single generation pass.
+        """
+        from core.content_validator import sanitize_model_output
+        from core.document_intel import evaluate_document_coverage
+
+        t0 = ctx.started_at
+        all_unreadable = bool(att_bundle.get("all_unreadable"))
+        sources = list(att_bundle.get("sources") or contract.sources or [])
+        manifest = dict(att_bundle.get("manifest") or contract.coverage or {})
+        doc_names = ", ".join(str(s.get("name") or "file") for s in sources) or "attached document"
+        unresolved_scopes = list(manifest.get("unresolved_scopes") or [])
+
+        self._push_activity(ctx, emit, f"Extracting structure from {doc_names}", "completed" if not all_unreadable else "failed")
+
+        if all_unreadable or not str(att_bundle.get("context_text") or "").strip():
+            err_lines = [
+                f"- **{s.get('name', 'Document')}** (`{s.get('status', 'unreadable')}`): {s.get('error') or 'No readable text layer found.'}"
+                for s in sources
+            ]
+            fail_msg = (
+                "I cannot read text from the attached document(s):\n\n"
+                + ("\n".join(err_lines) if err_lines else "- Document could not be parsed.")
+                + "\n\nPlease attach a text-based PDF, DOCX, TXT, CSV, XLSX, or PPTX file."
+            )
+            emit({"type": "final_answer", "content": fail_msg})
+            vrep = self.verifier.verify_task(
+                command, [], task_id=ctx.task_id, conversation_id=ctx.conversation_id,
+                contract=contract, final_output=fail_msg,
+            )
+            v_dict = {
+                "verified": False,
+                "summary": vrep.summary,
+                "checks": vrep.checks,
+                "outcomes": vrep.outcomes,
+                "overall_status": "failed",
+                "verified_basis": vrep.verified_basis,
+                "delivery_stage": vrep.delivery_stage,
+                "sources": sources,
+                "coverage": manifest,
+                "failure_category": "extraction",
+                "trace_id": ctx.task_id,
+            }
+            emit({"type": "verification_result", **v_dict})
+            dur = int((time.perf_counter() - t0) * 1000)
+            return ExecutionResult(
+                command=command,
+                success=False,
+                summary=vrep.summary,
+                final_output=fail_msg,
+                error="; ".join(s.get("error") or s.get("status") or "" for s in sources),
+                verification=v_dict,
+                total_duration_ms=dur,
+                timings={"total_ms": dur, "inference_calls": 0},
+                activity=list(ctx.activity),
+                contract=contract.to_dict(),
+                response_mode=contract.response_mode,
+            )
+
+        expected_items = list(manifest.get("expected_items") or [])
+        if unresolved_scopes and not expected_items:
+            avail_secs = [
+                str(sc.get("title") or "")
+                for s in sources
+                for sc in (s.get("sections") or [])
+                if isinstance(sc, dict) and sc.get("title")
+            ][:12]
+            fail_scope_msg = (
+                f"I could not locate the requested scope in **{doc_names}**: {', '.join(unresolved_scopes)}.\n\n"
+                + (f"Available sections/sheets found: {', '.join(avail_secs)}" if avail_secs else "No matching section, sheet, or page range was found.")
+            )
+            emit({"type": "final_answer", "content": fail_scope_msg})
+            contract.coverage = manifest
+            contract.sources = sources
+            vrep = self.verifier.verify_task(
+                command, [], task_id=ctx.task_id, conversation_id=ctx.conversation_id,
+                contract=contract, final_output=fail_scope_msg,
+            )
+            v_dict = {
+                "verified": False,
+                "summary": vrep.summary,
+                "checks": vrep.checks,
+                "outcomes": vrep.outcomes,
+                "overall_status": "failed",
+                "verified_basis": vrep.verified_basis,
+                "delivery_stage": vrep.delivery_stage,
+                "sources": sources,
+                "coverage": manifest,
+                "failure_category": "scope_unresolved",
+                "trace_id": ctx.task_id,
+            }
+            emit({"type": "verification_result", **v_dict})
+            dur = int((time.perf_counter() - t0) * 1000)
+            return ExecutionResult(
+                command=command,
+                success=False,
+                summary=vrep.summary,
+                final_output=fail_scope_msg,
+                error=f"Unresolved document scope: {', '.join(unresolved_scopes)}",
+                verification=v_dict,
+                total_duration_ms=dur,
+                timings={"total_ms": dur, "inference_calls": 0},
+                activity=list(ctx.activity),
+                contract=contract.to_dict(),
+                response_mode=contract.response_mode,
+            )
+
+        sys_prompt = build_chat_system_prompt(
+            contract.response_mode,
+            contract=contract,
+        )
+        req_fmt = str(getattr(contract, "formatting", "") or "").strip()
+        fmt_rule = f"REQUIRED OUTPUT FORMAT PER ITEM (FOLLOW STRICTLY): {req_fmt}" if req_fmt else ""
+        item_texts = dict(manifest.get("item_texts") or {})
+        short_labels = dict(manifest.get("short_labels") or {})
+        target_secs = [str(s) for s in (manifest.get("target_sections") or []) if str(s).strip()]
+        doc_ctx_block = str(att_bundle.get("context_text") or "").strip()
+        msg_id = f"msg-{ctx.task_id}"
+
+        def _human_lbl(iid: str) -> str:
+            return str(short_labels.get(iid) or iid)
+
+        prof_cfg = self._inference_profile_dict()
+        effective_ctx = max(2048, int(prof_cfg.get("num_ctx") or 4096))
+        prof_predict = min(4096, max(768, int(prof_cfg.get("num_predict") or prof_cfg.get("max_tokens") or 2048)))
+        detailed_fmt = bool(
+            req_fmt and re.search(r"\b(?:step[\s\-]?by[\s\-]?step|proof|derive|full\s+working|explain|verify|given|formula)\b", req_fmt, re.I)
+        )
+        batch_cap = (
+            (2 if detailed_fmt else 3)
+            if effective_ctx <= 2500
+            else ((3 if detailed_fmt else 4) if effective_ctx <= 4500 else (4 if detailed_fmt else 5))
+        )
+        tok_per_item = 420 if detailed_fmt else 300
+        sys_toks = max(80, (len(sys_prompt or "") + 3) // 4)
+        min_input_reserve = 780 if effective_ctx <= 2500 else 1200
+        max_safe_out = max(650, min(prof_predict, effective_ctx - sys_toks - min_input_reserve - 96))
+
+        answer_started_emitted = False
+
+        def _stream_doc_prompt(
+            prompt_body: str,
+            *,
+            include_full_doc: bool = False,
+            max_tok: int = 1200,
+        ) -> dict[str, Any]:
+            nonlocal answer_started_emitted
+            safe_tok = max(600, min(int(max_tok or 1200), max_safe_out))
+            trim_budget = max(560, effective_ctx - safe_tok - sys_toks - 96)
+
+            protected_parts = [p for p in (fmt_rule, f"USER REQUEST:\n{prompt_body}") if p]
+            protected_text = "\n\n".join(protected_parts).strip()
+            prot_toks = max(64, (len(protected_text) + 3) // 4)
+            avail_ref_toks = max(0, trim_budget - prot_toks - 72)
+
+            doc_header = f"[GROUNDED DOCUMENT(S): {doc_names}" + (f" | TARGET SCOPE: {', '.join(target_secs)}" if target_secs else "") + "]"
+            if include_full_doc or not expected_items:
+                max_ref_chars = max(600, avail_ref_toks * 3)
+                ref_piece = doc_ctx_block[:max_ref_chars] if doc_ctx_block else doc_header
+            elif avail_ref_toks >= 260 and doc_ctx_block:
+                max_ref_chars = min(1400, max(240, (avail_ref_toks - 120) * 3))
+                ref_piece = f"{doc_header}\n{doc_ctx_block[:max_ref_chars]}"
+            else:
+                ref_piece = doc_header
+
+            full_user_content = f"{ref_piece}\n\n{protected_text}".strip() if ref_piece else protected_text
+            hist_clean = [
+                {"role": m["role"], "content": m["content"], "_truncatable": True}
+                for m in (history_messages or [])[-4:]
+                if m.get("role") in ("user", "assistant") and m.get("content")
+            ]
+
+            if not answer_started_emitted:
+                emit({"type": "answer_started", "message_id": msg_id, "response_mode": contract.response_mode})
+                answer_started_emitted = True
+
+            last_resp: LLMResponse | None = None
+            last_text = ""
+            for attempt in (0, 1):
+                raw_msgs = (
+                    [{"role": "user", "content": protected_text, "_protected": True}]
+                    if attempt == 1 and last_resp is not None and self._classify_llm_failure(last_resp) == FailureCategory.CONTEXT_OVERFLOW
+                    else hist_clean + [{"role": "user", "content": full_user_content, "_protected": True}]
+                )
+                msgs = self._trim_messages(raw_msgs, token_budget=trim_budget)
+                ctx.inference_calls += 1
+                buf: list[str] = []
+                last_flush = time.perf_counter()
+                streamed_chars = 0
+
+                def on_tok(delta: str, count: int) -> None:
+                    nonlocal last_flush, streamed_chars
+                    buf.append(delta)
+                    streamed_chars += len(delta)
+                    now = time.perf_counter()
+                    if len(buf) >= 6 or (now - last_flush) >= 0.075:
+                        chunk = "".join(buf)
+                        buf.clear()
+                        last_flush = now
+                        emit({"type": "answer_delta", "message_id": msg_id, "delta": chunk})
+
+                resp = self._call_structured_chat(
+                    messages=msgs,
+                    system_prompt=sys_prompt,
+                    max_tokens=safe_tok,
+                    on_token=on_tok,
+                    cancel_event=ctx.cancel_event,
+                    ctx=ctx,
+                )
+                if buf:
+                    chunk = "".join(buf)
+                    streamed_chars += len(chunk)
+                    emit({"type": "answer_delta", "message_id": msg_id, "delta": chunk})
+                    buf.clear()
+                ctx.total_tokens += getattr(resp, "tokens_used", 0) or 0
+                last_resp = resp
+                last_text = sanitize_model_output(getattr(resp, "text", "") or "")
+                fail_cat = self._classify_llm_failure(resp)
+
+                if getattr(resp, "user_cancelled", False) or ctx.cancel_event.is_set():
+                    return {
+                        "text": last_text,
+                        "truncated": False,
+                        "success": False,
+                        "cancelled": True,
+                        "error": "Cancelled by user.",
+                        "failure_category": "",
+                    }
+                if getattr(resp, "success", True):
+                    truncated_hit = bool(getattr(resp, "truncated", False) or getattr(resp, "done_reason", "") == "length")
+                    return {
+                        "text": last_text,
+                        "truncated": truncated_hit,
+                        "success": True,
+                        "cancelled": False,
+                        "error": "",
+                        "failure_category": FailureCategory.GENERATION_TRUNCATED if truncated_hit else "",
+                    }
+                # Only retry once if nothing has streamed yet and time budget permits
+                recoverable = fail_cat in (
+                    FailureCategory.INFERENCE_TIMEOUT,
+                    FailureCategory.CONTEXT_OVERFLOW,
+                    FailureCategory.MODEL_INFERENCE,
+                )
+                time_ok = (time.perf_counter() - t0) < min(180.0, ctx.max_wall_seconds - 25.0)
+                if attempt == 0 and recoverable and not streamed_chars and not last_text and time_ok:
+                    retry_lbl = (
+                        "Retrying with reduced reference context"
+                        if fail_cat == FailureCategory.CONTEXT_OVERFLOW
+                        else "Retrying local inference pass"
+                    )
+                    self._push_activity(ctx, emit, retry_lbl, "running", str(getattr(resp, "error", "") or "")[:120])
+                    continue
+                return {
+                    "text": last_text,
+                    "truncated": bool(getattr(resp, "truncated", False)),
+                    "success": False,
+                    "cancelled": False,
+                    "error": str(getattr(resp, "error", "") or "Local model inference failed."),
+                    "failure_category": fail_cat or FailureCategory.MODEL_INFERENCE,
+                }
+
+            return {
+                "text": last_text,
+                "truncated": False,
+                "success": False,
+                "cancelled": False,
+                "error": str(getattr(last_resp, "error", "") or "Local model inference failed."),
+                "failure_category": FailureCategory.MODEL_INFERENCE,
+            }
+
+        emit({"type": "task_stage", "stage": "generating", "message": f"Analyzing {doc_names}..."})
+        collected_parts: list[str] = []
+        last_truncated = False
+        any_truncated = False
+        llm_failed = False
+        last_llm_error = ""
+        last_failure_category = ""
+
+        obj_hdr = f"OBJECTIVE: {contract.objective or command}"
+        if expected_items and len(expected_items) > batch_cap:
+            first_batch = expected_items[:batch_cap]
+            first_lbls = [_human_lbl(iid) for iid in first_batch]
+            first_prompts = "\n\n".join(item_texts[iid] for iid in first_batch if iid in item_texts)
+            b1_tok = min(max_safe_out, max(760, tok_per_item * len(first_batch)))
+            p1 = (
+                f"{obj_hdr}\n{command}\n\n"
+                f"Solve items {', '.join(first_lbls)} cleanly and substantively (use exact headings like "
+                f"'### {first_lbls[0]}'; a continuation pass will handle remaining items):\n{first_prompts}"
+            )
+            b_res = _stream_doc_prompt(p1, include_full_doc=False, max_tok=b1_tok)
+        elif expected_items:
+            all_lbls = [_human_lbl(iid) for iid in expected_items]
+            all_prompts = "\n\n".join(item_texts[iid] for iid in expected_items if iid in item_texts)
+            b1_tok = min(max_safe_out, max(820, tok_per_item * max(2, len(expected_items))))
+            hdr_hint = ", ".join(f"'### {lbl}'" for lbl in all_lbls)
+            p1 = (
+                f"{obj_hdr}\n{command}\n\n"
+                f"Start directly with the Markdown heading {hdr_hint} (do NOT replace the question number heading with a generic title) "
+                f"and solve cleanly and substantively:\n{all_prompts}"
+            )
+            b_res = _stream_doc_prompt(p1, include_full_doc=False, max_tok=b1_tok)
+        else:
+            b1_tok = min(max_safe_out, 1400)
+            b_res = _stream_doc_prompt(f"{obj_hdr}\n{command}", include_full_doc=True, max_tok=b1_tok)
+
+        if b_res["text"]:
+            collected_parts.append(b_res["text"])
+        last_truncated = bool(b_res["truncated"])
+        any_truncated = any_truncated or last_truncated
+        if not b_res["success"] and not b_res["cancelled"]:
+            llm_failed = True
+            last_llm_error = b_res["error"]
+            last_failure_category = b_res["failure_category"]
+
+        full_text = "\n\n".join(p for p in collected_parts if p).strip()
+        cov = evaluate_document_coverage(manifest, full_text, required_formatting=req_fmt) if expected_items else manifest
+
+        # Bounded targeted continuations for remaining, incomplete, format-missing, or length-truncated items
+        cont_round = 0
+        max_cont_rounds = max(2, min(6, ((len(expected_items) + batch_cap - 1) // max(1, batch_cap)) + 1)) if expected_items else 0
+        no_progress_rounds = 0
+        while (
+            expected_items
+            and not llm_failed
+            and (
+                cov.get("missing_items")
+                or cov.get("incomplete_items")
+                or cov.get("format_missing_items")
+                or last_truncated
+            )
+            and cont_round < max_cont_rounds
+            and not ctx.cancel_event.is_set()
+            and (time.perf_counter() - t0) < min(240.0, ctx.max_wall_seconds - 18.0)
+        ):
+            rem_ids = list(dict.fromkeys(
+                list(cov.get("missing_items") or [])
+                + list(cov.get("incomplete_items") or [])
+                + list(cov.get("format_missing_items") or [])
+            ))[:batch_cap]
+            if not rem_ids:
+                break
+            rem_prompts = "\n\n".join(item_texts[iid] for iid in rem_ids if iid in item_texts)
+            if not rem_prompts:
+                break
+            prev_sub = int(cov.get("substantive_count") or 0)
+            cont_round += 1
+            rem_lbls = [_human_lbl(iid) for iid in rem_ids]
+            rem_tok = min(max_safe_out, max(720, tok_per_item * len(rem_ids)))
+            self._push_activity(ctx, emit, f"Completing remaining items ({', '.join(rem_lbls)})", "running")
+            emit({"type": "answer_delta", "message_id": msg_id, "delta": "\n\n"})
+            p_cont = (
+                f"{obj_hdr}\n"
+                f"Begin directly with heading '### {rem_lbls[0]}' and write complete, substantive solutions ONLY for: {', '.join(rem_lbls)} "
+                f"for: {command}\n"
+                f"Do NOT repeat items already solved completely, and NEVER write placeholders.\n\n{rem_prompts}"
+            )
+            b_cont = _stream_doc_prompt(p_cont, include_full_doc=False, max_tok=rem_tok)
+            if b_cont["text"]:
+                collected_parts.append(b_cont["text"])
+                full_text = "\n\n".join(p for p in collected_parts if p).strip()
+            last_truncated = bool(b_cont["truncated"])
+            any_truncated = any_truncated or last_truncated
+            if not b_cont["success"] and not b_cont["cancelled"]:
+                llm_failed = True
+                last_llm_error = b_cont["error"]
+                last_failure_category = b_cont["failure_category"]
+                self._push_activity(ctx, emit, f"Batch {cont_round} failed", "failed", last_llm_error[:120])
+                break
+            cov = evaluate_document_coverage(manifest, full_text, required_formatting=req_fmt)
+            self._push_activity(ctx, emit, f"Completed batch {cont_round}", "completed")
+            if int(cov.get("substantive_count") or 0) <= prev_sub and not b_cont["text"]:
+                no_progress_rounds += 1
+                if no_progress_rounds >= 1:
+                    break
+
+        unread_notes: list[str] = []
+        for s in sources:
+            if s.get("truncated") and s.get("truncation_note"):
+                unread_notes.append(f"{s.get('name', 'Document')}: {s['truncation_note']}")
+            elif s.get("unread_pages_count") or s.get("unreadable_pages"):
+                up_list = list(s.get("unreadable_pages") or [])
+                ucnt = int(s.get("unread_pages_count") or len(up_list))
+                up_str = f" (page(s) {', '.join(str(p) for p in up_list[:6])})" if up_list else ""
+                unread_notes.append(
+                    f"{s.get('name', 'Document')}: {ucnt} page(s){up_str} contained no extractable text (possibly scanned images without OCR)."
+                )
+        if unread_notes and "truncat" not in full_text.lower() and "extractable text" not in full_text.lower():
+            full_text = (full_text + "\n\n> **Source Coverage Notice:** " + " ".join(unread_notes)).strip()
+
+        if ctx.cancel_event.is_set():
+            emit({"type": "answer_completed", "message_id": msg_id, "cancelled": True, "content": full_text})
+            return ExecutionResult(
+                command=command,
+                success=False,
+                cancelled=True,
+                final_output=full_text or "Task stopped by user.",
+                error="Cancelled by user.",
+                total_duration_ms=int((time.perf_counter() - t0) * 1000),
+                timings={"total_ms": int((time.perf_counter() - t0) * 1000), "inference_calls": ctx.inference_calls},
+                activity=list(ctx.activity),
+                contract=contract.to_dict(),
+                response_mode=contract.response_mode,
+            )
+
+        if llm_failed and not full_text.strip():
+            fail_msg = _friendly_error_summary(last_llm_error or "Local inference failed.")
+            contract.coverage = cov
+            contract.sources = sources
+            emit({"type": "answer_completed", "message_id": msg_id, "content": fail_msg})
+            v_dict = {
+                "verified": False,
+                "summary": fail_msg,
+                "checks": [],
+                "outcomes": [],
+                "overall_status": "failed",
+                "verified_basis": "none",
+                "delivery_stage": "generation",
+                "sources": sources,
+                "coverage": cov,
+                "failure_category": last_failure_category or FailureCategory.MODEL_INFERENCE,
+                "trace_id": ctx.task_id,
+            }
+            emit({"type": "verification_result", **v_dict})
+            emit({"type": "final_answer", "content": fail_msg, "verified": False, "verification": v_dict, "sources": sources, "coverage": cov})
+            dur = int((time.perf_counter() - t0) * 1000)
+            return ExecutionResult(
+                command=command,
+                success=False,
+                partial_success=False,
+                summary=fail_msg,
+                final_output=fail_msg,
+                error=last_llm_error or fail_msg,
+                verification=v_dict,
+                total_duration_ms=dur,
+                timings={"total_ms": dur, "inference_calls": ctx.inference_calls},
+                activity=list(ctx.activity),
+                contract=contract.to_dict(),
+                response_mode=contract.response_mode,
+            )
+
+        if llm_failed and full_text.strip():
+            full_text = (
+                f"{full_text}\n\n> **Partial Generation Notice:** Some remaining items could not be completed "
+                f"because local inference failed ({_friendly_error_summary(last_llm_error)}). Completed solutions above are preserved."
+            ).strip()
+
+        emit({"type": "answer_completed", "message_id": msg_id, "content": full_text})
+
+        contract.coverage = cov
+        contract.sources = sources
+        emit({"type": "document_coverage", "coverage": cov, "sources": sources})
+
+        vrep = self.verifier.verify_task(
+            command, [], task_id=ctx.task_id, conversation_id=ctx.conversation_id,
+            contract=contract, final_output=full_text,
+        )
+        is_partial = bool(vrep.overall_status == "partial" or cov.get("status") == "partial" or (llm_failed and bool(full_text.strip())))
+        overall_ok = bool(vrep.verified) and not is_partial and not llm_failed
+        fail_cat = ""
+        if not overall_ok:
+            if last_failure_category:
+                fail_cat = last_failure_category
+            elif all_unreadable:
+                fail_cat = FailureCategory.EXTRACTION
+            elif unresolved_scopes:
+                fail_cat = FailureCategory.SCOPE_RESOLUTION
+            elif any_truncated:
+                fail_cat = FailureCategory.GENERATION_TRUNCATED
+            else:
+                fail_cat = FailureCategory.VERIFY
+        v_dict = {
+            "verified": bool(overall_ok),
+            "summary": vrep.summary,
+            "checks": vrep.checks,
+            "outcomes": vrep.outcomes,
+            "overall_status": "partial" if is_partial else vrep.overall_status,
+            "verified_basis": vrep.verified_basis,
+            "delivery_stage": vrep.delivery_stage,
+            "sources": sources,
+            "coverage": cov,
+            "failure_category": fail_cat,
+            "trace_id": ctx.task_id,
+        }
+        emit({"type": "verification_result", **v_dict})
+        emit({"type": "final_answer", "content": full_text, "verified": overall_ok, "verification": v_dict, "sources": sources, "coverage": cov})
+        dur = int((time.perf_counter() - t0) * 1000)
+        return ExecutionResult(
+            command=command,
+            success=overall_ok,
+            partial_success=is_partial,
+            summary=vrep.summary,
+            final_output=full_text,
+            error="" if overall_ok else (last_llm_error or "; ".join(vrep.failures) or vrep.summary),
+            verification=v_dict,
+            total_duration_ms=dur,
+            timings={"total_ms": dur, "inference_calls": ctx.inference_calls},
+            activity=list(ctx.activity),
+            contract=contract.to_dict(),
+            response_mode=contract.response_mode,
+        )
+
+
+    def _execute_direct_media_pipeline(
+        self,
+        command: str,
+        contract: TaskContract,
+        ctx: _ExecutionContext,
+        emit: Callable[[dict[str, Any]], None],
+        browser_headless: Optional[bool] = None,
+    ) -> ExecutionResult:
+        t0 = ctx.started_at
+        fp = contract.fast_path
+        action = fp.get("action", "play")
+        app_req = fp.get("app", "")
+        svc = fp.get("service", "YouTube")
+        channel = fp.get("channel", "")
+        query = fp.get("query", "") or channel or svc
+
+        # Map requested application to Playwright channel safely
+        browser_ch = "chrome" if "chrome" in app_req.lower() else ("msedge" if "edge" in app_req.lower() else "chrome")
+        # Default visible Chromium when user explicitly launches a browser for media playback
+        use_headless = False if browser_headless is None else bool(browser_headless)
+
+        plan_steps = [p.to_dict() for p in contract.plan_steps]
+        if plan_steps:
+            emit({"type": "plan_ready", "steps": plan_steps})
+
+        step_records: list[dict[str, Any]] = []
+        service_urls = {"YouTube": "https://www.youtube.com/", "Spotify": "https://open.spotify.com/"}
+        target_url = next((e.raw_text for e in contract.entities if e.entity_type == "url"), "") or service_urls.get(svc, "https://www.youtube.com/")
+
+        def _exec_browser_step(step_num: int, label: str, b_params: dict[str, Any]) -> ToolResult:
+            emit({"type": "task_stage", "stage": "executing", "message": f"{label}..."})
+            self._push_activity(ctx, emit, label, "running")
+            actual_tool, res, gate_status, exec_params, dur_s = self._execute_validated_tool(
+                ctx=ctx,
+                step_num=step_num,
+                tool_name="browser_control",
+                raw_args=b_params,
+                emit=emit,
+                iteration=step_num,
+                rec_engine=None,
+                check_contract=False,
+                skip_duplicate_check=True,
+            )
+            safe_p = {k: v for k, v in exec_params.items() if not str(k).startswith("_")}
+            step_records.append({
+                "step_number": step_num,
+                "tool_name": actual_tool,
+                "params": safe_p,
+                "success": res.success,
+                "output": res.output or "",
+                "error": res.error or "",
+                "duration_ms": dur_s,
+                "data": res.data or {},
+                "verified": res.verified,
+            })
+            if ctx.task_id and gate_status not in ("security_blocked", "permission_denied"):
+                db.save_task_step(
+                    task_id=ctx.task_id, step_num=step_num, tool_name=actual_tool,
+                    params=safe_p, success=res.success, output=res.output or "",
+                    error=res.error or "", duration_ms=dur_s,
+                    verification={"verified": res.verified, "summary": res.verification_summary},
+                )
+            emit({"type": "tool_completed" if res.success else "tool_failed", "step": step_num, "tool": actual_tool, "success": res.success, "output": (res.output or "")[:400], "error": res.error or "", "duration_ms": dur_s})
+            if gate_status not in ("security_blocked", "permission_denied"):
+                emit({"type": "tool_result", "step": step_num, "tool": actual_tool, "success": res.success, "output": (res.output or "")[:400], "error": res.error or "", "duration_ms": dur_s, "verified": res.verified})
+            self._push_activity(ctx, emit, label if res.success else f"{label} — failed", "completed" if res.success else "failed", res.error)
+            return res
+
+        # Step 1: Open target browser & navigate to service (skip navigation if only pausing/resuming already-open page)
+        bc_tool = self.tools.get_tool("browser_control")
+        has_active_pg = bool(bc_tool and hasattr(bc_tool, "has_active_page") and bc_tool.has_active_page())
+        if action in ("play", "search") or not has_active_pg:
+            r1 = _exec_browser_step(
+                1,
+                f"Opened {app_req or 'browser'} on {svc or target_url}",
+                {"action": "navigate", "url": target_url, "headless": use_headless, "browser_channel": browser_ch},
+            )
+            if not r1.success or ctx.cancel_event.is_set():
+                return self._finalize_media_outcome(command, ctx, contract, step_records, emit)
+
+        if ctx.cancel_event.is_set() or not self._wait_if_paused(ctx, emit):
+            return self._finalize_result(command, ctx, step_records, "", cancelled=True, emit=emit)
+
+        # Step 2: Search & select matching channel/video with exact preserved entity string
+        if action in ("play", "search") and query and query.lower() != svc.lower():
+            r2 = _exec_browser_step(
+                len(step_records) + 1,
+                f"Located channel '{channel}' and selected video" if channel else f"Searched and selected '{query}'",
+                {
+                    "action": "search_and_select",
+                    "query": query,
+                    "target_kind": "channel_video" if channel else "video",
+                    "headless": use_headless,
+                    "browser_channel": browser_ch,
+                },
+            )
+            # Dependency gate: do NOT run downstream media_control if channel/video selection failed
+            if not r2.success or ctx.cancel_event.is_set():
+                return self._finalize_media_outcome(command, ctx, contract, step_records, emit)
+
+        if ctx.cancel_event.is_set() or not self._wait_if_paused(ctx, emit):
+            return self._finalize_result(command, ctx, step_records, "", cancelled=True, emit=emit)
+
+        # Step 3: Start / pause / resume & empirically verify active playback
+        if action in ("play", "pause", "resume"):
+            r3 = _exec_browser_step(
+                len(step_records) + 1,
+                "Verified active playback" if action in ("play", "resume") else "Paused media playback",
+                {"action": "media_control", "media_action": action, "expected_channel": channel},
+            )
+
+        return self._finalize_media_outcome(command, ctx, contract, step_records, emit)
+
+
+    def _finalize_media_outcome(
+        self,
+        command: str,
+        ctx: _ExecutionContext,
+        contract: TaskContract,
+        step_records: list[dict[str, Any]],
+        emit: Callable[[dict[str, Any]], None],
+    ) -> ExecutionResult:
+        emit({"type": "task_stage", "stage": "verifying", "message": "Verifying media playback & channel match..."})
+        vrep = self.verifier.verify_task(
+            command, step_records, task_id=ctx.task_id, conversation_id=ctx.conversation_id, contract=contract
+        )
+        emit({
+            "type": "verification_result",
+            "verified": vrep.verified,
+            "summary": vrep.summary,
+            "checks": vrep.checks,
+            "outcomes": vrep.outcomes,
+            "overall_status": vrep.overall_status,
+        })
+
+        last_ok = next((s for s in reversed(step_records) if s.get("success")), {})
+        d_last = last_ok.get("data") or {}
+        if vrep.verified:
+            ch_txt = d_last.get("channel_name") or contract.fast_path.get("channel") or contract.service or "requested source"
+            title_txt = d_last.get("media_title") or d_last.get("title") or "selected video"
+            final_msg = (
+                f"Started and verified playback of **{title_txt}**"
+                + (f" from **{ch_txt}**" if ch_txt else "")
+                + (f" in {contract.application}." if contract.application else ".")
+            )
+            if d_last.get("current_time_t2") is not None:
+                final_msg += f" ({d_last.get('current_time_t1', 0):.1f}s → {d_last.get('current_time_t2', 0):.1f}s)."
+        else:
+            last_err = next((s.get("error") for s in reversed(step_records) if not s.get("success") and s.get("error")), "")
+            site_note = f"{contract.application or 'Browser'} and {contract.service}" if any(o.get("key") == "site_loaded" and o.get("status") == OutcomeStatus.VERIFIED for o in vrep.outcomes) else "The requested media task"
+            ch = contract.fast_path.get("channel") or contract.fast_path.get("query") or ""
+            final_msg = (
+                f"{site_note} is open, but I could not complete and verify playback"
+                + (f" for **{ch}**" if ch else "")
+                + f".\n\n- {last_err or '; '.join(vrep.failures)}"
+                + ("\n- Please provide the direct channel/video link or start playback manually if autoplay/CAPTCHA is blocking the browser." if last_err else "")
+            )
+
+        task_res_comp = {
+            "version": 1,
+            "type": "task_result",
+            "title": "Media Playback Verification",
+            "data": {"overall_status": vrep.overall_status, "outcomes": vrep.outcomes, "url": d_last.get("url", "")},
+        }
+        self._attach_and_emit_component(ctx, task_res_comp, f"msg-{ctx.task_id}", emit)
+        emit({"type": "final_answer", "content": final_msg, "verified": vrep.verified, "components": list(ctx.components)})
+        total_ms = int((time.perf_counter() - ctx.started_at) * 1000)
+        return ExecutionResult(
+            command=command,
+            success=vrep.verified,
+            partial_success=(not vrep.verified and vrep.overall_status == "partially_completed"),
+            steps=step_records,
+            summary=vrep.summary,
+            final_output=final_msg,
+            error="" if vrep.verified else "; ".join(vrep.failures),
+            verification={
+                "verified": vrep.verified,
+                "summary": vrep.summary,
+                "checks": vrep.checks,
+                "outcomes": vrep.outcomes,
+                "overall_status": vrep.overall_status,
+                "verified_basis": vrep.verified_basis,
+                "delivery_stage": vrep.delivery_stage,
+                "sources": list(ctx.contract.sources or []) if ctx.contract else [],
+                "coverage": dict(ctx.contract.coverage or {}) if ctx.contract else {},
+                "failure_category": "" if vrep.verified else "verify",
+                "trace_id": ctx.task_id,
+            },
+            total_duration_ms=total_ms,
+            timings={"total_ms": total_ms, "inference_calls": 0},
+            components=list(ctx.components),
+            activity=list(ctx.activity),
+            contract=contract.to_dict(),
+            response_mode=contract.response_mode,
+        )
+
+
+    def _execute_direct_document_pipeline(
+        self,
+        command: str,
+        spec: DocumentRequestSpec,
+        ctx: _ExecutionContext,
+        context_note: str,
+        rec_engine: RecoveryEngine,
+        emit: Callable[[dict[str, Any]], None],
+    ) -> ExecutionResult:
+        t0 = ctx.started_at
+        plan_steps = [
+            {"step": 1, "title": f"Prepare structured {spec.style} content on {spec.topic[:45]}", "tool": "content_generator"},
+            {"step": 2, "title": f"Render and format {spec.doc_type.upper()} document", "tool": "office_suite"},
+            {"step": 3, "title": "Reopen and verify file contents on disk", "tool": "verifier"},
+        ]
+        if spec.open_app and not spec.edit_active_word:
+            plan_steps.append({"step": 4, "title": f"Open document in {spec.doc_type.upper()} viewer", "tool": "office_suite"})
+
+        emit({"type": "plan_ready", "steps": plan_steps})
+
+        if ctx.cancel_event.is_set() or not self._wait_if_paused(ctx, emit):
+            return self._finalize_result(command, ctx, [], "", cancelled=True, emit=emit)
+
+        # Step 1: Content generation (1 inference call, bounded retries inside ContentGeneratorTool)
+        self._push_activity(ctx, emit, f"Generating {spec.style} on {spec.topic[:40]}", "running")
+        emit({"type": "task_stage", "stage": "generating", "message": f"Preparing detailed {spec.style} on {spec.topic[:45]}..."})
+        cg_params: dict[str, Any] = {
+            "topic": spec.topic,
+            "style": spec.style,
+            "length": spec.length,
+            "_cancel_event": ctx.cancel_event,
+            "_pause_event": ctx.pause_event,
+            "_context_note": context_note[:1200],
+            "_progress_callback": lambda msg: emit({"type": "step_progress", "tool": "content_generator", "message": msg}),
+        }
+        emit({"type": "tool_call", "step": 1, "tool": "content_generator", "params": {"topic": spec.topic, "style": spec.style, "length": spec.length}})
+        st1 = time.perf_counter()
+        cg_res: ToolResult = self.tools.execute("content_generator", cg_params)
+        dur1 = int((time.perf_counter() - st1) * 1000)
+
+        cg_timings = (cg_res.data or {}).get("timings") or {}
+        ctx.inference_calls += int(cg_timings.get("inference_calls", 1))
+        ctx.total_tokens += int((cg_res.data or {}).get("tokens_used", 0) or 0)
+
+        step1_rec = {
+            "step_number": 1,
+            "tool_name": "content_generator",
+            "params": {"topic": spec.topic, "style": spec.style, "length": spec.length},
+            "success": cg_res.success,
+            "output": (cg_res.output or "")[:600],
+            "error": cg_res.error or "",
+            "duration_ms": dur1,
+            "data": cg_res.data or {},
+            "verified": cg_res.verified,
+        }
+        if ctx.task_id:
+            db.save_task_step(
+                task_id=ctx.task_id,
+                step_num=1,
+                tool_name="content_generator",
+                params=step1_rec["params"],
+                success=cg_res.success,
+                output=cg_res.output or "",
+                error=cg_res.error or "",
+                duration_ms=dur1,
+                verification={"verified": cg_res.verified, "summary": cg_res.verification_summary},
+            )
+        emit({
+            "type": "tool_result",
+            "step": 1,
+            "tool": "content_generator",
+            "success": cg_res.success,
+            "output": f"Generated {(cg_res.data or {}).get('word_count', 0)} words across {(cg_res.data or {}).get('section_count', 0)} sections" if cg_res.success else "",
+            "error": cg_res.error or "",
+            "duration_ms": dur1,
+            "verified": cg_res.verified,
+        })
+
+        if ctx.cancel_event.is_set() or (cg_res.data or {}).get("failure_kind") == "cancelled":
+            return self._finalize_result(command, ctx, [step1_rec], "", cancelled=True, emit=emit)
+
+        if not cg_res.success:
+            friendly = _friendly_error_summary(cg_res.error, doc_type="Word document" if spec.doc_type == "docx" else spec.doc_type.upper())
+            return self._finalize_result(command, ctx, [step1_rec], friendly, emit=emit, timings=cg_timings, explicit_error=cg_res.error)
+
+        if not self._wait_if_paused(ctx, emit):
+            return self._finalize_result(command, ctx, [step1_rec], "", cancelled=True, emit=emit)
+
+        # Step 2: Deterministic document construction
+        self._push_activity(ctx, emit, "Content generated & validated", "completed")
+        self._push_activity(ctx, emit, f"Building {spec.doc_type.upper()} document", "running")
+        emit({"type": "task_stage", "stage": "rendering", "message": f"Creating and formatting the {spec.doc_type.upper()} document..."})
+        title_clean = str((cg_res.data or {}).get("title") or spec.topic.title()).strip()
+        ext = f".{spec.doc_type}"
+        if spec.filename_hint:
+            filename = spec.filename_hint
+            if not filename.lower().endswith(ext):
+                filename += ext
+        else:
+            smart = generate_smart_filename(topic=spec.topic, title=title_clean, doc_type=spec.doc_type, style=spec.style)
+            cand_path = DOCUMENTS_DIR / smart
+            if cand_path.exists():
+                stem = cand_path.stem
+                for idx in range(2, 50):
+                    alt = DOCUMENTS_DIR / f"{stem}_v{idx}{ext}"
+                    if not alt.exists():
+                        smart = alt.name
+                        break
+            filename = smart
+
+        off_params: dict[str, Any] = {
+            "doc_type": spec.doc_type,
+            "filename": filename,
+            "title": title_clean,
+            "content": cg_res.output,
+            "open_app": spec.open_app,
+            "mode": "edit_active_word" if spec.edit_active_word else "create",
+        }
+        # Detect theme / saved Template Library name / photo requests smoothly
+        low_cmd = (command or "").lower()
+        design_dna_for_vis: dict[str, Any] | None = None
+        try:
+            from core.template_intel import DESIGNER_THEMES
+            for t_key, t_val in DESIGNER_THEMES.items():
+                if t_key.replace("_", " ") in low_cmd or t_val["label"].lower() in low_cmd:
+                    off_params["theme"] = t_key
+                    design_dna_for_vis = t_val
+                    break
+            m_tpl = re.search(r"\busing\s+(?:the\s+)?[\"']?([A-Za-z0-9_\-\s]{2,48}?)[\"']?\s+template\b", command or "", re.IGNORECASE)
+            if m_tpl and hasattr(db, "get_template_by_name"):
+                tpl_rec = db.get_template_by_name(m_tpl.group(1).strip(), doc_type=spec.doc_type)
+                if tpl_rec:
+                    off_params["template_name"] = tpl_rec["name"]
+                    design_dna_for_vis = dict(tpl_rec.get("design_dna") or {}) or design_dna_for_vis
+        except Exception:
+            pass
+        if re.search(r"\b(?:with\s+photos?|include\s+photos?|real\s+images?)\b", low_cmd):
+            off_params["image_queries"] = [spec.topic[:80]]
+
+        wants_vis = bool(
+            getattr(spec, "wants_visuals", False)
+            or (ctx.contract and ctx.contract.constraints.get("wants_visuals"))
+        )
+        emb_comps: list[dict[str, Any]] = []
+        emb_images: list[dict[str, str]] = []
+        if wants_vis and spec.doc_type in ("docx", "pdf", "pptx") and not spec.edit_active_word:
+            emb_comps = self._build_inline_visuals_for_document(command, spec, cg_res.output or "")
+            if emb_comps:
+                emb_images = self._render_components_to_temp_images(
+                    emb_comps,
+                    theme="dark" if spec.doc_type == "pptx" else "light",
+                    design_dna=design_dna_for_vis,
+                )
+                if emb_images:
+                    off_params["images"] = emb_images
+                    for c_emb in emb_comps:
+                        ctx.components.append(c_emb)
+                        emit({"type": "visual_component", "component": c_emb})
+        try:
+            actual_off_tool, off_res, gate_status, exec_off_params, dur2 = self._execute_validated_tool(
+                ctx=ctx,
+                step_num=2,
+                tool_name="office_suite",
+                raw_args=off_params,
+                emit=emit,
+                iteration=2,
+                rec_engine=rec_engine,
+                check_contract=False,
+                skip_duplicate_check=True,
+            )
+        finally:
+            if emb_images:
+                from core.som import cleanup_temp_files
+                cleanup_temp_files([im.get("path", "") for im in emb_images if im.get("path")])
+        if gate_status == "security_blocked":
+            return self._finalize_result(command, ctx, [step1_rec], off_res.error, emit=emit, explicit_error=off_res.error)
+        if gate_status == "permission_denied":
+            msg = "Document write declined by user."
+            return self._finalize_result(command, ctx, [step1_rec], msg, emit=emit, explicit_error=msg)
+        if gate_status == "cancelled":
+            return self._finalize_result(command, ctx, [step1_rec], "", cancelled=True, emit=emit)
+
+        step2_rec = {
+            "step_number": 2,
+            "tool_name": actual_off_tool,
+            "params": {k: v for k, v in exec_off_params.items() if k != "content"},
+            "success": off_res.success,
+            "output": off_res.output or "",
+            "error": off_res.error or "",
+            "duration_ms": dur2,
+            "data": off_res.data or {},
+            "verified": off_res.verified,
+        }
+        if ctx.task_id:
+            db.save_task_step(
+                task_id=ctx.task_id,
+                step_num=2,
+                tool_name=actual_off_tool,
+                params=step2_rec["params"],
+                success=off_res.success,
+                output=off_res.output or "",
+                error=off_res.error or "",
+                duration_ms=dur2,
+                verification={"verified": off_res.verified, "summary": off_res.verification_summary},
+            )
+        emit({
+            "type": "tool_result",
+            "step": 2,
+            "tool": actual_off_tool,
+            "success": off_res.success,
+            "output": off_res.output or "",
+            "error": off_res.error or "",
+            "duration_ms": dur2,
+            "verified": off_res.verified,
+        })
+
+        steps = [step1_rec, step2_rec]
+        if not off_res.success:
+            self._push_activity(ctx, emit, f"Building {spec.doc_type.upper()} failed", "failed", off_res.error)
+            friendly = _friendly_error_summary(off_res.error, doc_type=spec.doc_type.upper())
+            return self._finalize_result(command, ctx, steps, friendly, emit=emit, timings=cg_timings, explicit_error=off_res.error)
+
+        self._push_activity(ctx, emit, f"Saved {Path((off_res.data or {}).get('file_path', filename)).name}", "completed")
+        if bool((off_res.data or {}).get("app_opened")):
+            self._push_activity(ctx, emit, "Opened in Microsoft Word" if spec.doc_type == "docx" else "Opened in viewer", "completed")
+
+        # Build clean user-facing final response
+        fpath = (off_res.data or {}).get("file_path", "")
+        wc = (off_res.data or {}).get("word_count", 0)
+        hc = (off_res.data or {}).get("section_count", 0)
+        opened = bool((off_res.data or {}).get("app_opened"))
+        final_msg = (
+            f"Created and verified **{Path(fpath).name if fpath else title_clean}** "
+            f"({wc} words, {hc} sections)."
+            + (" Opened in Microsoft Word." if (opened and spec.doc_type == "docx") else (" Opened in your default viewer." if opened else ""))
+            + (f"\n\nSaved to `{fpath}`" if fpath else "")
+        )
+        timings = {
+            **cg_timings,
+            "render_ms": dur2,
+            "total_ms": int((time.perf_counter() - t0) * 1000),
+            "inference_calls": ctx.inference_calls,
+            "tokens_used": ctx.total_tokens,
+        }
+        return self._finalize_result(command, ctx, steps, final_msg, emit=emit, timings=timings)
+
+
+    def _execute_direct_export_prior(
+        self,
+        command: str,
+        contract: TaskContract,
+        ctx: _ExecutionContext,
+        emit: Callable[[dict[str, Any]], None],
+    ) -> ExecutionResult:
+        fp = contract.fast_path
+        doc_type = str(fp.get("doc_type") or "pdf").lower()
+        topic = str(fp.get("topic") or "ARIA Export").strip()
+        content = str(fp.get("content") or "").strip()
+        comps = list(fp.get("components") or [])
+        smart_name = generate_smart_filename(topic=topic, title=topic, doc_type=doc_type, style="report")
+        emb_images = self._render_components_to_temp_images(comps, theme="dark" if doc_type == "pptx" else "light")
+        off_args: dict[str, Any] = {
+            "doc_type": doc_type,
+            "filename": smart_name,
+            "title": topic,
+            "content": content,
+            "open_app": bool(re.search(r"\b(?:open|launch|show)\b", command.lower())),
+            "mode": "create",
+        }
+        if emb_images:
+            off_args["images"] = emb_images
+        lbl = f"Exporting previous response to {doc_type.upper()}"
+        emit({"type": "task_stage", "stage": "rendering", "message": lbl})
+        self._push_activity(ctx, emit, lbl, "running")
+        try:
+            actual_tool, off_res, gate_status, exec_params, dur_ms = self._execute_validated_tool(
+                ctx=ctx, step_num=1, tool_name="office_suite", raw_args=off_args, emit=emit, iteration=1, check_contract=True
+            )
+        finally:
+            if emb_images:
+                from core.som import cleanup_temp_files
+                cleanup_temp_files([im.get("path", "") for im in emb_images if im.get("path")])
+        if gate_status in ("security_blocked", "permission_denied"):
+            return self._finalize_result(command, ctx, [], off_res.error, emit=emit, explicit_error=off_res.error)
+        step_rec = [{
+            "step_number": 1, "tool_name": actual_tool,
+            "params": {k: v for k, v in exec_params.items() if k != "content"},
+            "success": off_res.success, "output": off_res.output or "", "error": off_res.error or "",
+            "duration_ms": dur_ms, "data": off_res.data or {}, "verified": off_res.verified,
+        }]
+        self._push_activity(ctx, emit, lbl, "completed" if off_res.success else "failed", off_res.error)
+        ans = f"Exported the prior content to **{smart_name}** (`{off_res.data.get('file_path', smart_name)}`)." if off_res.success else f"Export failed: {off_res.error}"
+        return self._finalize_result(command, ctx, step_rec, ans, emit=emit, timings={"inference_calls": 0}, explicit_error="" if off_res.success else off_res.error)
+
+
+    def _execute_modify_pptx_slide(
+        self,
+        command: str,
+        contract: TaskContract,
+        ctx: _ExecutionContext,
+        emit: Callable[[dict[str, Any]], None],
+    ) -> ExecutionResult:
+        fp = contract.fast_path
+        slide_num = int(fp.get("slide_number") or 1)
+        pptx_path = str(fp.get("pptx_path") or "").strip()
+        lbl = f"Updating slide {slide_num} in {Path(pptx_path).name}"
+        emit({"type": "task_stage", "stage": "generating", "message": f"Drafting updated content for slide {slide_num}..."})
+        self._push_activity(ctx, emit, lbl, "running")
+        cg_res: ToolResult = self.tools.execute(
+            "content_generator",
+            {
+                "topic": f"Slide {slide_num} revision for {Path(pptx_path).stem}: {command}",
+                "style": "summary",
+                "length": "short",
+                "_cancel_event": ctx.cancel_event,
+            },
+        )
+        cg_t = (cg_res.data or {}).get("timings") or {}
+        ctx.inference_calls += int(cg_t.get("inference_calls", 1) if cg_res.success else 1)
+        step1 = {
+            "step_number": 1, "tool_name": "content_generator",
+            "params": {"topic": f"Slide {slide_num} update", "style": "summary", "length": "short"},
+            "success": cg_res.success, "output": (cg_res.output or "")[:500], "error": cg_res.error or "",
+            "duration_ms": 0, "data": cg_res.data or {}, "verified": cg_res.verified,
+        }
+        if not cg_res.success:
+            return self._finalize_result(command, ctx, [step1], _friendly_error_summary(cg_res.error), emit=emit, explicit_error=cg_res.error)
+
+        lines = [re.sub(r"^[\-\*•#\d.\s]+", "", ln).strip() for ln in (cg_res.output or "").splitlines() if ln.strip()]
+        new_title = (lines[0] if lines else f"Slide {slide_num}")[:90]
+        new_bullets = [b for b in lines[1:7] if len(b) >= 4] or [command[:120]]
+        off_args = {
+            "doc_type": "pptx",
+            "filename": pptx_path,
+            "mode": "modify_slide",
+            "slide_number": slide_num,
+            "title": new_title,
+            "content": "\n".join(f"- {b}" for b in new_bullets),
+        }
+        actual_tool, off_res, gate_status, exec_params, dur_ms = self._execute_validated_tool(
+            ctx=ctx, step_num=2, tool_name="office_suite", raw_args=off_args, emit=emit, iteration=2, check_contract=True
+        )
+        if gate_status in ("security_blocked", "permission_denied"):
+            return self._finalize_result(command, ctx, [step1], off_res.error, emit=emit, explicit_error=off_res.error)
+        step2 = {
+            "step_number": 2, "tool_name": actual_tool,
+            "params": {k: v for k, v in exec_params.items() if k != "content"},
+            "success": off_res.success, "output": off_res.output or "", "error": off_res.error or "",
+            "duration_ms": dur_ms, "data": off_res.data or {}, "verified": off_res.verified,
+        }
+        self._push_activity(ctx, emit, lbl, "completed" if off_res.success else "failed", off_res.error)
+        ans = off_res.output if off_res.success else f"Could not update slide {slide_num}: {off_res.error}"
+        return self._finalize_result(command, ctx, [step1, step2], ans, emit=emit, explicit_error="" if off_res.success else off_res.error)
+
+

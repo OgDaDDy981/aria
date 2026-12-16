@@ -1559,6 +1559,15 @@
     });
     $("#btn-focus-mode")?.addEventListener("click", () => toggleFocusMode());
     $("#btn-studio-toggle")?.addEventListener("click", () => toggleStudio());
+    $("#btn-quick-undo")?.addEventListener("click", async () => {
+      try {
+        const res = await ctx.api("/api/undo/latest/revert", { method: "POST" });
+        ctx.showToast(res.message || "Reverted latest file change", "success");
+        loadUndoJournal();
+      } catch (err) {
+        ctx.showToast(err.message || "Nothing reversible to undo", "warning");
+      }
+    });
     $("#btn-studio-close")?.addEventListener("click", () => toggleStudio(false));
 
     $("#topbar-project-select")?.addEventListener("change", (e) => setActiveProject(e.target.value));

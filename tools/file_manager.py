@@ -16,12 +16,12 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from config import APP_DATA_DIR, DESKTOP_DIR, DOCUMENTS_DIR, DOWNLOADS_DIR, WORKSPACE_DIR
+from config import APP_DATA_DIR, DESKTOP_DIR, DOCUMENTS_DIR, DOWNLOADS_DIR, ROLLBACK_DIR, WORKSPACE_DIR
+from safety.rollback import make_rollback_backup, record_file_op, write_rollback_manifest
 from safety.security import Sandbox, SideEffectCategory
 from tools.registry import ToolResult
 
-_UNDO_BACKUP_DIR = APP_DATA_DIR / "undo_backups"
-_MAX_UNDO_BACKUP_BYTES = 2 * 1024 * 1024
+_UNDO_BACKUP_DIR = ROLLBACK_DIR
 
 
 def _record_undo_op(
@@ -32,32 +32,18 @@ def _record_undo_op(
     reversible: bool = False,
     detail: str = "",
 ) -> None:
-    try:
-        from memory.database import db
-        db.log_file_op(
-            op_type=op_type,
-            source_path=source_path,
-            target_path=target_path,
-            backup_path=backup_path,
-            reversible=reversible,
-            detail=detail,
-        )
-    except Exception:
-        pass
+    record_file_op(
+        op_type=op_type,
+        source_path=source_path,
+        target_path=target_path,
+        backup_path=backup_path,
+        reversible=reversible,
+        detail=detail,
+    )
 
 
 def _make_undo_backup(src: Path) -> str:
-    try:
-        if not src.exists() or not src.is_file():
-            return ""
-        if src.stat().st_size > _MAX_UNDO_BACKUP_BYTES:
-            return ""
-        _UNDO_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-        bak = _UNDO_BACKUP_DIR / f"{uuid.uuid4().hex[:12]}_{src.name}"
-        shutil.copy2(src, bak)
-        return str(bak) if bak.exists() else ""
-    except Exception:
-        return ""
+    return make_rollback_backup(src)
 
 CATEGORY_MAP = {
     "Documents": {".pdf", ".doc", ".docx", ".txt", ".md", ".rtf", ".odt"},
@@ -663,14 +649,12 @@ class FileManagerTool:
         data_preserved = total_bytes_after == total_bytes_before and len(errors) == 0
         if moved:
             try:
-                _UNDO_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-                manifest = _UNDO_BACKUP_DIR / f"org_{uuid.uuid4().hex[:10]}.json"
-                manifest.write_text(json.dumps(moved, ensure_ascii=False), encoding="utf-8")
+                manifest = write_rollback_manifest("org", moved)
                 _record_undo_op(
                     "organize",
                     str(target_dir),
                     backup_path=str(manifest),
-                    reversible=True,
+                    reversible=bool(manifest),
                     detail=f"Organized {len(moved)} file(s) in {target_dir.name}",
                 )
             except Exception:

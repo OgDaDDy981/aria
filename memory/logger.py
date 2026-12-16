@@ -32,6 +32,11 @@ def redact_sensitive(text: str) -> str:
     out = str(text)
     for rx, repl in _REDACT_PATTERNS:
         out = rx.sub(repl, out)
+    try:
+        from safety.secrets import redact_secrets
+        out = redact_secrets(out)
+    except Exception:
+        pass
     return out
 
 

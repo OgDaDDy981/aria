@@ -32,9 +32,23 @@ def _load_font(size: int, bold: bool = False) -> ImageFont.ImageFont | ImageFont
     return ImageFont.load_default()
 
 
-def _palette(theme: str) -> dict[str, Any]:
-    if theme == "dark":
-        return {
+def _hex_rgb(hex_val: Any, fallback: tuple[int, int, int]) -> tuple[int, int, int]:
+    s = str(hex_val or "").strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(c * 2 for c in s)
+    if len(s) != 6:
+        return fallback
+    try:
+        return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+    except ValueError:
+        return fallback
+
+
+def _palette(theme: str, design_dna: dict[str, Any] | None = None) -> dict[str, Any]:
+    dna = design_dna or {}
+    eff_theme = str(dna.get("polarity") or theme or "light").lower()
+    if eff_theme == "dark":
+        pal: dict[str, Any] = {
             "bg": (20, 22, 20),
             "surface": (28, 31, 28),
             "inset": (36, 40, 36),
@@ -52,24 +66,44 @@ def _palette(theme: str) -> dict[str, Any]:
                 (181, 156, 122),
             ],
         }
-    return {
-        "bg": (250, 248, 244),
-        "surface": (244, 241, 234),
-        "inset": (237, 233, 224),
-        "border": (176, 168, 153),
-        "grid": (222, 217, 206),
-        "text": (24, 26, 24),
-        "muted": (102, 98, 90),
-        "accent": (140, 109, 63),
-        "sage": (59, 110, 82),
-        "series": [
-            (140, 109, 63),
-            (59, 110, 82),
-            (180, 78, 58),
-            (46, 94, 130),
-            (125, 78, 109),
-        ],
-    }
+    else:
+        pal = {
+            "bg": (250, 248, 244),
+            "surface": (244, 241, 234),
+            "inset": (237, 233, 224),
+            "border": (176, 168, 153),
+            "grid": (222, 217, 206),
+            "text": (24, 26, 24),
+            "muted": (102, 98, 90),
+            "accent": (140, 109, 63),
+            "sage": (59, 110, 82),
+            "series": [
+                (140, 109, 63),
+                (59, 110, 82),
+                (180, 78, 58),
+                (46, 94, 130),
+                (125, 78, 109),
+            ],
+        }
+    if dna:
+        if dna.get("bg_hex"):
+            pal["bg"] = _hex_rgb(dna["bg_hex"], pal["bg"])
+        if dna.get("surface_hex"):
+            pal["surface"] = _hex_rgb(dna["surface_hex"], pal["surface"])
+            pal["inset"] = _hex_rgb(dna.get("inset_hex") or dna["surface_hex"], pal["inset"])
+        if dna.get("text_hex"):
+            pal["text"] = _hex_rgb(dna["text_hex"], pal["text"])
+        if dna.get("muted_hex"):
+            pal["muted"] = _hex_rgb(dna["muted_hex"], pal["muted"])
+        if dna.get("accent_hex"):
+            ac = _hex_rgb(dna["accent_hex"], pal["accent"])
+            pal["accent"] = ac
+            pal["series"][0] = ac
+        if dna.get("secondary_hex"):
+            sc = _hex_rgb(dna["secondary_hex"], pal["sage"])
+            pal["sage"] = sc
+            pal["series"][1] = sc
+    return pal
 
 
 def _wrap_text(draw: ImageDraw.ImageDraw, text: str, font: Any, max_w: int, max_lines: int = 3) -> list[str]:
@@ -461,6 +495,7 @@ def render_component_to_png(
     theme: str = "light",
     width: int = 960,
     height: int = 540,
+    design_dna: dict[str, Any] | None = None,
 ) -> str:
     """Render any supported Canvas component deterministically to a crisp PNG on disk."""
     if not isinstance(component, dict):
@@ -473,7 +508,7 @@ def render_component_to_png(
         ctype, m_data = _materialize_widget_to_chart_data(data)
         data = {**data, **m_data}
 
-    pal = _palette(theme)
+    pal = _palette(theme, design_dna=design_dna)
     img = Image.new("RGB", (width, height), pal["bg"])
     draw = ImageDraw.Draw(img)
 

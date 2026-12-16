@@ -6,6 +6,8 @@ automatic resource adaptation (RAM/VRAM/battery), idle unloading, and performanc
 
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
 import time
 from typing import Any, Callable, Optional
@@ -15,6 +17,7 @@ from config import (
     DEFAULT_MODEL,
     OLLAMA_BASE_URL,
     PERFORMANCE_PROFILES,
+    get_ollama_runtime_status,
 )
 from core.hardware import hardware_monitor
 from memory.database import db
@@ -49,6 +52,7 @@ class InferenceManager:
         self._active_model_in_session: str = ""
         self._session_ctx: Optional[int] = None
         self._is_inferring: bool = False
+        self._last_prefix_hash: str = ""
         self._stats = {
             "total_calls": 0,
             "total_errors": 0,
@@ -56,6 +60,13 @@ class InferenceManager:
             "last_tokens_per_sec": 0.0,
             "avg_ttft_ms": 0,
             "avg_tokens_per_sec": 0.0,
+            "last_prompt_tokens": 0,
+            "last_prompt_eval_ms": 0,
+            "last_prompt_eval_tok_per_s": 0.0,
+            "kv_cache_hit_likely": False,
+            "prefix_total_calls": 0,
+            "prefix_stable_calls": 0,
+            "prefix_reuse_rate_pct": 0.0,
         }
         self._ttft_samples: list[int] = []
         self._tps_samples: list[float] = []
@@ -74,20 +85,28 @@ class InferenceManager:
         configured = self._profile_name
         reason = "User configured"
 
+        already_loaded = False
+        already_resident_pct = 0.0
         if self._auto_adapt and configured != "eco":
             metrics = hardware_monitor.get_live_metrics(gpu_poll_interval_s=10.0)
-            free_ram = metrics.get("ram_free_gb", 8.0)
+            free_ram = float(metrics.get("ram_free_gb", 8.0) or 8.0)
             gpu = metrics.get("gpu", {})
-            free_vram = gpu.get("vram_free_mb", 6000) if gpu.get("available") else 6000
-            on_battery = metrics.get("on_battery", False)
-            already_loaded = False
+            free_vram = int(gpu.get("vram_free_mb", 6000) if gpu.get("available") else 6000)
+            total_vram = int(gpu.get("vram_total_mb", 0) if gpu.get("available") else 0)
+            on_battery = bool(metrics.get("on_battery", False))
             if not self._active_model_in_session and gpu.get("available") and free_vram < 2500 and self.is_online():
                 loaded = OllamaClient.get_loaded_models(self._base_url)
-                already_loaded = any(m.get("name") == self._primary_model for m in loaded)
-                if already_loaded:
-                    loaded_ctx = int(next((m.get("context_length", 0) for m in loaded if m.get("name") == self._primary_model), 0) or 0)
-                    if loaded_ctx in (1024, 2048, 3072, 4096):
-                        self._session_ctx = loaded_ctx
+                for m in loaded:
+                    if m.get("name") == self._primary_model:
+                        already_loaded = True
+                        loaded_ctx = int(m.get("context_length", 0) or 0)
+                        sz = float(m.get("size", 0) or 0)
+                        sz_vram = float(m.get("size_vram", 0) or 0)
+                        if sz > 0:
+                            already_resident_pct = round((sz_vram / sz) * 100.0, 1)
+                        if loaded_ctx in (1024, 2048, 3072, 4096, 6144, 8192, 12288, 16384):
+                            self._session_ctx = loaded_ctx
+                        break
 
             if on_battery:
                 configured = "eco"
@@ -107,14 +126,29 @@ class InferenceManager:
             if not self._active_model_in_session and self._session_ctx is None:
                 metrics = hardware_monitor.get_live_metrics(gpu_poll_interval_s=10.0)
                 gpu = metrics.get("gpu", {})
-                free_vram = gpu.get("vram_free_mb", 6000) if gpu.get("available") else 6000
-                if gpu.get("available") and free_vram < 2500 and int(cfg.get("num_ctx", 4096)) > 2048:
+                free_vram = int(gpu.get("vram_free_mb", 6000) if gpu.get("available") else 6000)
+                total_vram = int(gpu.get("vram_total_mb", 0) if gpu.get("available") else 0)
+                free_ram = float(metrics.get("ram_free_gb", 8.0) or 8.0)
+                ollama_env = get_ollama_runtime_status()
+                max_auto_ctx = int(cfg.get("max_auto_ctx", cfg["num_ctx"]) or cfg["num_ctx"])
+                if gpu.get("available") and free_vram < 2500 and int(cfg.get("num_ctx", 4096)) > 2048 and not already_loaded:
                     self._session_ctx = 2048
                     reason = f"{reason} (num_ctx=2048 for {int(free_vram)} MB free VRAM)"
+                elif (
+                    max_auto_ctx > int(cfg.get("num_ctx", 4096))
+                    and ollama_env.get("kv_cache_optimized")
+                    and gpu.get("available")
+                    and total_vram >= 5500
+                    and free_ram >= float(cfg.get("min_free_ram_gb", 2.5))
+                    and (free_vram >= 3400 or (already_loaded and already_resident_pct >= 90.0 and free_vram >= 1200))
+                ):
+                    self._session_ctx = max_auto_ctx
+                    kv_type = ollama_env["effective"]["OLLAMA_KV_CACHE_TYPE"]
+                    reason = f"{reason} (num_ctx={max_auto_ctx} with {kv_type} KV cache & {free_vram} MB free VRAM)"
                 else:
                     self._session_ctx = None
             if self._session_ctx is not None:
-                cfg["num_ctx"] = min(int(cfg.get("num_ctx", 4096)), self._session_ctx)
+                cfg["num_ctx"] = int(self._session_ctx)
 
         return configured, cfg, reason
 
@@ -238,7 +272,21 @@ class InferenceManager:
 
     # ── Single-Model Sequential Inference Execution ───────────────────────────
 
-    def _prepare_model_and_run(self, fn: Callable[[OllamaClient, dict[str, Any]], LLMResponse], task_complexity: str = "normal") -> LLMResponse:
+    @staticmethod
+    def _compute_prefix_hash(system_text: str = "", tools: Optional[list[dict[str, Any]]] = None) -> str:
+        payload = {
+            "system": system_text or "",
+            "tools": tools or [],
+        }
+        raw = json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+    def _prepare_model_and_run(
+        self,
+        fn: Callable[[OllamaClient, dict[str, Any]], LLMResponse],
+        task_complexity: str = "normal",
+        prefix_hash: str = "",
+    ) -> LLMResponse:
         with self._inference_lock:
             eff_name, cfg, reason = self.get_profile_config()
             target_model = self.select_runtime_model(cfg)
@@ -247,6 +295,7 @@ class InferenceManager:
             if self._active_model_in_session and self._active_model_in_session != target_model:
                 OllamaClient.unload_model(self._active_model_in_session, self._base_url)
                 self._session_ctx = None
+                self._last_prefix_hash = ""
 
             client = self._get_client(target_model)
             self._is_inferring = True
@@ -254,14 +303,23 @@ class InferenceManager:
                 resp = fn(client, cfg)
                 self._last_inference_ts = time.time()
                 self._active_model_in_session = target_model
-                self._record_metrics(resp)
+                self._record_metrics(resp, prefix_hash=prefix_hash)
                 return resp
             finally:
                 self._is_inferring = False
 
-    def _record_metrics(self, resp: LLMResponse) -> None:
+    def _record_metrics(self, resp: LLMResponse, prefix_hash: str = "") -> None:
         with self._state_lock:
             self._stats["total_calls"] += 1
+            if prefix_hash:
+                self._stats["prefix_total_calls"] += 1
+                if prefix_hash == self._last_prefix_hash:
+                    self._stats["prefix_stable_calls"] += 1
+                self._last_prefix_hash = prefix_hash
+                total_p = max(1, int(self._stats["prefix_total_calls"]))
+                self._stats["prefix_reuse_rate_pct"] = round(
+                    (float(self._stats["prefix_stable_calls"]) / total_p) * 100.0, 1
+                )
             if not resp.success and not resp.user_cancelled:
                 self._stats["total_errors"] += 1
             if resp.success:
@@ -279,8 +337,14 @@ class InferenceManager:
                     self._stats["avg_tokens_per_sec"] = round(sum(self._tps_samples) / len(self._tps_samples), 2)
                 if getattr(resp, "load_ms", 0) > 0:
                     self._stats["last_load_ms"] = resp.load_ms
-                if getattr(resp, "prompt_eval_ms", 0) > 0:
-                    self._stats["last_prompt_eval_ms"] = resp.prompt_eval_ms
+                prompt_toks = int(getattr(resp, "prompt_tokens", 0) or 0)
+                prompt_ms = int(getattr(resp, "prompt_eval_ms", 0) or 0)
+                self._stats["last_prompt_tokens"] = prompt_toks
+                if prompt_ms > 0:
+                    self._stats["last_prompt_eval_ms"] = prompt_ms
+                    ptps = round(prompt_toks / max(prompt_ms / 1000.0, 0.001), 1) if prompt_toks > 0 else 0.0
+                    self._stats["last_prompt_eval_tok_per_s"] = ptps
+                    self._stats["kv_cache_hit_likely"] = bool(prompt_toks >= 256 and ptps >= 1500.0)
 
     def chat(
         self,
@@ -314,7 +378,13 @@ class InferenceManager:
                 cancel_event=cancel_event,
             )
 
-        return self._prepare_model_and_run(_run)
+        sys_text = system_prompt or (
+            str(messages[0].get("content", "")) if messages and messages[0].get("role") == "system" else ""
+        )
+        return self._prepare_model_and_run(
+            _run,
+            prefix_hash=self._compute_prefix_hash(sys_text, None),
+        )
 
     def chat_with_tools(
         self,
@@ -346,7 +416,11 @@ class InferenceManager:
                 cancel_event=cancel_event,
             )
 
-        return self._prepare_model_and_run(_run)
+        sys_text = str(messages[0].get("content", "")) if messages and messages[0].get("role") == "system" else ""
+        return self._prepare_model_and_run(
+            _run,
+            prefix_hash=self._compute_prefix_hash(sys_text, tools),
+        )
 
     def generate(
         self,
@@ -416,6 +490,16 @@ class InferenceManager:
 
     def get_diagnostics(self) -> dict[str, Any]:
         eff_name, cfg, reason = self.get_profile_config()
+        loaded = self.get_loaded_models()
+        gpu = hardware_monitor.get_gpu_metrics(min_interval_s=8.0)
+        ollama_env = get_ollama_runtime_status()
+        gpu_resident_pct = 0.0
+        for m in loaded:
+            sz = float(m.get("size", 0) or 0)
+            sz_v = float(m.get("size_vram", 0) or 0)
+            if sz > 0:
+                gpu_resident_pct = round((sz_v / sz) * 100.0, 1)
+                break
         return {
             "online": self.is_online(),
             "configured_model": self._primary_model,
@@ -425,7 +509,23 @@ class InferenceManager:
             "adaptation_reason": reason,
             "auto_adapt": self._auto_adapt,
             "num_ctx": cfg["num_ctx"],
+            "max_auto_ctx": cfg.get("max_auto_ctx", cfg["num_ctx"]),
             "is_inferring": self._is_inferring,
-            "loaded_models": self.get_loaded_models(),
+            "loaded_models": loaded,
+            "gpu_resident_pct": gpu_resident_pct,
+            "vram_headroom": {
+                "available": bool(gpu.get("available")),
+                "free_mb": int(gpu.get("vram_free_mb", 0) or 0),
+                "total_mb": int(gpu.get("vram_total_mb", 0) or 0),
+                "used_mb": int(gpu.get("vram_used_mb", 0) or 0),
+            },
+            "ollama_env": ollama_env,
+            "kv_cache": {
+                "flash_attention": ollama_env["effective"]["OLLAMA_FLASH_ATTENTION"] == "1",
+                "kv_cache_type": ollama_env["effective"]["OLLAMA_KV_CACHE_TYPE"],
+                "num_parallel": int(ollama_env["effective"]["OLLAMA_NUM_PARALLEL"]),
+                "optimized": bool(ollama_env["kv_cache_optimized"]),
+                "prefix_reuse_rate_pct": self._stats.get("prefix_reuse_rate_pct", 0.0),
+            },
             "stats": dict(self._stats),
         }

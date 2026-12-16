@@ -43,6 +43,7 @@ class OfficeSuiteTool:
         "create": {"summary": "Create Office/PDF artifact", "required_params": ["doc_type", "filename"], "effect_category": SideEffectCategory.FILE_WRITE, "side_effects": "local_file_write", "risk_level": "medium", "permission_level": "auto", "safe_to_retry": False, "idempotency": "pre_commit_only"},
         "append": {"summary": "Append content to existing Word document", "required_params": ["doc_type", "filename"], "effect_category": SideEffectCategory.FILE_WRITE, "side_effects": "local_file_modify", "risk_level": "medium", "permission_level": "ask", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
         "modify_slide": {"summary": "Modify a specific slide in an existing PowerPoint presentation", "required_params": ["doc_type", "filename"], "effect_category": SideEffectCategory.FILE_WRITE, "side_effects": "local_file_modify", "risk_level": "medium", "permission_level": "ask", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
+        "modify_section": {"summary": "Modify a named section inside an existing Word document", "required_params": ["doc_type", "filename"], "effect_category": SideEffectCategory.FILE_WRITE, "side_effects": "local_file_modify", "risk_level": "medium", "permission_level": "ask", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
         "edit_active_word": {"summary": "Edit currently open Word document via COM", "required_params": ["content"], "effect_category": SideEffectCategory.FILE_WRITE, "side_effects": "active_document_modify", "risk_level": "medium", "permission_level": "ask", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
     }
     PARAMETERS_SCHEMA = {
@@ -51,11 +52,24 @@ class OfficeSuiteTool:
         "properties": {
             "doc_type": {"type": "string", "enum": ["docx", "xlsx", "pptx", "pdf"]},
             "filename": {"type": "string", "description": "Output file path."},
-            "mode": {"type": "string", "enum": ["create", "append", "modify_slide", "edit_active_word"]},
+            "mode": {"type": "string", "enum": ["create", "append", "modify_slide", "modify_section", "edit_active_word"]},
             "title": {"type": "string"},
             "content": {"type": "string", "description": "Full Markdown/table/slide content (no placeholders)."},
+            "theme": {"type": "string", "description": "Studio theme preset name."},
+            "template_path": {"type": "string", "description": "Optional .pptx/.docx/.pdf template file path."},
+            "template_name": {"type": "string", "description": "Saved Template Library name or ID."},
+            "template_vars": {"type": "object", "description": "Tag or AcroForm field key/value replacements."},
+            "section_title": {"type": "string", "description": "Target heading for mode=modify_section."},
+            "font_family": {"type": "string"},
+            "font_size_pt": {"type": "number"},
+            "pdf_engine": {"type": "string", "enum": ["studio", "reportlab"]},
             "slide_count": {"type": "integer", "description": "Exact slide count for pptx."},
             "slide_number": {"type": "integer", "description": "1-based slide index for modify_slide."},
+            "image_queries": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Free web photo queries for non-diagram covers/photos.",
+            },
             "images": {
                 "type": "array",
                 "items": {
@@ -129,6 +143,7 @@ class OfficeSuiteTool:
                 "height": h,
                 "title": str(item.get("title") or p.stem)[:90],
                 "caption": str(item.get("caption") or item.get("title") or "")[:160],
+                "slide_number": int(item.get("slide_number") or 0),
             })
         return valid
 
@@ -191,13 +206,94 @@ class OfficeSuiteTool:
             time.sleep(0.3)
         return True, ""
 
-    # ── Word (.docx) Create / Append / Active COM Edit ────────────────────────
+    def _resolve_template_context(self, params: dict[str, Any], doc_type: str) -> tuple[Path | None, dict[str, Any] | None]:
+        """Resolve uploaded template path or SQLite Template Library record + compiled blueprint."""
+        from core.template_intel import compile_template_blueprint
+
+        tpl_path_raw = str(params.get("template_path") or "").strip()
+        tpl_id_or_name = str(params.get("template_id") or params.get("template_name") or "").strip()
+        if not tpl_path_raw and tpl_id_or_name:
+            try:
+                from memory.database import db
+                rec = db.get_template_by_name(tpl_id_or_name, doc_type=doc_type)
+                if rec:
+                    rec_p = Path(str(rec.get("file_path") or ""))
+                    if rec_p.is_file():
+                        return rec_p, dict(rec.get("blueprint") or {}) or compile_template_blueprint(rec_p)
+            except Exception:
+                pass
+        if tpl_path_raw:
+            p = Path(tpl_path_raw)
+            if not p.is_absolute():
+                p = self.sandbox.resolve_safe_path(tpl_path_raw, default_dir=DOCUMENTS_DIR)
+            ok, _ = self.sandbox.validate_path(str(p), "read")
+            if ok and p.is_file():
+                try:
+                    return p, compile_template_blueprint(p)
+                except Exception as e:
+                    logger.warning(f"Template blueprint inspection skipped for {p.name}: {e}", "OFFICE")
+        return None, None
+
+    def _resolve_images_with_web_fallback(self, params: dict[str, Any], target_w: int = 1200, target_h: int = 800) -> list[dict[str, Any]]:
+        """Collect validated local diagrams plus optional free web photos filtered through quality gate."""
+        valid = self._collect_valid_images(params.get("images"))
+        queries = params.get("image_queries") or []
+        if isinstance(queries, str) and queries.strip():
+            queries = [queries.strip()]
+        if isinstance(queries, list) and queries:
+            try:
+                from tools.web_images import fetch_web_images, should_use_vector_diagram
+                for q in queries[:3]:
+                    q_str = str(q or "").strip()
+                    if not q_str or should_use_vector_diagram(q_str):
+                        continue
+                    fetched = fetch_web_images(q_str, count=1, target_width=target_w, target_height=target_h)
+                    valid.extend(fetched)
+            except Exception as e:
+                logger.debug(f"Web photo enrichment skipped: {e}", "OFFICE")
+        return valid
+
+    # ── Word (.docx) Create / Append / Modify Section / Active COM Edit ───────
 
     def _handle_docx(self, params: dict[str, Any]) -> ToolResult:
         mode = str(params.get("mode") or "create").lower().strip()
         if mode == "edit_active_word":
             return self._edit_active_word_com(params)
+        if mode == "modify_section":
+            return self._modify_docx_section_tool(params)
         return self._create_or_append_docx(params, append=(mode == "append"))
+
+    def _modify_docx_section_tool(self, params: dict[str, Any]) -> ToolResult:
+        from docx import Document
+        from core.office_templates import modify_docx_section
+        from safety.rollback import snapshot_before_overwrite
+
+        filename = str(params.get("filename") or "document.docx").strip()
+        if not filename.lower().endswith(".docx"):
+            filename += ".docx"
+        path = self.sandbox.resolve_safe_path(filename, default_dir=DOCUMENTS_DIR)
+        if not path.is_file():
+            return ToolResult(success=False, error=f"Word document '{path.name}' not found.")
+        sec_title = str(params.get("section_title") or params.get("target_section") or "").strip()
+        if not sec_title:
+            return ToolResult(success=False, error="section_title is required for mode=modify_section.")
+        new_content = str(params.get("content") or "")
+        new_heading = str(params.get("title") or "").strip()
+
+        snapshot_before_overwrite(path, op_type="modify_section", detail=f"Modified section '{sec_title}' in {path.name}")
+        ok, msg = modify_docx_section(path, sec_title, new_content, new_heading=new_heading)
+        if not ok:
+            return ToolResult(success=False, error=msg)
+        verify_doc = Document(str(path))
+        wc = sum(len((p.text or "").split()) for p in verify_doc.paragraphs)
+        return ToolResult(
+            success=True,
+            output=f"{msg} ({wc} total words verified on disk).",
+            data={"file_path": str(path), "filename": path.name, "word_count": wc, "section_modified": sec_title, "source_role": "modified_artifact"},
+            verified=True,
+            verification_summary=f"Reopened DOCX and verified updated section '{sec_title}'.",
+            source_role="modified_artifact",
+        )
 
     @staticmethod
     def _add_inline_runs(paragraph: Any, text: str, base_size_pt: float = 10.5, base_color: Any = None, bold_default: bool = False) -> None:
@@ -227,17 +323,25 @@ class OfficeSuiteTool:
             r.font.size = Pt(base_size_pt)
             r.font.color.rgb = color
 
-    def _render_structured_to_docx(self, doc: Any, sdoc: StructuredDocument, include_title: bool = True) -> None:
+    def _render_structured_to_docx(self, doc: Any, sdoc: StructuredDocument, include_title: bool = True, theme_name: str = "university_technical_report", design_dna: dict[str, Any] | None = None) -> None:
         from docx.enum.table import WD_TABLE_ALIGNMENT
         from docx.oxml import parse_xml
         from docx.oxml.ns import nsdecls
         from docx.shared import Inches, Pt, RGBColor
+        from core.template_intel import get_designer_theme, hex_to_rgb_tuple
+
+        th = get_designer_theme(theme_name)
+        dna = design_dna or {}
+        accent_hex = str(dna.get("accent_hex") or th.get("pdf_accent_hex") or th.get("accent_hex") or "#2F5D46").lstrip("#")
+        accent_rgb = RGBColor(*hex_to_rgb_tuple(accent_hex, (47, 93, 70)))
+        h_font = str(dna.get("heading_font") or th.get("heading_font") or "Segoe UI")
+        b_font = str(dna.get("body_font") or th.get("body_font") or "Segoe UI")
 
         if include_title:
             tp = doc.add_paragraph()
             tp.paragraph_format.space_after = Pt(4)
             tr = tp.add_run(sdoc.title)
-            tr.font.name = "Segoe UI"
+            tr.font.name = h_font
             tr.font.size = Pt(22)
             tr.font.bold = True
             tr.font.color.rgb = RGBColor(20, 22, 20)
@@ -246,9 +350,9 @@ class OfficeSuiteTool:
             rule.paragraph_format.space_after = Pt(12)
             rule._p.get_or_add_pPr().append(
                 parse_xml(
-                    '<w:pBdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
-                    '<w:bottom w:val="single" w:sz="10" w:space="1" w:color="C8AA76"/>'
-                    "</w:pBdr>"
+                    f'<w:pBdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                    f'<w:bottom w:val="single" w:sz="12" w:space="1" w:color="{accent_hex[:6]}"/>'
+                    f"</w:pBdr>"
                 )
             )
 
@@ -401,60 +505,99 @@ class OfficeSuiteTool:
                 data={"validation_status": "REJECTED"},
             )
 
-        val = ContentValidator.validate_office_input(content, title=title, doc_type="docx")
-        if not val.is_valid:
-            return ToolResult(
-                success=False,
-                error=f"Rejected Word content: {'; '.join(val.detected_issues)}",
-                data={"validation_status": "REJECTED", "issues": val.detected_issues},
-            )
+        tpl_path, tpl_bp = self._resolve_template_context(params, "docx")
+        tpl_vars = params.get("template_vars") if isinstance(params.get("template_vars"), dict) else {}
+        has_rich_tags = bool(tpl_path and tpl_vars)
+        if not has_rich_tags:
+            val = ContentValidator.validate_office_input(content, title=title, doc_type="docx")
+            if not val.is_valid:
+                return ToolResult(
+                    success=False,
+                    error=f"Rejected Word content: {'; '.join(val.detected_issues)}",
+                    data={"validation_status": "REJECTED", "issues": val.detected_issues},
+                )
 
         path = self.sandbox.resolve_safe_path(filename, default_dir=DOCUMENTS_DIR)
         path.parent.mkdir(parents=True, exist_ok=True)
-
+        theme_name = str(params.get("theme") or "university_technical_report").strip()
+        design_dna = (tpl_bp or {}).get("design_dna") if tpl_bp else None
         sdoc = parse_markdown_to_structured_doc(content, fallback_title=title, subject=title)
+        valid_imgs = self._resolve_images_with_web_fallback(params, target_w=1200, target_h=750)
 
-        if append and path.exists():
+        from safety.rollback import snapshot_before_overwrite
+        snapshot_before_overwrite(
+            path,
+            op_type="append" if append else "overwrite",
+            detail=f"{'Appended to' if append else 'Overwrote'} {path.name}",
+        )
+
+        used_template = False
+        if tpl_path is not None and not append:
+            from core.office_templates import populate_docx_from_template
+            populate_docx_from_template(
+                tpl_path,
+                path,
+                title,
+                sdoc,
+                lambda d, sd, include_title=True: self._render_structured_to_docx(
+                    d, sd, include_title=include_title, theme_name=theme_name, design_dna=design_dna
+                ),
+                template_vars=tpl_vars,
+                images=valid_imgs,
+                blueprint=tpl_bp,
+            )
+            used_template = True
+        elif append and path.exists():
             doc = Document(str(path))
-            self._render_structured_to_docx(doc, sdoc, include_title=False)
-        else:
-            doc = Document()
-            for sec in doc.sections:
-                sec.top_margin = Inches(0.95)
-                sec.bottom_margin = Inches(0.95)
-                sec.left_margin = Inches(1.0)
-                sec.right_margin = Inches(1.0)
-                fp = sec.footer.paragraphs[0]
-                fp.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-                fr = fp.add_run(f"ARIA Document • {sdoc.title}")
-                fr.font.name = "Segoe UI"
-                fr.font.size = Pt(8.5)
-                fr.font.color.rgb = RGBColor(120, 125, 118)
-            self._render_structured_to_docx(doc, sdoc, include_title=True)
-
-        valid_imgs = self._collect_valid_images(params.get("images"))
-        if valid_imgs:
-            doc.add_heading("Visuals & Diagrams", level=2)
+            self._render_structured_to_docx(doc, sdoc, include_title=False, theme_name=theme_name, design_dna=design_dna)
             for im in valid_imgs:
                 cap = im.get("caption") or im.get("title")
                 if cap:
-                    cp = doc.add_paragraph()
-                    cp.paragraph_format.space_before = Pt(6)
-                    cp.paragraph_format.space_after = Pt(2)
-                    cr = cp.add_run(cap)
-                    cr.font.name = "Segoe UI"
-                    cr.font.size = Pt(10)
-                    cr.bold = True
-                    cr.font.color.rgb = RGBColor(46, 52, 46)
+                    doc.add_paragraph(str(cap))
                 doc.add_picture(im["path"], width=Inches(6.1))
+            doc.save(str(path))
+        else:
+            from core.template_intel import get_designer_theme
+            th = get_designer_theme(theme_name)
+            m_in = th.get("margins_in") or {"top": 0.9, "bottom": 0.9, "left": 1.0, "right": 1.0}
+            doc = Document()
+            for sec in doc.sections:
+                sec.top_margin = Inches(float(m_in.get("top", 0.9)))
+                sec.bottom_margin = Inches(float(m_in.get("bottom", 0.9)))
+                sec.left_margin = Inches(float(m_in.get("left", 1.0)))
+                sec.right_margin = Inches(float(m_in.get("right", 1.0)))
+                fp = sec.footer.paragraphs[0]
+                fp.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+                fr = fp.add_run(f"ARIA Studio • {sdoc.title}")
+                fr.font.name = str(th.get("body_font") or "Segoe UI")
+                fr.font.size = Pt(8.5)
+                fr.font.color.rgb = RGBColor(120, 125, 118)
+            self._render_structured_to_docx(doc, sdoc, include_title=True, theme_name=theme_name, design_dna=design_dna)
+            if valid_imgs:
+                doc.add_heading("Visuals & Diagrams", level=2)
+                for im in valid_imgs:
+                    cap = im.get("caption") or im.get("title")
+                    if cap:
+                        cp = doc.add_paragraph()
+                        cp.paragraph_format.space_before = Pt(6)
+                        cp.paragraph_format.space_after = Pt(2)
+                        cr = cp.add_run(cap)
+                        cr.font.name = str(th.get("body_font") or "Segoe UI")
+                        cr.font.size = Pt(10)
+                        cr.bold = True
+                        cr.font.color.rgb = RGBColor(46, 52, 46)
+                    doc.add_picture(im["path"], width=Inches(6.1))
+            doc.save(str(path))
 
-        doc.save(str(path))
         file_size = path.stat().st_size
 
-        # Independent disk verification
+        # Independent disk verification + Phase 2 QA audit
+        from core.template_intel import post_render_qa_audit
+        qa_ok, qa_issues = post_render_qa_audit(path, "docx")
         verify_doc = Document(str(path))
         embedded_count = len(verify_doc.inline_shapes)
-        body_texts = [p.text.strip() for p in verify_doc.paragraphs[2:] if p.text.strip()]
+        p_slice = verify_doc.paragraphs if used_template else verify_doc.paragraphs[2:]
+        body_texts = [p.text.strip() for p in p_slice if p.text.strip()]
         for t in verify_doc.tables:
             for row in t.rows:
                 for c in row.cells:
@@ -464,12 +607,14 @@ class OfficeSuiteTool:
         word_count = len(combined.split())
         heading_count = sum(1 for p in verify_doc.paragraphs if p.style and p.style.name.startswith("Heading"))
         bad_post, post_reason = ContentValidator.is_placeholder(combined)
-        if bad_post or word_count < 20:
+        min_words = 6 if used_template else 20
+        if not qa_ok or bad_post or word_count < min_words:
             if not append:
                 path.unlink(missing_ok=True)
+            err_detail = "; ".join(qa_issues) if not qa_ok else (post_reason or f"word count too low ({word_count})")
             return ToolResult(
                 success=False,
-                error=f"Post-save DOCX verification failed: {post_reason or f'word count too low ({word_count})'}",
+                error=f"Post-save DOCX verification failed: {err_detail}",
                 data={"validation_status": "FAILED"},
             )
 
@@ -750,6 +895,8 @@ class OfficeSuiteTool:
             anchor_col = get_column_letter(num_cols + 2)
             ws.add_chart(chart_obj, f"{anchor_col}2")
 
+        from safety.rollback import snapshot_before_overwrite
+        snapshot_before_overwrite(path, op_type="overwrite", detail=f"Overwrote {path.name}")
         wb.save(str(path))
         file_size = path.stat().st_size
 
@@ -865,149 +1012,201 @@ class OfficeSuiteTool:
 
         if requested_slides and isinstance(requested_slides, int) and requested_slides >= 2:
             target_content_slides = requested_slides - 1
-            if len(slides_data) > target_content_slides:
-                slides_data = slides_data[:target_content_slides]
-            elif len(slides_data) < target_content_slides:
+            if len(slides_data) < target_content_slides:
                 return ToolResult(
                     success=False,
                     error=f"PowerPoint slide count mismatch: requested {requested_slides} slides (need {target_content_slides} content slides + cover), parsed {len(slides_data)}.",
                     data={"requested_slides": requested_slides, "parsed_content_slides": len(slides_data), "validation_status": "COUNT_MISMATCH"},
                 )
 
+        from core.template_intel import fit_slides_to_slot_budgets, get_designer_theme, hex_to_rgb_tuple, post_render_qa_audit
+        slides_data = fit_slides_to_slot_budgets(
+            slides_data,
+            exact_slide_limit=requested_slides if isinstance(requested_slides, int) and requested_slides >= 2 else None,
+        )
+
         path = self.sandbox.resolve_safe_path(filename, default_dir=DOCUMENTS_DIR)
         path.parent.mkdir(parents=True, exist_ok=True)
+        tpl_path, tpl_bp = self._resolve_template_context(params, "pptx")
+        tpl_vars = params.get("template_vars") if isinstance(params.get("template_vars"), dict) else {}
+        valid_imgs = self._resolve_images_with_web_fallback(params, target_w=1200, target_h=780)
 
-        prs = Presentation()
-        prs.slide_width = Inches(13.333)
-        prs.slide_height = Inches(7.5)
+        from safety.rollback import snapshot_before_overwrite
+        snapshot_before_overwrite(path, op_type="overwrite", detail=f"Overwrote {path.name}")
 
-        BG = RGBColor(20, 22, 20)
-        SURFACE = RGBColor(32, 36, 32)
-        ACCENT = RGBColor(200, 170, 118)
-        IVORY = RGBColor(233, 229, 219)
-        MUTED = RGBColor(146, 151, 143)
-        BORDER = RGBColor(52, 58, 52)
-        blank = prs.slide_layouts[6]
+        if tpl_path is not None:
+            from core.office_templates import populate_pptx_from_template
+            populate_pptx_from_template(
+                tpl_path,
+                path,
+                title,
+                slides_data,
+                template_vars=tpl_vars,
+                images=valid_imgs,
+                blueprint=tpl_bp,
+            )
+        else:
+            th = get_designer_theme(str(params.get("theme") or "obsidian_executive"))
+            prs = Presentation()
+            prs.slide_width = Inches(13.333)
+            prs.slide_height = Inches(7.5)
 
-        # Slide 1: Cover
-        s1 = prs.slides.add_slide(blank)
-        bg1 = s1.shapes.add_shape(MSO_SHAPE.RECTANGLE, 0, 0, Inches(13.333), Inches(7.5))
-        bg1.fill.solid()
-        bg1.fill.fore_color.rgb = BG
-        bg1.line.fill.background()
+            BG = RGBColor(*hex_to_rgb_tuple(th["bg_hex"], (20, 22, 20)))
+            SURFACE = RGBColor(*hex_to_rgb_tuple(th["surface_hex"], (32, 36, 32)))
+            ACCENT = RGBColor(*hex_to_rgb_tuple(th["accent_hex"], (200, 170, 118)))
+            IVORY = RGBColor(*hex_to_rgb_tuple(th["text_hex"], (233, 229, 219)))
+            MUTED = RGBColor(*hex_to_rgb_tuple(th["muted_hex"], (146, 151, 143)))
+            BORDER = RGBColor(*hex_to_rgb_tuple(th["border_hex"], (52, 58, 52)))
+            h_font = str(th.get("heading_font") or "Segoe UI")
+            b_font = str(th.get("body_font") or "Segoe UI")
+            blank = prs.slide_layouts[6]
 
-        bar = s1.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(1.2), Inches(2.2), Inches(0.1), Inches(2.8))
-        bar.fill.solid()
-        bar.fill.fore_color.rgb = ACCENT
-        bar.line.fill.background()
+            # Slide 1: Cover
+            s1 = prs.slides.add_slide(blank)
+            bg1 = s1.shapes.add_shape(MSO_SHAPE.RECTANGLE, 0, 0, Inches(13.333), Inches(7.5))
+            bg1.fill.solid()
+            bg1.fill.fore_color.rgb = BG
+            bg1.line.fill.background()
 
-        tb = s1.shapes.add_textbox(Inches(1.6), Inches(2.1), Inches(10.5), Inches(3.0))
-        tf = tb.text_frame
-        tf.word_wrap = True
-        p1 = tf.paragraphs[0]
-        p1.text = title
-        p1.font.name = "Segoe UI"
-        p1.font.size = Pt(38)
-        p1.font.bold = True
-        p1.font.color.rgb = IVORY
+            bar = s1.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(1.2), Inches(2.2), Inches(0.1), Inches(2.8))
+            bar.fill.solid()
+            bar.fill.fore_color.rgb = ACCENT
+            bar.line.fill.background()
 
-        p2 = tf.add_paragraph()
-        p2.text = f"Prepared by ARIA  •  {len(slides_data) + 1} Slides"
-        p2.font.name = "Segoe UI"
-        p2.font.size = Pt(15)
-        p2.font.color.rgb = ACCENT
-        p2.space_before = Pt(18)
+            tb = s1.shapes.add_textbox(Inches(1.6), Inches(2.1), Inches(10.5), Inches(3.0))
+            tf = tb.text_frame
+            tf.word_wrap = True
+            p1 = tf.paragraphs[0]
+            p1.text = title
+            p1.font.name = h_font
+            p1.font.size = Pt(38)
+            p1.font.bold = True
+            p1.font.color.rgb = IVORY
 
-        # Content Slides
-        for idx, s_data in enumerate(slides_data, start=2):
-            slide = prs.slides.add_slide(blank)
-            bg = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, 0, 0, Inches(13.333), Inches(7.5))
-            bg.fill.solid()
-            bg.fill.fore_color.rgb = BG
-            bg.line.fill.background()
+            p2 = tf.add_paragraph()
+            p2.text = f"Prepared by ARIA  •  {len(slides_data) + 1} Slides"
+            p2.font.name = b_font
+            p2.font.size = Pt(15)
+            p2.font.color.rgb = ACCENT
+            p2.space_before = Pt(18)
 
-            num_box = slide.shapes.add_textbox(Inches(1.0), Inches(0.45), Inches(11.3), Inches(0.35))
-            np = num_box.text_frame.paragraphs[0]
-            np.text = f"{idx - 1:02d} / {len(slides_data):02d}  •  {title}"
-            np.font.name = "Segoe UI"
-            np.font.size = Pt(10.5)
-            np.font.color.rgb = ACCENT
+            slide_img_map: dict[int, dict[str, Any]] = {}
+            extra_imgs: list[dict[str, Any]] = []
+            for im in valid_imgs:
+                s_num = int(im.get("slide_number") or 0)
+                if 2 <= s_num <= len(slides_data) + 1 and s_num not in slide_img_map:
+                    slide_img_map[s_num] = im
+                else:
+                    extra_imgs.append(im)
 
-            hdr = slide.shapes.add_textbox(Inches(1.0), Inches(0.85), Inches(11.3), Inches(0.9))
-            htf = hdr.text_frame
-            htf.word_wrap = True
-            hp = htf.paragraphs[0]
-            hp.text = s_data["title"] or f"Section {idx - 1}"
-            hp.font.name = "Segoe UI"
-            hp.font.size = Pt(26)
-            hp.font.bold = True
-            hp.font.color.rgb = IVORY
+            # Content Slides
+            for idx, s_data in enumerate(slides_data, start=2):
+                slide = prs.slides.add_slide(blank)
+                bg = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, 0, 0, Inches(13.333), Inches(7.5))
+                bg.fill.solid()
+                bg.fill.fore_color.rgb = BG
+                bg.line.fill.background()
 
-            card = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(1.0), Inches(1.95), Inches(11.333), Inches(4.8))
-            card.fill.solid()
-            card.fill.fore_color.rgb = SURFACE
-            card.line.color.rgb = BORDER
+                num_box = slide.shapes.add_textbox(Inches(1.0), Inches(0.45), Inches(11.3), Inches(0.35))
+                np = num_box.text_frame.paragraphs[0]
+                np.text = f"{idx - 1:02d} / {len(slides_data):02d}  •  {title}"
+                np.font.name = b_font
+                np.font.size = Pt(10.5)
+                np.font.color.rgb = ACCENT
 
-            c_box = slide.shapes.add_textbox(Inches(1.35), Inches(2.25), Inches(10.6), Inches(4.2))
-            ctf = c_box.text_frame
-            ctf.word_wrap = True
-            points = s_data["points"][:6] or [s_data["title"]]
-            for p_i, pt_text in enumerate(points):
-                cp = ctf.paragraphs[0] if p_i == 0 else ctf.add_paragraph()
-                cp.text = f"•  {pt_text}"
-                cp.font.name = "Segoe UI"
-                cp.font.size = Pt(16)
-                cp.font.color.rgb = IVORY
-                cp.space_before = Pt(10)
-                cp.line_spacing = 1.2
+                hdr = slide.shapes.add_textbox(Inches(1.0), Inches(0.85), Inches(11.3), Inches(0.9))
+                htf = hdr.text_frame
+                htf.word_wrap = True
+                hp = htf.paragraphs[0]
+                hp.text = s_data["title"] or f"Section {idx - 1}"
+                hp.font.name = h_font
+                hp.font.size = Pt(26)
+                hp.font.bold = True
+                hp.font.color.rgb = IVORY
 
-            footer_box = slide.shapes.add_textbox(Inches(1.0), Inches(6.95), Inches(11.3), Inches(0.3))
-            fp = footer_box.text_frame.paragraphs[0]
-            fp.text = "ARIA Local Intelligence"
-            fp.font.name = "Segoe UI"
-            fp.font.size = Pt(9.5)
-            fp.font.color.rgb = MUTED
+                paired_im = slide_img_map.get(idx)
+                card_w = 5.95 if paired_im else 11.333
+                card = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(1.0), Inches(1.95), Inches(card_w), Inches(4.8))
+                card.fill.solid()
+                card.fill.fore_color.rgb = SURFACE
+                card.line.color.rgb = BORDER
 
-            if s_data.get("notes"):
-                slide.notes_slide.notes_text_frame.text = s_data["notes"]
+                c_box = slide.shapes.add_textbox(Inches(1.3), Inches(2.2), Inches(card_w - 0.6), Inches(4.3))
+                ctf = c_box.text_frame
+                ctf.word_wrap = True
+                points = s_data["points"][:6] or [s_data["title"]]
+                pt_sz = float(s_data.get("font_size_pt") or (14.5 if paired_im else 16.0))
+                if paired_im and pt_sz > 14.5:
+                    pt_sz = 14.5
+                for p_i, pt_text in enumerate(points):
+                    cp = ctf.paragraphs[0] if p_i == 0 else ctf.add_paragraph()
+                    cp.text = f"•  {pt_text}"
+                    cp.font.name = b_font
+                    cp.font.size = Pt(pt_sz)
+                    cp.font.color.rgb = IVORY
+                    cp.space_before = Pt(8 if paired_im else 10)
+                    cp.line_spacing = 1.18
 
-        valid_imgs = self._collect_valid_images(params.get("images"))
-        for img_idx, im in enumerate(valid_imgs, start=1):
-            v_slide = prs.slides.add_slide(blank)
-            v_bg = v_slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, 0, 0, Inches(13.333), Inches(7.5))
-            v_bg.fill.solid()
-            v_bg.fill.fore_color.rgb = BG
-            v_bg.line.fill.background()
+                if paired_im:
+                    asp = float(paired_im["width"]) / float(max(1, paired_im["height"]))
+                    box_w, box_h = 5.05, 4.4
+                    pw = box_w
+                    ph = pw / asp
+                    if ph > box_h:
+                        ph = box_h
+                        pw = ph * asp
+                    pl = 7.25 + (box_w - pw) / 2.0
+                    ptop = 1.95 + (4.8 - ph) / 2.0
+                    slide.shapes.add_picture(paired_im["path"], Inches(pl), Inches(ptop), width=Inches(pw), height=Inches(ph))
 
-            vh = v_slide.shapes.add_textbox(Inches(1.0), Inches(0.5), Inches(11.3), Inches(0.65))
-            vhp = vh.text_frame.paragraphs[0]
-            vhp.text = im.get("title") or f"Figure {img_idx}"
-            vhp.font.name = "Segoe UI"
-            vhp.font.size = Pt(22)
-            vhp.font.bold = True
-            vhp.font.color.rgb = IVORY
+                footer_box = slide.shapes.add_textbox(Inches(1.0), Inches(6.95), Inches(11.3), Inches(0.3))
+                fp = footer_box.text_frame.paragraphs[0]
+                fp.text = "ARIA Local Intelligence"
+                fp.font.name = b_font
+                fp.font.size = Pt(9.5)
+                fp.font.color.rgb = MUTED
 
-            max_w_in, max_h_in = 10.6, 5.2
-            asp = float(im["width"]) / float(max(1, im["height"]))
-            pic_w_in = max_w_in
-            pic_h_in = pic_w_in / asp
-            if pic_h_in > max_h_in:
-                pic_h_in = max_h_in
-                pic_w_in = pic_h_in * asp
-            pic_left = (13.333 - pic_w_in) / 2.0
-            pic_top = 1.35 + (max_h_in - pic_h_in) / 2.0
-            v_slide.shapes.add_picture(im["path"], Inches(pic_left), Inches(pic_top), width=Inches(pic_w_in), height=Inches(pic_h_in))
+                if s_data.get("notes"):
+                    slide.notes_slide.notes_text_frame.text = s_data["notes"]
 
-            if im.get("caption"):
-                cap_box = v_slide.shapes.add_textbox(Inches(1.0), Inches(6.75), Inches(11.3), Inches(0.4))
-                cp = cap_box.text_frame.paragraphs[0]
-                cp.text = im["caption"]
-                cp.font.name = "Segoe UI"
-                cp.font.size = Pt(11)
-                cp.font.color.rgb = MUTED
+            for img_idx, im in enumerate(extra_imgs, start=1):
+                v_slide = prs.slides.add_slide(blank)
+                v_bg = v_slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, 0, 0, Inches(13.333), Inches(7.5))
+                v_bg.fill.solid()
+                v_bg.fill.fore_color.rgb = BG
+                v_bg.line.fill.background()
 
-        prs.save(str(path))
+                vh = v_slide.shapes.add_textbox(Inches(1.0), Inches(0.5), Inches(11.3), Inches(0.65))
+                vhp = vh.text_frame.paragraphs[0]
+                vhp.text = im.get("title") or f"Figure {img_idx}"
+                vhp.font.name = h_font
+                vhp.font.size = Pt(22)
+                vhp.font.bold = True
+                vhp.font.color.rgb = IVORY
+
+                max_w_in, max_h_in = 10.6, 5.2
+                asp = float(im["width"]) / float(max(1, im["height"]))
+                pic_w_in = max_w_in
+                pic_h_in = pic_w_in / asp
+                if pic_h_in > max_h_in:
+                    pic_h_in = max_h_in
+                    pic_w_in = pic_h_in * asp
+                pic_left = (13.333 - pic_w_in) / 2.0
+                pic_top = 1.35 + (max_h_in - pic_h_in) / 2.0
+                v_slide.shapes.add_picture(im["path"], Inches(pic_left), Inches(pic_top), width=Inches(pic_w_in), height=Inches(pic_h_in))
+
+                if im.get("caption"):
+                    cap_box = v_slide.shapes.add_textbox(Inches(1.0), Inches(6.75), Inches(11.3), Inches(0.4))
+                    cp = cap_box.text_frame.paragraphs[0]
+                    cp.text = im["caption"]
+                    cp.font.name = b_font
+                    cp.font.size = Pt(11)
+                    cp.font.color.rgb = MUTED
+
+            prs.save(str(path))
         file_size = path.stat().st_size
+
+        qa_ok, qa_issues = post_render_qa_audit(path, "pptx")
 
         verify_prs = Presentation(str(path))
         total_slides = len(verify_prs.slides)
@@ -1023,11 +1222,12 @@ class OfficeSuiteTool:
             all_slide_text.extend(texts)
         joined = " ".join(all_slide_text)
         bad_post, post_reason = ContentValidator.is_placeholder(joined)
-        if bad_post or empty_slides > 0:
+        if not qa_ok or bad_post or empty_slides > 0:
             path.unlink(missing_ok=True)
+            err_msg = "; ".join(qa_issues) if not qa_ok else (post_reason or f"{empty_slides} empty slide(s)")
             return ToolResult(
                 success=False,
-                error=f"Post-save PPTX verification failed: {post_reason or f'{empty_slides} empty slide(s)'}",
+                error=f"Post-save PPTX verification failed: {err_msg}",
                 data={"validation_status": "FAILED"},
             )
 
@@ -1099,6 +1299,21 @@ class OfficeSuiteTool:
                 cp.font.size = Pt(15)
                 cp.font.color.rgb = RGBColor(233, 229, 219)
 
+        mod_imgs = self._resolve_images_with_web_fallback(params, target_w=1000, target_h=680)
+        if mod_imgs:
+            from pptx.util import Inches
+            im0 = mod_imgs[0]
+            old_pics = [sh for sh in slide.shapes if sh.shape_type == 13]
+            if old_pics:
+                pic0 = old_pics[0]
+                pl, pt_top, pw, ph = pic0.left, pic0.top, pic0.width, pic0.height
+                pic0._element.getparent().remove(pic0._element)
+                slide.shapes.add_picture(im0["path"], pl, pt_top, width=pw, height=ph)
+            else:
+                slide.shapes.add_picture(im0["path"], Inches(7.5), Inches(2.1), width=Inches(4.7))
+
+        from safety.rollback import snapshot_before_overwrite
+        snapshot_before_overwrite(path, op_type="modify_slide", detail=f"Modified slide {slide_num} in {path.name}")
         prs.save(str(path))
         verify_prs = Presentation(str(path))
         upd_texts = " ".join(sh.text_frame.text.strip() for sh in verify_prs.slides[slide_num - 1].shapes if sh.has_text_frame)
@@ -1147,98 +1362,133 @@ class OfficeSuiteTool:
         open_after = bool(params.get("open_app", False))
 
         val = ContentValidator.validate_office_input(content, title=title, doc_type="pdf")
-        if not val.is_valid:
+        tpl_path, tpl_bp = self._resolve_template_context(params, "pdf")
+        tpl_vars = params.get("template_vars") if isinstance(params.get("template_vars"), dict) else {}
+        is_acroform = bool(tpl_bp and tpl_bp.get("template_mode") == "acroform" and tpl_vars)
+        if not is_acroform and not val.is_valid:
             return ToolResult(success=False, error=f"Rejected PDF content: {'; '.join(val.detected_issues)}")
 
         path = self.sandbox.resolve_safe_path(filename, default_dir=DOCUMENTS_DIR)
         path.parent.mkdir(parents=True, exist_ok=True)
-
+        valid_imgs = self._resolve_images_with_web_fallback(params, target_w=1200, target_h=750)
         sdoc = parse_markdown_to_structured_doc(content, fallback_title=title, subject=title)
 
-        styles = getSampleStyleSheet()
-        title_style = ParagraphStyle("AriaTitle", parent=styles["Heading1"], fontSize=20, leading=24, spaceAfter=14, textColor=colors.HexColor("#141614"))
-        h2_style = ParagraphStyle("AriaH2", parent=styles["Heading2"], fontSize=14, leading=18, spaceBefore=10, spaceAfter=6, textColor=colors.HexColor("#202420"))
-        h3_style = ParagraphStyle("AriaH3", parent=styles["Heading3"], fontSize=12, leading=15, spaceBefore=7, spaceAfter=4, textColor=colors.HexColor("#3A403A"))
-        body_style = ParagraphStyle("AriaBody", parent=styles["BodyText"], fontSize=10.5, leading=15, spaceAfter=6, textColor=colors.HexColor("#222222"))
-        cell_style = ParagraphStyle("AriaCell", parent=styles["BodyText"], fontSize=9.0, leading=12, textColor=colors.HexColor("#222222"))
-        hdr_cell_style = ParagraphStyle("AriaHdrCell", parent=styles["BodyText"], fontSize=9.0, leading=12, textColor=colors.HexColor("#E9E5DB"))
-        code_style = ParagraphStyle("AriaCode", parent=styles["Code"], fontName="Courier", fontSize=8.5, leading=11.5, leftIndent=12, backColor=colors.HexColor("#F4F1EA"))
+        from safety.rollback import snapshot_before_overwrite
+        snapshot_before_overwrite(path, op_type="overwrite", detail=f"Overwrote {path.name}")
 
-        def safe_para(raw: str, st: ParagraphStyle) -> Paragraph:
-            try:
-                return Paragraph(self._pdf_markup(raw), st)
-            except Exception:
-                plain = str(raw or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-                return Paragraph(plain, st)
+        used_engine = "studio"
+        studio_ok = False
+        if is_acroform and tpl_path is not None:
+            from core.studio_pdf import fill_pdf_acroform
+            studio_ok, _msg = fill_pdf_acroform(tpl_path, path, tpl_vars)
+            used_engine = "acroform"
+        elif str(params.get("pdf_engine") or "studio").lower().strip() != "reportlab":
+            from core.studio_pdf import render_studio_pdf
+            stationery = (
+                tpl_path
+                if (tpl_path is not None and tpl_bp and tpl_bp.get("template_mode") == "stationery_letterhead")
+                else None
+            )
+            studio_ok, _msg = render_studio_pdf(
+                sdoc,
+                path,
+                theme=str(params.get("theme") or "editorial_ivory"),
+                design_dna=(tpl_bp or {}).get("design_dna") if tpl_bp else None,
+                font_family=str(params.get("font_family") or ""),
+                font_size_pt=float(params.get("font_size_pt") or 10.5),
+                images=valid_imgs,
+                stationery_pdf=stationery,
+            )
 
-        story: list[Any] = [safe_para(sdoc.title, title_style), Spacer(1, 0.1 * inch)]
+        if not studio_ok:
+            used_engine = "reportlab"
+            styles = getSampleStyleSheet()
+            title_style = ParagraphStyle("AriaTitle", parent=styles["Heading1"], fontSize=20, leading=24, spaceAfter=14, textColor=colors.HexColor("#141614"))
+            h2_style = ParagraphStyle("AriaH2", parent=styles["Heading2"], fontSize=14, leading=18, spaceBefore=10, spaceAfter=6, textColor=colors.HexColor("#202420"))
+            h3_style = ParagraphStyle("AriaH3", parent=styles["Heading3"], fontSize=12, leading=15, spaceBefore=7, spaceAfter=4, textColor=colors.HexColor("#3A403A"))
+            body_style = ParagraphStyle("AriaBody", parent=styles["BodyText"], fontSize=10.5, leading=15, spaceAfter=6, textColor=colors.HexColor("#222222"))
+            cell_style = ParagraphStyle("AriaCell", parent=styles["BodyText"], fontSize=9.0, leading=12, textColor=colors.HexColor("#222222"))
+            hdr_cell_style = ParagraphStyle("AriaHdrCell", parent=styles["BodyText"], fontSize=9.0, leading=12, textColor=colors.HexColor("#E9E5DB"))
+            code_style = ParagraphStyle("AriaCode", parent=styles["Code"], fontName="Courier", fontSize=8.5, leading=11.5, leftIndent=12, backColor=colors.HexColor("#F4F1EA"))
 
-        for sec in sdoc.sections:
-            if sec.heading:
-                st = h2_style if sec.level <= 2 else h3_style
-                story.append(safe_para(sec.heading, st))
-            for blk in sec.blocks:
-                if blk.kind == "paragraph":
-                    story.append(safe_para(blk.text, body_style))
-                elif blk.kind == "bullet_list":
-                    for item in blk.items:
-                        story.append(safe_para(f"• {item}", body_style))
-                elif blk.kind == "numbered_list":
-                    for idx, item in enumerate(blk.items, 1):
-                        story.append(safe_para(f"{idx}. {item}", body_style))
-                elif blk.kind == "callout":
-                    story.append(safe_para(f"<i>{blk.text}</i>", body_style))
-                elif blk.kind in ("code_block", "math_block"):
-                    story.append(Preformatted(blk.text, code_style))
-                    story.append(Spacer(1, 0.08 * inch))
-                elif blk.kind == "table" and blk.rows:
-                    ncols = max(len(r) for r in blk.rows)
-                    col_w = (6.5 * inch) / max(ncols, 1)
-                    wrapped_rows = [
-                        [safe_para(r[c] if c < len(r) else "", hdr_cell_style if r_i == 0 else cell_style) for c in range(ncols)]
-                        for r_i, r in enumerate(blk.rows)
-                    ]
-                    t = Table(wrapped_rows, colWidths=[col_w] * ncols, repeatRows=1)
-                    t.setStyle(TableStyle([
-                        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#202420")),
-                        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
-                        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F5F3EE")]),
-                        ("PADDING", (0, 0), (-1, -1), 5),
-                        ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                    ]))
-                    story.append(t)
-                    story.append(Spacer(1, 0.12 * inch))
+            def safe_para(raw: str, st: ParagraphStyle) -> Paragraph:
+                try:
+                    return Paragraph(self._pdf_markup(raw), st)
+                except Exception:
+                    plain = str(raw or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                    return Paragraph(plain, st)
 
-        valid_imgs = self._collect_valid_images(params.get("images"))
-        if valid_imgs:
-            story.append(Spacer(1, 0.12 * inch))
-            story.append(safe_para("Visuals &amp; Diagrams", h2_style))
-            for im in valid_imgs:
-                cap = im.get("caption") or im.get("title")
-                if cap:
-                    story.append(safe_para(f"<b>{cap}</b>", body_style))
-                max_w = 6.2 * inch
-                max_h = 4.2 * inch
-                asp = float(im["width"]) / float(max(1, im["height"]))
-                draw_w = max_w
-                draw_h = draw_w / asp
-                if draw_h > max_h:
-                    draw_h = max_h
-                    draw_w = draw_h * asp
-                story.append(RLImage(im["path"], width=draw_w, height=draw_h))
-                story.append(Spacer(1, 0.14 * inch))
+            story: list[Any] = [safe_para(sdoc.title, title_style), Spacer(1, 0.1 * inch)]
 
-        doc = SimpleDocTemplate(str(path), pagesize=letter, title=sdoc.title)
-        doc.build(story)
+            for sec in sdoc.sections:
+                if sec.heading:
+                    st = h2_style if sec.level <= 2 else h3_style
+                    story.append(safe_para(sec.heading, st))
+                for blk in sec.blocks:
+                    if blk.kind == "paragraph":
+                        story.append(safe_para(blk.text, body_style))
+                    elif blk.kind == "bullet_list":
+                        for item in blk.items:
+                            story.append(safe_para(f"• {item}", body_style))
+                    elif blk.kind == "numbered_list":
+                        for idx, item in enumerate(blk.items, 1):
+                            story.append(safe_para(f"{idx}. {item}", body_style))
+                    elif blk.kind == "callout":
+                        story.append(safe_para(f"<i>{blk.text}</i>", body_style))
+                    elif blk.kind in ("code_block", "math_block"):
+                        story.append(Preformatted(blk.text, code_style))
+                        story.append(Spacer(1, 0.08 * inch))
+                    elif blk.kind == "table" and blk.rows:
+                        ncols = max(len(r) for r in blk.rows)
+                        col_w = (6.5 * inch) / max(ncols, 1)
+                        wrapped_rows = [
+                            [safe_para(r[c] if c < len(r) else "", hdr_cell_style if r_i == 0 else cell_style) for c in range(ncols)]
+                            for r_i, r in enumerate(blk.rows)
+                        ]
+                        t = Table(wrapped_rows, colWidths=[col_w] * ncols, repeatRows=1)
+                        t.setStyle(TableStyle([
+                            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#202420")),
+                            ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F5F3EE")]),
+                            ("PADDING", (0, 0), (-1, -1), 5),
+                            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                        ]))
+                        story.append(t)
+                        story.append(Spacer(1, 0.12 * inch))
+
+            if valid_imgs:
+                story.append(Spacer(1, 0.12 * inch))
+                story.append(safe_para("Visuals &amp; Diagrams", h2_style))
+                for im in valid_imgs:
+                    cap = im.get("caption") or im.get("title")
+                    if cap:
+                        story.append(safe_para(f"<b>{cap}</b>", body_style))
+                    max_w = 6.2 * inch
+                    max_h = 4.2 * inch
+                    asp = float(im["width"]) / float(max(1, im["height"]))
+                    draw_w = max_w
+                    draw_h = draw_w / asp
+                    if draw_h > max_h:
+                        draw_h = max_h
+                        draw_w = draw_h * asp
+                    story.append(RLImage(im["path"], width=draw_w, height=draw_h))
+                    story.append(Spacer(1, 0.14 * inch))
+
+            doc = SimpleDocTemplate(str(path), pagesize=letter, title=sdoc.title)
+            doc.build(story)
+
         file_size = path.stat().st_size
 
         import pypdf
+        from core.template_intel import post_render_qa_audit
+        qa_ok, qa_issues = post_render_qa_audit(path, "pdf")
         reader = pypdf.PdfReader(str(path))
         pages = len(reader.pages)
         extracted = " ".join((p.extract_text() or "").strip() for p in reader.pages)
-        if pages < 1 or len(extracted.split()) < 15:
+        if not is_acroform and (not qa_ok or pages < 1 or len(extracted.split()) < 15):
             path.unlink(missing_ok=True)
-            return ToolResult(success=False, error="Post-save PDF verification failed: empty or unreadable PDF.")
+            err_msg = "; ".join(qa_issues) if not qa_ok else "empty or unreadable PDF"
+            return ToolResult(success=False, error=f"Post-save PDF verification failed: {err_msg}")
 
         app_opened = False
         if open_after:

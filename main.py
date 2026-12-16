@@ -20,7 +20,7 @@ from PIL import Image, ImageDraw
 
 from config import APP_NAME, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, PROJECT_DIR, SERVER_HOST, WINDOW_HEIGHT, WINDOW_WIDTH
 from memory.logger import logger
-from server import app, backend, find_available_port
+from server import app, backend, find_available_port, register_server_controller, resolve_desired_bind_host
 
 
 def _create_tray_image() -> Image.Image:
@@ -92,12 +92,63 @@ class DesktopBridge:
                 return ""
 
 
+class _EmbeddedServerController:
+    """Thread-safe controller supporting live loopback <-> LAN bind transitions."""
+
+    def __init__(self, port: int, initial_host: str) -> None:
+        self.port = int(port)
+        self._lock = threading.Lock()
+        self._host = initial_host
+        self._srv: Any = None
+        self._thread: threading.Thread | None = None
+        self._start_locked(initial_host)
+
+    def _start_locked(self, host: str) -> None:
+        from werkzeug.serving import make_server
+
+        srv = make_server(host, self.port, app, threaded=True)
+        srv.allow_reuse_address = True
+        t = threading.Thread(target=srv.serve_forever, daemon=True, name="ARIA-HTTP")
+        t.start()
+        self._srv = srv
+        self._thread = t
+        self._host = host
+        logger.info(f"ARIA HTTP listener bound to http://{host}:{self.port}", "SERVER")
+
+    def current_host(self) -> str:
+        return self._host
+
+    def rebind(self, new_host: str) -> None:
+        with self._lock:
+            if new_host == self._host:
+                return
+            old_srv = self._srv
+            old_thread = self._thread
+            if old_srv is not None:
+                try:
+                    old_srv.shutdown()
+                    old_srv.server_close()
+                except Exception:
+                    pass
+            if old_thread is not None and old_thread.is_alive():
+                old_thread.join(timeout=2.0)
+            self._start_locked(new_host)
+
+    def shutdown(self) -> None:
+        with self._lock:
+            if self._srv is not None:
+                try:
+                    self._srv.shutdown()
+                    self._srv.server_close()
+                except Exception:
+                    pass
+                self._srv = None
+
+
 def _start_embedded_server(port: int) -> Any:
-    from werkzeug.serving import make_server
-    srv = make_server(SERVER_HOST, port, app, threaded=True)
-    t = threading.Thread(target=srv.serve_forever, daemon=True, name="ARIA-HTTP")
-    t.start()
-    return srv
+    ctrl = _EmbeddedServerController(port, resolve_desired_bind_host())
+    register_server_controller(ctrl.current_host, ctrl.rebind, port=port)
+    return ctrl
 
 
 def _run_desktop_shell(port: int, smoke_window: bool = False) -> None:
@@ -184,6 +235,16 @@ def _run_desktop_shell(port: int, smoke_window: bool = False) -> None:
             logger.warning(f"Tray initialization skipped: {e}", "DESKTOP")
 
     _start_tray()
+
+    def _raise_quick_overlay():
+        try:
+            window.show()
+            window.restore()
+            window.evaluate_js("document.getElementById('command-input')?.focus(); window.AriaAtelier?.togglePalette?.(true);")
+        except Exception:
+            pass
+
+    backend.set_hotkey_focus_callback(_raise_quick_overlay)
 
     try:
         webview.start(on_loaded, window, gui="edgechromium")

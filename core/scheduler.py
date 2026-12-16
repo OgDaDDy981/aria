@@ -1,0 +1,134 @@
+"""
+ARIA — Battery & Idle-Aware Safe Routine Scheduler (Phase 4)
+Executes saved procedural routines on schedule ONLY when:
+  - Battery / AC constraints are satisfied (`run_on_battery` check)
+  - User idle constraints are satisfied when configured (`GetLastInputInfo`)
+  - Mandatory SecurityEngine effect-boundary verification gates EVERY consequential/external step
+"""
+from __future__ import annotations
+
+import ctypes
+import threading
+import time
+from typing import Any, Callable, Optional
+
+from core.hardware import hardware_monitor
+from memory.logger import logger
+from safety.security import PermissionLevel, SecurityEngine
+
+
+def get_windows_idle_seconds() -> float:
+    """Query seconds since last keyboard/mouse user input via Win32 GetLastInputInfo."""
+    try:
+        class LASTINPUTINFO(ctypes.Structure):
+            _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
+        lii = LASTINPUTINFO()
+        lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
+        if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
+            tick_now = ctypes.windll.kernel32.GetTickCount()
+            return max(0.0, (tick_now - lii.dwTime) / 1000.0)
+    except Exception:
+        pass
+    return 9999.0
+
+
+class RoutineScheduler:
+    """Low-overhead scheduler over ARIA procedural workflows enforcing hardware & security gates."""
+
+    def __init__(
+        self,
+        *,
+        db_obj: Any,
+        security_engine: SecurityEngine,
+        tools_registry: Any,
+        approval_cb: Optional[Callable[[str, str, str], bool]] = None,
+        idle_threshold_s: float = 60.0,
+    ) -> None:
+        self._db = db_obj
+        self._security = security_engine
+        self._tools = tools_registry
+        self._approval_cb = approval_cb
+        self._idle_threshold_s = idle_threshold_s
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True, name="ARIA-Scheduler")
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def run_due_schedules_once(self, *, now: float | None = None, idle_s_override: float | None = None) -> list[dict[str, Any]]:
+        """Evaluate all enabled schedules due at `now` and run permitted routines safely."""
+        ts_now = time.time() if now is None else float(now)
+        metrics = hardware_monitor.get_live_metrics(gpu_poll_interval_s=30.0)
+        on_battery = bool(metrics.get("on_battery", False))
+        idle_s = get_windows_idle_seconds() if idle_s_override is None else float(idle_s_override)
+
+        workflows = {w["id"]: w for w in self._db.list_workflows()}
+        outcomes: list[dict[str, Any]] = []
+
+        for sch in self._db.list_schedules():
+            if not sch.get("enabled") or float(sch.get("next_run_at") or 0) > ts_now:
+                continue
+            sid = sch["id"]
+            next_due = ts_now + max(60, int(sch.get("interval_minutes") or 60) * 60)
+
+            if on_battery and not sch.get("run_on_battery"):
+                self._db.update_schedule_state(sid, last_status="deferred_battery", next_run_at=ts_now + 300)
+                outcomes.append({"schedule_id": sid, "status": "deferred_battery"})
+                continue
+
+            if sch.get("require_idle") and idle_s < self._idle_threshold_s:
+                self._db.update_schedule_state(sid, last_status="deferred_user_active", next_run_at=ts_now + 120)
+                outcomes.append({"schedule_id": sid, "status": "deferred_user_active"})
+                continue
+
+            wf = workflows.get(sch.get("routine_id"))
+            if not wf:
+                self._db.update_schedule_state(sid, last_status="missing_routine", next_run_at=next_due)
+                outcomes.append({"schedule_id": sid, "status": "missing_routine"})
+                continue
+
+            steps = list(wf.get("steps") or [])
+            ok_all = True
+            last_note = "completed"
+            for st in steps:
+                tname = str(st.get("tool_name") or "")
+                params = dict(st.get("params") or {})
+                sec = self._security.validate_tool_call(tname, params)
+                if not sec.allowed:
+                    ok_all = False
+                    last_note = f"blocked: {sec.reason}"
+                    self._db.log_audit("SCHEDULER", tname, sec.risk_level, "BLOCKED", sec.reason)
+                    break
+                if sec.permission == PermissionLevel.ASK:
+                    approved = False
+                    if self._approval_cb:
+                        approved = bool(self._approval_cb(f"Scheduled: {sch['name']}", f"Approve scheduled '{tname}': {sec.reason}", sec.risk_level))
+                    self._db.log_audit("SCHEDULER", tname, sec.risk_level, "APPROVED" if approved else "DENIED", sec.reason)
+                    if not approved:
+                        ok_all = False
+                        last_note = f"approval_denied: {tname}"
+                        break
+                res = self._tools.execute(tname, params)
+                if not res.success:
+                    ok_all = False
+                    last_note = f"step_failed: {res.error}"
+                    break
+
+            self._db.update_schedule_state(sid, last_status=last_note, next_run_at=next_due)
+            outcomes.append({"schedule_id": sid, "status": last_note, "success": ok_all})
+        return outcomes
+
+    def _loop(self) -> None:
+        while not self._stop.wait(timeout=30.0):
+            try:
+                self.run_due_schedules_once()
+            except Exception as e:
+                logger.debug(f"Scheduler loop warning: {e}", "SCHEDULER")

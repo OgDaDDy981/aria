@@ -2709,9 +2709,149 @@ body.focus-mode .composer-wrap {
 }
 .proj-item-card.active { border-color: var(--accent); background: var(--accent-soft); }
 
+.companion-qr-box {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  align-items: center;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  margin-top: 8px;
+}
+.companion-qr-svg {
+  background: #FFFFFF;
+  border-radius: 10px;
+  padding: 0;
+  line-height: 0;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
+  overflow: visible;
+  flex-shrink: 0;
+}
+.companion-qr-svg svg {
+  width: 240px;
+  height: 240px;
+  min-width: 220px;
+  min-height: 220px;
+  display: block;
+  filter: none !important;
+  shape-rendering: crispEdges;
+}
+.companion-qr-meta { display: flex; flex-direction: column; gap: 6px; max-width: 380px; word-break: break-all; }
+.companion-diag-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 13px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  margin-top: 8px;
+  font-size: 12.5px;
+}
+.companion-diag-card.is-warn { border-color: #d97706; }
+.companion-diag-card.is-ok { border-color: var(--sage); }
+.companion-diag-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.badge-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+}
+.badge-pill.ok { border-color: var(--sage); color: var(--sage); }
+.badge-pill.warn { border-color: #f59e0b; color: #f59e0b; }
+.companion-cmd-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.companion-cmd-row code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 4px 8px;
+  word-break: break-all;
+}
+.paired-devices-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 12.5px;
+}
+.paired-devices-list { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.btn-logout-pill { font-size: 12px; padding: 5px 10px; }
+.perm-peek-wrap { margin-top: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; background: var(--bg-inset); }
+.perm-peek-img { display: block; width: 100%; max-height: 260px; object-fit: contain; }
+.mobile-sticky-stop {
+  display: none;
+  position: fixed;
+  right: 14px;
+  bottom: calc(82px + env(safe-area-inset-bottom, 0px));
+  z-index: 65;
+  padding: 11px 16px;
+  border-radius: 999px;
+  border: 1px solid #ef4444;
+  background: #b91c1c;
+  color: #ffffff;
+  font-weight: 700;
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  box-shadow: 0 6px 22px rgba(0, 0, 0, 0.45);
+}
+
 @media (max-width: 900px) {
   .vault-split, .proj-modal-grid { grid-template-columns: 1fr; }
   .studio-drawer { width: 100%; max-width: 100%; position: absolute; inset: 0; z-index: 40; }
+}
+
+@media (max-width: 768px) {
+  .topbar { padding: 0 8px; gap: 6px; overflow-x: auto; }
+  .brand-badge, .topbar-project-wrap, #status-tps, .composer-hints { display: none; }
+  .nav-tab span { font-size: 12px; }
+  .nav-tab, .composer-icon-btn, .tiny-btn { min-height: 38px; min-width: 36px; }
+  .left-rail {
+    position: fixed;
+    top: 48px;
+    left: 0;
+    bottom: 0;
+    z-index: 55;
+    width: 82vw;
+    max-width: 300px;
+    box-shadow: 6px 0 28px rgba(0, 0, 0, 0.55);
+  }
+  .left-rail.collapsed { transform: translateX(-105%); width: 0; overflow: hidden; }
+  .inspector-drawer {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    top: auto;
+    height: 58vh;
+    width: 100%;
+    max-width: 100%;
+    z-index: 50;
+    border-top: 1px solid var(--border);
+    border-radius: 14px 14px 0 0;
+  }
+  .composer-box { padding: 6px 8px; gap: 4px; }
+  #command-input { font-size: 16px; }
+  .mobile-sticky-stop:not(.hidden) { display: inline-flex; align-items: center; gap: 6px; }
+  .canvas-card svg { max-width: 100%; height: auto; }
 }
 
 /* Native CSS Keyframes */

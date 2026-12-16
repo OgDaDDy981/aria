@@ -1522,3 +1522,145 @@ def build_grounded_document_context(
         "has_unreadable": any(not d.get("readable") for d in docs),
         "all_unreadable": bool(docs) and all(not d.get("readable") for d in docs),
     }
+
+
+def synthesize_multi_document_bundle(
+    attachments: list[dict[str, Any]] | None,
+    command: str = "",
+    *,
+    token_budget: int = 3200,
+    scope_hint: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Phase 2 Multi-File Cross-Document Synthesis:
+      - Extracts structured topics, sections, and questions across all attached sources.
+      - Aligns shared topics vs per-file topics and detects explicit coverage gaps
+        (e.g., syllabus/question-paper topics missing in accompanying slides or notes).
+      - Produces source-attributed grounded context with explicit citations so outputs
+        cover every required item without silent omissions.
+    """
+    base = build_grounded_document_context(
+        attachments,
+        command,
+        token_budget=token_budget,
+        scope_hint=scope_hint,
+    )
+    docs = [d for d in (base.get("docs") or []) if d.get("readable")]
+    if len(docs) < 2:
+        base["cross_synthesis"] = {
+            "multi_doc": False,
+            "doc_count": len(docs),
+            "aligned_topics": [],
+            "coverage_gaps": [],
+        }
+        return base
+
+    _STOP = {"the", "and", "for", "with", "from", "that", "this", "unit", "module", "chapter", "slide", "slides", "page", "part", "overview", "introduction"}
+
+    def _topic_keywords(label: str) -> set[str]:
+        toks = re.findall(r"[a-z0-9]+", str(label or "").lower())
+        return {t for t in toks if len(t) >= 3 and t not in _STOP}
+
+    doc_topics: list[dict[str, Any]] = []
+    for d in docs:
+        dname = str(d.get("name") or "file")
+        entries: list[dict[str, Any]] = []
+        for s in (d.get("sections") or []):
+            t = str(s.get("title") or "").strip()
+            kws = _topic_keywords(t)
+            if t and kws:
+                entries.append({"title": t, "keywords": kws, "page": int(s.get("page_start") or 1), "kind": "section"})
+        for q in (d.get("questions") or []):
+            qt = str(q.get("text") or "").strip()[:120]
+            lbl = str(q.get("display_label") or q.get("short_label") or q.get("item_id") or "")
+            kws = _topic_keywords(qt)
+            if kws:
+                entries.append({"title": f"{lbl}: {qt[:60]}", "keywords": kws, "page": int(q.get("page_num") or 1), "kind": "question"})
+        if not entries:
+            for ln in str(d.get("full_text") or "").splitlines()[:25]:
+                s = ln.strip()
+                if 6 <= len(s) <= 90 and len(s.split()) <= 12:
+                    kws = _topic_keywords(s)
+                    if kws:
+                        entries.append({"title": s, "keywords": kws, "page": 1, "kind": "line"})
+        doc_topics.append({"name": dname, "ext": d.get("ext") or "", "entries": entries})
+
+    # Align anchor document topics (first syllabus/question doc or first doc) against companion docs
+    anchor_idx = 0
+    for idx_d, d in enumerate(docs):
+        if "syllabus" in str(d.get("name") or "").lower() or (d.get("questions") or []):
+            anchor_idx = idx_d
+            break
+
+    anchor = doc_topics[anchor_idx]
+    others = [dt for i, dt in enumerate(doc_topics) if i != anchor_idx]
+    aligned_topics: list[dict[str, Any]] = []
+    coverage_gaps: list[dict[str, Any]] = []
+
+    for ent in anchor["entries"][:40]:
+        kws = ent["keywords"]
+        matched_sources: list[dict[str, Any]] = [{
+            "file": anchor["name"],
+            "citation": f"[Source: {anchor['name']} p.{ent['page']}]",
+            "title": ent["title"],
+        }]
+        missing_in: list[str] = []
+        for ot in others:
+            best_hit = None
+            best_score = 0.0
+            for oent in ot["entries"]:
+                inter = kws & oent["keywords"]
+                if not inter:
+                    continue
+                score = len(inter) / max(1.0, float(min(len(kws), len(oent["keywords"]))))
+                if score >= 0.4 and score > best_score:
+                    best_score = score
+                    best_hit = oent
+            if best_hit:
+                matched_sources.append({
+                    "file": ot["name"],
+                    "citation": f"[Source: {ot['name']} p.{best_hit['page']}]",
+                    "title": best_hit["title"],
+                })
+            else:
+                missing_in.append(ot["name"])
+
+        rec = {
+            "topic": ent["title"],
+            "anchor_file": anchor["name"],
+            "anchor_page": ent["page"],
+            "matched_in": matched_sources,
+            "missing_in": missing_in,
+        }
+        aligned_topics.append(rec)
+        if missing_in and len(matched_sources) == 1:
+            coverage_gaps.append({
+                "topic": ent["title"],
+                "present_in": f"{anchor['name']} (p.{ent['page']})",
+                "missing_from": missing_in,
+            })
+
+    summary_lines = [
+        f"[MULTI-DOCUMENT CROSS-SYNTHESIS ({len(docs)} files aligned against anchor: {anchor['name']})]"
+    ]
+    for al in aligned_topics[:20]:
+        cits = ", ".join(m["citation"] for m in al["matched_in"])
+        gap_tag = f" | GAP (missing in {', '.join(al['missing_in'])})" if al["missing_in"] else " | COVERED"
+        summary_lines.append(f"- {al['topic']} -> {cits}{gap_tag}")
+    if coverage_gaps:
+        summary_lines.append(
+            f"DETECTED COVERAGE GAPS ({len(coverage_gaps)} items in {anchor['name']} not covered in companion files): "
+            + "; ".join(f"{g['topic']} [{g['present_in']}]" for g in coverage_gaps[:12])
+        )
+    summary_lines.append("[/MULTI-DOCUMENT CROSS-SYNTHESIS]")
+
+    synth_block = "\n".join(summary_lines)
+    base["context_text"] = f"{synth_block}\n\n{base.get('context_text') or ''}".strip()
+    base["cross_synthesis"] = {
+        "multi_doc": True,
+        "doc_count": len(docs),
+        "anchor_file": anchor["name"],
+        "aligned_topics": aligned_topics,
+        "coverage_gaps": coverage_gaps,
+    }
+    return base

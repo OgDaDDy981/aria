@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -627,7 +628,9 @@ class SecurityEngine:
         effect_cat = classify_action_effect(tool_name, params, context=ctx)
 
         if tool_name == "file_manager":
-            op = str(params.get("operation", "list")).lower()
+            op = str(params.get("operation") or params.get("action") or "list").lower()
+            if op in ("delete_file", "remove", "unlink"):
+                op = "delete"
             target = str(params.get("filename") or params.get("directory") or params.get("destination") or "")
             if op in ("list", "search", "find", "exists", "read", "read_pdf", "inspect", "duplicates", "organize_preview"):
                 if target:
@@ -845,6 +848,19 @@ class SecurityEngine:
                     effect_category=SideEffectCategory.FILE_WRITE,
                 )
             return ValidationResult(True, PermissionLevel.AUTO, "Browser read/navigation", risk_level="low", effect_type="browser_inspect_or_nav", effect_category=effect_cat)
+
+        if str(tool_name).startswith("mcp_"):
+            if effect_cat == SideEffectCategory.READ_ONLY and str(ctx.get("trust_level") or "") == "auto":
+                return ValidationResult(True, PermissionLevel.AUTO, "Read-only trusted MCP tool", risk_level="low", effect_type="mcp_read", effect_category=effect_cat)
+            return _finalize_ask(
+                f"Execute opt-in MCP tool '{tool_name}'",
+                "high",
+                f"mcp:{tool_name}",
+                "mcp_client",
+                tool_name,
+                json.dumps(params, default=str)[:200],
+                effect_category=effect_cat if effect_cat in SideEffectCategory.NON_IDEMPOTENT_EFFECTS else SideEffectCategory.PROCESS_CONTROL,
+            )
 
         return ValidationResult(True, PermissionLevel.AUTO, "Standard safe tool", risk_level="low", effect_type="standard", effect_category=effect_cat)
 

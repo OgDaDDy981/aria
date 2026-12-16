@@ -8,8 +8,12 @@ echo   ARIA v3.0 — Local Autonomous Windows Intelligence
 echo ========================================================
 echo.
 
-:: 1. Ensure local Ollama engine is active (100% offline default)
+:: 1. Ensure local Ollama engine is active (100% offline, q8_0 KV-cache & single resident model)
 set OLLAMA_NO_CLOUD=1
+set OLLAMA_FLASH_ATTENTION=1
+set OLLAMA_KV_CACHE_TYPE=q8_0
+set OLLAMA_NUM_PARALLEL=1
+set OLLAMA_MAX_LOADED_MODELS=1
 echo [*] Checking local Ollama engine (http://127.0.0.1:11434)...
 curl -s --connect-timeout 2 http://127.0.0.1:11434/api/tags >nul 2>&1
 if %errorlevel% neq 0 (

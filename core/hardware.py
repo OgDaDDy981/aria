@@ -24,9 +24,11 @@ from config import (
     CACHE_DIR,
     LOGS_DIR,
     PROJECT_DIR,
+    ROLLBACK_DIR,
     SCREENSHOT_TEMP_DIR,
     TEMP_DIR,
     WORKSPACE_DIR,
+    get_ollama_runtime_status,
 )
 
 
@@ -231,6 +233,18 @@ class HardwareMonitor:
             "on_battery": on_battery,
             "battery_percent": battery_pct,
             "gpu": gpu,
+            "vram_headroom": {
+                "available": bool(gpu.get("available")),
+                "free_mb": int(gpu.get("vram_free_mb", 0) or 0),
+                "total_mb": int(gpu.get("vram_total_mb", 0) or 0),
+                "used_pct": round(
+                    (float(gpu.get("vram_used_mb", 0) or 0) / max(1.0, float(gpu.get("vram_total_mb", 0) or 0))) * 100.0,
+                    1,
+                )
+                if gpu.get("available") and gpu.get("vram_total_mb")
+                else 0.0,
+            },
+            "ollama_env": get_ollama_runtime_status(),
             "timestamp": time.time(),
         }
 
@@ -275,6 +289,7 @@ class HardwareMonitor:
         screenshots_bytes = _dir_size_bytes(SCREENSHOT_TEMP_DIR)
         artifacts_bytes = _dir_size_bytes(ARTIFACTS_DIR)
         workspace_bytes = _dir_size_bytes(WORKSPACE_DIR)
+        rollback_bytes = _dir_size_bytes(ROLLBACK_DIR)
         ollama_bytes = _dir_size_bytes(Path.home() / ".ollama")
 
         browser_cache_dirs = (
@@ -306,6 +321,7 @@ class HardwareMonitor:
             "screenshots_mb": _mb(screenshots_bytes),
             "artifacts_mb": _mb(artifacts_bytes),
             "workspace_mb": _mb(workspace_bytes),
+            "rollback_mb": _mb(rollback_bytes),
             "ollama_models_gb": round(ollama_bytes / (1024**3), 3),
             "reclaimable_mb": _mb(reclaimable_bytes),
             "total_app_mb": _mb(app_code_bytes + dist_build_bytes + venv_bytes + _dir_size_bytes(APP_DATA_DIR)),

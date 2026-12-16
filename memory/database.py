@@ -202,6 +202,7 @@ DEFAULT_PREFERENCES: dict[str, Any] = {
     "voice_whisper_model": "base",
     "voice_mic_device": "",
     "remote_access_enabled": False,
+    "companion_same_network": True,
     "global_shortcut": "ctrl+shift+space",
     "onboarding_completed": False,
     "active_conversation_id": "",
@@ -548,6 +549,71 @@ class AriaDatabase:
                     created_at REAL NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS templates (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    doc_type TEXT NOT NULL,
+                    template_mode TEXT DEFAULT '',
+                    file_path TEXT NOT NULL,
+                    blueprint_json TEXT DEFAULT '{}',
+                    design_dna_json TEXT DEFAULT '{}',
+                    tags_json TEXT DEFAULT '[]',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS paired_devices (
+                    id TEXT PRIMARY KEY,
+                    device_name TEXT NOT NULL,
+                    user_agent TEXT DEFAULT '',
+                    token_hash TEXT NOT NULL UNIQUE,
+                    token_dpapi TEXT NOT NULL,
+                    pairing_method TEXT DEFAULT 'qr_code',
+                    revoked INTEGER DEFAULT 0,
+                    last_seen_at REAL DEFAULT 0,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS queued_tasks (
+                    id TEXT PRIMARY KEY,
+                    command TEXT NOT NULL,
+                    conversation_id TEXT DEFAULT '',
+                    project_id TEXT DEFAULT '',
+                    response_mode TEXT DEFAULT 'auto',
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    result_summary TEXT DEFAULT '',
+                    error TEXT DEFAULT '',
+                    created_at REAL NOT NULL,
+                    started_at REAL DEFAULT 0,
+                    completed_at REAL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS scheduled_routines (
+                    id TEXT PRIMARY KEY,
+                    routine_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    interval_minutes INTEGER NOT NULL DEFAULT 60,
+                    run_on_battery INTEGER DEFAULT 0,
+                    require_idle INTEGER DEFAULT 1,
+                    enabled INTEGER DEFAULT 1,
+                    next_run_at REAL NOT NULL,
+                    last_run_at REAL DEFAULT 0,
+                    last_status TEXT DEFAULT 'pending',
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS mcp_servers (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    command TEXT NOT NULL,
+                    args_json TEXT DEFAULT '[]',
+                    env_json TEXT DEFAULT '{}',
+                    enabled INTEGER DEFAULT 0,
+                    trust_level TEXT DEFAULT 'ask',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
                 CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
                     INSERT INTO memories_fts(rowid, category, key, content)
                     VALUES (new.id, new.category, new.key, new.content);
@@ -605,6 +671,8 @@ class AriaDatabase:
             self._ensure_column(conn, "artifacts", "conversation_id", "TEXT DEFAULT ''")
             self._ensure_column(conn, "artifacts", "project_id", "TEXT DEFAULT ''")
             self._ensure_column(conn, "artifacts", "bookmarked", "INTEGER DEFAULT 0")
+            self._ensure_column(conn, "vault_folders", "project_id", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "vault_docs", "content_hash", "TEXT DEFAULT ''")
 
             conn.executescript(
                 """
@@ -781,13 +849,85 @@ class AriaDatabase:
                 "ON CONFLICT(key) DO UPDATE SET ciphertext = excluded.ciphertext, updated_at = excluded.updated_at",
                 (key, enc, time.time()),
             )
+        try:
+            from safety.secrets import register_runtime_secret
+            register_runtime_secret(plaintext)
+        except Exception:
+            pass
 
     def get_secret(self, key: str, default: str = "") -> str:
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT ciphertext FROM secrets WHERE key = ?", (key,)).fetchone()
             if not row:
                 return default
-            return dpapi_unprotect(row["ciphertext"]) or default
+            val = dpapi_unprotect(row["ciphertext"]) or default
+            if val:
+                try:
+                    from safety.secrets import register_runtime_secret
+                    register_runtime_secret(val)
+                except Exception:
+                    pass
+            return val
+
+    def get_or_create_secret(self, key: str, generator_fn: Any) -> str:
+        """Atomically fetch or mint-and-persist a DPAPI-protected secret across restarts."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT ciphertext FROM secrets WHERE key = ?", (key,)).fetchone()
+            if row:
+                existing = dpapi_unprotect(row["ciphertext"])
+                if existing:
+                    try:
+                        from safety.secrets import register_runtime_secret
+                        register_runtime_secret(existing)
+                    except Exception:
+                        pass
+                    return existing
+            plaintext = str(generator_fn() or "")
+            if not plaintext:
+                return ""
+            enc = dpapi_protect(plaintext)
+            conn.execute(
+                "INSERT INTO secrets(key, ciphertext, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET ciphertext = excluded.ciphertext, updated_at = excluded.updated_at",
+                (key, enc, time.time()),
+            )
+        try:
+            from safety.secrets import register_runtime_secret
+            register_runtime_secret(plaintext)
+        except Exception:
+            pass
+        return plaintext
+
+    def delete_secret(self, key: str) -> bool:
+        old = self.get_secret(key, "")
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM secrets WHERE key = ?", (key,))
+        if old:
+            try:
+                from safety.secrets import unregister_runtime_secret
+                unregister_runtime_secret(old)
+            except Exception:
+                pass
+        return cur.rowcount > 0
+
+    def get_all_secret_values(self) -> list[str]:
+        """Decrypt all stored secret values inside the backend strictly for runtime redaction."""
+        vals: list[str] = []
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT ciphertext FROM secrets").fetchall()
+        for r in rows:
+            try:
+                dec = dpapi_unprotect(r["ciphertext"])
+                if dec and len(dec.strip()) >= 6:
+                    vals.append(dec.strip())
+            except Exception:
+                pass
+        return vals
+
+    def list_secret_keys(self) -> list[str]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT key FROM secrets ORDER BY key").fetchall()
+        return [str(r["key"]) for r in rows]
 
     # ── Conversations ─────────────────────────────────────────────────────────
 
@@ -2543,23 +2683,33 @@ class AriaDatabase:
 
     # ── Local Knowledge Vault (User-Selected Folders + SQLite FTS5) ───────────
 
-    def register_vault_folder(self, folder_path: str, label: str = "") -> dict[str, Any]:
+    def register_vault_folder(self, folder_path: str, label: str = "", project_id: str = "") -> dict[str, Any]:
         p = str(Path(folder_path).resolve())
         fid = uuid.uuid5(uuid.NAMESPACE_URL, p.lower()).hex[:10]
         now = time.time()
         lbl = (label or Path(p).name or p)[:64]
+        pid = str(project_id or "").strip()
         with self._lock, self._connect() as conn:
             conn.execute(
-                "INSERT INTO vault_folders(id, folder_path, label, last_indexed_at, doc_count, created_at) VALUES (?, ?, ?, 0, 0, ?) "
-                "ON CONFLICT(folder_path) DO UPDATE SET label = excluded.label",
-                (fid, p, lbl, now),
+                "INSERT INTO vault_folders(id, folder_path, label, last_indexed_at, doc_count, created_at, project_id) VALUES (?, ?, ?, 0, 0, ?, ?) "
+                "ON CONFLICT(folder_path) DO UPDATE SET "
+                "label = excluded.label, "
+                "project_id = CASE WHEN excluded.project_id != '' THEN excluded.project_id ELSE vault_folders.project_id END",
+                (fid, p, lbl, now, pid),
             )
             row = conn.execute("SELECT * FROM vault_folders WHERE folder_path = ?", (p,)).fetchone()
-            return dict(row) if row else {"id": fid, "folder_path": p, "label": lbl}
+            return dict(row) if row else {"id": fid, "folder_path": p, "label": lbl, "project_id": pid}
 
-    def list_vault_folders(self) -> list[dict[str, Any]]:
+    def list_vault_folders(self, project_id: str = "") -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
-            return [dict(r) for r in conn.execute("SELECT * FROM vault_folders ORDER BY created_at DESC").fetchall()]
+            if project_id:
+                rows = conn.execute(
+                    "SELECT * FROM vault_folders WHERE COALESCE(project_id, '') = ? ORDER BY created_at DESC",
+                    (project_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM vault_folders ORDER BY created_at DESC").fetchall()
+            return [dict(r) for r in rows]
 
     def remove_vault_folder(self, folder_id: str) -> bool:
         with self._lock, self._connect() as conn:
@@ -2567,23 +2717,33 @@ class AriaDatabase:
             cur = conn.execute("DELETE FROM vault_folders WHERE id = ?", (folder_id,))
             return cur.rowcount > 0
 
-    def upsert_vault_doc(self, folder_id: str, file_path: str, file_name: str, page_num: int, mtime: float, content: str) -> None:
+    def upsert_vault_doc(
+        self,
+        folder_id: str,
+        file_path: str,
+        file_name: str,
+        page_num: int,
+        mtime: float,
+        content: str,
+        content_hash: str = "",
+    ) -> None:
         key = f"{file_path}#p{page_num}"
         did = uuid.uuid5(uuid.NAMESPACE_URL, key.lower()).hex[:14]
         now = time.time()
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO vault_docs(id, folder_id, file_path, file_name, page_num, mtime, content, indexed_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO vault_docs(id, folder_id, file_path, file_name, page_num, mtime, content, indexed_at, content_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(file_path) DO UPDATE SET
                     file_name = excluded.file_name,
                     page_num = excluded.page_num,
                     mtime = excluded.mtime,
                     content = excluded.content,
-                    indexed_at = excluded.indexed_at
+                    indexed_at = excluded.indexed_at,
+                    content_hash = excluded.content_hash
                 """,
-                (did, folder_id, key, file_name[:120], int(page_num or 0), float(mtime), content[:24000], now),
+                (did, folder_id, key, file_name[:120], int(page_num or 0), float(mtime), content[:24000], now, str(content_hash or "")[:64]),
             )
 
     def finalize_vault_folder_index(self, folder_id: str) -> int:
@@ -2596,6 +2756,74 @@ class AriaDatabase:
         with self._lock, self._connect() as conn:
             rows = conn.execute("SELECT file_path, mtime FROM vault_docs WHERE folder_id = ?", (folder_id,)).fetchall()
             return {str(r["file_path"]).split("#p", 1)[0]: float(r["mtime"]) for r in rows}
+
+    def get_vault_doc_hashes(self, folder_id: str) -> dict[str, str]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT file_path, COALESCE(content_hash, '') AS content_hash FROM vault_docs WHERE folder_id = ?", (folder_id,)).fetchall()
+            return {str(r["file_path"]).split("#p", 1)[0]: str(r["content_hash"]) for r in rows if r["content_hash"]}
+
+    def remove_missing_vault_docs(self, folder_id: str, live_paths: set[str]) -> int:
+        removed = 0
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT id, file_path FROM vault_docs WHERE folder_id = ?", (folder_id,)).fetchall()
+            for r in rows:
+                base = str(r["file_path"]).split("#p", 1)[0]
+                if base not in live_paths:
+                    conn.execute("DELETE FROM vault_docs WHERE id = ?", (r["id"],))
+                    removed += 1
+        return removed
+
+    def search_workspace_fts(
+        self,
+        query: str,
+        *,
+        project_id: str = "",
+        folder_id: str = "",
+        limit: int = 12,
+    ) -> list[dict[str, Any]]:
+        tokens = [
+            t.lower()
+            for t in "".join(c if c.isalnum() else " " for c in (query or "")).split()
+            if len(t) >= 2 and t.lower() not in self._SEARCH_STOPWORDS
+        ]
+        if not tokens:
+            return []
+        fts_q = " OR ".join(f'"{t}"' for t in tokens[:8])
+        where_extra = []
+        params: list[Any] = [fts_q]
+        if folder_id:
+            where_extra.append("d.folder_id = ?")
+            params.append(folder_id)
+        if project_id:
+            where_extra.append("COALESCE(vf.project_id, '') = ?")
+            params.append(project_id)
+        extra_sql = (" AND " + " AND ".join(where_extra)) if where_extra else ""
+        params.append(limit)
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT d.id, d.folder_id, d.file_path, d.file_name, d.page_num, d.content, "
+                    "COALESCE(vf.project_id, '') AS project_id, bm25(vault_docs_fts) AS rank_score, "
+                    "snippet(vault_docs_fts, 1, '<b>', '</b>', '…', 24) AS snippet "
+                    "FROM vault_docs_fts f "
+                    "JOIN vault_docs d ON d.rowid = f.rowid "
+                    "LEFT JOIN vault_folders vf ON vf.id = d.folder_id "
+                    f"WHERE vault_docs_fts MATCH ?{extra_sql} "
+                    "ORDER BY bm25(vault_docs_fts) LIMIT ?",
+                    tuple(params),
+                ).fetchall()
+                out = []
+                for r in rows:
+                    d = dict(r)
+                    d["excerpt"] = d.get("snippet", "")
+                    d["real_path"] = str(d.get("file_path") or "").split("#p", 1)[0]
+                    out.append(d)
+                return out
+            except Exception:
+                return []
+            finally:
+                conn.close()
 
     def search_vault_fts(self, query: str, limit: int = 12) -> list[dict[str, Any]]:
         tokens = [
@@ -2728,6 +2956,315 @@ class AriaDatabase:
     def mark_file_op_undone(self, op_id: str) -> bool:
         with self._lock, self._connect() as conn:
             cur = conn.execute("UPDATE undo_journal SET undone = 1 WHERE id = ?", (op_id,))
+            return cur.rowcount > 0
+
+    # ── Template Library Persistence (Phase 2) ─────────────────────────────────
+
+    def save_template(
+        self,
+        *,
+        name: str,
+        doc_type: str,
+        file_path: str,
+        blueprint: dict[str, Any],
+        design_dna: dict[str, Any] | None = None,
+        tags: list[str] | None = None,
+        template_mode: str = "",
+        tpl_id: str | None = None,
+    ) -> str:
+        tid = tpl_id or f"tpl-{uuid.uuid4().hex[:8]}"
+        now = time.time()
+        clean_name = str(name or Path(file_path).stem).strip()[:120] or "Template"
+        clean_type = str(doc_type or Path(file_path).suffix.lstrip(".")).lower().strip()
+        bp_json = json.dumps(blueprint or {}, ensure_ascii=False)
+        dna_json = json.dumps(design_dna or (blueprint or {}).get("design_dna") or {}, ensure_ascii=False)
+        tags_json = json.dumps(list(tags or (blueprint or {}).get("tags") or []), ensure_ascii=False)
+        tmode = template_mode or str((blueprint or {}).get("template_mode") or "")
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO templates(id, name, doc_type, template_mode, file_path, blueprint_json, design_dna_json, tags_json, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET "
+                "name=excluded.name, doc_type=excluded.doc_type, template_mode=excluded.template_mode, "
+                "file_path=excluded.file_path, blueprint_json=excluded.blueprint_json, "
+                "design_dna_json=excluded.design_dna_json, tags_json=excluded.tags_json, updated_at=excluded.updated_at",
+                (tid, clean_name, clean_type, tmode, str(file_path), bp_json, dna_json, tags_json, now, now),
+            )
+        return tid
+
+    @staticmethod
+    def _decode_template_row(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        for col, fallback in (("blueprint_json", {}), ("design_dna_json", {}), ("tags_json", [])):
+            try:
+                d[col.replace("_json", "")] = json.loads(d.pop(col) or json.dumps(fallback))
+            except Exception:
+                d[col.replace("_json", "")] = fallback
+        return d
+
+    def list_templates(self, doc_type: str = "") -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            if doc_type:
+                rows = conn.execute(
+                    "SELECT * FROM templates WHERE doc_type = ? ORDER BY updated_at DESC LIMIT 60",
+                    (doc_type.lower().strip(),),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM templates ORDER BY updated_at DESC LIMIT 60").fetchall()
+        return [self._decode_template_row(r) for r in rows]
+
+    def get_template(self, tpl_id: str) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM templates WHERE id = ?", (tpl_id,)).fetchone()
+        return self._decode_template_row(row) if row else None
+
+    def get_template_by_name(self, name_or_id: str, doc_type: str = "") -> dict[str, Any] | None:
+        q = str(name_or_id or "").strip()
+        if not q:
+            return None
+        with self._lock, self._connect() as conn:
+            if doc_type:
+                row = conn.execute(
+                    "SELECT * FROM templates WHERE (id = ? OR LOWER(name) = LOWER(?)) AND doc_type = ? LIMIT 1",
+                    (q, q, doc_type.lower().strip()),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM templates WHERE id = ? OR LOWER(name) = LOWER(?) LIMIT 1",
+                    (q, q),
+                ).fetchone()
+            if not row and len(q) >= 3:
+                sql = "SELECT * FROM templates WHERE LOWER(name) LIKE LOWER(?)"
+                params: list[Any] = [f"%{q}%"]
+                if doc_type:
+                    sql += " AND doc_type = ?"
+                    params.append(doc_type.lower().strip())
+                sql += " ORDER BY updated_at DESC LIMIT 1"
+                row = conn.execute(sql, tuple(params)).fetchone()
+        return self._decode_template_row(row) if row else None
+
+    def delete_template(self, tpl_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM templates WHERE id = ?", (tpl_id,))
+            return cur.rowcount > 0
+
+    # ── Mobile Companion Paired Devices (Phase 3) ─────────────────────────────
+
+    def register_paired_device(
+        self,
+        *,
+        device_name: str,
+        user_agent: str,
+        token_hash: str,
+        raw_token: str,
+        pairing_method: str = "qr_code",
+    ) -> str:
+        did = f"dev-{uuid.uuid4().hex[:8]}"
+        now = time.time()
+        enc = dpapi_protect(raw_token)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO paired_devices(id, device_name, user_agent, token_hash, token_dpapi, pairing_method, revoked, last_seen_at, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)",
+                (did, device_name[:80], user_agent[:200], token_hash, enc, pairing_method[:32], now, now),
+            )
+        return did
+
+    def verify_paired_device_token(self, token_hash: str) -> dict[str, Any] | None:
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, device_name, user_agent, pairing_method, revoked, last_seen_at, created_at "
+                "FROM paired_devices WHERE token_hash = ? AND revoked = 0 LIMIT 1",
+                (token_hash,),
+            ).fetchone()
+            if not row:
+                return None
+            conn.execute("UPDATE paired_devices SET last_seen_at = ? WHERE id = ?", (now, row["id"]))
+            d = dict(row)
+            d["revoked"] = bool(d.get("revoked", 0))
+            return d
+
+    def list_paired_devices(self, include_revoked: bool = False) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            sql = (
+                "SELECT id, device_name, user_agent, pairing_method, revoked, last_seen_at, created_at "
+                "FROM paired_devices "
+                + ("" if include_revoked else "WHERE revoked = 0 ")
+                + "ORDER BY COALESCE(last_seen_at, created_at) DESC, created_at DESC LIMIT 40"
+            )
+            rows = conn.execute(sql).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["revoked"] = bool(d.get("revoked", 0))
+            out.append(d)
+        return out
+
+    def revoke_paired_device(self, device_id: str) -> str | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT token_dpapi FROM paired_devices WHERE id = ?", (device_id,)).fetchone()
+            if not row:
+                return None
+            conn.execute("UPDATE paired_devices SET revoked = 1 WHERE id = ?", (device_id,))
+        try:
+            return dpapi_unprotect(row["token_dpapi"]) or ""
+        except Exception:
+            return ""
+
+    def revoke_all_paired_devices(self) -> list[str]:
+        """Revoke all active paired mobile devices immediately and return tokens for redaction cleanup."""
+        revoked_tokens: list[str] = []
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT token_dpapi FROM paired_devices WHERE revoked = 0").fetchall()
+            if rows:
+                conn.execute("UPDATE paired_devices SET revoked = 1 WHERE revoked = 0")
+        for r in rows:
+            try:
+                tok = dpapi_unprotect(r["token_dpapi"]) or ""
+                if tok:
+                    revoked_tokens.append(tok)
+            except Exception:
+                pass
+        return revoked_tokens
+
+    def get_all_paired_tokens_for_redaction(self) -> list[str]:
+        vals: list[str] = []
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT token_dpapi FROM paired_devices WHERE revoked = 0").fetchall()
+        for r in rows:
+            try:
+                tok = dpapi_unprotect(r["token_dpapi"])
+                if tok:
+                    vals.append(tok)
+            except Exception:
+                pass
+        return vals
+
+    # ── Background Task Queue (Phase 4) ───────────────────────────────────────
+
+    def enqueue_task(self, command: str, *, conversation_id: str = "", project_id: str = "", response_mode: str = "auto") -> dict[str, Any]:
+        qid = f"q-{uuid.uuid4().hex[:8]}"
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO queued_tasks(id, command, conversation_id, project_id, response_mode, status, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 'queued', ?)",
+                (qid, command[:2000], conversation_id[:64], project_id[:64], response_mode[:32], now),
+            )
+            row = conn.execute("SELECT * FROM queued_tasks WHERE id = ?", (qid,)).fetchone()
+        return dict(row) if row else {"id": qid, "command": command, "status": "queued"}
+
+    def list_queued_tasks(self, limit: int = 40) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT * FROM queued_tasks ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def pop_next_queued_task(self) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM queued_tasks WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1").fetchone()
+            if not row:
+                return None
+            conn.execute("UPDATE queued_tasks SET status = 'running', started_at = ? WHERE id = ?", (time.time(), row["id"]))
+            d = dict(row)
+            d["status"] = "running"
+            return d
+
+    def complete_queued_task(self, qid: str, *, status: str, result_summary: str = "", error: str = "") -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE queued_tasks SET status = ?, result_summary = ?, error = ?, completed_at = ? WHERE id = ?",
+                (status[:32], result_summary[:1000], error[:600], time.time(), qid),
+            )
+
+    def cancel_queued_task(self, qid: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("UPDATE queued_tasks SET status = 'cancelled', completed_at = ? WHERE id = ? AND status = 'queued'", (time.time(), qid))
+            return cur.rowcount > 0
+
+    # ── Scheduled Routines (Phase 4) ──────────────────────────────────────────
+
+    def create_schedule(self, *, routine_id: str, name: str, interval_minutes: int = 60, run_on_battery: bool = False, require_idle: bool = True, enabled: bool = True) -> dict[str, Any]:
+        sid = f"sch-{uuid.uuid4().hex[:8]}"
+        now = time.time()
+        iv = max(1, int(interval_minutes or 60))
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO scheduled_routines(id, routine_id, name, interval_minutes, run_on_battery, require_idle, enabled, next_run_at, last_run_at, last_status, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending', ?)",
+                (sid, routine_id, name[:80], iv, 1 if run_on_battery else 0, 1 if require_idle else 0, 1 if enabled else 0, now + iv * 60, now),
+            )
+            row = conn.execute("SELECT * FROM scheduled_routines WHERE id = ?", (sid,)).fetchone()
+        d = dict(row)
+        d["run_on_battery"] = bool(d.get("run_on_battery", 0))
+        d["require_idle"] = bool(d.get("require_idle", 0))
+        d["enabled"] = bool(d.get("enabled", 0))
+        return d
+
+    def list_schedules(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT * FROM scheduled_routines ORDER BY created_at DESC LIMIT 50").fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["run_on_battery"] = bool(d.get("run_on_battery", 0))
+            d["require_idle"] = bool(d.get("require_idle", 0))
+            d["enabled"] = bool(d.get("enabled", 0))
+            out.append(d)
+        return out
+
+    def update_schedule_state(self, sid: str, *, last_status: str, next_run_at: float | None = None, enabled: bool | None = None) -> None:
+        with self._lock, self._connect() as conn:
+            if enabled is not None:
+                conn.execute("UPDATE scheduled_routines SET enabled = ? WHERE id = ?", (1 if enabled else 0, sid))
+            if next_run_at is not None:
+                conn.execute("UPDATE scheduled_routines SET last_status = ?, last_run_at = ?, next_run_at = ? WHERE id = ?", (last_status[:120], time.time(), next_run_at, sid))
+            elif last_status:
+                conn.execute("UPDATE scheduled_routines SET last_status = ? WHERE id = ?", (last_status[:120], sid))
+
+    def delete_schedule(self, sid: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM scheduled_routines WHERE id = ?", (sid,))
+            return cur.rowcount > 0
+
+    # ── Opt-In Local MCP Server Registry (Phase 4) ────────────────────────────
+
+    def save_mcp_server(self, *, name: str, command: str, args: list[str] | None = None, env: dict[str, str] | None = None, enabled: bool = False, trust_level: str = "ask") -> dict[str, Any]:
+        mid = f"mcp-{uuid.uuid4().hex[:8]}"
+        now = time.time()
+        clean_name = "".join(c if c.isalnum() or c in ("_", "-") else "_" for c in name.strip().lower())[:40] or "server"
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO mcp_servers(id, name, command, args_json, env_json, enabled, trust_level, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET command=excluded.command, args_json=excluded.args_json, env_json=excluded.env_json, enabled=excluded.enabled, trust_level=excluded.trust_level, updated_at=excluded.updated_at",
+                (mid, clean_name, command.strip(), json.dumps(list(args or [])), json.dumps(dict(env or {})), 1 if enabled else 0, trust_level, now, now),
+            )
+            row = conn.execute("SELECT * FROM mcp_servers WHERE name = ?", (clean_name,)).fetchone()
+        return self._decode_mcp_row(row)
+
+    @staticmethod
+    def _decode_mcp_row(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["enabled"] = bool(d.get("enabled", 0))
+        try:
+            d["args"] = json.loads(d.pop("args_json") or "[]")
+        except Exception:
+            d["args"] = []
+        try:
+            d["env"] = json.loads(d.pop("env_json") or "{}")
+        except Exception:
+            d["env"] = {}
+        return d
+
+    def list_mcp_servers(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT * FROM mcp_servers ORDER BY name").fetchall()
+        return [self._decode_mcp_row(r) for r in rows]
+
+    def delete_mcp_server(self, server_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM mcp_servers WHERE id = ? OR name = ?", (server_id, server_id))
             return cur.rowcount > 0
 
 

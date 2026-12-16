@@ -188,9 +188,16 @@
 
   // ── Network Helpers, Toast & Modals ────────────────────────────────────────
   async function api(url, opts = {}) {
+    const mergedOpts = { credentials: "same-origin", ...opts };
+    const headers = new Headers(opts.headers || {});
+    const savedTok = localStorage.getItem("aria_companion_token") || "";
+    if (savedTok && !headers.has("Authorization")) {
+      headers.set("Authorization", `Bearer ${savedTok}`);
+    }
+    mergedOpts.headers = headers;
     let res;
     try {
-      res = await fetch(url, opts);
+      res = await fetch(url, mergedOpts);
       state.backendOnline = true;
     } catch (netErr) {
       state.backendOnline = false;
@@ -198,6 +205,11 @@
     }
     let data = {};
     try { data = await res.json(); } catch (_) {}
+    if (res.status === 401 && !url.includes("/api/companion/pair/") && !url.includes("/api/companion/session")) {
+      if (savedTok) localStorage.removeItem("aria_companion_token");
+      $("#btn-companion-logout")?.classList.add("hidden");
+      $("#modal-pair")?.classList.remove("hidden");
+    }
     if (!res.ok) {
       throw new Error(data.error || data.message || `HTTP ${res.status}`);
     }
@@ -574,6 +586,7 @@
           `<div class="art-chip">` +
           `<span class="art-name">${esc(a.name || "Artifact")}<small class="canvas-sub">${esc(sizeTxt)}</small></span>` +
           `<button type="button" class="tiny-btn art-open-inline" data-path="${esc(a.file_path)}">Open</button>` +
+          (a.id ? `<a class="tiny-btn" href="/api/artifacts/download/${encodeURIComponent(a.id)}" download="${esc(a.name || "artifact")}">Download</a>` : "") +
           `<button type="button" class="tiny-btn art-reveal-inline" data-path="${esc(a.file_path)}">Folder</button>` +
           `<button type="button" class="tiny-btn art-copy-inline" data-path="${esc(a.file_path)}">Copy Path</button>` +
           (a.id ? `<button type="button" class="tiny-btn art-rename-inline" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Rename</button>` : "") +
@@ -928,6 +941,7 @@
     state.isExecuting = running || hasActiveTaskAnywhere;
     $("#btn-send").classList.toggle("hidden", running);
     $("#running-controls").classList.toggle("hidden", !running);
+    $("#mobile-sticky-stop")?.classList.toggle("hidden", !state.isExecuting);
     const badge = $("#insp-state-badge");
     badge.textContent = badgeText;
     badge.className = `state-badge ${badgeClass}`;
@@ -1267,6 +1281,8 @@
         $("#perm-risk-badge").textContent = `${String(evt.risk_level || "high").toUpperCase()} RISK`;
         $("#perm-title").textContent = evt.title || "Approval Required";
         $("#perm-message").textContent = evt.message || "";
+        $("#perm-peek-wrap")?.classList.add("hidden");
+        $("#btn-perm-peek")?.classList.remove("hidden");
         $("#modal-permission").classList.remove("hidden");
         if (isViewingThisConv) {
           setExecutionUI(true, "AWAITING_APPROVAL", "awaiting_approval");
@@ -1497,15 +1513,48 @@
 
   // ── Command Execution ──────────────────────────────────────────────────────
   async function executeCommand(explicitText = null, execOpts = {}) {
-    if (state.isExecuting) {
-      toast("A task is already running. Pause or stop it first.", "err");
-      return;
-    }
     state.userNavigated = true;
     state.cancelPendingStart = false;
     const inputEl = $("#command-input");
     const cmd = (explicitText !== null ? explicitText : inputEl.value).trim();
     if (!cmd) return;
+
+    if (state.isExecuting) {
+      if (await confirmDialog("Queue Background Task?", "ARIA is currently running a task. Queue this command to run sequentially right after it finishes?")) {
+        try {
+          await api("/api/queue", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              command: cmd,
+              conversation_id: state.activeConversationId,
+              project_id: state.activeProjectId || "",
+              response_mode: state.responseMode || "auto",
+            }),
+          });
+          if (explicitText === null) inputEl.value = "";
+          toast("Task added to background queue.", "ok");
+        } catch (e) { toast(e.message, "err"); }
+      }
+      return;
+    }
+
+    if (state.dryRunMode && !execOpts?.skipDryRun) {
+      try {
+        const preview = await api("/api/chat/dry_run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ command: cmd, response_mode: state.responseMode || "auto" }),
+        });
+        const toolsTxt = (preview.allowed_tools || []).join(", ") || "none (direct chat)";
+        const warnTxt = preview.requires_confirmation ? "Yes (approval-gated side effects)" : "No mutating approval needed";
+        const okGo = await confirmDialog(
+          "Plan Preview (Dry-Run)",
+          `Intent: ${preview.intent} (${preview.response_mode})\nAllowed Tools (${preview.tool_budget}): ${toolsTxt}\nApproval Required: ${warnTxt}\n\nProceed with live execution?`
+        );
+        if (!okGo) return;
+      } catch (e) { toast(`Dry-run preview failed: ${e.message}`, "err"); return; }
+    }
 
     switchView("command");
     const hasExplicitAtts = Array.isArray(execOpts?.attachments);
@@ -1960,6 +2009,7 @@
             <div class="art-verified">${a.verified ? "✓ " + esc(a.verification_summary || "Verified") : "Unverified"}</div>
             <div class="art-actions">
               ${a.exists ? `<button type="button" class="tiny-btn accent studio-art" data-id="${esc(a.id)}" data-name="${esc(a.name)}" data-path="${esc(a.file_path)}">Studio</button>
+              <a class="tiny-btn" href="/api/artifacts/download/${encodeURIComponent(a.id)}" download="${esc(a.name || "artifact")}">Download</a>
               <button type="button" class="tiny-btn prev-art" data-id="${esc(a.id)}" data-name="${esc(a.name)}" data-path="${esc(a.file_path)}">Preview</button>
               <button type="button" class="tiny-btn open-art" data-path="${esc(a.file_path)}">Open</button>
               <button type="button" class="tiny-btn reveal-art" data-path="${esc(a.file_path)}">Folder</button>
@@ -2107,6 +2157,11 @@
       $("#set-sandbox").checked = Boolean(s.sandbox_enabled);
       $("#set-autonomy").value = s.autonomy_level || "medium";
       $("#set-remote").checked = Boolean(s.remote_access_enabled);
+      if ($("#set-companion-same-network")) $("#set-companion-same-network").checked = s.companion_same_network !== false;
+      if ($("#set-screen-peek")) $("#set-screen-peek").checked = Boolean(s.remote_screen_peek_enabled);
+      if ($("#set-global-hotkey")) $("#set-global-hotkey").checked = Boolean(s.global_hotkey_enabled);
+      if ($("#set-mcp-enabled")) $("#set-mcp-enabled").checked = Boolean(s.mcp_enabled);
+      loadCompanionInfo();
       $("#set-tts").checked = Boolean(s.voice_tts_enabled);
       $("#set-voice-lang").value = s.voice_language || "auto";
       $("#set-voice-rate").value = s.voice_rate || 1.0;
@@ -2241,13 +2296,16 @@
       const browsers = hw.browsers || {};
       const office = hw.office || {};
       const officeList = ["word", "excel", "powerpoint"].filter((k) => office[k]).map((k) => k[0].toUpperCase() + k.slice(1)).join("/") || "python-docx/pptx";
+      const kv = d.inference?.kv_cache || {};
+      const infStats = d.inference?.stats || {};
       const cards = [
         ["CPU Load", `${Math.round(live.cpu_percent || 0)}%`, `${hw.cpu_name || "CPU"} (${hw.cpu_cores || "?"}C/${hw.cpu_threads || "?"}T)`],
         ["RAM Available", `${Number(live.ram_free_gb || 0).toFixed(1)} / ${Number(live.ram_total_gb || hw.ram_total_gb || 0).toFixed(1)} GB`, `ARIA Process: ${live.aria_rss_mb || 0} MB`],
-        ["NVIDIA GPU VRAM", gpu.available ? `${gpu.vram_used_mb} / ${gpu.vram_total_mb} MiB` : "Unavailable", `${gpu.name || "GPU"} • Util ${gpu.gpu_util_pct || 0}%`],
+        ["NVIDIA GPU VRAM", gpu.available ? `${gpu.vram_used_mb} / ${gpu.vram_total_mb} MiB` : "Unavailable", `${gpu.name || "GPU"} • Free ${gpu.vram_free_mb || 0} MiB • Util ${gpu.gpu_util_pct || 0}%`],
+        ["KV Cache & Context", `${kv.kv_cache_type || "q8_0"} • ${d.inference?.num_ctx || 4096} ctx`, `FlashAttn: ${kv.flash_attention ? "ON" : "OFF"} • Prefix Reuse: ${kv.prefix_reuse_rate_pct ?? 0}% • Res: ${d.inference?.gpu_resident_pct ?? 0}%`],
         ["Power & Battery", live.on_battery ? `Battery ${live.battery_percent ?? "?"}%` : "AC Power", `${hw.os || "Windows 11"} • Host: ${hw.hostname || "PC"}`],
         ["Toolchain", `${compilers.gcc ? "GCC Ready" : "No GCC"} • ${browsers.edge ? "Edge" : browsers.chrome ? "Chrome" : "Browser"}`, `Office: ${officeList} • WebView2 ${hw.webview2_version || ""}`],
-        ["Ollama Runtime", d.inference?.online ? "Online" : "Offline", `Loaded: ${(d.inference?.loaded_models || []).map((m) => m.name).join(", ") || "None (VRAM Idle)"}`],
+        ["Ollama Runtime", d.inference?.online ? "Online" : "Offline", `Loaded: ${(d.inference?.loaded_models || []).map((m) => m.name).join(", ") || "None (VRAM Idle)"} • Calls: ${infStats.total_calls || 0}`],
       ];
       $("#diagnostics-cards").innerHTML = cards
         .map(([lbl, val, sub]) => `<div class="metric-box"><span>${lbl}</span><strong>${esc(val)}</strong><small>${esc(sub)}</small></div>`)
@@ -2389,6 +2447,120 @@
     } catch (_) {}
   }
 
+  function renderCompanionConnectivity(conn) {
+    const card = $("#companion-firewall-banner");
+    if (!card || !conn) return;
+    card.classList.remove("hidden", "is-warn", "is-ok");
+    const badge = $("#companion-fw-badge");
+    const sum = $("#companion-fw-summary");
+    const fixRow = $("#companion-fw-fix-row");
+    const fixCmd = $("#companion-fw-cmd");
+    const isWarn = conn.status === "firewall_blocked" || conn.status === "listener_mismatch";
+    const isOk = conn.status === "ok";
+    card.classList.add(isWarn ? "is-warn" : isOk ? "is-ok" : "");
+    if (badge) {
+      badge.className = `badge-pill ${isWarn ? "warn" : isOk ? "ok" : ""}`;
+      badge.textContent = conn.status === "firewall_blocked"
+        ? `Firewall Blocked (${conn.network_profile || "Public"})`
+        : conn.status === "listener_mismatch"
+          ? "Rebinding Listener"
+          : conn.status === "disabled"
+            ? "Companion Off"
+            : `OK · ${conn.listener_host || "127.0.0.1"}:${conn.network_profile || "Ready"}`;
+    }
+    if (sum) sum.textContent = conn.summary || "";
+    if (fixRow && fixCmd) {
+      if (conn.status === "firewall_blocked" && conn.fix_command) {
+        fixCmd.textContent = conn.fix_command;
+        fixRow.classList.remove("hidden");
+      } else {
+        fixRow.classList.add("hidden");
+      }
+    }
+  }
+
+  async function regeneratePairingQr() {
+    const ch = await api("/api/companion/pair/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    state._lastCompanionBaseUrl = ch.base_url || "";
+    $("#companion-qr-box")?.classList.remove("hidden");
+    if ($("#companion-qr-svg")) $("#companion-qr-svg").innerHTML = ch.qr_svg || "";
+    if ($("#companion-pair-code")) $("#companion-pair-code").textContent = ch.code || "";
+    if ($("#companion-pair-url")) $("#companion-pair-url").textContent = ch.pair_url || "";
+    if ($("#companion-transport-note")) $("#companion-transport-note").textContent = ch.network_note || "";
+    if (ch.connectivity) renderCompanionConnectivity(ch.connectivity);
+    return ch;
+  }
+
+  async function loadCompanionInfo(forceRefresh = false) {
+    try {
+      const info = await api(`/api/companion/info${forceRefresh ? "?refresh=1" : ""}`);
+      const ts = info.tailscale || {};
+      const hint = $("#companion-tailscale-hint");
+      if (hint) {
+        hint.textContent = info.network_note || "";
+        hint.classList.toggle("hidden", !hint.textContent);
+      }
+      renderCompanionConnectivity(info.connectivity);
+
+      // Tailscale Serve Status & Quick Setup
+      const tsBox = $("#companion-tailscale-setup");
+      if (tsBox) {
+        tsBox.classList.remove("hidden");
+        const tsBadge = $("#companion-ts-badge");
+        const tsDesc = $("#companion-ts-desc");
+        const tsCmd = $("#companion-ts-cmd");
+        if (tsCmd) tsCmd.textContent = ts.serve_command || "tailscale serve --bg 5050";
+        if (ts.online && ts.serve_active && info.tailscale_url) {
+          if (tsBadge) { tsBadge.className = "badge-pill ok"; tsBadge.textContent = "Serve Active (Anywhere HTTPS)"; }
+          if (tsDesc) tsDesc.textContent = `Permanent URL ready: ${info.tailscale_url} — works across Phone Hotspot, Home Wi-Fi, and away on 4G/5G.`;
+        } else if (ts.online) {
+          if (tsBadge) { tsBadge.className = "badge-pill warn"; tsBadge.textContent = "Online · Serve Inactive"; }
+          if (tsDesc) tsDesc.textContent = `Tailscale is signed in (${ts.dns_name || "node"}). Run the command below once in terminal, then click Refresh & Switch QR.`;
+        } else if (ts.installed) {
+          if (tsBadge) { tsBadge.className = "badge-pill"; tsBadge.textContent = "Installed · Offline"; }
+          if (tsDesc) tsDesc.textContent = "Sign in to Tailscale on laptop & phone, then run the command below for one permanent anywhere link.";
+        } else {
+          if (tsBadge) { tsBadge.className = "badge-pill"; tsBadge.textContent = "Not Installed (Optional)"; }
+          if (tsDesc) tsDesc.textContent = "For away-from-laptop 4G/5G access without changing Wi-Fi IPs, install Tailscale and run:";
+        }
+      }
+
+      // Dynamic IP refresh: if QR is visible and hotspot/Wi-Fi/Tailscale URL changed, refresh QR automatically
+      const qrOpen = $("#companion-qr-box") && !$("#companion-qr-box").classList.contains("hidden");
+      if (qrOpen && info.preferred_base_url && state._lastCompanionBaseUrl && info.preferred_base_url !== state._lastCompanionBaseUrl) {
+        await regeneratePairingQr();
+        toast(`Updated QR for current network (${info.preferred_base_url})`, "ok");
+      }
+
+      const listEl = $("#paired-devices-list");
+      const devs = info.paired_devices || [];
+      const revAllBtn = $("#btn-revoke-all-devices");
+      if (revAllBtn) revAllBtn.classList.toggle("hidden", devs.length === 0);
+      if (listEl) {
+        listEl.innerHTML = devs.length
+          ? devs.map((d) => {
+              const seen = d.last_seen_at ? formatRelTime(d.last_seen_at) : "never";
+              return (
+                `<div class="data-row"><span><strong>${esc(d.device_name)}</strong> <small class="muted">(${esc(d.id)} · active ${esc(seen)})</small></span>` +
+                `<button type="button" class="tiny-btn danger btn-revoke-dev" data-id="${esc(d.id)}">Revoke</button></div>`
+              );
+            }).join("")
+          : `<div class="empty-hint">No active paired mobile devices.</div>`;
+        listEl.querySelectorAll(".btn-revoke-dev").forEach((b) => {
+          b.onclick = async () => {
+            await api(`/api/companion/devices/${encodeURIComponent(b.dataset.id)}/revoke`, { method: "POST" });
+            toast("Device revoked immediately", "ok");
+            loadCompanionInfo();
+          };
+        });
+      }
+    } catch (_) {}
+  }
+
   // ── Event Bindings ─────────────────────────────────────────────────────────
   function bindEvents() {
     $$(".nav-tab").forEach((b) => (b.onclick = () => switchView(b.dataset.view)));
@@ -2515,6 +2687,7 @@
 
     $("#btn-send").onclick = () => executeCommand();
     $("#btn-stop").onclick = handleStop;
+    $("#mobile-sticky-stop")?.addEventListener("click", handleStop);
     $("#btn-pause").onclick = handlePause;
     $("#btn-resume").onclick = handleResume;
     $("#btn-takeover").onclick = handleTakeover;
@@ -2551,6 +2724,15 @@
       uploadBrowserFiles(e.target.files);
       e.target.value = "";
     };
+    $("#btn-camera-drop")?.addEventListener("click", () => $("#file-camera-input")?.click());
+    $("#btn-menu-camera")?.addEventListener("click", () => {
+      $("#composer-tools-menu")?.classList.add("hidden");
+      $("#file-camera-input")?.click();
+    });
+    $("#file-camera-input")?.addEventListener("change", (e) => {
+      uploadBrowserFiles(e.target.files);
+      e.target.value = "";
+    });
 
     const center = $("#center-stage");
     center.addEventListener("dragover", (e) => { e.preventDefault(); $("#drop-overlay").classList.remove("hidden"); });
@@ -2572,6 +2754,26 @@
         await api("/api/permission_response", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: state.activePermId, approved: true }) });
       } catch (e) { toast(e.message, "err"); }
     };
+    $("#btn-perm-peek")?.addEventListener("click", async () => {
+      const wrap = $("#perm-peek-wrap");
+      const img = $("#perm-peek-img");
+      if (!wrap || !img) return;
+      try {
+        const res = await fetch(`/api/companion/screen_peek?t=${Date.now()}`, {
+          headers: localStorage.getItem("aria_companion_token") ? { Authorization: `Bearer ${localStorage.getItem("aria_companion_token")}` } : {},
+        });
+        if (!res.ok) {
+          const j = await res.json().catch(() => ({}));
+          throw new Error(j.error || `HTTP ${res.status}`);
+        }
+        const blob = await res.blob();
+        img.src = URL.createObjectURL(blob);
+        wrap.classList.remove("hidden");
+      } catch (e) {
+        toast(e.message || "Screen peek unavailable", "err");
+      }
+    });
+
     $("#btn-perm-deny").onclick = async () => {
       if (!state.activePermId) return;
       try {
@@ -2661,7 +2863,90 @@
     $("#set-auto-adapt").onchange = (e) => saveSettingsPatch({ auto_adapt_profile: e.target.checked });
     $("#set-sandbox").onchange = (e) => saveSettingsPatch({ sandbox_enabled: e.target.checked });
     $("#set-autonomy").onchange = (e) => saveSettingsPatch({ autonomy_level: e.target.value });
-    $("#set-remote").onchange = (e) => saveSettingsPatch({ remote_access_enabled: e.target.checked });
+    $("#set-remote").onchange = (e) => saveSettingsPatch({ remote_access_enabled: e.target.checked }).then(() => loadCompanionInfo(true));
+    $("#set-companion-same-network")?.addEventListener("change", (e) =>
+      saveSettingsPatch({ companion_same_network: e.target.checked }).then(() => loadCompanionInfo(true))
+    );
+    $("#btn-refresh-companion")?.addEventListener("click", () => loadCompanionInfo(true).then(() => toast("Network & firewall check refreshed", "ok")));
+    $("#set-screen-peek")?.addEventListener("change", (e) => saveSettingsPatch({ remote_screen_peek_enabled: e.target.checked }));
+    $("#set-global-hotkey")?.addEventListener("change", (e) => saveSettingsPatch({ global_hotkey_enabled: e.target.checked }));
+    $("#set-mcp-enabled")?.addEventListener("change", (e) => saveSettingsPatch({ mcp_enabled: e.target.checked }));
+    $("#btn-dry-run")?.addEventListener("click", (e) => {
+      state.dryRunMode = !state.dryRunMode;
+      e.currentTarget.setAttribute("aria-pressed", String(state.dryRunMode));
+      e.currentTarget.classList.toggle("active", state.dryRunMode);
+    });
+    $("#btn-pair-mobile")?.addEventListener("click", async () => {
+      try {
+        await regeneratePairingQr();
+        loadCompanionInfo(true);
+      } catch (e) { toast(e.message, "err"); }
+    });
+    $("#btn-copy-fw-fix")?.addEventListener("click", async () => {
+      const cmd = ($("#companion-fw-cmd")?.textContent || "").trim();
+      if (!cmd) return;
+      try { await navigator.clipboard.writeText(cmd); toast("Firewall command copied (run in Admin PowerShell)", "ok"); }
+      catch (_) { toast("Copy failed", "err"); }
+    });
+    $("#btn-copy-tailscale-cmd")?.addEventListener("click", async () => {
+      const cmd = ($("#companion-ts-cmd")?.textContent || "").trim();
+      if (!cmd) return;
+      try { await navigator.clipboard.writeText(cmd); toast("Tailscale command copied", "ok"); }
+      catch (_) { toast("Copy failed", "err"); }
+    });
+    $("#btn-refresh-tailscale")?.addEventListener("click", async () => {
+      await loadCompanionInfo(true);
+      await regeneratePairingQr();
+      toast("Refreshed Tailscale status and pairing QR", "ok");
+    });
+    $("#btn-copy-pair-url")?.addEventListener("click", async () => {
+      const txt = ($("#companion-pair-url")?.textContent || "").trim();
+      if (!txt) return;
+      try {
+        await navigator.clipboard.writeText(txt);
+        toast("Pairing link copied", "ok");
+      } catch (_) { toast("Copy failed", "err"); }
+    });
+    $("#btn-revoke-all-devices")?.addEventListener("click", async () => {
+      if (!(await confirmDialog("Revoke All Paired Phones", "Disconnect every paired mobile device immediately? They will need to scan a fresh QR code to reconnect."))) return;
+      try {
+        const res = await api("/api/companion/devices/revoke_all", { method: "POST" });
+        toast(`Revoked ${res.revoked_count || 0} paired device(s)`, "ok");
+        loadCompanionInfo();
+      } catch (e) { toast(e.message, "err"); }
+    });
+    $("#btn-companion-logout")?.addEventListener("click", async () => {
+      try {
+        await api("/api/companion/logout", { method: "POST" });
+      } catch (_) {}
+      localStorage.removeItem("aria_companion_token");
+      if (state._companionEs) {
+        try { state._companionEs.close(); } catch (_) {}
+        state._companionEs = null;
+      }
+      $("#btn-companion-logout")?.classList.add("hidden");
+      $("#modal-pair")?.classList.remove("hidden");
+      toast("Logged out from this phone", "ok");
+    });
+    $("#form-pair-exchange")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const code = ($("#pair-code-input")?.value || "").trim();
+      const deviceName = ($("#pair-device-name")?.value || "").trim();
+      if (!code) return;
+      try {
+        await api("/api/companion/pair/exchange", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code, device_name: deviceName }),
+        });
+        localStorage.removeItem("aria_companion_token");
+        $("#pair-error-banner")?.classList.add("hidden");
+        $("#modal-pair")?.classList.add("hidden");
+        toast("Phone paired! Stay signed in until Log Out.", "ok");
+        if (window.location.search) window.history.replaceState({}, "", "/");
+        await bootstrapAppSession();
+      } catch (err) { toast(err.message || "Pairing failed", "err"); }
+    });
     $("#set-tts").onchange = (e) => { saveSettingsPatch({ voice_tts_enabled: e.target.checked }); $("#tts-pill-status").textContent = e.target.checked ? "TTS On" : "TTS Off"; };
     $("#set-voice-lang").onchange = (e) => saveSettingsPatch({ voice_language: e.target.value });
     $("#set-voice-rate").oninput = (e) => ($("#voice-rate-val").textContent = `${Number(e.target.value).toFixed(1)}x`);
@@ -2791,29 +3076,90 @@
     });
   }
 
-  // ── Bootstrap ──────────────────────────────────────────────────────────────
-  async function init() {
-    bindEvents();
-    window.AriaAtelier?.init?.({
-      state,
-      api,
-      toast,
-      confirmDialog,
-      promptInputDialog,
-      switchView,
-      switchSettingsSection,
-      loadConversations,
-      selectConversation,
-      createNewChat,
-      executeCommand,
-      loadMemories,
-      saveSettingsPatch,
-      formatRelTime,
-      ACTIVE_STATES,
-    });
-    const [st] = await Promise.all([refreshStatus(), loadConversations()]);
+  function startCompanionEvents() {
+    if (state._companionEs) return;
+    try {
+      const compEs = new EventSource("/api/companion/events");
+      state._companionEs = compEs;
+      compEs.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data || "{}");
+          if (msg.type === "permission_request" && msg.id) {
+            state.activePermId = msg.id;
+            $("#perm-message").textContent = msg.message || "";
+            $("#perm-peek-wrap")?.classList.add("hidden");
+            $("#btn-perm-peek")?.classList.remove("hidden");
+            $("#modal-permission")?.classList.remove("hidden");
+          } else if (msg.type === "permission_resolved") {
+            $("#modal-permission")?.classList.add("hidden");
+          } else if (msg.type === "task_completed" && msg.title) {
+            toast(`Completed: ${msg.title}`, "ok");
+          }
+        } catch (_) {}
+      };
+    } catch (_) {}
+  }
 
-    // Fire slow secondary telemetry & lists without blocking initial chat readiness
+  async function bootstrapAppSession() {
+    const urlParams = new URLSearchParams(window.location.search);
+    if (urlParams.get("paired") === "1") {
+      localStorage.removeItem("aria_companion_token");
+      window.history.replaceState({}, "", "/");
+      toast("Phone paired! Stay signed in until Log Out.", "ok");
+    }
+    const pairErr = urlParams.get("pair_error");
+    if (pairErr) {
+      const errBanner = $("#pair-error-banner");
+      if (errBanner) {
+        errBanner.textContent = pairErr === "disabled"
+          ? "Remote Companion Mode is disabled on the laptop. Enable it in Desktop Settings."
+          : "That QR pairing code expired or was already used. Generate a new QR code on your laptop.";
+        errBanner.classList.remove("hidden");
+      }
+      window.history.replaceState({}, "", "/");
+    }
+
+    const pCode = urlParams.get("pair_code") || urlParams.get("code");
+    if (pCode) {
+      try {
+        await api("/api/companion/pair/exchange", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code: pCode, device_name: "" }),
+        });
+        localStorage.removeItem("aria_companion_token");
+        $("#modal-pair")?.classList.add("hidden");
+        window.history.replaceState({}, "", "/");
+        toast("Phone paired automatically!", "ok");
+      } catch (err) {
+        if ($("#pair-code-input")) $("#pair-code-input").value = pCode;
+        const errBanner = $("#pair-error-banner");
+        if (errBanner && err?.message) {
+          errBanner.textContent = err.message;
+          errBanner.classList.remove("hidden");
+        }
+        $("#modal-pair")?.classList.remove("hidden");
+        return false;
+      }
+    }
+
+    let sess = { authenticated: true, is_loopback: true };
+    try {
+      sess = await api("/api/companion/session");
+    } catch (_) {}
+
+    if (sess && sess.is_companion) {
+      $("#btn-companion-logout")?.classList.toggle("hidden", !sess.authenticated);
+      if (!sess.authenticated) {
+        $("#modal-pair")?.classList.remove("hidden");
+        return false;
+      }
+      $("#modal-pair")?.classList.add("hidden");
+    } else {
+      $("#btn-companion-logout")?.classList.add("hidden");
+    }
+
+    const [st] = await Promise.all([refreshStatus(), loadConversations()]);
     loadWorkflows();
     loadArtifactsCount();
     refreshMiniTelemetry();
@@ -2832,16 +3178,49 @@
     }
     await syncActiveStateAndUI();
     maybeShowOnboarding(false);
+    startCompanionEvents();
+    return true;
+  }
 
-    state.statusTimer = setInterval(() => {
-      if (!document.hidden) refreshStatus();
-    }, 8000);
-    state.diagTimer = setInterval(() => {
-      if (!document.hidden) {
-        refreshMiniTelemetry();
-        if (state.view === "settings" && state.settingsSec === "sec-diagnostics") loadDiagnostics();
+  // ── Bootstrap ──────────────────────────────────────────────────────────────
+  async function init() {
+    if (!state._eventsBound) {
+      state._eventsBound = true;
+      bindEvents();
+      window.AriaAtelier?.init?.({
+        state,
+        api,
+        toast,
+        confirmDialog,
+        promptInputDialog,
+        switchView,
+        switchSettingsSection,
+        loadConversations,
+        selectConversation,
+        createNewChat,
+        executeCommand,
+        loadMemories,
+        saveSettingsPatch,
+        formatRelTime,
+        ACTIVE_STATES,
+      });
+      if ("serviceWorker" in navigator) {
+        navigator.serviceWorker.register("/sw.js").catch(() => {});
       }
-    }, 8000);
+      state.statusTimer = setInterval(() => {
+        if (!document.hidden && $("#modal-pair")?.classList.contains("hidden")) refreshStatus();
+      }, 8000);
+      state.diagTimer = setInterval(() => {
+        if (!document.hidden && $("#modal-pair")?.classList.contains("hidden")) {
+          refreshMiniTelemetry();
+          if (state.view === "settings" && state.settingsSec === "sec-diagnostics") loadDiagnostics();
+          if (state.view === "settings" && state.settingsSec === "sec-privacy" && !$("#companion-qr-box")?.classList.contains("hidden")) {
+            loadCompanionInfo(false);
+          }
+        }
+      }, 8000);
+    }
+    await bootstrapAppSession();
   }
 
   document.addEventListener("DOMContentLoaded", init);

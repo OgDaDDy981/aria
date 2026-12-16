@@ -1,0 +1,138 @@
+"""
+ARIA — Plan Preview / Dry-Run, Background Task Queue & Windows Desktop Notifications (Phase 4)
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import threading
+import time
+from typing import Any, Callable, Optional
+
+from core.intent import build_task_contract
+from memory.database import db
+from memory.logger import logger
+from safety.security import PermissionLevel
+
+
+def send_windows_desktop_notification(title: str, message: str) -> bool:
+    """Emit a native Windows notification cleanly without external dependencies."""
+    if os.name != "nt":
+        return False
+    safe_title = str(title or "ARIA").replace("'", "''")[:90]
+    safe_msg = str(message or "").replace("'", "''")[:200]
+    ps_script = (
+        "[void][System.Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms');"
+        "$n = New-Object System.Windows.Forms.NotifyIcon;"
+        "$n.Icon = [System.Drawing.SystemIcons]::Information;"
+        "$n.Visible = $true;"
+        f"$n.ShowBalloonTip(4000, '{safe_title}', '{safe_msg}', [System.Windows.Forms.ToolTipIcon]::Info);"
+        "Start-Sleep -Milliseconds 300; $n.Dispose()"
+    )
+    try:
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def build_dry_run_preview(
+    command: str,
+    tools_registry: Any,
+    security_engine: Any,
+    *,
+    requested_mode: str = "auto",
+) -> dict[str, Any]:
+    """
+    Generate an inspectable Plan Preview / Dry-Run report without running ANY mutating tools.
+    Surfaces intent, scoped tool budget, proposed outline, and SecurityEngine effect classification.
+    """
+    contract = build_task_contract(command, requested_mode=requested_mode)
+    scoped = tools_registry.get_ollama_tools(contract=contract)
+    tool_names = [t["function"]["name"] for t in scoped if isinstance(t, dict) and "function" in t]
+
+    checks: list[dict[str, Any]] = []
+    for tname in tool_names:
+        spec = tools_registry.get_tool_spec(tname)
+        checks.append({
+            "tool": tname,
+            "side_effects": getattr(spec, "side_effects", "none") if spec else "unknown",
+            "default_permission": getattr(spec, "permission_level", PermissionLevel.ASK) if spec else PermissionLevel.ASK,
+        })
+
+    return {
+        "dry_run": True,
+        "command": command,
+        "intent": contract.intent,
+        "response_mode": contract.response_mode,
+        "objective": contract.objective,
+        "tool_budget": len(tool_names),
+        "allowed_tools": tool_names,
+        "security_overview": checks,
+        "requires_confirmation": any(c["default_permission"] == PermissionLevel.ASK for c in checks) or bool(contract.intent in ("communication", "file_management", "browser_operation", "desktop_operation")),
+        "contract": contract.to_dict(),
+    }
+
+
+class BackgroundTaskQueue:
+    """FIFO sequential background runner so queued tasks execute one at a time on 6 GB VRAM."""
+
+    def __init__(
+        self,
+        runner_fn: Callable[[dict[str, Any]], dict[str, Any]],
+        notify_fn: Optional[Callable[[str, str, dict[str, Any]], None]] = None,
+    ) -> None:
+        self._runner_fn = runner_fn
+        self._notify_fn = notify_fn
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True, name="ARIA-Task-Queue")
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._wake.set()
+
+    def wake(self) -> None:
+        self._wake.set()
+
+    def process_one(self, db_obj: Any = db) -> dict[str, Any] | None:
+        job = db_obj.pop_next_queued_task()
+        if not job:
+            return None
+        qid = job["id"]
+        try:
+            res = self._runner_fn(job)
+            ok = bool(res.get("success", True))
+            summary = str(res.get("summary") or res.get("final_output") or ("Completed cleanly" if ok else "Failed"))[:900]
+            err = str(res.get("error") or "")
+            db_obj.complete_queued_task(qid, status="completed" if ok else "failed", result_summary=summary, error=err)
+            title = f"Queue Task {'Done' if ok else 'Failed'}"
+            if self._notify_fn:
+                self._notify_fn(title, summary[:160], {"queue_id": qid, "success": ok, "summary": summary, "error": err})
+            return {"id": qid, "success": ok, "summary": summary, "error": err}
+        except Exception as e:
+            db_obj.complete_queued_task(qid, status="failed", error=str(e))
+            if self._notify_fn:
+                self._notify_fn("Queue Task Failed", str(e)[:160], {"queue_id": qid, "success": False, "error": str(e)})
+            return {"id": qid, "success": False, "error": str(e)}
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            did = self.process_one(db)
+            if did is None:
+                self._wake.wait(timeout=4.0)
+                self._wake.clear()
+            else:
+                time.sleep(0.2)
