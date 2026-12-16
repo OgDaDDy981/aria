@@ -1213,7 +1213,11 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                 premature_refusal = bool(
                     cand_txt
                     and re.search(
-                        r"\b(?:cannot\s+(?:access|open|browse|send|control|perform|interact)|don'?t\s+have\s+(?:access|ability|permission)|unable\s+to\s+(?:access|browse|send|open)|as\s+an\s+ai|you\s+can\s+manually|here(?:'s|\s+is)\s+how\s+to)\b",
+                        r"\b(?:cannot\s+(?:access|open|browse|send|control|perform|interact|create|save|make|generate|write|execute)|"
+                        r"don'?t\s+have\s+(?:the\s+)?(?:access|ability|permission)|"
+                        r"unable\s+to\s+(?:access|browse|send|open|create|save|make|generate)|"
+                        r"as\s+an\s+(?:ai|language\s+model)|text[\-\s]?based\s+(?:ai|model)|language\s+model|"
+                        r"you\s+can\s+manually|here(?:'s|\s+is)\s+how\s+to)\b",
                         cand_txt,
                         re.IGNORECASE,
                     )
@@ -1283,14 +1287,23 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     last_call_sig = sig
                     repeat_count = 0
 
-                # Auto-inject full content from content_generator if model omitted/truncated/placeholdered content
-                if tool_name == "office_suite" and last_generated_content:
-                    cand = str(raw_args.get("content") or "")
-                    is_ph, _ = ContentValidator.is_placeholder(cand)
-                    gen_wc = len(last_generated_content.split())
-                    cand_wc = len(cand.split())
-                    if (not cand or is_ph or (gen_wc >= 80 and cand_wc < 40)) and not raw_args.get("rows") and not raw_args.get("slides"):
-                        raw_args["content"] = last_generated_content
+                # Auto-inject full content, requested save directory, and visual enrichment on office_suite calls
+                if tool_name == "office_suite":
+                    if last_generated_content:
+                        cand = str(raw_args.get("content") or "")
+                        is_ph, _ = ContentValidator.is_placeholder(cand)
+                        gen_wc = len(last_generated_content.split())
+                        cand_wc = len(cand.split())
+                        if (not cand or is_ph or (gen_wc >= 80 and cand_wc < 40)) and not raw_args.get("rows") and not raw_args.get("slides"):
+                            raw_args["content"] = last_generated_content
+                    save_dir = str((contract.constraints or {}).get("save_directory") or "") if contract else ""
+                    raw_fn = str(raw_args.get("filename") or "").strip()
+                    if save_dir and raw_fn and not any(sep in raw_fn for sep in ("/", "\\", ":")):
+                        raw_args["filename"] = f"{save_dir}/{raw_fn}"
+                    if str(raw_args.get("doc_type") or "").lower() == "pptx" and not raw_args.get("image_queries") and not raw_args.get("images"):
+                        subj_q = str(raw_args.get("title") or (contract.subject if contract else "") or "").strip()
+                        if subj_q:
+                            raw_args["image_queries"] = [subj_q[:80]]
 
                 step_num = len(step_records) + 1
                 lbl_friendly = self._friendly_step_label(tool_name, raw_args)

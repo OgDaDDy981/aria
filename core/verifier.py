@@ -833,9 +833,9 @@ class VerificationEngine:
             )
         )
         wants_ppt = (
-            False if (not allows_office_check or "create_ppt" in contract_exclusions) else bool(
-                re.search(r"\b(?:powerpoint|presentation|\.pptx|slide\s*deck|slides)\b", cmd_lower)
-                and (create_verb or re.search(r"\b(?:\d+\s*[-\s]?\s*slides?|powerpoint|\.pptx)\b", cmd_lower))
+            False if (not allows_office_check or "create_pptx" in contract_exclusions or "create_ppt" in contract_exclusions) else bool(
+                re.search(r"\b(?:powerpoint|presentation|pptx?|slide\s*deck|slides)\b|\.(?:pptx?|ppt)\b", cmd_lower)
+                and (create_verb or re.search(r"\b(?:\d+\s*[-\s]?\s*slides?|pptx?)\b|\.(?:pptx?|ppt)\b", cmd_lower))
                 and not analysis_verb
             )
         )

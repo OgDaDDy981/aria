@@ -70,6 +70,7 @@ from core.intent_routing import (
     _AMBIGUOUS_DOMAINS,
     detect_domain_ambiguity,
     _has_explicit_office_creation_intent,
+    extract_requested_save_dir,
     detect_document_request,
     _WINDOWS_RESERVED_NAMES,
     _FILENAME_FILLER,
@@ -643,22 +644,29 @@ def build_task_contract(
     # 3. Document Creation & Modification (Direct pipeline; Create mode also catches implicit artifact briefs)
     doc_spec = detect_document_request(raw, has_attachments=has_att)
     if doc_spec is None and mode_hint == "create" and not has_att and aff_l and not sig["has_domain_nav"] and not sig["has_comm"] and not sig["has_exec"]:
-        if re.search(r"\b(?:word(?:\s+doc(?:ument)?)?|\.docx|pdf|notes|report|essay|summary|brief|guide|proposal|article|whitepaper)\b", aff_l) and not re.search(r"\b(?:excel|spreadsheet|powerpoint|slides|presentation|\.xlsx|\.pptx)\b", aff_l):
+        if re.search(r"\b(?:powerpoint|presentation|pptx?|slide\s*deck|slides)\b|\.(?:pptx?|ppt)\b", aff_l):
+            doc_spec = detect_document_request(f"create a powerpoint presentation on {raw}", has_attachments=False)
+        elif re.search(r"\b(?:word(?:\s+doc(?:ument)?)?|\.docx|pdf|notes|report|essay|summary|brief|guide|proposal|article|whitepaper)\b", aff_l) and not re.search(r"\b(?:excel|spreadsheet|\.xlsx)\b", aff_l):
             doc_spec = detect_document_request(f"create a {'pdf' if 'pdf' in aff_l else 'word document'} on {raw}", has_attachments=False)
     if doc_spec is not None:
+        save_folder = getattr(doc_spec, "save_dir", "") or extract_requested_save_dir(raw)
         ctr = TaskContract(
             raw_command=raw,
             normalized_command=cmd,
             intent=IntentCategory.DOCUMENT_MODIFICATION if doc_spec.edit_active_word else IntentCategory.DOCUMENT_CREATION,
             response_mode=ResponseMode.ARTIFACT_RESULT,
-            objective=f"{'Edit active Word document' if doc_spec.edit_active_word else 'Create and verify'} {doc_spec.doc_type.upper()} document on '{doc_spec.topic}'",
+            objective=f"{'Edit active Word document' if doc_spec.edit_active_word else 'Create and verify'} {doc_spec.doc_type.upper()} document on '{doc_spec.topic}'" + (f" saved in {save_folder}" if save_folder else ""),
             subject=doc_spec.topic,
             requested_action="modify_document" if doc_spec.edit_active_word else f"create_{doc_spec.doc_type}",
             action_mode="creative",
             application="Microsoft Word" if doc_spec.doc_type == "docx" and doc_spec.open_app else "",
             entities=entities,
             exclusions=exclusions,
-            constraints={"requested_mode": mode_hint, "wants_visuals": bool(doc_spec.wants_visuals or "diagram" in aff_l or "chart" in aff_l or "graph" in aff_l)},
+            constraints={
+                "requested_mode": mode_hint,
+                "wants_visuals": bool(doc_spec.wants_visuals or "diagram" in aff_l or "chart" in aff_l or "graph" in aff_l),
+                **({"save_directory": save_folder} if save_folder else {}),
+            },
             deliverables=[DeliverableSpec(type=DeliverableType.DOCUMENT, required=True, detail=f"{doc_spec.doc_type.upper()} artifact")],
             allowed_tools=["content_generator", "office_suite", "desktop_automation"],
             forbidden_tools=["browser_control", "code_runner"],
@@ -1120,9 +1128,10 @@ def build_task_contract(
         and not has_att
         and aff_l
         and "create_document" not in excl_set
-        and re.search(r"\b(?:powerpoint|presentation|\.pptx|slide\s*deck|slides|excel|spreadsheet|\.xlsx|workbook|tracker)\b", aff_l)
+        and re.search(r"\b(?:powerpoint|presentation|pptx?|slide\s*deck|slides|excel|spreadsheet|\.xlsx|workbook|tracker)\b|\.(?:pptx?|ppt)\b", aff_l)
     )
     if (_has_explicit_office_creation_intent(aff_l, has_attachments=has_att, exclusions=excl_set) or create_mode_office) and not sig["has_domain_nav"] and not sig["has_comm"]:
+        save_folder = extract_requested_save_dir(raw)
         att_sources = [
             {
                 "kind": "attached_file",
@@ -1162,7 +1171,10 @@ def build_task_contract(
             exclusions=exclusions,
             deliverables=doc_deliverables,
             route_confidence=RouteConfidence.HIGH_DETERMINISTIC,
-            constraints={"grounded_in_attachments": has_att},
+            constraints={
+                "grounded_in_attachments": has_att,
+                **({"save_directory": save_folder} if save_folder else {}),
+            },
             allowed_tools=["content_generator", "office_suite", "file_manager", "desktop_automation"],
             forbidden_tools=["code_runner"],
             required_outcomes=req_outs,

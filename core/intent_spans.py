@@ -373,4 +373,5 @@ class DocumentRequestSpec:
     slide_count: Optional[int] = None
     filename_hint: str = ""
     wants_visuals: bool = False
+    save_dir: str = ""  # "", "Desktop", "Downloads", "Documents", "Workspace"
 

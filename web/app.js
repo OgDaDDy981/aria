@@ -3168,12 +3168,17 @@
           const msg = JSON.parse(ev.data || "{}");
           if (msg.type === "permission_request" && msg.id) {
             state.activePermId = msg.id;
+            if ($("#perm-risk-badge")) $("#perm-risk-badge").textContent = `${String(msg.risk_level || "high").toUpperCase()} RISK`;
+            if ($("#perm-title")) $("#perm-title").textContent = msg.title || "Approval Required";
             $("#perm-message").textContent = msg.message || "";
             $("#perm-peek-wrap")?.classList.add("hidden");
             $("#btn-perm-peek")?.classList.remove("hidden");
             $("#modal-permission")?.classList.remove("hidden");
+            setExecutionUI(true, "AWAITING_APPROVAL", "awaiting_approval");
           } else if (msg.type === "permission_resolved") {
             $("#modal-permission")?.classList.add("hidden");
+            state.activePermId = null;
+            if (state.isExecuting) setExecutionUI(true, "EXECUTING", "executing");
           } else if (msg.type === "task_completed" && msg.title) {
             toast(`Completed: ${msg.title}`, "ok");
           }

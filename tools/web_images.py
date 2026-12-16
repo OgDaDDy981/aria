@@ -53,7 +53,9 @@ _VECTOR_DIAGRAM_CUE_RE = re.compile(
     re.IGNORECASE,
 )
 
-_HEADERS = {"User-Agent": "ARIA-Desktop/3.0 (Local-First Document Studio)"}
+_HEADERS = {
+    "User-Agent": "ARIA-Desktop-Assistant/1.0 (https://github.com/OgDaDDy981/aria; local-desktop-agent)"
+}
 
 
 def should_use_vector_diagram(description: str) -> bool:
@@ -90,7 +92,7 @@ def _search_wikimedia_commons(query: str, limit: int = 6) -> list[dict[str, Any]
         "iiurlwidth": "1280",
     }
     try:
-        with httpx.Client(timeout=8.0, headers=_HEADERS, follow_redirects=True) as client:
+        with httpx.Client(timeout=10.0, headers=_HEADERS, follow_redirects=True) as client:
             resp = client.get("https://commons.wikimedia.org/w/api.php", params=params)
             if resp.status_code != 200:
                 return []
@@ -125,11 +127,14 @@ def _search_wikimedia_commons(query: str, limit: int = 6) -> list[dict[str, Any]
     return results[:limit]
 
 
-def _search_ddgs_images(query: str, limit: int = 6) -> list[dict[str, Any]]:
+def _search_ddgs_images(query: str, limit: int = 6, *, wide: bool = False) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
+    q_words = [w for w in re.findall(r"[a-z0-9]{3,}", str(query or "").lower()) if w not in ("the", "and", "for", "with", "from")]
     try:
         from ddgs import DDGS
         with DDGS() as ddgs:
+            # NOTE: avoid passing layout="Wide" because the installed ddgs backend returns off-topic wallpaper hits when layout is constrained;
+            # Pillow orientation gating in validate_and_prepare_image filters aspect ratios cleanly afterwards.
             hits = list(ddgs.images(query, max_results=max(6, limit * 2), safesearch="moderate"))
         for h in hits:
             if not isinstance(h, dict):
@@ -137,6 +142,11 @@ def _search_ddgs_images(query: str, limit: int = 6) -> list[dict[str, Any]]:
             img_url = str(h.get("image") or "").strip()
             src_url = str(h.get("url") or "").strip()
             if is_watermarked_or_blocked_url(img_url) or (src_url and is_watermarked_or_blocked_url(src_url)):
+                continue
+            low_meta = f"{h.get('title') or ''} {img_url} {src_url}".lower()
+            if "i.ytimg.com" in low_meta or "wallpapers.com" in low_meta:
+                continue
+            if q_words and not any(w in low_meta for w in q_words):
                 continue
             results.append({
                 "url": img_url,
@@ -286,7 +296,7 @@ def fetch_web_images(
     else:
         candidates = _search_wikimedia_commons(clean_q, limit=max(4, count * 3))
         if len(candidates) < count:
-            candidates.extend(_search_ddgs_images(clean_q, limit=max(4, count * 3)))
+            candidates.extend(_search_ddgs_images(clean_q, limit=max(4, count * 3), wide=(target_width >= int(target_height * 1.15))))
         if len(candidates) < count:
             candidates.extend(_search_optional_stock_providers(clean_q, limit=count * 2))
 
@@ -307,7 +317,8 @@ def fetch_web_images(
                     if resp.status_code != 200:
                         continue
                     ctype = str(resp.headers.get("content-type") or "").lower()
-                    if "image/" not in ctype and not u.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                    url_path = urlparse(u).path.lower()
+                    if "image/" not in ctype and not url_path.endswith((".jpg", ".jpeg", ".png", ".webp")):
                         continue
                     raw_bytes = resp.content
                 except Exception:

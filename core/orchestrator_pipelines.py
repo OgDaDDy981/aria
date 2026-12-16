@@ -10,7 +10,15 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from config import DOCUMENTS_DIR, REACT_MAX_CONSECUTIVE_ERRORS, REACT_MAX_ITERATIONS, SCREENSHOT_TEMP_DIR
+from config import (
+    DESKTOP_DIR,
+    DOCUMENTS_DIR,
+    DOWNLOADS_DIR,
+    REACT_MAX_CONSECUTIVE_ERRORS,
+    REACT_MAX_ITERATIONS,
+    SCREENSHOT_TEMP_DIR,
+    WORKSPACE_DIR,
+)
 from core.canvas_schema import (
     COMPONENT_REGISTRY,
     get_component_capabilities,
@@ -39,6 +47,7 @@ from core.intent import (
     classify_intent,
     detect_document_request,
     detect_domain_ambiguity,
+    extract_requested_save_dir,
     generate_smart_filename,
     is_document_followup,
     normalize_informal_command,
@@ -840,10 +849,19 @@ class OrchestratorPipelinesMixin:
         # Step 1: Content generation (1 inference call, bounded retries inside ContentGeneratorTool)
         self._push_activity(ctx, emit, f"Generating {spec.style} on {spec.topic[:40]}", "running")
         emit({"type": "task_stage", "stage": "generating", "message": f"Preparing detailed {spec.style} on {spec.topic[:45]}..."})
+        extra_instr_parts: list[str] = []
+        if spec.doc_type == "pptx":
+            sc_cnt = int(spec.slide_count or 6)
+            target_sec_cnt = max(3, sc_cnt - 1)
+            extra_instr_parts.append(
+                f"Structure as {target_sec_cnt} concise presentation slides using '## Slide Title' headings, "
+                "each with 3 to 5 crisp bullet points and clean takeaways."
+            )
         cg_params: dict[str, Any] = {
             "topic": spec.topic,
             "style": spec.style,
             "length": spec.length,
+            **({"extra_instructions": " ".join(extra_instr_parts)} if extra_instr_parts else {}),
             "_cancel_event": ctx.cancel_event,
             "_pause_event": ctx.pause_event,
             "_context_note": context_note[:1200],
@@ -908,21 +926,36 @@ class OrchestratorPipelinesMixin:
         emit({"type": "task_stage", "stage": "rendering", "message": f"Creating and formatting the {spec.doc_type.upper()} document..."})
         title_clean = str((cg_res.data or {}).get("title") or spec.topic.title()).strip()
         ext = f".{spec.doc_type}"
+        save_dir_name = (
+            getattr(spec, "save_dir", "")
+            or extract_requested_save_dir(command)
+            or str((ctx.contract.constraints or {}).get("save_directory") or "")
+            if ctx.contract else getattr(spec, "save_dir", "") or extract_requested_save_dir(command)
+        )
+        folder_map = {
+            "Desktop": DESKTOP_DIR,
+            "Downloads": DOWNLOADS_DIR,
+            "Documents": DOCUMENTS_DIR,
+            "Workspace": WORKSPACE_DIR,
+        }
+        target_base_dir = folder_map.get(save_dir_name, DOCUMENTS_DIR)
         if spec.filename_hint:
             filename = spec.filename_hint
             if not filename.lower().endswith(ext):
                 filename += ext
+            if save_dir_name and not any(sep in filename for sep in ("/", "\\", ":")):
+                filename = f"{save_dir_name}/{filename}"
         else:
             smart = generate_smart_filename(topic=spec.topic, title=title_clean, doc_type=spec.doc_type, style=spec.style)
-            cand_path = DOCUMENTS_DIR / smart
+            cand_path = target_base_dir / smart
             if cand_path.exists():
                 stem = cand_path.stem
                 for idx in range(2, 50):
-                    alt = DOCUMENTS_DIR / f"{stem}_v{idx}{ext}"
+                    alt = target_base_dir / f"{stem}_v{idx}{ext}"
                     if not alt.exists():
                         smart = alt.name
                         break
-            filename = smart
+            filename = f"{save_dir_name}/{smart}" if save_dir_name else smart
 
         off_params: dict[str, Any] = {
             "doc_type": spec.doc_type,
@@ -931,8 +964,9 @@ class OrchestratorPipelinesMixin:
             "content": cg_res.output,
             "open_app": spec.open_app,
             "mode": "edit_active_word" if spec.edit_active_word else "create",
+            **({"slide_count": spec.slide_count} if spec.slide_count else {}),
         }
-        # Detect theme / saved Template Library name / photo requests smoothly
+        # Detect theme / saved Template Library name / photo & diagram enrichment cleanly
         low_cmd = (command or "").lower()
         design_dna_for_vis: dict[str, Any] | None = None
         try:
@@ -950,8 +984,27 @@ class OrchestratorPipelinesMixin:
                     design_dna_for_vis = dict(tpl_rec.get("design_dna") or {}) or design_dna_for_vis
         except Exception:
             pass
-        if re.search(r"\b(?:with\s+photos?|include\s+photos?|real\s+images?)\b", low_cmd):
-            off_params["image_queries"] = [spec.topic[:80]]
+
+        images_excluded = bool(re.search(r"\b(?:no\s+(?:images?|photos?|pictures?)|without\s+(?:images?|photos?|pictures?)|text[\s\-]?only)\b", low_cmd))
+        wants_web_photos = (not images_excluded) and (not spec.edit_active_word) and (
+            spec.doc_type == "pptx"
+            or bool(getattr(spec, "wants_visuals", False))
+            or bool(re.search(r"\b(?:with\s+(?:photos?|images?|pictures?)|include\s+(?:photos?|images?)|real\s+images?)\b", low_cmd))
+        )
+        if wants_web_photos:
+            from tools.web_images import should_use_vector_diagram
+            q_list: list[str] = []
+            if spec.topic and not should_use_vector_diagram(spec.topic):
+                q_list.append(spec.topic[:80])
+            for h_raw in re.findall(r"^#{1,3}\s+(.+)$", cg_res.output or "", re.MULTILINE):
+                h_clean = re.sub(r"^(?:Slide\s*\d+\s*[:\-]\s*|[#*\d.\s]+)", "", h_raw, flags=re.I).strip()
+                if h_clean and h_clean.lower() not in (spec.topic.lower(), title_clean.lower()) and not should_use_vector_diagram(h_clean):
+                    if f"{spec.topic[:32]} {h_clean}"[:80] not in q_list:
+                        q_list.append(f"{spec.topic[:32]} {h_clean}"[:80])
+                if len(q_list) >= (3 if spec.doc_type == "pptx" else 2):
+                    break
+            if q_list:
+                off_params["image_queries"] = q_list
 
         wants_vis = bool(
             getattr(spec, "wants_visuals", False)
@@ -960,18 +1013,21 @@ class OrchestratorPipelinesMixin:
         emb_comps: list[dict[str, Any]] = []
         emb_images: list[dict[str, str]] = []
         if wants_vis and spec.doc_type in ("docx", "pdf", "pptx") and not spec.edit_active_word:
-            emb_comps = self._build_inline_visuals_for_document(command, spec, cg_res.output or "")
-            if emb_comps:
-                emb_images = self._render_components_to_temp_images(
-                    emb_comps,
-                    theme="dark" if spec.doc_type == "pptx" else "light",
-                    design_dna=design_dna_for_vis,
-                )
-                if emb_images:
-                    off_params["images"] = emb_images
-                    for c_emb in emb_comps:
-                        ctx.components.append(c_emb)
-                        emit({"type": "visual_component", "component": c_emb})
+            # For technical topics/diagrams/charts, pair vector diagrams alongside web photos when applicable
+            from tools.web_images import should_use_vector_diagram
+            if spec.doc_type in ("docx", "pdf") or should_use_vector_diagram(f"{command} {spec.topic}") or bool(re.search(r"\b(?:diagram|chart|graph|plot|flowchart|architecture)\b", low_cmd)):
+                emb_comps = self._build_inline_visuals_for_document(command, spec, cg_res.output or "")
+                if emb_comps:
+                    emb_images = self._render_components_to_temp_images(
+                        emb_comps,
+                        theme="dark" if spec.doc_type == "pptx" else "light",
+                        design_dna=design_dna_for_vis,
+                    )
+                    if emb_images:
+                        off_params["images"] = emb_images
+                        for c_emb in emb_comps:
+                            ctx.components.append(c_emb)
+                            emit({"type": "visual_component", "component": c_emb})
         try:
             actual_off_tool, off_res, gate_status, exec_off_params, dur2 = self._execute_validated_tool(
                 ctx=ctx,

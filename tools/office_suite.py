@@ -234,24 +234,52 @@ class OfficeSuiteTool:
                     logger.warning(f"Template blueprint inspection skipped for {p.name}: {e}", "OFFICE")
         return None, None
 
-    def _resolve_images_with_web_fallback(self, params: dict[str, Any], target_w: int = 1200, target_h: int = 800) -> list[dict[str, Any]]:
-        """Collect validated local diagrams plus optional free web photos filtered through quality gate."""
+    def _resolve_images_with_web_fallback(
+        self,
+        params: dict[str, Any],
+        target_w: int = 1200,
+        target_h: int = 800,
+        *,
+        slide_count: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Collect validated local diagrams plus free web photos filtered through quality gate."""
         valid = self._collect_valid_images(params.get("images"))
+        used_slides = {int(im.get("slide_number") or 0) for im in valid if int(im.get("slide_number") or 0) >= 2}
         queries = params.get("image_queries") or []
         if isinstance(queries, str) and queries.strip():
             queries = [queries.strip()]
         if isinstance(queries, list) and queries:
             try:
                 from tools.web_images import fetch_web_images, should_use_vector_diagram
+                next_slide = 2
                 for q in queries[:3]:
                     q_str = str(q or "").strip()
                     if not q_str or should_use_vector_diagram(q_str):
                         continue
                     fetched = fetch_web_images(q_str, count=1, target_width=target_w, target_height=target_h)
-                    valid.extend(fetched)
+                    for f_im in fetched:
+                        f_im["_temp_web_path"] = f_im.get("path", "")
+                        if slide_count >= 2:
+                            while next_slide in used_slides and next_slide <= slide_count + 1:
+                                next_slide += 1
+                            if next_slide <= slide_count + 1:
+                                f_im["slide_number"] = next_slide
+                                used_slides.add(next_slide)
+                                next_slide += 1
+                        valid.append(f_im)
             except Exception as e:
                 logger.debug(f"Web photo enrichment skipped: {e}", "OFFICE")
         return valid
+
+    @staticmethod
+    def _cleanup_temp_web_images(images: list[dict[str, Any]]) -> None:
+        for im in images or []:
+            tp = str(im.get("_temp_web_path") or "").strip()
+            if tp:
+                try:
+                    Path(tp).unlink(missing_ok=True)
+                except Exception:
+                    pass
 
     # ── Word (.docx) Create / Append / Modify Section / Active COM Edit ───────
 
@@ -532,62 +560,65 @@ class OfficeSuiteTool:
         )
 
         used_template = False
-        if tpl_path is not None and not append:
-            from core.office_templates import populate_docx_from_template
-            populate_docx_from_template(
-                tpl_path,
-                path,
-                title,
-                sdoc,
-                lambda d, sd, include_title=True: self._render_structured_to_docx(
-                    d, sd, include_title=include_title, theme_name=theme_name, design_dna=design_dna
-                ),
-                template_vars=tpl_vars,
-                images=valid_imgs,
-                blueprint=tpl_bp,
-            )
-            used_template = True
-        elif append and path.exists():
-            doc = Document(str(path))
-            self._render_structured_to_docx(doc, sdoc, include_title=False, theme_name=theme_name, design_dna=design_dna)
-            for im in valid_imgs:
-                cap = im.get("caption") or im.get("title")
-                if cap:
-                    doc.add_paragraph(str(cap))
-                doc.add_picture(im["path"], width=Inches(6.1))
-            doc.save(str(path))
-        else:
-            from core.template_intel import get_designer_theme
-            th = get_designer_theme(theme_name)
-            m_in = th.get("margins_in") or {"top": 0.9, "bottom": 0.9, "left": 1.0, "right": 1.0}
-            doc = Document()
-            for sec in doc.sections:
-                sec.top_margin = Inches(float(m_in.get("top", 0.9)))
-                sec.bottom_margin = Inches(float(m_in.get("bottom", 0.9)))
-                sec.left_margin = Inches(float(m_in.get("left", 1.0)))
-                sec.right_margin = Inches(float(m_in.get("right", 1.0)))
-                fp = sec.footer.paragraphs[0]
-                fp.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-                fr = fp.add_run(f"ARIA Studio • {sdoc.title}")
-                fr.font.name = str(th.get("body_font") or "Segoe UI")
-                fr.font.size = Pt(8.5)
-                fr.font.color.rgb = RGBColor(120, 125, 118)
-            self._render_structured_to_docx(doc, sdoc, include_title=True, theme_name=theme_name, design_dna=design_dna)
-            if valid_imgs:
-                doc.add_heading("Visuals & Diagrams", level=2)
+        try:
+            if tpl_path is not None and not append:
+                from core.office_templates import populate_docx_from_template
+                populate_docx_from_template(
+                    tpl_path,
+                    path,
+                    title,
+                    sdoc,
+                    lambda d, sd, include_title=True: self._render_structured_to_docx(
+                        d, sd, include_title=include_title, theme_name=theme_name, design_dna=design_dna
+                    ),
+                    template_vars=tpl_vars,
+                    images=valid_imgs,
+                    blueprint=tpl_bp,
+                )
+                used_template = True
+            elif append and path.exists():
+                doc = Document(str(path))
+                self._render_structured_to_docx(doc, sdoc, include_title=False, theme_name=theme_name, design_dna=design_dna)
                 for im in valid_imgs:
                     cap = im.get("caption") or im.get("title")
                     if cap:
-                        cp = doc.add_paragraph()
-                        cp.paragraph_format.space_before = Pt(6)
-                        cp.paragraph_format.space_after = Pt(2)
-                        cr = cp.add_run(cap)
-                        cr.font.name = str(th.get("body_font") or "Segoe UI")
-                        cr.font.size = Pt(10)
-                        cr.bold = True
-                        cr.font.color.rgb = RGBColor(46, 52, 46)
+                        doc.add_paragraph(str(cap))
                     doc.add_picture(im["path"], width=Inches(6.1))
-            doc.save(str(path))
+                doc.save(str(path))
+            else:
+                from core.template_intel import get_designer_theme
+                th = get_designer_theme(theme_name)
+                m_in = th.get("margins_in") or {"top": 0.9, "bottom": 0.9, "left": 1.0, "right": 1.0}
+                doc = Document()
+                for sec in doc.sections:
+                    sec.top_margin = Inches(float(m_in.get("top", 0.9)))
+                    sec.bottom_margin = Inches(float(m_in.get("bottom", 0.9)))
+                    sec.left_margin = Inches(float(m_in.get("left", 1.0)))
+                    sec.right_margin = Inches(float(m_in.get("right", 1.0)))
+                    fp = sec.footer.paragraphs[0]
+                    fp.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+                    fr = fp.add_run(f"ARIA Studio • {sdoc.title}")
+                    fr.font.name = str(th.get("body_font") or "Segoe UI")
+                    fr.font.size = Pt(8.5)
+                    fr.font.color.rgb = RGBColor(120, 125, 118)
+                self._render_structured_to_docx(doc, sdoc, include_title=True, theme_name=theme_name, design_dna=design_dna)
+                if valid_imgs:
+                    doc.add_heading("Visuals & Diagrams", level=2)
+                    for im in valid_imgs:
+                        cap = im.get("caption") or im.get("title")
+                        if cap:
+                            cp = doc.add_paragraph()
+                            cp.paragraph_format.space_before = Pt(6)
+                            cp.paragraph_format.space_after = Pt(2)
+                            cr = cp.add_run(cap)
+                            cr.font.name = str(th.get("body_font") or "Segoe UI")
+                            cr.font.size = Pt(10)
+                            cr.bold = True
+                            cr.font.color.rgb = RGBColor(46, 52, 46)
+                        doc.add_picture(im["path"], width=Inches(6.1))
+                doc.save(str(path))
+        finally:
+            self._cleanup_temp_web_images(valid_imgs)
 
         file_size = path.stat().st_size
 
@@ -1029,181 +1060,199 @@ class OfficeSuiteTool:
         path.parent.mkdir(parents=True, exist_ok=True)
         tpl_path, tpl_bp = self._resolve_template_context(params, "pptx")
         tpl_vars = params.get("template_vars") if isinstance(params.get("template_vars"), dict) else {}
-        valid_imgs = self._resolve_images_with_web_fallback(params, target_w=1200, target_h=780)
+        valid_imgs = self._resolve_images_with_web_fallback(
+            params, target_w=1200, target_h=780, slide_count=len(slides_data),
+        )
 
         from safety.rollback import snapshot_before_overwrite
         snapshot_before_overwrite(path, op_type="overwrite", detail=f"Overwrote {path.name}")
 
-        if tpl_path is not None:
-            from core.office_templates import populate_pptx_from_template
-            populate_pptx_from_template(
-                tpl_path,
-                path,
-                title,
-                slides_data,
-                template_vars=tpl_vars,
-                images=valid_imgs,
-                blueprint=tpl_bp,
-            )
-        else:
-            th = get_designer_theme(str(params.get("theme") or "obsidian_executive"))
-            prs = Presentation()
-            prs.slide_width = Inches(13.333)
-            prs.slide_height = Inches(7.5)
+        try:
+            if tpl_path is not None:
+                from core.office_templates import populate_pptx_from_template
+                populate_pptx_from_template(
+                    tpl_path,
+                    path,
+                    title,
+                    slides_data,
+                    template_vars=tpl_vars,
+                    images=valid_imgs,
+                    blueprint=tpl_bp,
+                )
+            else:
+                th = get_designer_theme(str(params.get("theme") or "obsidian_executive"))
+                prs = Presentation()
+                prs.slide_width = Inches(13.333)
+                prs.slide_height = Inches(7.5)
 
-            BG = RGBColor(*hex_to_rgb_tuple(th["bg_hex"], (20, 22, 20)))
-            SURFACE = RGBColor(*hex_to_rgb_tuple(th["surface_hex"], (32, 36, 32)))
-            ACCENT = RGBColor(*hex_to_rgb_tuple(th["accent_hex"], (200, 170, 118)))
-            IVORY = RGBColor(*hex_to_rgb_tuple(th["text_hex"], (233, 229, 219)))
-            MUTED = RGBColor(*hex_to_rgb_tuple(th["muted_hex"], (146, 151, 143)))
-            BORDER = RGBColor(*hex_to_rgb_tuple(th["border_hex"], (52, 58, 52)))
-            h_font = str(th.get("heading_font") or "Segoe UI")
-            b_font = str(th.get("body_font") or "Segoe UI")
-            blank = prs.slide_layouts[6]
+                BG = RGBColor(*hex_to_rgb_tuple(th["bg_hex"], (20, 22, 20)))
+                SURFACE = RGBColor(*hex_to_rgb_tuple(th["surface_hex"], (32, 36, 32)))
+                ACCENT = RGBColor(*hex_to_rgb_tuple(th["accent_hex"], (200, 170, 118)))
+                IVORY = RGBColor(*hex_to_rgb_tuple(th["text_hex"], (233, 229, 219)))
+                MUTED = RGBColor(*hex_to_rgb_tuple(th["muted_hex"], (146, 151, 143)))
+                BORDER = RGBColor(*hex_to_rgb_tuple(th["border_hex"], (52, 58, 52)))
+                h_font = str(th.get("heading_font") or "Segoe UI")
+                b_font = str(th.get("body_font") or "Segoe UI")
+                blank = prs.slide_layouts[6]
 
-            # Slide 1: Cover
-            s1 = prs.slides.add_slide(blank)
-            bg1 = s1.shapes.add_shape(MSO_SHAPE.RECTANGLE, 0, 0, Inches(13.333), Inches(7.5))
-            bg1.fill.solid()
-            bg1.fill.fore_color.rgb = BG
-            bg1.line.fill.background()
+                # Slide 1: Cover
+                s1 = prs.slides.add_slide(blank)
+                bg1 = s1.shapes.add_shape(MSO_SHAPE.RECTANGLE, 0, 0, Inches(13.333), Inches(7.5))
+                bg1.fill.solid()
+                bg1.fill.fore_color.rgb = BG
+                bg1.line.fill.background()
 
-            bar = s1.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(1.2), Inches(2.2), Inches(0.1), Inches(2.8))
-            bar.fill.solid()
-            bar.fill.fore_color.rgb = ACCENT
-            bar.line.fill.background()
+                bar = s1.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(1.2), Inches(2.2), Inches(0.1), Inches(2.8))
+                bar.fill.solid()
+                bar.fill.fore_color.rgb = ACCENT
+                bar.line.fill.background()
 
-            tb = s1.shapes.add_textbox(Inches(1.6), Inches(2.1), Inches(10.5), Inches(3.0))
-            tf = tb.text_frame
-            tf.word_wrap = True
-            p1 = tf.paragraphs[0]
-            p1.text = title
-            p1.font.name = h_font
-            p1.font.size = Pt(38)
-            p1.font.bold = True
-            p1.font.color.rgb = IVORY
+                tb = s1.shapes.add_textbox(Inches(1.6), Inches(2.1), Inches(10.5), Inches(3.0))
+                tf = tb.text_frame
+                tf.word_wrap = True
+                p1 = tf.paragraphs[0]
+                p1.text = title
+                p1.font.name = h_font
+                p1.font.size = Pt(38)
+                p1.font.bold = True
+                p1.font.color.rgb = IVORY
 
-            p2 = tf.add_paragraph()
-            p2.text = f"Prepared by ARIA  •  {len(slides_data) + 1} Slides"
-            p2.font.name = b_font
-            p2.font.size = Pt(15)
-            p2.font.color.rgb = ACCENT
-            p2.space_before = Pt(18)
+                p2 = tf.add_paragraph()
+                p2.text = f"Prepared by ARIA  •  {len(slides_data) + 1} Slides"
+                p2.font.name = b_font
+                p2.font.size = Pt(15)
+                p2.font.color.rgb = ACCENT
+                p2.space_before = Pt(18)
 
-            slide_img_map: dict[int, dict[str, Any]] = {}
-            extra_imgs: list[dict[str, Any]] = []
-            for im in valid_imgs:
-                s_num = int(im.get("slide_number") or 0)
-                if 2 <= s_num <= len(slides_data) + 1 and s_num not in slide_img_map:
-                    slide_img_map[s_num] = im
-                else:
-                    extra_imgs.append(im)
+                slide_img_map: dict[int, dict[str, Any]] = {}
+                extra_imgs: list[dict[str, Any]] = []
+                for im in valid_imgs:
+                    s_num = int(im.get("slide_number") or 0)
+                    if 2 <= s_num <= len(slides_data) + 1 and s_num not in slide_img_map:
+                        slide_img_map[s_num] = im
+                    else:
+                        extra_imgs.append(im)
 
-            # Content Slides
-            for idx, s_data in enumerate(slides_data, start=2):
-                slide = prs.slides.add_slide(blank)
-                bg = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, 0, 0, Inches(13.333), Inches(7.5))
-                bg.fill.solid()
-                bg.fill.fore_color.rgb = BG
-                bg.line.fill.background()
+                # Distribute any remaining unnumbered images onto unused content slides first
+                rem_extra: list[dict[str, Any]] = []
+                for im in extra_imgs:
+                    placed = False
+                    for slot in range(2, len(slides_data) + 2):
+                        if slot not in slide_img_map:
+                            slide_img_map[slot] = im
+                            placed = True
+                            break
+                    if not placed:
+                        rem_extra.append(im)
+                extra_imgs = rem_extra
 
-                num_box = slide.shapes.add_textbox(Inches(1.0), Inches(0.45), Inches(11.3), Inches(0.35))
-                np = num_box.text_frame.paragraphs[0]
-                np.text = f"{idx - 1:02d} / {len(slides_data):02d}  •  {title}"
-                np.font.name = b_font
-                np.font.size = Pt(10.5)
-                np.font.color.rgb = ACCENT
+                # Content Slides
+                for idx, s_data in enumerate(slides_data, start=2):
+                    slide = prs.slides.add_slide(blank)
+                    bg = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, 0, 0, Inches(13.333), Inches(7.5))
+                    bg.fill.solid()
+                    bg.fill.fore_color.rgb = BG
+                    bg.line.fill.background()
 
-                hdr = slide.shapes.add_textbox(Inches(1.0), Inches(0.85), Inches(11.3), Inches(0.9))
-                htf = hdr.text_frame
-                htf.word_wrap = True
-                hp = htf.paragraphs[0]
-                hp.text = s_data["title"] or f"Section {idx - 1}"
-                hp.font.name = h_font
-                hp.font.size = Pt(26)
-                hp.font.bold = True
-                hp.font.color.rgb = IVORY
+                    num_box = slide.shapes.add_textbox(Inches(1.0), Inches(0.45), Inches(11.3), Inches(0.35))
+                    np = num_box.text_frame.paragraphs[0]
+                    np.text = f"{idx - 1:02d} / {len(slides_data):02d}  •  {title}"
+                    np.font.name = b_font
+                    np.font.size = Pt(10.5)
+                    np.font.color.rgb = ACCENT
 
-                paired_im = slide_img_map.get(idx)
-                card_w = 5.95 if paired_im else 11.333
-                card = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(1.0), Inches(1.95), Inches(card_w), Inches(4.8))
-                card.fill.solid()
-                card.fill.fore_color.rgb = SURFACE
-                card.line.color.rgb = BORDER
+                    hdr = slide.shapes.add_textbox(Inches(1.0), Inches(0.85), Inches(11.3), Inches(0.9))
+                    htf = hdr.text_frame
+                    htf.word_wrap = True
+                    hp = htf.paragraphs[0]
+                    hp.text = s_data["title"] or f"Section {idx - 1}"
+                    hp.font.name = h_font
+                    hp.font.size = Pt(26)
+                    hp.font.bold = True
+                    hp.font.color.rgb = IVORY
 
-                c_box = slide.shapes.add_textbox(Inches(1.3), Inches(2.2), Inches(card_w - 0.6), Inches(4.3))
-                ctf = c_box.text_frame
-                ctf.word_wrap = True
-                points = s_data["points"][:6] or [s_data["title"]]
-                pt_sz = float(s_data.get("font_size_pt") or (14.5 if paired_im else 16.0))
-                if paired_im and pt_sz > 14.5:
-                    pt_sz = 14.5
-                for p_i, pt_text in enumerate(points):
-                    cp = ctf.paragraphs[0] if p_i == 0 else ctf.add_paragraph()
-                    cp.text = f"•  {pt_text}"
-                    cp.font.name = b_font
-                    cp.font.size = Pt(pt_sz)
-                    cp.font.color.rgb = IVORY
-                    cp.space_before = Pt(8 if paired_im else 10)
-                    cp.line_spacing = 1.18
+                    paired_im = slide_img_map.get(idx)
+                    card_w = 5.95 if paired_im else 11.333
+                    card = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(1.0), Inches(1.95), Inches(card_w), Inches(4.8))
+                    card.fill.solid()
+                    card.fill.fore_color.rgb = SURFACE
+                    card.line.color.rgb = BORDER
 
-                if paired_im:
-                    asp = float(paired_im["width"]) / float(max(1, paired_im["height"]))
-                    box_w, box_h = 5.05, 4.4
-                    pw = box_w
-                    ph = pw / asp
-                    if ph > box_h:
-                        ph = box_h
-                        pw = ph * asp
-                    pl = 7.25 + (box_w - pw) / 2.0
-                    ptop = 1.95 + (4.8 - ph) / 2.0
-                    slide.shapes.add_picture(paired_im["path"], Inches(pl), Inches(ptop), width=Inches(pw), height=Inches(ph))
+                    c_box = slide.shapes.add_textbox(Inches(1.3), Inches(2.2), Inches(card_w - 0.6), Inches(4.3))
+                    ctf = c_box.text_frame
+                    ctf.word_wrap = True
+                    points = s_data["points"][:6] or [s_data["title"]]
+                    pt_sz = float(s_data.get("font_size_pt") or (14.5 if paired_im else 16.0))
+                    if paired_im and pt_sz > 14.5:
+                        pt_sz = 14.5
+                    for p_i, pt_text in enumerate(points):
+                        cp = ctf.paragraphs[0] if p_i == 0 else ctf.add_paragraph()
+                        cp.text = f"•  {pt_text}"
+                        cp.font.name = b_font
+                        cp.font.size = Pt(pt_sz)
+                        cp.font.color.rgb = IVORY
+                        cp.space_before = Pt(8 if paired_im else 10)
+                        cp.line_spacing = 1.18
 
-                footer_box = slide.shapes.add_textbox(Inches(1.0), Inches(6.95), Inches(11.3), Inches(0.3))
-                fp = footer_box.text_frame.paragraphs[0]
-                fp.text = "ARIA Local Intelligence"
-                fp.font.name = b_font
-                fp.font.size = Pt(9.5)
-                fp.font.color.rgb = MUTED
+                    if paired_im:
+                        asp = float(paired_im["width"]) / float(max(1, paired_im["height"]))
+                        box_w, box_h = 5.05, 4.4
+                        pw = box_w
+                        ph = pw / asp
+                        if ph > box_h:
+                            ph = box_h
+                            pw = ph * asp
+                        pl = 7.25 + (box_w - pw) / 2.0
+                        ptop = 1.95 + (4.8 - ph) / 2.0
+                        slide.shapes.add_picture(paired_im["path"], Inches(pl), Inches(ptop), width=Inches(pw), height=Inches(ph))
 
-                if s_data.get("notes"):
-                    slide.notes_slide.notes_text_frame.text = s_data["notes"]
+                    footer_box = slide.shapes.add_textbox(Inches(1.0), Inches(6.95), Inches(11.3), Inches(0.3))
+                    fp = footer_box.text_frame.paragraphs[0]
+                    fp.text = "ARIA Local Intelligence"
+                    fp.font.name = b_font
+                    fp.font.size = Pt(9.5)
+                    fp.font.color.rgb = MUTED
 
-            for img_idx, im in enumerate(extra_imgs, start=1):
-                v_slide = prs.slides.add_slide(blank)
-                v_bg = v_slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, 0, 0, Inches(13.333), Inches(7.5))
-                v_bg.fill.solid()
-                v_bg.fill.fore_color.rgb = BG
-                v_bg.line.fill.background()
+                    if s_data.get("notes"):
+                        slide.notes_slide.notes_text_frame.text = s_data["notes"]
 
-                vh = v_slide.shapes.add_textbox(Inches(1.0), Inches(0.5), Inches(11.3), Inches(0.65))
-                vhp = vh.text_frame.paragraphs[0]
-                vhp.text = im.get("title") or f"Figure {img_idx}"
-                vhp.font.name = h_font
-                vhp.font.size = Pt(22)
-                vhp.font.bold = True
-                vhp.font.color.rgb = IVORY
+                for img_idx, im in enumerate(extra_imgs, start=1):
+                    v_slide = prs.slides.add_slide(blank)
+                    v_bg = v_slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, 0, 0, Inches(13.333), Inches(7.5))
+                    v_bg.fill.solid()
+                    v_bg.fill.fore_color.rgb = BG
+                    v_bg.line.fill.background()
 
-                max_w_in, max_h_in = 10.6, 5.2
-                asp = float(im["width"]) / float(max(1, im["height"]))
-                pic_w_in = max_w_in
-                pic_h_in = pic_w_in / asp
-                if pic_h_in > max_h_in:
-                    pic_h_in = max_h_in
-                    pic_w_in = pic_h_in * asp
-                pic_left = (13.333 - pic_w_in) / 2.0
-                pic_top = 1.35 + (max_h_in - pic_h_in) / 2.0
-                v_slide.shapes.add_picture(im["path"], Inches(pic_left), Inches(pic_top), width=Inches(pic_w_in), height=Inches(pic_h_in))
+                    vh = v_slide.shapes.add_textbox(Inches(1.0), Inches(0.5), Inches(11.3), Inches(0.65))
+                    vhp = vh.text_frame.paragraphs[0]
+                    vhp.text = im.get("title") or f"Figure {img_idx}"
+                    vhp.font.name = h_font
+                    vhp.font.size = Pt(22)
+                    vhp.font.bold = True
+                    vhp.font.color.rgb = IVORY
 
-                if im.get("caption"):
-                    cap_box = v_slide.shapes.add_textbox(Inches(1.0), Inches(6.75), Inches(11.3), Inches(0.4))
-                    cp = cap_box.text_frame.paragraphs[0]
-                    cp.text = im["caption"]
-                    cp.font.name = b_font
-                    cp.font.size = Pt(11)
-                    cp.font.color.rgb = MUTED
+                    max_w_in, max_h_in = 10.6, 5.2
+                    asp = float(im["width"]) / float(max(1, im["height"]))
+                    pic_w_in = max_w_in
+                    pic_h_in = pic_w_in / asp
+                    if pic_h_in > max_h_in:
+                        pic_h_in = max_h_in
+                        pic_w_in = pic_h_in * asp
+                    pic_left = (13.333 - pic_w_in) / 2.0
+                    pic_top = 1.35 + (max_h_in - pic_h_in) / 2.0
+                    v_slide.shapes.add_picture(im["path"], Inches(pic_left), Inches(pic_top), width=Inches(pic_w_in), height=Inches(pic_h_in))
 
-            prs.save(str(path))
+                    if im.get("caption"):
+                        cap_box = v_slide.shapes.add_textbox(Inches(1.0), Inches(6.75), Inches(11.3), Inches(0.4))
+                        cp = cap_box.text_frame.paragraphs[0]
+                        cp.text = im["caption"]
+                        cp.font.name = b_font
+                        cp.font.size = Pt(11)
+                        cp.font.color.rgb = MUTED
+
+                prs.save(str(path))
+        finally:
+            self._cleanup_temp_web_images(valid_imgs)
         file_size = path.stat().st_size
 
         qa_ok, qa_issues = post_render_qa_audit(path, "pptx")
@@ -1378,104 +1427,107 @@ class OfficeSuiteTool:
 
         used_engine = "studio"
         studio_ok = False
-        if is_acroform and tpl_path is not None:
-            from core.studio_pdf import fill_pdf_acroform
-            studio_ok, _msg = fill_pdf_acroform(tpl_path, path, tpl_vars)
-            used_engine = "acroform"
-        elif str(params.get("pdf_engine") or "studio").lower().strip() != "reportlab":
-            from core.studio_pdf import render_studio_pdf
-            stationery = (
-                tpl_path
-                if (tpl_path is not None and tpl_bp and tpl_bp.get("template_mode") == "stationery_letterhead")
-                else None
-            )
-            studio_ok, _msg = render_studio_pdf(
-                sdoc,
-                path,
-                theme=str(params.get("theme") or "editorial_ivory"),
-                design_dna=(tpl_bp or {}).get("design_dna") if tpl_bp else None,
-                font_family=str(params.get("font_family") or ""),
-                font_size_pt=float(params.get("font_size_pt") or 10.5),
-                images=valid_imgs,
-                stationery_pdf=stationery,
-            )
+        try:
+            if is_acroform and tpl_path is not None:
+                from core.studio_pdf import fill_pdf_acroform
+                studio_ok, _msg = fill_pdf_acroform(tpl_path, path, tpl_vars)
+                used_engine = "acroform"
+            elif str(params.get("pdf_engine") or "studio").lower().strip() != "reportlab":
+                from core.studio_pdf import render_studio_pdf
+                stationery = (
+                    tpl_path
+                    if (tpl_path is not None and tpl_bp and tpl_bp.get("template_mode") == "stationery_letterhead")
+                    else None
+                )
+                studio_ok, _msg = render_studio_pdf(
+                    sdoc,
+                    path,
+                    theme=str(params.get("theme") or "editorial_ivory"),
+                    design_dna=(tpl_bp or {}).get("design_dna") if tpl_bp else None,
+                    font_family=str(params.get("font_family") or ""),
+                    font_size_pt=float(params.get("font_size_pt") or 10.5),
+                    images=valid_imgs,
+                    stationery_pdf=stationery,
+                )
 
-        if not studio_ok:
-            used_engine = "reportlab"
-            styles = getSampleStyleSheet()
-            title_style = ParagraphStyle("AriaTitle", parent=styles["Heading1"], fontSize=20, leading=24, spaceAfter=14, textColor=colors.HexColor("#141614"))
-            h2_style = ParagraphStyle("AriaH2", parent=styles["Heading2"], fontSize=14, leading=18, spaceBefore=10, spaceAfter=6, textColor=colors.HexColor("#202420"))
-            h3_style = ParagraphStyle("AriaH3", parent=styles["Heading3"], fontSize=12, leading=15, spaceBefore=7, spaceAfter=4, textColor=colors.HexColor("#3A403A"))
-            body_style = ParagraphStyle("AriaBody", parent=styles["BodyText"], fontSize=10.5, leading=15, spaceAfter=6, textColor=colors.HexColor("#222222"))
-            cell_style = ParagraphStyle("AriaCell", parent=styles["BodyText"], fontSize=9.0, leading=12, textColor=colors.HexColor("#222222"))
-            hdr_cell_style = ParagraphStyle("AriaHdrCell", parent=styles["BodyText"], fontSize=9.0, leading=12, textColor=colors.HexColor("#E9E5DB"))
-            code_style = ParagraphStyle("AriaCode", parent=styles["Code"], fontName="Courier", fontSize=8.5, leading=11.5, leftIndent=12, backColor=colors.HexColor("#F4F1EA"))
+            if not studio_ok:
+                used_engine = "reportlab"
+                styles = getSampleStyleSheet()
+                title_style = ParagraphStyle("AriaTitle", parent=styles["Heading1"], fontSize=20, leading=24, spaceAfter=14, textColor=colors.HexColor("#141614"))
+                h2_style = ParagraphStyle("AriaH2", parent=styles["Heading2"], fontSize=14, leading=18, spaceBefore=10, spaceAfter=6, textColor=colors.HexColor("#202420"))
+                h3_style = ParagraphStyle("AriaH3", parent=styles["Heading3"], fontSize=12, leading=15, spaceBefore=7, spaceAfter=4, textColor=colors.HexColor("#3A403A"))
+                body_style = ParagraphStyle("AriaBody", parent=styles["BodyText"], fontSize=10.5, leading=15, spaceAfter=6, textColor=colors.HexColor("#222222"))
+                cell_style = ParagraphStyle("AriaCell", parent=styles["BodyText"], fontSize=9.0, leading=12, textColor=colors.HexColor("#222222"))
+                hdr_cell_style = ParagraphStyle("AriaHdrCell", parent=styles["BodyText"], fontSize=9.0, leading=12, textColor=colors.HexColor("#E9E5DB"))
+                code_style = ParagraphStyle("AriaCode", parent=styles["Code"], fontName="Courier", fontSize=8.5, leading=11.5, leftIndent=12, backColor=colors.HexColor("#F4F1EA"))
 
-            def safe_para(raw: str, st: ParagraphStyle) -> Paragraph:
-                try:
-                    return Paragraph(self._pdf_markup(raw), st)
-                except Exception:
-                    plain = str(raw or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-                    return Paragraph(plain, st)
+                def safe_para(raw: str, st: ParagraphStyle) -> Paragraph:
+                    try:
+                        return Paragraph(self._pdf_markup(raw), st)
+                    except Exception:
+                        plain = str(raw or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                        return Paragraph(plain, st)
 
-            story: list[Any] = [safe_para(sdoc.title, title_style), Spacer(1, 0.1 * inch)]
+                story: list[Any] = [safe_para(sdoc.title, title_style), Spacer(1, 0.1 * inch)]
 
-            for sec in sdoc.sections:
-                if sec.heading:
-                    st = h2_style if sec.level <= 2 else h3_style
-                    story.append(safe_para(sec.heading, st))
-                for blk in sec.blocks:
-                    if blk.kind == "paragraph":
-                        story.append(safe_para(blk.text, body_style))
-                    elif blk.kind == "bullet_list":
-                        for item in blk.items:
-                            story.append(safe_para(f"• {item}", body_style))
-                    elif blk.kind == "numbered_list":
-                        for idx, item in enumerate(blk.items, 1):
-                            story.append(safe_para(f"{idx}. {item}", body_style))
-                    elif blk.kind == "callout":
-                        story.append(safe_para(f"<i>{blk.text}</i>", body_style))
-                    elif blk.kind in ("code_block", "math_block"):
-                        story.append(Preformatted(blk.text, code_style))
-                        story.append(Spacer(1, 0.08 * inch))
-                    elif blk.kind == "table" and blk.rows:
-                        ncols = max(len(r) for r in blk.rows)
-                        col_w = (6.5 * inch) / max(ncols, 1)
-                        wrapped_rows = [
-                            [safe_para(r[c] if c < len(r) else "", hdr_cell_style if r_i == 0 else cell_style) for c in range(ncols)]
-                            for r_i, r in enumerate(blk.rows)
-                        ]
-                        t = Table(wrapped_rows, colWidths=[col_w] * ncols, repeatRows=1)
-                        t.setStyle(TableStyle([
-                            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#202420")),
-                            ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
-                            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F5F3EE")]),
-                            ("PADDING", (0, 0), (-1, -1), 5),
-                            ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                        ]))
-                        story.append(t)
-                        story.append(Spacer(1, 0.12 * inch))
+                for sec in sdoc.sections:
+                    if sec.heading:
+                        st = h2_style if sec.level <= 2 else h3_style
+                        story.append(safe_para(sec.heading, st))
+                    for blk in sec.blocks:
+                        if blk.kind == "paragraph":
+                            story.append(safe_para(blk.text, body_style))
+                        elif blk.kind == "bullet_list":
+                            for item in blk.items:
+                                story.append(safe_para(f"• {item}", body_style))
+                        elif blk.kind == "numbered_list":
+                            for idx, item in enumerate(blk.items, 1):
+                                story.append(safe_para(f"{idx}. {item}", body_style))
+                        elif blk.kind == "callout":
+                            story.append(safe_para(f"<i>{blk.text}</i>", body_style))
+                        elif blk.kind in ("code_block", "math_block"):
+                            story.append(Preformatted(blk.text, code_style))
+                            story.append(Spacer(1, 0.08 * inch))
+                        elif blk.kind == "table" and blk.rows:
+                            ncols = max(len(r) for r in blk.rows)
+                            col_w = (6.5 * inch) / max(ncols, 1)
+                            wrapped_rows = [
+                                [safe_para(r[c] if c < len(r) else "", hdr_cell_style if r_i == 0 else cell_style) for c in range(ncols)]
+                                for r_i, r in enumerate(blk.rows)
+                            ]
+                            t = Table(wrapped_rows, colWidths=[col_w] * ncols, repeatRows=1)
+                            t.setStyle(TableStyle([
+                                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#202420")),
+                                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F5F3EE")]),
+                                ("PADDING", (0, 0), (-1, -1), 5),
+                                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                            ]))
+                            story.append(t)
+                            story.append(Spacer(1, 0.12 * inch))
 
-            if valid_imgs:
-                story.append(Spacer(1, 0.12 * inch))
-                story.append(safe_para("Visuals &amp; Diagrams", h2_style))
-                for im in valid_imgs:
-                    cap = im.get("caption") or im.get("title")
-                    if cap:
-                        story.append(safe_para(f"<b>{cap}</b>", body_style))
-                    max_w = 6.2 * inch
-                    max_h = 4.2 * inch
-                    asp = float(im["width"]) / float(max(1, im["height"]))
-                    draw_w = max_w
-                    draw_h = draw_w / asp
-                    if draw_h > max_h:
-                        draw_h = max_h
-                        draw_w = draw_h * asp
-                    story.append(RLImage(im["path"], width=draw_w, height=draw_h))
-                    story.append(Spacer(1, 0.14 * inch))
+                if valid_imgs:
+                    story.append(Spacer(1, 0.12 * inch))
+                    story.append(safe_para("Visuals &amp; Diagrams", h2_style))
+                    for im in valid_imgs:
+                        cap = im.get("caption") or im.get("title")
+                        if cap:
+                            story.append(safe_para(f"<b>{cap}</b>", body_style))
+                        max_w = 6.2 * inch
+                        max_h = 4.2 * inch
+                        asp = float(im["width"]) / float(max(1, im["height"]))
+                        draw_w = max_w
+                        draw_h = draw_w / asp
+                        if draw_h > max_h:
+                            draw_h = max_h
+                            draw_w = draw_h * asp
+                        story.append(RLImage(im["path"], width=draw_w, height=draw_h))
+                        story.append(Spacer(1, 0.14 * inch))
 
-            doc = SimpleDocTemplate(str(path), pagesize=letter, title=sdoc.title)
-            doc.build(story)
+                doc = SimpleDocTemplate(str(path), pagesize=letter, title=sdoc.title)
+                doc.build(story)
+        finally:
+            self._cleanup_temp_web_images(valid_imgs)
 
         file_size = path.stat().st_size
 

@@ -142,8 +142,9 @@ _EDU_CODING_QA_RE = re.compile(
 
 _CONSEQUENTIAL_FILE_OR_SYSTEM_RE = re.compile(
     r"(?:\b(?:organize|rename|delete|remove|move|copy|zip|unzip|archive|clean\s+(?:\w+\s+)?up|list\s+files|read\s+file|"
-    r"save\s+(?:it\s+)?(?:to|as|into)|write\s+to\s+file|export\s+(?:to|as)|take\s+(?:a\s+)?screenshot)\b"
+    r"save\s+(?:it\s+|this\s+|that\s+|the\s+file\s+)?(?:to|in|on|onto|into|inside|as|at|locally)|write\s+to\s+file|export\s+(?:to|as)|take\s+(?:a\s+)?screenshot)\b"
     r"|\b(?:downloads|documents|desktop|workspace)\s+(?:folder|stuff|files?|directory)\b"
+    r"|\b(?:in|on|to|into|onto|inside)\s+(?:the\s+|my\s+)?(?:desktop|downloads|documents|workspace)\b"
     r"|\b(?:check|clean|sort|organize|inspect|manage|open)\s+.{0,25}\b(?:downloads|documents|desktop|files?|folder|directory)\b"
     r"|[A-Za-z]:\\[^\s\"']+)",
     re.IGNORECASE,
@@ -177,7 +178,7 @@ def _extract_clause_exclusions(clause_low: str) -> list[str]:
         excl.append("create_pdf")
     if re.search(r"\b(?:don'?t|do\s+not|never|avoid|skip|no|not|without|instead\s+of)\b.{0,35}\b(?:word|docx|\.docx)\b", clause_low):
         excl.append("create_docx")
-    if re.search(r"\b(?:don'?t|do\s+not|never|avoid|skip|no|not|without|instead\s+of)\b.{0,35}\b(?:powerpoint|pptx|\.pptx|slides?|presentation)\b", clause_low):
+    if re.search(r"\b(?:don'?t|do\s+not|never|avoid|skip|no|not|without|instead\s+of)\b.{0,35}(?:\b(?:powerpoint|pptx?|slides?|presentation)\b|\.(?:pptx?|ppt)\b)", clause_low):
         excl.append("create_pptx")
     if re.search(r"\b(?:don'?t|do\s+not|never|avoid|skip|no|not|without|instead\s+of)\b.{0,35}\b(?:excel|xlsx|\.xlsx|spreadsheet|workbook)\b", clause_low):
         excl.append("create_xlsx")
@@ -266,7 +267,8 @@ _REVERSAL_ACTION_RE = re.compile(
 )
 _FILE_OPERATE_RE = re.compile(
     r"\b(?:organize|duplicate|zip|unzip|archive|rename|move|copy|delete|remove|extract|clean\s+(?:\w+\s+)?up|"
-    r"list\s+files|read\s+file|save\s+(?:it\s+|results?\s+)?(?:to|as|into|locally)|write\s+to\s+file|export\s+(?:to|as))\b",
+    r"list\s+files|read\s+file|save\s+(?:it\s+|this\s+|that\s+|the\s+\w+\s+|results?\s+)?(?:to|in|on|onto|into|inside|as|at|locally)|write\s+to\s+file|export\s+(?:to|as))\b"
+    r"|\b(?:in|on|to|into|onto|inside)\s+(?:the\s+|my\s+)?(?:desktop|downloads)\b",
     re.IGNORECASE,
 )
 _CONCEPTUAL_IDIOM_RE = re.compile(
@@ -862,6 +864,34 @@ def detect_domain_ambiguity(command: str, context_text: str = "") -> tuple[bool,
     return False, "", ""
 
 
+def extract_requested_save_dir(command: str) -> str:
+    """
+    Resolve explicit user folder destinations in natural phrasing
+    (e.g. 'save it on the desktop', 'in my downloads', 'to Documents') -> canonical sandbox folder name or ''.
+    """
+    raw = str(command or "").strip().lower()
+    if not raw:
+        return ""
+    # Explicit drive path is handled downstream by Sandbox.resolve_safe_path
+    if re.search(r"[a-z]:\\", raw):
+        return ""
+    m = re.search(
+        r"(?:\b(?:save|put|write|store|export|keep|place|output|create|make)\b[^.!?\n]{0,48}\b(?:to|in|into|on|onto|inside|at)\s+(?:the\s+|my\s+)?(?P<f1>desktop|downloads|documents|workspace)(?:\s+(?:folder|directory))?\b"
+        r"|\b(?:on|in|onto|to)\s+(?:the\s+|my\s+)?(?P<f2>desktop|downloads)\b)",
+        raw,
+        re.IGNORECASE,
+    )
+    if not m:
+        return ""
+    folder = str(m.group("f1") or m.group("f2") or "").strip().lower()
+    return {
+        "desktop": "Desktop",
+        "downloads": "Downloads",
+        "documents": "Documents",
+        "workspace": "Workspace",
+    }.get(folder, "")
+
+
 def _has_explicit_office_creation_intent(
     cmd_l: str,
     has_attachments: bool = False,
@@ -889,8 +919,8 @@ def _has_explicit_office_creation_intent(
     ))
     explicit_output_phrase = bool(re.search(
         r"(?:\b(?:create|make|build|generate|prepare|draft|export|save|produce|convert)\b[^.!?\n]{0,40}"
-        r"\b(?:word|docx|powerpoint|presentation|pptx|excel|xlsx|pdf|slides|slide\s*deck|workbook|spreadsheet|report|document)\b"
-        r"|\b(?:save|export|write|output)\s+(?:it\s+|the\s+\w+\s+)?(?:as|to|into)\s+(?:a\s+)?(?:new\s+)?(?:pdf|word|docx|pptx|xlsx|powerpoint|spreadsheet)\b"
+        r"\b(?:word|docx|powerpoint|presentation|pptx?|excel|xlsx|pdf|slides|slide\s*deck|workbook|spreadsheet|report|document)\b"
+        r"|\b(?:save|export|write|output)\s+(?:it\s+|the\s+\w+\s+)?(?:as|to|in|on|into)\s+(?:a\s+)?(?:new\s+)?(?:pdf|word|docx|pptx?|xlsx|powerpoint|spreadsheet)\b"
         r"|\b(?:blank\s+word|revision\s+pdf|expense\s+tracker|pdf\s+document|word\s+document)\b)",
         eff_l,
     ))
@@ -921,8 +951,10 @@ def _has_explicit_office_creation_intent(
         "create_pptx" not in excl
         and "create_document" not in excl
         and bool(
-            re.search(r"\b(?:powerpoint|presentation|\.pptx|slide\s*deck|slides)\b", eff_l)
-            and (create_or_edit_verb or re.search(r"\b(?:\d+\s*[-\s]?\s*slides?|\.pptx)\b", eff_l))
+            (
+                re.search(r"\b(?:powerpoint|presentation|pptx?|slide\s*deck|slides)\b|\.(?:pptx?|ppt)\b", eff_l)
+            )
+            and (create_or_edit_verb or re.search(r"\b(?:\d+\s*[-\s]?\s*slides?|pptx?)\b|\.(?:pptx?|ppt)\b", eff_l))
             and not analysis_only_cue
         )
     )
@@ -939,10 +971,10 @@ def _has_explicit_office_creation_intent(
 
 def detect_document_request(command: str, has_attachments: bool = False) -> DocumentRequestSpec | None:
     """
-    Identify self-contained Word/PDF document creation or open-Word edit requests
-    that can be executed cleanly via the deterministic single-call pipeline
-    (skipping multi-turn ReAct tool-calling overhead).
-    Honors negations and explanatory clauses so 'Don't create a PDF. Explain it here.' never creates a PDF.
+    Identify self-contained Word, PDF, or PowerPoint creation (or open-Word edit) requests
+    that can execute cleanly via the deterministic direct document pipeline
+    (skipping multi-turn ReAct tool-calling overhead while resolving requested save folders).
+    Honors negations and explanatory clauses so 'Don't create a PDF. Explain it here.' never creates a file.
     """
     sem = analyze_command_semantics(command, has_attachments=has_attachments)
     cmd = sem["normalized"]
@@ -956,14 +988,14 @@ def detect_document_request(command: str, has_attachments: bool = False) -> Docu
     if re.search(
         r"\b(?:search|research|online|web|browser|youtube|url|http|organize|folder|directory|"
         r"compile|gcc|g\+\+|test\s+case|c\s+program|c\+\+\s+program|python\s+script|screenshot|whatsapp|"
-        r"excel|spreadsheet|powerpoint|presentation|slides|read|summarize\s+the\s+file|from\s+my|attached)\b"
-        r"|\.(?:xlsx|pptx)\b",
+        r"excel|spreadsheet|read|summarize\s+the\s+file|from\s+my|attached)\b"
+        r"|\.(?:xlsx)\b",
         cmd_l,
     ):
         return None
 
     create_or_edit_verb = bool(re.search(
-        r"\b(?:create|make|prepare|generate|draft|write|export|save|produce|convert|add|edit|append|update|insert|format|open)\b",
+        r"\b(?:create|make|build|prepare|generate|draft|write|export|save|produce|convert|add|edit|append|update|insert|format|open)\b",
         cmd_l,
     ))
     wants_word = (
@@ -980,31 +1012,56 @@ def detect_document_request(command: str, has_attachments: bool = False) -> Docu
             or re.search(r"\b(?:create|make|prepare|generate|draft)\s+(?:formatted\s+|detailed\s+|comprehensive\s+|short\s+)?(?:study\s+)?notes\b", cmd_l)
         )
     )
+    wants_ppt = (
+        "create_pptx" not in exclusions
+        and "create_document" not in exclusions
+        and bool(
+            (
+                re.search(r"\b(?:powerpoint|presentation|pptx?|slide\s*deck|slides)\b|\.(?:pptx?|ppt)\b", cmd_l)
+                and (create_or_edit_verb or re.search(r"\b(?:\d+\s*[-\s]?\s*slides?|pptx?)\b|\.(?:pptx?|ppt)\b", cmd_l))
+            )
+        )
+    )
     wants_pdf = (
         "create_pdf" not in exclusions
         and "create_document" not in exclusions
         and bool(re.search(r"\b(?:pdf\s+doc(?:ument)?|create\s+(?:a\s+)?pdf|save\s+as\s+pdf|export\s+(?:to|as)\s+pdf|generate\s+(?:a\s+)?pdf)\b", cmd_l) or (".pdf" in cmd_l and create_or_edit_verb))
     )
-    if not wants_word and not wants_pdf:
+    if not wants_word and not wants_pdf and not wants_ppt:
         return None
 
-    doc_type = "pdf" if (wants_pdf and not wants_word) else "docx"
+    doc_type = "pptx" if (wants_ppt and not wants_word and not wants_pdf) else ("pdf" if (wants_pdf and not wants_word) else "docx")
 
-    # Distinguish editing an already-open active Word document vs creating/opening a new blank one
+    # Distinguish editing an already-open active Word document vs creating/opening a new file
     edit_active_word = bool(
-        re.search(r"\b(?:currently\s+open|already\s+open|active\s+word|existing\s+open)\s+(?:word\s+)?doc(?:ument)?\b", cmd_l)
-        or (re.search(r"\b(?:into|to)\s+(?:my|the)\s+open\s+word\b", cmd_l))
-    ) and "blank" not in cmd_l
+        doc_type == "docx"
+        and (
+            re.search(r"\b(?:currently\s+open|already\s+open|active\s+word|existing\s+open)\s+(?:word\s+)?doc(?:ument)?\b", cmd_l)
+            or re.search(r"\b(?:into|to)\s+(?:my|the)\s+open\s+word\b", cmd_l)
+        )
+        and "blank" not in cmd_l
+    )
+
+    # Modify-slide revisions stay on modify_pptx_slide handler
+    if doc_type == "pptx" and re.search(r"\b(?:modify|edit|update|change|revise|replace)\s+slide\s+#?\d+\b", cmd_l):
+        return None
 
     open_app = bool(re.search(r"\b(?:open|launch|show|display)\b", cmd_l))
 
-    style = "notes"
-    if "report" in cmd_l:
-        style = "report"
-    elif "essay" in cmd_l:
-        style = "essay"
-    elif "summary" in cmd_l:
-        style = "summary"
+    slide_count: Optional[int] = None
+    if doc_type == "pptx":
+        m_sc = re.search(r"\b(\d+)\s*[-\s]?\s*slides?\b", cmd_l)
+        if m_sc:
+            slide_count = max(2, min(20, int(m_sc.group(1))))
+
+    style = "slides" if doc_type == "pptx" else "notes"
+    if doc_type != "pptx":
+        if "report" in cmd_l:
+            style = "report"
+        elif "essay" in cmd_l:
+            style = "essay"
+        elif "summary" in cmd_l:
+            style = "summary"
 
     length = "medium"
     if any(k in cmd_l for k in ("detailed", "comprehensive", "in-depth", "thorough", "complete", "monograph", "1500", "long")):
@@ -1012,35 +1069,49 @@ def detect_document_request(command: str, has_attachments: bool = False) -> Docu
     elif any(k in cmd_l for k in ("short", "brief", "concise", "quick")):
         length = "short"
 
-    # Extract explicit filename if provided (e.g. "named foo.docx" or "Documents/foo.docx")
+    save_dir = extract_requested_save_dir(command)
+
+    # Extract explicit filename if provided (e.g. "named foo.docx" or "Desktop/deck.pptx")
     filename_hint = ""
-    m_file = re.search(r"([A-Za-z0-9_\-./\\:]+\.(?:docx|pdf))\b", cmd, re.IGNORECASE)
+    m_file = re.search(r"([A-Za-z0-9_\-./\\:]+\.(?:docx|pdf|pptx?))\b", cmd, re.IGNORECASE)
     if m_file:
         filename_hint = m_file.group(1)
+        if filename_hint.lower().endswith(".ppt"):
+            filename_hint += "x"
+        if save_dir and not any(sep in filename_hint for sep in ("/", "\\", ":")):
+            filename_hint = f"{save_dir}/{filename_hint}"
 
-    # Extract clean topic text (strip explicit file paths and wrapper phrasing)
+    # Extract clean topic text (strip explicit file paths, save destinations, and wrapper phrasing)
     topic = cmd
-    if filename_hint:
+    if m_file:
         topic = re.sub(
-            rf"(?:\b(?:named|called|at|saved\s+(?:at|to|as)|to)\s+)?{re.escape(filename_hint)}\b",
+            rf"(?:\b(?:named|called|at|saved\s+(?:at|to|as)|to)\s+)?{re.escape(m_file.group(1))}\b",
             " ",
             topic,
             flags=re.IGNORECASE,
         )
     topic = re.sub(
-        r"^(?:can\s+you\s+|could\s+you\s+|please\s+)?(?:open|create|make|prepare|generate|write|draft)\s+",
+        r"\b(?:and\s+)?(?:save|put|store|write|export)\s+(?:it|this|that|the\s+file)?\s*"
+        r"(?:to|in|into|on|onto|inside|at)\s+(?:the\s+|my\s+)?(?:desktop|downloads|documents|workspace)(?:\s+(?:folder|directory))?\b",
+        " ",
+        topic,
+        flags=re.IGNORECASE,
+    )
+    topic = re.sub(r"\b(?:on|in|onto|to)\s+(?:the\s+|my\s+)?(?:desktop|downloads|documents)\b", " ", topic, flags=re.IGNORECASE)
+    topic = re.sub(
+        r"^(?:can\s+you\s+|could\s+you\s+|please\s+)?(?:open|create|make|build|prepare|generate|write|draft)\s+",
         "",
         topic,
         flags=re.IGNORECASE,
     )
     topic = re.sub(
-        r"\b(?:a\s+)?(?:microsoft\s+)?(?:word\s+)?(?:blank\s+)?(?:word\s+)?(?:document|doc|pdf|file)\b",
+        r"\b(?:a\s+)?(?:microsoft\s+)?(?:word\s+)?(?:blank\s+)?(?:word\s+)?(?:document|doc|pdf|powerpoint|presentation|slide\s*deck|slides|pptx?|file)\b",
         " ",
         topic,
         flags=re.IGNORECASE,
     )
     topic = re.sub(
-        r"\b(?:and\s+)?(?:inside\s+(?:the\s+)?(?:it|document)?\s*)?(?:add|write|put|include|create|generate)?\s*"
+        r"\b(?:and\s+)?(?:inside\s+(?:the\s+)?(?:it|document|slides|presentation)?\s*)?(?:add|write|put|include|create|generate)?\s*"
         r"(?:detailed|comprehensive|formatted|short|brief)?\s*(?:notes|report|summary|essay)?\s*"
         r"(?:for|on|about|regarding|of)?\b",
         " ",
@@ -1052,8 +1123,8 @@ def detect_document_request(command: str, has_attachments: bool = False) -> Docu
     if len(topic) < 3:
         topic = cmd.strip(" .?!")
 
-    wants_visuals = bool(
-        re.search(r"\b(?:with|including|include|add)\s+(?:\w+\s+){0,2}(?:diagrams?|charts?|graphs?|plots?|visuals?|figures?)\b", cmd_l)
+    wants_visuals = (doc_type == "pptx") or bool(
+        re.search(r"\b(?:with|including|include|add)\s+(?:\w+\s+){0,2}(?:diagrams?|charts?|graphs?|plots?|visuals?|figures?|images?|photos?|pictures?)\b", cmd_l)
     )
 
     return DocumentRequestSpec(
@@ -1063,8 +1134,10 @@ def detect_document_request(command: str, has_attachments: bool = False) -> Docu
         length=length,
         open_app=open_app,
         edit_active_word=edit_active_word,
+        slide_count=slide_count,
         filename_hint=filename_hint,
         wants_visuals=wants_visuals,
+        save_dir=save_dir,
     )
 
 
