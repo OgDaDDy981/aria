@@ -1036,6 +1036,9 @@ def api_chat():
                 "timings": res.timings,
                 "model": active_model,
                 "duration_ms": res.total_duration_ms,
+                "task_graph": list(getattr(res, "task_graph", []) or []),
+                "action_chips": list(getattr(res, "action_chips", []) or []),
+                "pending_clarification": res.pending_clarification if res.needs_clarification else {},
             }
             if early_ack:
                 msg_meta["render_ack"] = early_ack
@@ -1085,6 +1088,7 @@ def api_chat():
                     "cancelled": final_state == TaskState.CANCELLED,
                     "partial_success": final_state == TaskState.PARTIALLY_COMPLETED,
                     "needs_clarification": res.needs_clarification,
+                    "pending_clarification": res.pending_clarification if res.needs_clarification else {},
                     "summary": res.summary,
                     "final_output": task.final_output,
                     "error": msg_meta["error"],
@@ -1096,6 +1100,8 @@ def api_chat():
                     "response_mode": res.response_mode,
                     "timings": res.timings,
                     "duration_ms": res.total_duration_ms,
+                    "task_graph": list(getattr(res, "task_graph", []) or []),
+                    "action_chips": list(getattr(res, "action_chips", []) or []),
                 },
                 new_state=final_state,
                 current_operation=final_state.title(),
@@ -1241,6 +1247,36 @@ def api_task_snapshot(task_id: str):
     if rec:
         return jsonify({"success": True, "snapshot": rec})
     return jsonify({"success": False, "error": "Task not found"}), 404
+
+
+@app.route("/api/tasks/<task_id>/retry_step", methods=["POST"])
+def api_task_retry_step(task_id: str):
+    """Retry or revise a single failed/target sub-goal from saved checkpoints without re-running completed steps."""
+    data = request.json or {}
+    step_id = str(data.get("step_id") or "").strip()
+    edited_objective = str(data.get("edited_objective") or "").strip()
+    if not step_id:
+        return jsonify({"success": False, "error": "step_id is required."}), 400
+    rec = db.get_task_record(task_id)
+    if not rec:
+        return jsonify({"success": False, "error": "Task not found."}), 404
+    events: list[dict[str, Any]] = []
+    res = backend.orchestrator.retry_task_step(
+        task_id,
+        step_id,
+        edited_objective=edited_objective,
+        event_callback=events.append,
+    )
+    return jsonify({
+        "success": bool(res.success),
+        "summary": res.summary,
+        "final_output": res.final_output,
+        "error": res.error,
+        "artifacts": list(res.artifacts or []),
+        "task_graph": list(getattr(res, "task_graph", []) or []),
+        "verification": res.verification,
+        "events": events[-20:],
+    })
 
 
 @app.route("/api/cancel", methods=["POST"])
@@ -1690,10 +1726,10 @@ def api_code_run():
     if not code.strip():
         return jsonify({"success": False, "error": "No source code provided."}), 400
     raw_lang = str(data.get("language") or "python").lower().strip()
-    lang_map = {"py": "python", "python": "python", "c": "c", "c++": "cpp", "cpp": "cpp"}
+    lang_map = {"py": "python", "python": "python", "c": "c", "c++": "cpp", "cpp": "cpp", "ps1": "powershell", "powershell": "powershell"}
     lang = lang_map.get(raw_lang, "")
     if not lang:
-        return jsonify({"success": False, "unsupported": True, "error": f"Direct sandbox execution only supports Python, C, and C++ (got '{raw_lang}')."}), 400
+        return jsonify({"success": False, "unsupported": True, "error": f"Direct sandbox execution supports Python, C, C++, and PowerShell (got '{raw_lang}')."}), 400
 
     confirmed = bool(data.get("confirmed", False))
     vr = backend.security.validate_tool_call(
@@ -1711,7 +1747,7 @@ def api_code_run():
         })
 
     runner = CodeRunnerTool(backend.security.sandbox)
-    ext_map = {"python": ".py", "c": ".c", "cpp": ".cpp"}
+    ext_map = {"python": ".py", "c": ".c", "cpp": ".cpp", "powershell": ".ps1"}
     raw_name = str(data.get("filename") or "").strip()
     if raw_name:
         raw_name = Path(raw_name).name
@@ -2206,6 +2242,10 @@ def api_get_settings():
     prefs["unsplash_api_key_configured"] = bool(db.get_secret("unsplash_api_key", ""))
     prefs["models_detailed"] = backend.inference.get_installed_models_detailed()
     prefs["profiles"] = PERFORMANCE_PROFILES
+    prefs.setdefault("idle_unload_seconds", 0)
+    prefs.setdefault("auto_gpu_yield", True)
+    prefs.setdefault("browser_cdp_enabled", False)
+    prefs.setdefault("browser_cdp_url", "http://127.0.0.1:9222")
     return jsonify(prefs)
 
 
@@ -2837,6 +2877,79 @@ def api_artifact_save_text():
         return jsonify({"success": True, "path": str(p), "size": p.stat().st_size})
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route("/api/studio/revise_selection", methods=["POST"])
+def api_studio_revise_selection():
+    """Surgically revise ONLY a selected excerpt in Studio or a targeted slide/section on disk."""
+    data = request.json or {}
+    selection = str(data.get("selection") or "")
+    instruction = str(data.get("instruction") or "").strip()
+    before_ctx = str(data.get("before_context") or "")[-600:]
+    after_ctx = str(data.get("after_context") or "")[:600]
+    raw_path = str(data.get("file_path") or "").strip()
+    slide_num = data.get("slide_number")
+    section_title = str(data.get("section_title") or "").strip()
+
+    if not instruction:
+        return jsonify({"success": False, "error": "Revision instruction is required."}), 400
+    if not selection.strip() and not (raw_path and (slide_num or section_title)):
+        return jsonify({"success": False, "error": "Select a passage/block in Studio or specify slide/section."}), 400
+
+    # Targeted binary Office surgical edits when slide_number or section_title specified
+    if raw_path and raw_path.lower().endswith(".pptx") and slide_num:
+        from tools.office_suite import OfficeSuiteTool
+        suite = OfficeSuiteTool(backend.security.sandbox)
+        r = suite.execute({
+            "doc_type": "pptx",
+            "filename": raw_path,
+            "mode": "modify_slide",
+            "slide_number": int(slide_num),
+            "title": str(data.get("title") or f"Slide {slide_num}"),
+            "content": selection.strip() or instruction,
+        })
+        return jsonify({"success": bool(r.success), "output": r.output, "error": r.error, "data": r.data or {}})
+
+    if raw_path and raw_path.lower().endswith(".docx") and section_title:
+        from tools.office_suite import OfficeSuiteTool
+        suite = OfficeSuiteTool(backend.security.sandbox)
+        r = suite.execute({
+            "doc_type": "docx",
+            "filename": raw_path,
+            "mode": "modify_section",
+            "section_title": section_title,
+            "content": selection.strip() or instruction,
+        })
+        return jsonify({"success": bool(r.success), "output": r.output, "error": r.error, "data": r.data or {}})
+
+    sys_p = (
+        "You perform surgical in-place text/code/equation edits. Return ONLY the replacement text for the highlighted selection, "
+        "preserving indentation, Markdown/LaTeX delimiters, and surrounding voice cleanly without repeating context or adding preambles."
+    )
+    prompt = (
+        f"INSTRUCTION: {instruction}\n\n"
+        + (f"PRECEDING CONTEXT (do not output):\n{before_ctx}\n\n" if before_ctx else "")
+        + f"HIGHLIGHTED SELECTION TO REPLACE:\n<<<\n{selection}\n>>>\n\n"
+        + (f"FOLLOWING CONTEXT (do not output):\n{after_ctx}\n\n" if after_ctx else "")
+        + "Return ONLY the revised replacement for HIGHLIGHTED SELECTION."
+    )
+    resp = backend.inference.chat(
+        messages=[{"role": "user", "content": prompt}],
+        system_prompt=sys_p,
+        max_tokens=max(250, min(1400, len(selection) // 2 + 400)),
+        think=False,
+        requested_mode="quick",
+    )
+    if not resp.success:
+        return jsonify({"success": False, "error": resp.error or "Surgical revision inference failed."}), 502
+    revised = str(resp.text or "")
+    for fence in ("```markdown", "```python", "```c", "```cpp", "```"):
+        if revised.strip().startswith(fence) and "```" not in selection:
+            lines_f = revised.strip().splitlines()
+            if len(lines_f) >= 2 and lines_f[-1].strip() == "```":
+                revised = "\n".join(lines_f[1:-1])
+            break
+    return jsonify({"success": True, "revised_text": revised, "tokens_used": resp.tokens_used})
 
 
 @app.route("/api/vault/folders", methods=["GET", "POST"])

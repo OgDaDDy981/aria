@@ -320,7 +320,7 @@ class TaskContract:
     contract_id: str = field(default_factory=lambda: f"ctr-{uuid.uuid4().hex[:8]}")
 
     def __post_init__(self) -> None:
-        self.tool_budget = min(max(1, int(getattr(self, "tool_budget", 8) or 8)), 10)
+        self.tool_budget = min(max(1, int(getattr(self, "tool_budget", 8) or 8)), 8)
         if self.allowed_tools and len(self.allowed_tools) > self.tool_budget:
             self.allowed_tools = list(self.allowed_tools[: self.tool_budget])
 
@@ -411,7 +411,7 @@ class TaskContract:
             self.allowed_tools = [t for t in self.allowed_tools if t not in forbidden_set]
             allowed_set -= forbidden_set
 
-        self.tool_budget = min(max(1, int(getattr(self, "tool_budget", 8) or 8)), 10)
+        self.tool_budget = min(max(1, int(getattr(self, "tool_budget", 8) or 8)), 8)
         if self.allowed_tools and len(self.allowed_tools) > self.tool_budget:
             self.allowed_tools = list(self.allowed_tools[: self.tool_budget])
             allowed_set = set(self.allowed_tools)

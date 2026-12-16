@@ -361,8 +361,14 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             contract.context_references = list(context_refs)
             isolated_snippet = self._render_context_snippet_from_bundle(isolated_bundle)
 
+            env_hints = []
+            try:
+                if hasattr(db, "get_relevant_env_hints"):
+                    env_hints = db.get_relevant_env_hints(effective_command, limit=4)
+            except Exception:
+                env_hints = []
             att_ctx = str(att_bundle.get("context_text") or "")
-            reference_context = self._format_non_authoritative_context(isolated_bundle, att_ctx)
+            reference_context = self._format_non_authoritative_context(isolated_bundle, att_ctx, env_hints=env_hints)
             if clean_extra:
                 reference_context = (
                     f"{reference_context}\n\n"
@@ -382,6 +388,22 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             if (att_bundle.get("manifest") or {}).get("expected_items"):
                 contract.coverage = dict(att_bundle["manifest"])
             ctx.contract = contract
+
+            # Tier num_ctx deterministically once at task start (locked per task for KV-cache stability)
+            req_m_l = str(requested_mode or "auto").strip().lower()
+            is_heavy_ctx = (
+                len(effective_attachments) >= 2
+                or len(att_ctx) >= 2800
+                or contract.intent in (IntentCategory.COMBINED_WORKFLOW, IntentCategory.DOCUMENT_CREATION)
+                or len(effective_command.split()) >= 28
+            )
+            ctx.task_demand = (
+                "quick" if (req_m_l == "quick" and not effective_attachments and not contract.allowed_tools)
+                else ("heavy" if is_heavy_ctx else "normal")
+            )
+            p_cfg = self._inference_profile_dict(ctx.task_demand)
+            if p_cfg.get("num_ctx"):
+                ctx.locked_num_ctx = int(p_cfg["num_ctx"])
             logger.info(f"Contract [{contract.intent}/{contract.route_confidence}] for: {effective_command[:70]}", "ORCHESTRATOR")
             self._write_diagnostic_trace(
                 {
@@ -437,6 +459,54 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                 )
 
             # ── Fast Deterministic Paths (Zero LLM overhead) ──────────────────
+            if contract.fast_path.get("kind") == "deterministic_undo":
+                from safety.rollback import revert_rollback_op
+                latest_op = db.get_latest_undo() if hasattr(db, "get_latest_undo") else None
+                if not latest_op:
+                    ans = "There are no pending file operations to undo in the Rollback Journal."
+                    ok_u, err_u = True, ""
+                else:
+                    ok_u, msg_u = revert_rollback_op(latest_op)
+                    if ok_u and hasattr(db, "mark_undo_reverted"):
+                        db.mark_undo_reverted(str(latest_op.get("id") or ""))
+                    ans = f"Reverted: **{msg_u}**." if ok_u else f"Could not revert latest operation: {msg_u}"
+                    err_u = "" if ok_u else msg_u
+                self._push_activity(ctx, emit, "Reverted latest operation" if ok_u else "Rollback skipped", "completed" if ok_u else "failed")
+                dur = int((time.perf_counter() - t0) * 1000)
+                emit({"type": "final_answer", "content": ans})
+                return ExecutionResult(
+                    command=effective_command,
+                    success=ok_u,
+                    summary=ans,
+                    final_output=ans,
+                    error=err_u,
+                    total_duration_ms=dur,
+                    timings={"total_ms": dur, "inference_calls": 0},
+                    activity=list(ctx.activity),
+                    contract=contract.to_dict(),
+                    response_mode=contract.response_mode,
+                )
+
+            if contract.fast_path.get("kind") == "deterministic_routine":
+                r_name = str(contract.fast_path.get("routine_name") or effective_command).strip()
+                r_match = db.match_routine(r_name) if hasattr(db, "match_routine") else None
+                if not r_match and hasattr(db, "list_workflows"):
+                    for wf in db.list_workflows() or []:
+                        if r_name.lower() in str(wf.get("name") or "").lower():
+                            r_match = {"workflow": wf, "params": {}}
+                            break
+                if r_match and (r_match.get("workflow") or {}).get("steps"):
+                    done_replay, replay_res, _ = self._try_execute_procedural_routine(
+                        command=effective_command,
+                        match=r_match,
+                        ctx=ctx,
+                        contract=contract,
+                        rec_engine=rec_engine,
+                        emit=emit,
+                    )
+                    if done_replay and replay_res is not None:
+                        return replay_res
+
             if contract.fast_path.get("kind") in ("deterministic_time", "deterministic_math"):
                 ans = contract.fast_path["answer"]
                 dur = int((time.perf_counter() - t0) * 1000)
@@ -660,6 +730,35 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                 if contract.fast_path.get("kind") == "direct_document"
                 else None
             )
+            # ── Multi-Template Disambiguation Gate (Item 20) ─────────────────
+            if doc_spec is not None and contract.intent != IntentCategory.COMBINED_WORKFLOW:
+                m_tpl_ask = re.search(r"\busing\s+(?:the\s+|my\s+)?[\"']?([A-Za-z0-9_\-\s]{2,48}?)[\"']?\s+template\b", effective_command, re.IGNORECASE)
+                if m_tpl_ask and hasattr(db, "list_templates"):
+                    q_tpl = m_tpl_ask.group(1).strip().lower()
+                    all_tpls = [t for t in (db.list_templates(doc_type=doc_spec.doc_type) or []) if q_tpl in str(t.get("name") or "").lower()]
+                    exact_tpl = [t for t in all_tpls if str(t.get("name") or "").strip().lower() == q_tpl]
+                    if len(all_tpls) >= 2 and not exact_tpl:
+                        t_choices = [f"Use {t['name']} template" for t in all_tpls[:6] if t.get("name")]
+                        clar_msg = f"I found {len(all_tpls)} saved `{doc_spec.doc_type.upper()}` templates matching '{m_tpl_ask.group(1).strip()}'. Which one should I use?"
+                        emit({"type": "final_answer", "content": clar_msg})
+                        return ExecutionResult(
+                            command=effective_command,
+                            success=True,
+                            summary="Requested template selection.",
+                            final_output=clar_msg,
+                            needs_clarification=True,
+                            pending_clarification={
+                                "original_command": effective_command,
+                                "choices": t_choices,
+                                "attachments": effective_attachments,
+                                "formatting": contract.formatting,
+                                "constraints": dict(contract.constraints or {}),
+                            },
+                            total_duration_ms=int((time.perf_counter() - t0) * 1000),
+                            timings={"total_ms": int((time.perf_counter() - t0) * 1000), "inference_calls": 0},
+                            contract=contract.to_dict(),
+                            response_mode=ResponseMode.CLARIFICATION,
+                        )
             if doc_spec is not None and contract.intent != IntentCategory.COMBINED_WORKFLOW:
                 is_ambig, resolved_domain, clar_q = detect_domain_ambiguity(effective_command, combined_context)
                 if is_ambig:
@@ -747,6 +846,26 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                 )
                 if done_replay and replay_res is not None:
                     return replay_res
+
+            # ── Multi-Goal Task Graph Decomposition & Checkpointed Execution ──
+            from core.task_graph import decompose_compound_command
+            subgoals = decompose_compound_command(
+                effective_command,
+                has_attachments=bool(effective_attachments),
+                inference=self.inference if len(effective_command.split()) >= 22 else None,
+            )
+            if len(subgoals) >= 2:
+                return self._execute_task_graph(
+                    command=effective_command,
+                    subgoals=subgoals,
+                    ctx=ctx,
+                    attachments=effective_attachments,
+                    ctx_snippet=reference_context,
+                    rec_engine=rec_engine,
+                    emit=emit,
+                    contract=contract,
+                    history_messages=history_messages,
+                )
 
             # ── Autonomous Constrained Tool Loop ──────────────────────────────
             return self._run_autonomous_loop(
@@ -1086,7 +1205,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             if (contract is None or getattr(contract, "allow_unscoped_tools", False))
             else list(contract.allowed_tools)
         )
-        tool_schemas = self.tools.get_ollama_tools(scoped_names, contract=contract)
+        tool_schemas = self.tools.get_ollama_tools(scoped_names, contract=contract, include_request_tool=True)
 
         is_complex = len(command.split()) > 12 or any(k in command.lower() for k in ("and ", "then ", "compile", "research", "organize", "powerpoint", "spreadsheet", "word"))
         planned_steps = [p.to_dict() for p in contract.plan_steps] if (contract and contract.plan_steps) else (
@@ -1155,27 +1274,45 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     })
 
             emit({"type": "task_stage", "stage": "executing", "message": f"Planning next action (step {iteration})..." if iteration > 1 else "Analyzing task and selecting tools..."})
-            _loop_cfg = self._inference_profile_dict()
+            _loop_cfg = self._inference_profile_dict(ctx.task_demand, ctx.locked_num_ctx)
             _loop_budget = max(1024, int(_loop_cfg.get("num_ctx") or 4096) - min(2048, int(_loop_cfg.get("num_predict") or _loop_cfg.get("max_tokens") or 1200)) - 250)
-            est_toks = sum(max(8, (len(str(m.get("content") or "")) + len(str(m.get("tool_calls") or "")) + 3) // 4) for m in messages)
+            # Item 11 + Item 3: Preserve byte-identical append-only KV-cache prefix on crisp turns;
+            # fold older bulky observations (>650 chars) or when multi-step turns exceed 5 or approach budget.
+            tool_msgs = [m for m in messages if m.get("role") == "tool"]
+            tool_msg_cnt = len(tool_msgs)
+            older_bulky = any(len(str(m.get("content") or "")) > 650 for m in tool_msgs[:-1])
+            raw_est_toks = sum(max(8, (len(str(m.get("content") or "")) + len(str(m.get("tool_calls") or "")) + 3) // 4) for m in messages)
+            needs_fold = tool_msg_cnt > 1 and (older_bulky or tool_msg_cnt >= 5 or raw_est_toks > int(_loop_budget * 0.78))
+            folded_msgs = self._compact_tool_history(messages, keep_last=1) if needs_fold else list(messages)
+            est_toks = sum(max(8, (len(str(m.get("content") or "")) + len(str(m.get("tool_calls") or "")) + 3) // 4) for m in folded_msgs)
             if est_toks <= _loop_budget:
-                if iteration > 1:
+                if iteration > 1 and not needs_fold:
                     ctx.prefix_reused_turns += 1
-                # Preserve exact append-only message prefix so Ollama KV cache stays hot across turns
                 trimmed_messages = [
                     {k: v for k, v in m.items() if k not in ("_protected", "_truncatable")}
-                    for m in messages
+                    for m in folded_msgs
                 ]
             else:
-                compacted_msgs = self._compact_tool_history(messages, keep_last=2)
-                trimmed_messages = self._trim_messages(compacted_msgs, token_budget=_loop_budget)
+                trimmed_messages = self._trim_messages(folded_msgs, token_budget=_loop_budget)
 
             ctx.inference_calls += 1
+            import inspect
+            cwt_sig = inspect.signature(self.inference.chat_with_tools)
+            cwt_has_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in cwt_sig.parameters.values())
+            cwt_extra: dict[str, Any] = {}
+            for ek, ev in (
+                ("task_demand", ctx.task_demand),
+                ("num_ctx_override", ctx.locked_num_ctx),
+                ("requested_mode", str((contract.constraints or {}).get("requested_mode") or "auto") if contract else "auto"),
+            ):
+                if ev is not None and (cwt_has_kw or ek in cwt_sig.parameters):
+                    cwt_extra[ek] = ev
             resp = self.inference.chat_with_tools(
                 messages=trimmed_messages,
                 tools=tool_schemas,
                 complex_reasoning=False,
                 cancel_event=ctx.cancel_event,
+                **cwt_extra,
             )
             ctx.total_tokens += int(getattr(resp, "tokens_used", 0) or 0)
             ctx.prompt_tokens += int(getattr(resp, "prompt_tokens", 0) or 0)
@@ -1271,6 +1408,34 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                 if not isinstance(raw_args, dict):
                     raw_args = {}
 
+                # Item 12: On-demand tool discovery/loading without mutating static top system prompt prefix
+                if tool_name == "request_tool":
+                    req_q = str(raw_args.get("query") or "").strip()
+                    already = {s["function"]["name"] for s in tool_schemas if isinstance(s, dict) and "function" in s}
+                    discovered = self.tools.discover_tools(req_q, exclude=already, limit=2)
+                    loaded_msgs: list[str] = []
+                    cur_names = list(scoped_names) if scoped_names is not None else sorted(self.tools.list_tools())
+                    for dt in discovered:
+                        if dt not in cur_names:
+                            if len(cur_names) >= 7:
+                                cur_names = cur_names[-6:] + [dt]
+                            else:
+                                cur_names.append(dt)
+                        if contract is not None and dt not in contract.allowed_tools and dt not in (contract.forbidden_tools or []):
+                            contract.allowed_tools.append(dt)
+                        spec_d = self.tools.get_tool_spec(dt)
+                        if spec_d:
+                            loaded_msgs.append(f"{dt}: {spec_d.description} (schema loaded into current tool slice)")
+                    scoped_names = cur_names
+                    tool_schemas = self.tools.get_ollama_tools(scoped_names, contract=contract, include_request_tool=True)
+                    reply_txt = (
+                        "Loaded tool(s) for active step (system prefix untouched):\n" + "\n".join(loaded_msgs)
+                        if loaded_msgs
+                        else f"No unregistered tool matched '{req_q}'. Registered tools: {', '.join(self.tools.list_tools())}"
+                    )
+                    messages.append({"role": "tool", "content": reply_txt})
+                    continue
+
                 if tool_name in blocked_tools:
                     err_msg = f"Tool '{tool_name}' stopped after repeated deterministic failures. Conclude or explain the failure."
                     messages.append({"role": "tool", "content": err_msg})
@@ -1287,7 +1452,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     last_call_sig = sig
                     repeat_count = 0
 
-                # Auto-inject full content, requested save directory, and visual enrichment on office_suite calls
+                # Auto-inject full content, validated metadata, requested save directory, and visual enrichment on office_suite calls
                 if tool_name == "office_suite":
                     if last_generated_content:
                         cand = str(raw_args.get("content") or "")
@@ -1296,14 +1461,25 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                         cand_wc = len(cand.split())
                         if (not cand or is_ph or (gen_wc >= 80 and cand_wc < 40)) and not raw_args.get("rows") and not raw_args.get("slides"):
                             raw_args["content"] = last_generated_content
-                    save_dir = str((contract.constraints or {}).get("save_directory") or "") if contract else ""
+                    cons = (contract.constraints or {}) if contract else {}
+                    save_dir = str(cons.get("save_directory") or "")
                     raw_fn = str(raw_args.get("filename") or "").strip()
                     if save_dir and raw_fn and not any(sep in raw_fn for sep in ("/", "\\", ":")):
                         raw_args["filename"] = f"{save_dir}/{raw_fn}"
+                    if cons.get("short_header") and not raw_args.get("short_header"):
+                        raw_args["short_header"] = cons["short_header"]
+                    if cons.get("slide_count") and not raw_args.get("slide_count"):
+                        raw_args["slide_count"] = cons["slide_count"]
+                    if cons.get("speaker_count") and not raw_args.get("speaker_count"):
+                        raw_args["speaker_count"] = cons["speaker_count"]
+                    if cons.get("duration_minutes") and not raw_args.get("duration_minutes"):
+                        raw_args["duration_minutes"] = cons["duration_minutes"]
                     if str(raw_args.get("doc_type") or "").lower() == "pptx" and not raw_args.get("image_queries") and not raw_args.get("images"):
-                        subj_q = str(raw_args.get("title") or (contract.subject if contract else "") or "").strip()
-                        if subj_q:
-                            raw_args["image_queries"] = [subj_q[:80]]
+                        from tools.web_images import build_grounded_visual_query
+                        clean_subj = str(cons.get("clean_title") or (contract.subject if contract else "") or raw_args.get("title") or "").strip()
+                        vk, vq = build_grounded_visual_query(clean_subj)
+                        if vq and vk != "none":
+                            raw_args["image_queries"] = [vq[:80]]
 
                 step_num = len(step_records) + 1
                 lbl_friendly = self._friendly_step_label(tool_name, raw_args)
@@ -1633,6 +1809,23 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
         if ctx.had_takeover:
             final_timings["resumed_from_takeover"] = True
         self._maybe_learn_procedural_routine(command, ctx, step_records, overall_ok)
+        # Item 14: Learn verified environment & recovery hints cleanly into SQLite
+        if overall_ok and hasattr(db, "save_env_hint"):
+            try:
+                for sr in step_records:
+                    if not sr.get("success"):
+                        continue
+                    t_nm = str(sr.get("tool_name") or "")
+                    dat = sr.get("data") if isinstance(sr.get("data"), dict) else {}
+                    if t_nm == "desktop_automation" and dat.get("exe") and sr.get("params", {}).get("app_name"):
+                        app_k = str(sr["params"]["app_name"]).strip().lower()
+                        db.save_env_hint("app_path", app_k, f"{app_k} opens via {dat['exe']}", metadata={"exe": dat["exe"]})
+                    elif t_nm in ("office_suite", "file_manager") and dat.get("file_path"):
+                        fp_p = Path(str(dat["file_path"]))
+                        if fp_p.parent.name in ("Desktop", "Documents", "Downloads"):
+                            db.save_env_hint("preferred_folder", fp_p.parent.name.lower(), f"Verified saving into {fp_p.parent}", metadata={"dir": str(fp_p.parent)})
+            except Exception:
+                pass
         if overall_ok and ctx.conversation_id and hasattr(db, "update_conversation_rolling_state"):
             try:
                 db.update_conversation_rolling_state(ctx.conversation_id, {
@@ -1645,6 +1838,8 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                 })
             except Exception:
                 pass
+        chips = list(ctx.action_chips or self._build_contextual_action_chips(out_text, ctx.contract, vrep.artifacts, list(ctx.components)))
+        ctx.action_chips = chips
         summary = vrep.summary if (vrep.checks or vrep.outcomes) else (out_text[:180] if overall_ok else "Task incomplete")
         err_text = "" if overall_ok else (explicit_error or "; ".join(vrep.failures) or "Task failed")
         emit({
@@ -1654,6 +1849,8 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             "artifacts": vrep.artifacts,
             "components": list(ctx.components),
             "activity": list(ctx.activity),
+            "action_chips": chips,
+            "task_graph": list(ctx.task_graph),
         })
         return ExecutionResult(
             command=command,
@@ -1685,6 +1882,224 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             activity=list(ctx.activity),
             contract=ctx.contract.to_dict() if ctx.contract else {},
             response_mode=ctx.contract.response_mode if ctx.contract else "",
+            task_graph=list(ctx.task_graph),
+            action_chips=chips,
+        )
+
+    @staticmethod
+    def _build_contextual_action_chips(
+        final_text: str,
+        contract: TaskContract | None,
+        artifacts: list[dict[str, Any]] | None,
+        components: list[dict[str, Any]] | None,
+    ) -> list[dict[str, Any]]:
+        """Generate 2 to 4 relevant one-tap contextual action chips beneath an assistant reply."""
+        chips: list[dict[str, Any]] = []
+        txt = str(final_text or "")
+        if not txt or len(txt.strip()) < 30:
+            return chips
+        arts = [a for a in (artifacts or []) if isinstance(a, dict)]
+        comps = [c for c in (components or []) if isinstance(c, dict)]
+
+        m_code = re.search(r"```(python|py|c|cpp|c\+\+|powershell|ps1)\n([\s\S]+?)```", txt, re.IGNORECASE)
+        if m_code:
+            lang_raw = m_code.group(1).lower()
+            lang_norm = "python" if lang_raw in ("python", "py") else ("powershell" if lang_raw in ("powershell", "ps1") else ("cpp" if lang_raw in ("cpp", "c++") else "c"))
+            chips.append({"id": "run_sandbox", "label": "Run in Sandbox", "action": "run_code", "language": lang_norm, "code": m_code.group(2)})
+
+        has_math = bool(re.search(r"\$\$[\s\S]+?\$\$|\$[^$\n]{2,80}\$", txt)) or (contract and contract.intent == IntentCategory.MATHEMATICAL_COMPUTATION)
+        if has_math and not any(c.get("type") in ("interactive_widget", "math_graph") for c in comps):
+            chips.append({"id": "plot_interactively", "label": "Plot Interactively", "action": "prompt", "prompt": "Plot the main equation from your previous response interactively in ARIA Canvas"})
+
+        if not arts and len(txt.split()) >= 45 and not (contract and contract.intent in (IntentCategory.BROWSER_OPERATION, IntentCategory.DESKTOP_OPERATION)):
+            chips.append({"id": "turn_into_ppt", "label": "Turn into PPT", "action": "prompt", "prompt": "Turn your previous response into a clean PowerPoint presentation"})
+            chips.append({"id": "save_as_pdf", "label": "Save as PDF", "action": "prompt", "prompt": "Save your previous response as a Studio PDF document"})
+            chips.append({"id": "export_word", "label": "Export to Word", "action": "prompt", "prompt": "Export your previous response as a formatted Word document"})
+        elif len(txt.split()) >= 45:
+            chips.append({"id": "open_studio", "label": "Edit in Studio", "action": "open_studio_markdown"})
+        return chips[:4]
+
+    def _execute_task_graph(
+        self,
+        *,
+        command: str,
+        subgoals: list[Any],
+        ctx: _ExecutionContext,
+        attachments: list[dict[str, Any]],
+        ctx_snippet: str,
+        rec_engine: RecoveryEngine,
+        emit: Callable[[dict[str, Any]], None],
+        contract: TaskContract,
+        history_messages: list[dict[str, str]] | None = None,
+        start_from_index: int = 1,
+    ) -> ExecutionResult:
+        """Execute a decomposed multi-goal task graph sequentially with checkpoints and single-step retry support."""
+        from core.task_graph import format_upstream_checkpoint_context
+
+        t0 = ctx.started_at
+        graph_dicts = [sg.to_dict() for sg in subgoals]
+        ctx.task_graph = graph_dicts
+
+        def _sync_graph() -> None:
+            ctx.task_graph = [sg.to_dict() for sg in subgoals]
+            if ctx.task_id and hasattr(db, "save_task_graph"):
+                db.save_task_graph(ctx.task_id, {"command": command, "subgoals": ctx.task_graph, "attachments": attachments})
+            emit({"type": "task_graph_update", "task_id": ctx.task_id, "subgoals": ctx.task_graph})
+
+        _sync_graph()
+        emit({"type": "plan_ready", "steps": [{"step": sg.index, "title": sg.title, "tool": (sg.tools[0] if sg.tools else "orchestrator")} for sg in subgoals]})
+
+        all_steps: list[dict[str, Any]] = []
+        collected_outputs: list[str] = []
+        last_err = ""
+        for sg in subgoals:
+            if sg.index < start_from_index and sg.status == "completed":
+                if sg.checkpoint.get("summary"):
+                    collected_outputs.append(f"**{sg.title}:** {sg.checkpoint['summary']}")
+                continue
+
+            if ctx.cancel_event.is_set() or not self._wait_if_paused(ctx, emit):
+                return self._finalize_result(command, ctx, all_steps, "", cancelled=True, emit=emit)
+
+            sg.status = "running"
+            sg.error = ""
+            _sync_graph()
+            self._push_activity(ctx, emit, f"Sub-goal {sg.index}/{len(subgoals)}: {sg.title}", "running")
+
+            cp_ctx = format_upstream_checkpoint_context(subgoals, sg.index)
+            sub_ctx_snippet = "\n\n".join(p for p in (ctx_snippet, cp_ctx) if p)
+            upstream_atts = list(attachments)
+            for prev_sg in subgoals[: sg.index - 1]:
+                for art in (prev_sg.checkpoint or {}).get("artifacts") or []:
+                    fp = str(art.get("file_path") or "")
+                    if fp and Path(fp).is_file() and not any(a.get("path") == fp for a in upstream_atts):
+                        upstream_atts.append({"name": Path(fp).name, "path": fp})
+
+            sub_contract = build_task_contract(
+                sg.objective,
+                context_text=sub_ctx_snippet,
+                attachments=upstream_atts,
+                inference_manager=self.inference,
+            )
+            # Enforce <= 8 relevant tools per sub-goal cleanly
+            if sg.tools and sub_contract.allowed_tools:
+                merged_tools = list(dict.fromkeys([t for t in sg.tools if t in sub_contract.allowed_tools] + list(sub_contract.allowed_tools)))[:8]
+                sub_contract.allowed_tools = merged_tools
+                sub_contract.tool_budget = min(8, len(merged_tools) or 8)
+
+            sub_ctx = _ExecutionContext(
+                task_id=f"{ctx.task_id}-{sg.id}",
+                conversation_id=ctx.conversation_id,
+                cancel_event=ctx.cancel_event,
+                pause_event=ctx.pause_event,
+                contract=sub_contract,
+                task_demand=ctx.task_demand,
+                locked_num_ctx=ctx.locked_num_ctx,
+                auth_ledger=ctx.auth_ledger,
+            )
+            doc_sp = sub_contract.fast_path.get("spec") if sub_contract.fast_path.get("kind") == "direct_document" else None
+            st_sg = time.perf_counter()
+            if doc_sp is not None:
+                sub_res = self._execute_direct_document_pipeline(sg.objective, doc_sp, sub_ctx, sub_ctx_snippet, rec_engine, emit)
+            elif not sub_contract.allowed_tools and sub_contract.intent not in (IntentCategory.COMBINED_WORKFLOW,):
+                sub_res = self._execute_streaming_chat_or_canvas(sg.objective, sub_contract, sub_ctx, sub_ctx_snippet, emit=emit, history_messages=history_messages)
+            else:
+                sub_res = self._run_autonomous_loop(
+                    sg.objective, sub_ctx, upstream_atts, sub_ctx_snippet, rec_engine, emit,
+                    contract=sub_contract, history_messages=history_messages,
+                )
+            sg.duration_ms = int((time.perf_counter() - st_sg) * 1000)
+            ctx.inference_calls += sub_ctx.inference_calls
+            ctx.total_tokens += sub_ctx.total_tokens
+            ctx.components.extend(sub_res.components or [])
+            for sr in (sub_res.steps or []):
+                sr_copy = dict(sr)
+                sr_copy["step_number"] = len(all_steps) + 1
+                all_steps.append(sr_copy)
+
+            if sub_res.cancelled:
+                sg.status = "failed"
+                sg.error = "Cancelled"
+                _sync_graph()
+                return self._finalize_result(command, ctx, all_steps, "", cancelled=True, emit=emit)
+
+            if sub_res.success:
+                sg.status = "completed"
+                sg.checkpoint = {
+                    "artifacts": list(sub_res.artifacts or []),
+                    "summary": str(sub_res.summary or "")[:240],
+                    "output_excerpt": str(sub_res.final_output or "")[:600],
+                }
+                if sub_res.final_output:
+                    collected_outputs.append(f"### Step {sg.index}: {sg.title}\n{sub_res.final_output}")
+                self._push_activity(ctx, emit, f"Sub-goal {sg.index}/{len(subgoals)}: {sg.title}", "completed")
+            else:
+                sg.status = "failed"
+                sg.error = str(sub_res.error or "Sub-goal failed")[:300]
+                last_err = sg.error
+                self._push_activity(ctx, emit, f"Sub-goal {sg.index}/{len(subgoals)}: {sg.title}", "failed", sg.error)
+                _sync_graph()
+                partial_ans = "\n\n".join(collected_outputs) + f"\n\n> **Paused at Step {sg.index} ({sg.title}):** {sg.error}. Use **Retry Step {sg.index}** without re-running completed earlier steps."
+                return self._finalize_result(command, ctx, all_steps, partial_ans.strip(), emit=emit, explicit_error=sg.error)
+            _sync_graph()
+
+        final_graph_out = "\n\n".join(collected_outputs).strip() or "All sub-goals completed and verified."
+        return self._finalize_result(
+            command, ctx, all_steps, final_graph_out, emit=emit,
+            timings={"total_ms": int((time.perf_counter() - t0) * 1000), "inference_calls": ctx.inference_calls, "tokens_used": ctx.total_tokens},
+        )
+
+    def retry_task_step(
+        self,
+        task_id: str,
+        step_id: str,
+        *,
+        edited_objective: str = "",
+        event_callback: Optional[Callable[[dict[str, Any]], None]] = None,
+    ) -> ExecutionResult:
+        """Retry/edit a single failed/target sub-goal from saved checkpoints without re-running earlier completed steps."""
+        from core.task_graph import SubGoal
+
+        rec = db.get_task_record(task_id) if hasattr(db, "get_task_record") else None
+        tg = (rec or {}).get("task_graph") or {}
+        raw_sgs = list(tg.get("subgoals") or [])
+        if not raw_sgs:
+            return ExecutionResult(command="", success=False, error=f"No task graph checkpoint saved for task '{task_id}'.")
+
+        subgoals = [SubGoal(**item) for item in raw_sgs]
+        target = next((sg for sg in subgoals if sg.id == step_id or str(sg.index) == str(step_id)), None)
+        if target is None:
+            return ExecutionResult(command=str(tg.get("command") or ""), success=False, error=f"Sub-goal '{step_id}' not found.")
+
+        if edited_objective.strip():
+            target.objective = edited_objective.strip()
+            target.title = edited_objective.strip()[:64]
+        for sg in subgoals:
+            if sg.index >= target.index:
+                sg.status = "pending"
+                sg.error = ""
+                sg.checkpoint = {}
+
+        orig_cmd = str(tg.get("command") or rec.get("command") or target.objective)
+        atts = list(tg.get("attachments") or [])
+        ctx = _ExecutionContext(
+            task_id=task_id,
+            conversation_id=str((rec or {}).get("conversation_id") or ""),
+            cancel_event=threading.Event(),
+            pause_event=threading.Event(),
+            contract=build_task_contract(orig_cmd, attachments=atts, inference_manager=self.inference),
+        )
+        emit = event_callback or (lambda _e: None)
+        return self._execute_task_graph(
+            command=orig_cmd,
+            subgoals=subgoals,
+            ctx=ctx,
+            attachments=atts,
+            ctx_snippet="",
+            rec_engine=RecoveryEngine(self.inference),
+            emit=emit,
+            contract=ctx.contract,
+            start_from_index=target.index,
         )
 
 

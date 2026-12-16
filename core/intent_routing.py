@@ -594,7 +594,7 @@ def classify_intent(command: str, has_attachments: bool = False) -> IntentDecisi
             },
         )
 
-    # 2. Deterministic Arithmetic (zero AI)
+    # 2. Deterministic Arithmetic & Physical Unit Conversions (zero AI)
     math_candidate = re.sub(
         r"^(?:please\s+)?(?:calculate|compute|eval(?:uate)?|calc|what\s+is)\s+",
         "",
@@ -610,6 +610,49 @@ def classify_intent(command: str, has_attachments: bool = False) -> IntentDecisi
                 "answer": f"`{math_candidate}` = **{val}**",
                 "route_confidence": RouteConfidence.HIGH_DETERMINISTIC,
             },
+        )
+    if (
+        not has_attachments
+        and not sem["explanatory_text"]
+        and re.match(r"^(?:please\s+)?(?:convert\s+|what\s+is\s+)?-?\d+(?:\.\d+)?\s*[A-Za-z°/]+\s+(?:to|in|into|as)\s+[A-Za-z°/]+\??$", cmd, re.IGNORECASE)
+    ):
+        from core.math_verifier import convert_units_query
+        u_res = convert_units_query(cmd)
+        if u_res is not None:
+            return IntentDecision(
+                kind="deterministic_math",
+                payload={
+                    "expression": cmd,
+                    "answer": u_res["fast_path_answer"],
+                    "route_confidence": RouteConfidence.HIGH_DETERMINISTIC,
+                },
+            )
+
+    # 2b. Deterministic Undo / Rollback Fast Path (zero AI)
+    if (
+        not has_attachments
+        and "undo" not in exclusions
+        and re.fullmatch(
+            r"(?:please\s+)?(?:undo|revert|rollback|roll\s+back)\s+(?:the\s+|my\s+)?(?:last|latest|previous)\s+(?:file\s+)?(?:move|change|edit|operation|action|organize|overwrite)s?",
+            aff.strip(" .!?"),
+            re.IGNORECASE,
+        )
+    ):
+        return IntentDecision(
+            kind="deterministic_undo",
+            payload={"route_confidence": RouteConfidence.HIGH_DETERMINISTIC},
+        )
+
+    # 2c. Deterministic Named Routine Launch (zero AI)
+    m_rout = re.fullmatch(
+        r"(?:please\s+)?(?:run|execute|replay|start)\s+(?:the\s+)?(?:saved\s+)?(?:routine|workflow)\s+[\"'`]?([^\"'`\n]{2,80})[\"'`]?",
+        aff.strip(" .!?"),
+        re.IGNORECASE,
+    )
+    if m_rout and not has_attachments:
+        return IntentDecision(
+            kind="deterministic_routine",
+            payload={"routine_name": m_rout.group(1).strip(), "route_confidence": RouteConfidence.HIGH_DETERMINISTIC},
         )
 
     # 3. Deterministic System Diagnostics (zero AI)
@@ -998,6 +1041,21 @@ def detect_document_request(command: str, has_attachments: bool = False) -> Docu
         r"\b(?:create|make|build|prepare|generate|draft|write|export|save|produce|convert|add|edit|append|update|insert|format|open)\b",
         cmd_l,
     ))
+    wants_ppt = (
+        "create_pptx" not in exclusions
+        and "create_document" not in exclusions
+        and bool(
+            (
+                re.search(r"\b(?:powerpoint|presentation|pptx?|slide\s*deck|pitch\s*deck|slides)\b|\.(?:pptx?|ppt)\b", cmd_l)
+                and (create_or_edit_verb or re.search(r"\b(?:\d+\s*[-\s]?\s*slides?|pptx?)\b|\.(?:pptx?|ppt)\b", cmd_l))
+            )
+        )
+    )
+    wants_pdf = (
+        "create_pdf" not in exclusions
+        and "create_document" not in exclusions
+        and bool(re.search(r"\b(?:pdf\s+doc(?:ument)?|create\s+(?:a\s+)?pdf|save\s+as\s+pdf|export\s+(?:to|as)\s+pdf|generate\s+(?:a\s+)?pdf)\b", cmd_l) or (".pdf" in cmd_l and create_or_edit_verb))
+    )
     wants_word = (
         "create_docx" not in exclusions
         and "create_document" not in exclusions
@@ -1009,23 +1067,17 @@ def detect_document_request(command: str, has_attachments: bool = False) -> Docu
                 )
                 and create_or_edit_verb
             )
-            or re.search(r"\b(?:create|make|prepare|generate|draft)\s+(?:formatted\s+|detailed\s+|comprehensive\s+|short\s+)?(?:study\s+)?notes\b", cmd_l)
-        )
-    )
-    wants_ppt = (
-        "create_pptx" not in exclusions
-        and "create_document" not in exclusions
-        and bool(
-            (
-                re.search(r"\b(?:powerpoint|presentation|pptx?|slide\s*deck|slides)\b|\.(?:pptx?|ppt)\b", cmd_l)
-                and (create_or_edit_verb or re.search(r"\b(?:\d+\s*[-\s]?\s*slides?|pptx?)\b|\.(?:pptx?|ppt)\b", cmd_l))
+            or re.search(r"\b(?:create|make|prepare|generate|draft|write)\s+(?:a|an|me)?\s*(?:[\w\-]+\s+){0,3}(?:study\s+notes|notes)\b", cmd_l)
+            or (
+                not wants_ppt
+                and not wants_pdf
+                and not re.search(r"\b(?:bug|error|crash|test|status|incident|progress)\s+report\b", cmd_l)
+                and re.search(
+                    r"\b(?:create|make|build|prepare|generate|draft|write)\s+(?:a|an|me)?\s*(?:[\w\-]+\s+){0,4}(?:report|study\s+guide|whitepaper|proposal|memo|brief)\b",
+                    cmd_l,
+                )
             )
         )
-    )
-    wants_pdf = (
-        "create_pdf" not in exclusions
-        and "create_document" not in exclusions
-        and bool(re.search(r"\b(?:pdf\s+doc(?:ument)?|create\s+(?:a\s+)?pdf|save\s+as\s+pdf|export\s+(?:to|as)\s+pdf|generate\s+(?:a\s+)?pdf)\b", cmd_l) or (".pdf" in cmd_l and create_or_edit_verb))
     )
     if not wants_word and not wants_pdf and not wants_ppt:
         return None
@@ -1048,11 +1100,16 @@ def detect_document_request(command: str, has_attachments: bool = False) -> Docu
 
     open_app = bool(re.search(r"\b(?:open|launch|show|display)\b", cmd_l))
 
+    from core.doc_formatting import build_validated_document_metadata, extract_document_numerics
+
+    numerics = extract_document_numerics(cmd)
     slide_count: Optional[int] = None
-    if doc_type == "pptx":
-        m_sc = re.search(r"\b(\d+)\s*[-\s]?\s*slides?\b", cmd_l)
-        if m_sc:
-            slide_count = max(2, min(20, int(m_sc.group(1))))
+    if doc_type == "pptx" and numerics.get("slide_count") is not None:
+        slide_count = max(2, min(30, int(numerics["slide_count"])))
+    page_count: Optional[int] = numerics.get("page_count")
+    speaker_count: Optional[int] = numerics.get("speaker_count")
+    duration_minutes: Optional[int] = numerics.get("duration_minutes")
+    example_count: Optional[int] = numerics.get("example_count")
 
     style = "slides" if doc_type == "pptx" else "notes"
     if doc_type != "pptx":
@@ -1064,7 +1121,11 @@ def detect_document_request(command: str, has_attachments: bool = False) -> Docu
             style = "summary"
 
     length = "medium"
-    if any(k in cmd_l for k in ("detailed", "comprehensive", "in-depth", "thorough", "complete", "monograph", "1500", "long")):
+    if (
+        any(k in cmd_l for k in ("detailed", "comprehensive", "in-depth", "thorough", "complete", "monograph", "1500", "long"))
+        or (page_count is not None and page_count >= 4)
+        or (example_count is not None and example_count >= 3)
+    ):
         length = "long"
     elif any(k in cmd_l for k in ("short", "brief", "concise", "quick")):
         length = "short"
@@ -1081,47 +1142,14 @@ def detect_document_request(command: str, has_attachments: bool = False) -> Docu
         if save_dir and not any(sep in filename_hint for sep in ("/", "\\", ":")):
             filename_hint = f"{save_dir}/{filename_hint}"
 
-    # Extract clean topic text (strip explicit file paths, save destinations, and wrapper phrasing)
-    topic = cmd
-    if m_file:
-        topic = re.sub(
-            rf"(?:\b(?:named|called|at|saved\s+(?:at|to|as)|to)\s+)?{re.escape(m_file.group(1))}\b",
-            " ",
-            topic,
-            flags=re.IGNORECASE,
-        )
-    topic = re.sub(
-        r"\b(?:and\s+)?(?:save|put|store|write|export)\s+(?:it|this|that|the\s+file)?\s*"
-        r"(?:to|in|into|on|onto|inside|at)\s+(?:the\s+|my\s+)?(?:desktop|downloads|documents|workspace)(?:\s+(?:folder|directory))?\b",
-        " ",
-        topic,
-        flags=re.IGNORECASE,
+    meta = build_validated_document_metadata(
+        cmd,
+        doc_type=doc_type,
+        style=style,
+        explicit_title="",
+        save_dir=save_dir,
     )
-    topic = re.sub(r"\b(?:on|in|onto|to)\s+(?:the\s+|my\s+)?(?:desktop|downloads|documents)\b", " ", topic, flags=re.IGNORECASE)
-    topic = re.sub(
-        r"^(?:can\s+you\s+|could\s+you\s+|please\s+)?(?:open|create|make|build|prepare|generate|write|draft)\s+",
-        "",
-        topic,
-        flags=re.IGNORECASE,
-    )
-    topic = re.sub(
-        r"\b(?:a\s+)?(?:microsoft\s+)?(?:word\s+)?(?:blank\s+)?(?:word\s+)?(?:document|doc|pdf|powerpoint|presentation|slide\s*deck|slides|pptx?|file)\b",
-        " ",
-        topic,
-        flags=re.IGNORECASE,
-    )
-    topic = re.sub(
-        r"\b(?:and\s+)?(?:inside\s+(?:the\s+)?(?:it|document|slides|presentation)?\s*)?(?:add|write|put|include|create|generate)?\s*"
-        r"(?:detailed|comprehensive|formatted|short|brief)?\s*(?:notes|report|summary|essay)?\s*"
-        r"(?:for|on|about|regarding|of)?\b",
-        " ",
-        topic,
-        flags=re.IGNORECASE,
-    )
-    topic = re.sub(r"\btopic\b\s*[?!.]*$", "", topic, flags=re.IGNORECASE)
-    topic = re.sub(r"\s+", " ", topic).strip(" .?!,:;-")
-    if len(topic) < 3:
-        topic = cmd.strip(" .?!")
+    topic = meta.clean_title
 
     wants_visuals = (doc_type == "pptx") or bool(
         re.search(r"\b(?:with|including|include|add)\s+(?:\w+\s+){0,2}(?:diagrams?|charts?|graphs?|plots?|visuals?|figures?|images?|photos?|pictures?)\b", cmd_l)
@@ -1138,6 +1166,13 @@ def detect_document_request(command: str, has_attachments: bool = False) -> Docu
         filename_hint=filename_hint,
         wants_visuals=wants_visuals,
         save_dir=save_dir,
+        clean_title=meta.clean_title,
+        short_header=meta.short_header,
+        filename_stem=meta.filename_stem,
+        page_count=page_count,
+        speaker_count=speaker_count,
+        duration_minutes=duration_minutes,
+        example_count=example_count,
     )
 
 
@@ -1165,40 +1200,19 @@ def generate_smart_filename(
     style: str = "",
 ) -> str:
     """
-    Build a clean, concise, Windows-safe descriptive filename from document title/topic.
-    Never emits awkward command fragments like 'word_then_a_blanked_notes.docx'.
+    Build a clean, concise, Windows-safe descriptive filename (<= 48 char stem) from validated metadata.
+    Never leaks raw command instructions or clips arbitrarily mid-word.
     """
+    from core.doc_formatting import make_clean_filename_stem
+
     ext = "." + str(doc_type or "docx").lstrip(".").lower()
-    raw_src = (title or "").strip()
-    if not raw_src or raw_src.lower() in ("document", "notes", "presentation", "spreadsheet", "report", "title"):
-        raw_src = topic or "Document"
-
-    # Keep before subtitle colon if crisp, else take primary clause
-    primary = raw_src.split(":", 1)[0].strip() if len(raw_src.split(":", 1)[0].split()) >= 2 else raw_src
-    tokens = re.findall(r"[A-Za-z0-9]+", primary)
-    st = (style or "").lower()
-    style_nouns = {"notes", "note", "report", "summary", "essay", "guide"} if st in ("notes", "report", "summary", "guide") else set()
-    meaningful = [t for t in tokens if t.lower() not in _FILENAME_FILLER and t.lower() not in style_nouns and len(t) > 1]
-    if not meaningful:
-        meaningful = [t for t in tokens if t.lower() not in _FILENAME_FILLER and len(t) > 1][:5] or [t for t in tokens if len(t) > 1][:5] or ["Document"]
-
-    words_out: list[str] = []
-    for t in meaningful[:6]:
-        words_out.append(t if t.isupper() and len(t) <= 5 else t.capitalize())
-
-    suffix_tag = ""
-    if st in ("notes", "report", "summary", "guide") and not any(w.lower() in st or st in w.lower() for w in words_out):
-        suffix_tag = f"_{st.capitalize()}"
-    elif doc_type == "pptx" and "presentation" not in "_".join(words_out).lower():
-        suffix_tag = "_Presentation"
-
-    stem = "_".join(words_out) + suffix_tag
-    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", stem).strip("._ ")
-    if len(stem) > 54:
-        parts = stem[:54].rsplit("_", 1)
-        stem = parts[0] if len(parts[0]) >= 12 else stem[:54].rstrip("_")
-    if stem.upper() in _WINDOWS_RESERVED_NAMES or not stem:
-        stem = f"ARIA_{stem or 'Document'}"
+    stem = make_clean_filename_stem(
+        title or "",
+        topic=topic or "",
+        doc_type=doc_type,
+        style=style,
+        max_chars=48,
+    )
     return f"{stem}{ext}"
 
 

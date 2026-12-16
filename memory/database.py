@@ -614,6 +614,19 @@ class AriaDatabase:
                     updated_at REAL NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS env_hints (
+                    id TEXT PRIMARY KEY,
+                    category TEXT NOT NULL,
+                    hint_key TEXT NOT NULL,
+                    hint_text TEXT NOT NULL,
+                    metadata_json TEXT DEFAULT '{}',
+                    confidence REAL DEFAULT 0.8,
+                    use_count INTEGER DEFAULT 1,
+                    last_used_at REAL NOT NULL,
+                    created_at REAL NOT NULL,
+                    UNIQUE(category, hint_key)
+                );
+
                 CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
                     INSERT INTO memories_fts(rowid, category, key, content)
                     VALUES (new.id, new.category, new.key, new.content);
@@ -665,6 +678,7 @@ class AriaDatabase:
             self._ensure_column(conn, "tasks", "current_operation", "TEXT DEFAULT ''")
             self._ensure_column(conn, "tasks", "verification_json", "TEXT DEFAULT '{}'")
             self._ensure_column(conn, "tasks", "timings_json", "TEXT DEFAULT '{}'")
+            self._ensure_column(conn, "tasks", "task_graph_json", "TEXT DEFAULT '{}'")
             self._ensure_column(conn, "messages", "conversation_id", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "messages", "task_id", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "messages", "metadata_json", "TEXT DEFAULT '{}'")
@@ -1393,7 +1407,7 @@ class AriaDatabase:
             if not row:
                 return None
             td = dict(row)
-            for jf, key_out in (("plan_json", "plan"), ("verification_json", "verification"), ("timings_json", "timings")):
+            for jf, key_out in (("plan_json", "plan"), ("verification_json", "verification"), ("timings_json", "timings"), ("task_graph_json", "task_graph")):
                 try:
                     td[key_out] = json.loads(td.pop(jf, "{}") or "{}")
                 except Exception:
@@ -3266,6 +3280,87 @@ class AriaDatabase:
         with self._lock, self._connect() as conn:
             cur = conn.execute("DELETE FROM mcp_servers WHERE id = ? OR name = ?", (server_id, server_id))
             return cur.rowcount > 0
+
+    # ── Task Graph Persistence & Environment Hint Memory ("Learn Your Laptop") ─
+
+    def save_task_graph(self, task_id: str, task_graph: dict[str, Any]) -> None:
+        if not task_id:
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO tasks(id, command, status, created_at) VALUES (?, '', 'EXECUTING', ?)",
+                (task_id, time.time()),
+            )
+            conn.execute(
+                "UPDATE tasks SET task_graph_json = ? WHERE id = ?",
+                (redact_sensitive(json.dumps(task_graph or {}, default=str, ensure_ascii=False)), task_id),
+            )
+
+    def save_env_hint(
+        self,
+        category: str,
+        hint_key: str,
+        hint_text: str,
+        *,
+        metadata: dict[str, Any] | None = None,
+        confidence: float = 0.85,
+    ) -> str:
+        cat = str(category or "general").strip().lower()[:40]
+        hkey = str(hint_key or "").strip().lower()[:120]
+        htext = redact_sensitive(str(hint_text or "").strip())[:360]
+        if not hkey or not htext:
+            return ""
+        now = time.time()
+        hid = f"eh-{uuid.uuid5(uuid.NAMESPACE_OID, f'{cat}:{hkey}').hex[:10]}"
+        meta_s = redact_sensitive(json.dumps(metadata or {}, default=str, ensure_ascii=False))[:1200]
+        conf = max(0.1, min(1.0, float(confidence or 0.8)))
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO env_hints(id, category, hint_key, hint_text, metadata_json, confidence, use_count, last_used_at, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+                ON CONFLICT(category, hint_key) DO UPDATE SET
+                    hint_text = excluded.hint_text,
+                    metadata_json = excluded.metadata_json,
+                    confidence = MIN(1.0, MAX(env_hints.confidence, excluded.confidence)),
+                    use_count = env_hints.use_count + 1,
+                    last_used_at = excluded.last_used_at
+                """,
+                (hid, cat, hkey, htext, meta_s, conf, now, now),
+            )
+        return hid
+
+    def get_relevant_env_hints(self, query: str = "", *, category: str = "", limit: int = 4) -> list[dict[str, Any]]:
+        q_tokens = {
+            t.lower()
+            for t in re.findall(r"[A-Za-z0-9_.\-]{3,}", str(query or ""))
+            if t.lower() not in {"the", "and", "for", "with", "from", "into", "this", "that", "open", "run", "save"}
+        }
+        with self._lock, self._connect() as conn:
+            if category:
+                rows = conn.execute(
+                    "SELECT * FROM env_hints WHERE category = ? ORDER BY confidence DESC, last_used_at DESC LIMIT 60",
+                    (category.strip().lower(),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM env_hints ORDER BY confidence DESC, last_used_at DESC LIMIT 80"
+                ).fetchall()
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["metadata"] = json.loads(d.pop("metadata_json") or "{}")
+            except Exception:
+                d["metadata"] = {}
+            blob = f"{d.get('category', '')} {d.get('hint_key', '')} {d.get('hint_text', '')}".lower()
+            overlap = sum(1 for tk in q_tokens if tk in blob)
+            if q_tokens and overlap == 0:
+                continue
+            score = (overlap * 2.5) + float(d.get("confidence", 0.8) or 0.8) + min(1.0, float(d.get("use_count", 1) or 1) * 0.08)
+            scored.append((score, d))
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [d for _, d in scored[:max(1, int(limit or 4))]]
 
 
 db = AriaDatabase()

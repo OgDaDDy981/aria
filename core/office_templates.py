@@ -113,10 +113,19 @@ def _is_protected_shape(shape: Any, slide_idx: int, protected_zones: list[dict[s
     return False
 
 
-def _set_shape_text_preserving_style(shape: Any, lines: list[str]) -> None:
-    """Write text/bullets into an existing PPTX text_frame while preserving run font & color DNA."""
+def _set_shape_text_preserving_style(
+    shape: Any,
+    lines: list[str],
+    *,
+    is_bullet: bool = False,
+    bold_default: bool | None = None,
+) -> None:
+    """Write text/bullets into an existing PPTX text_frame preserving template font/color while rendering rich Markdown & LaTeX runs."""
     if not getattr(shape, "has_text_frame", False):
         return
+    from pptx.util import Pt
+    from core.doc_formatting import render_rich_runs_pptx
+
     tf = shape.text_frame
     orig_paras = list(tf.paragraphs)
     sample_font_name = None
@@ -140,22 +149,29 @@ def _set_shape_text_preserving_style(shape: Any, lines: list[str]) -> None:
         if sample_font_size:
             break
 
+    f_pt = float(sample_font_size.pt) if sample_font_size else 15.0
+    f_name = str(sample_font_name or "Segoe UI")
+    eff_bold = bool(sample_bold) if bold_default is None else bool(bold_default)
+
     tf.clear()
     clean_lines = [scrub_placeholder_text(ln) for ln in lines if scrub_placeholder_text(ln)]
     if not clean_lines:
-        clean_lines = [""]
+        return
     for i, txt in enumerate(clean_lines):
         p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
-        r = p.add_run()
-        r.text = txt
-        if sample_font_name:
-            r.font.name = sample_font_name
-        if sample_font_size:
-            r.font.size = sample_font_size
-        if sample_bold is not None:
-            r.font.bold = sample_bold
-        if sample_font_color is not None:
-            r.font.color.rgb = sample_font_color
+        if i > 0 and is_bullet:
+            p.space_before = Pt(6)
+        raw_txt = re.sub(r"^\s*•\s+", "", txt) if is_bullet else txt
+        render_rich_runs_pptx(
+            p,
+            raw_txt,
+            font_size_pt=f_pt,
+            color_rgb=sample_font_color,
+            font_name=f_name,
+            bold_default=eff_bold,
+            prefix="•  " if is_bullet else "",
+            prefix_color_rgb=sample_font_color,
+        )
 
 
 def _clone_pptx_slide(prs: Any, template_slide: Any) -> Any:
@@ -248,6 +264,11 @@ def populate_pptx_from_template(
         prs.save(str(dst))
         return dst
 
+    from core.doc_formatting import build_validated_document_metadata, rich_text_to_plain_unicode, synthesize_speaker_notes
+
+    meta = build_validated_document_metadata(title, doc_type="pptx", style="slides", explicit_title=title)
+    clean_cover_title = meta.clean_title
+
     # Cover Slide (index 0): replace {{tags}} or title/subtitle slots
     if len(prs.slides) > 0:
         s0 = prs.slides[0]
@@ -260,9 +281,18 @@ def populate_pptx_from_template(
             had_tag = any(_replace_paragraph_tags(p, tmap, clear_unmatched=True) for p in sh.text_frame.paragraphs)
             if not had_tag:
                 if title_sl and sh_idx == title_sl.get("shape_index"):
-                    _set_shape_text_preserving_style(sh, [title])
+                    _set_shape_text_preserving_style(sh, [clean_cover_title], is_bullet=False)
                 elif sub_sl and sh_idx == sub_sl.get("shape_index"):
-                    _set_shape_text_preserving_style(sh, [f"Prepared by ARIA  •  {len(slides_data) + 1} Slides"])
+                    _set_shape_text_preserving_style(sh, [f"Prepared by ARIA  •  {len(slides_data) + 1} Slides"], is_bullet=False)
+        try:
+            s0.notes_slide.notes_text_frame.text = synthesize_speaker_notes(
+                {"title": clean_cover_title, "notes": ""},
+                deck_title=clean_cover_title,
+                slide_index=1,
+                total_slides=len(slides_data) + 1,
+            )
+        except Exception:
+            pass
 
     # Determine available archetype template slides in the original file
     orig_count = len(prs.slides)
@@ -279,10 +309,35 @@ def populate_pptx_from_template(
                 return int(a["slide_index"])
         return int(default_content_idx)
 
-    # Map slide-specific or sequential images cleanly
-    img_queue = list(images or [])
+    # Bind images strictly to owning slide records (NEVER pop from a positional queue!)
+    id_to_img: dict[str, dict[str, Any]] = {}
+    num_to_img: dict[int, dict[str, Any]] = {}
+    unassigned_imgs: list[dict[str, Any]] = []
+    for im in (images or []):
+        if not isinstance(im, dict) or not Path(str(im.get("path") or "")).is_file():
+            continue
+        if im.get("slide_id"):
+            id_to_img[str(im["slide_id"])] = im
+        elif int(im.get("slide_number") or 0) >= 2:
+            num_to_img[int(im["slide_number"])] = im
+        else:
+            unassigned_imgs.append(im)
 
-    def _populate_content_slide(slide_obj: Any, template_s_idx: int, s_data: dict[str, Any], attached_img: dict | None) -> None:
+    for seq_i, s_data in enumerate(slides_data):
+        if s_data.get("attached_image"):
+            continue
+        sid = str(s_data.get("slide_id") or "")
+        if sid and sid in id_to_img:
+            s_data["attached_image"] = id_to_img[sid]
+        elif (seq_i + 2) in num_to_img:
+            s_data["attached_image"] = num_to_img[seq_i + 2]
+        elif unassigned_imgs and "(cont" not in str(s_data.get("title") or "").lower():
+            st_low = str(s_data.get("title") or "").strip().lower()
+            if not any(k in st_low for k in ("agenda", "outline", "table of contents", "references", "thank you")):
+                s_data["attached_image"] = unassigned_imgs.pop(0)
+
+    def _populate_content_slide(slide_obj: Any, template_s_idx: int, s_data: dict[str, Any], slide_seq_num: int) -> None:
+        attached_img = s_data.get("attached_image")
         tpl_slots = [sl for sl in slots if sl.get("slide_index") == template_s_idx]
         t_slot = next((sl for sl in tpl_slots if sl.get("role") == "title"), None)
         b_slots = [sl for sl in tpl_slots if sl.get("role") in ("bullets", "body", "subtitle")]
@@ -292,9 +347,14 @@ def populate_pptx_from_template(
         if t_slot and 0 <= int(t_slot["shape_index"]) < len(shapes_list):
             t_sh = shapes_list[int(t_slot["shape_index"])]
             if getattr(t_sh, "has_text_frame", False):
-                _set_shape_text_preserving_style(t_sh, [s_data.get("title") or "Overview"])
+                _set_shape_text_preserving_style(t_sh, [rich_text_to_plain_unicode(s_data.get("title") or "Overview")], is_bullet=False)
 
         pts = [scrub_placeholder_text(x) for x in (s_data.get("points") or s_data.get("bullets") or []) if scrub_placeholder_text(x)]
+        for eq_s in (s_data.get("display_equations") or []):
+            pts.append(str(eq_s))
+        for co_s in (s_data.get("callouts") or []):
+            pts.append(f"**Takeaway:** {co_s}")
+
         if b_slots:
             if len(b_slots) >= 2 and len(pts) >= 2:
                 mid = (len(pts) + 1) // 2
@@ -305,8 +365,7 @@ def populate_pptx_from_template(
                 sidx = int(b_sl["shape_index"])
                 if 0 <= sidx < len(shapes_list):
                     chunk = chunks[b_i] if b_i < len(chunks) else []
-                    formatted = [f"•  {x}" for x in chunk] if chunk else []
-                    _set_shape_text_preserving_style(shapes_list[sidx], formatted)
+                    _set_shape_text_preserving_style(shapes_list[sidx], chunk, is_bullet=True)
 
         # Scrub any remaining non-protected text boxes still carrying {{tags}} or placeholder strings
         for sh_i, sh in enumerate(shapes_list):
@@ -325,19 +384,27 @@ def populate_pptx_from_template(
                 old_el.getparent().remove(old_el)
                 slide_obj.shapes.add_picture(str(attached_img["path"]), left, top, width=width, height=height)
 
-    # First reuse existing template content slides 1..min(len, orig-1), then clone beyond orig_count,
-    # OR ALWAYS clone from pristine template_s_idx first before mutating orig slides in reverse!
+        try:
+            slide_obj.notes_slide.notes_text_frame.text = synthesize_speaker_notes(
+                s_data,
+                deck_title=clean_cover_title,
+                slide_index=slide_seq_num,
+                total_slides=len(slides_data) + 1,
+            )
+        except Exception:
+            pass
+
     template_sources = [prs.slides[i] for i in range(orig_count)]
-    new_clones: list[tuple[Any, int, dict[str, Any], dict | None]] = []
+    new_clones: list[tuple[Any, int, dict[str, Any], int]] = []
 
     for seq_i, s_data in enumerate(slides_data):
-        img_for_slide = img_queue.pop(0) if (img_queue and (seq_i == 0 or seq_i < len(img_queue) + seq_i)) else None
-        tpl_idx = _pick_template_slide_idx(bool(img_for_slide))
+        has_img_for_slide = bool(s_data.get("attached_image") and Path(str((s_data["attached_image"] or {}).get("path") or "")).is_file())
+        tpl_idx = _pick_template_slide_idx(has_img_for_slide)
         cloned = _clone_pptx_slide(prs, template_sources[tpl_idx])
-        new_clones.append((cloned, tpl_idx, s_data, img_for_slide))
+        new_clones.append((cloned, tpl_idx, s_data, seq_i + 2))
 
-    for cloned_slide, tpl_idx, s_data, attached_img in new_clones:
-        _populate_content_slide(cloned_slide, tpl_idx, s_data, attached_img)
+    for cloned_slide, tpl_idx, s_data, seq_num in new_clones:
+        _populate_content_slide(cloned_slide, tpl_idx, s_data, seq_num)
 
     # Remove old example content slides 1..(orig_count-1) cleanly, leaving Slide 0 (cover) + fresh populated slides
     for del_i in range(orig_count - 1, 0, -1):
@@ -467,9 +534,11 @@ def modify_docx_section(
                 end_idx = idx
                 break
 
+    from core.doc_formatting import render_rich_runs_docx, rich_text_to_plain_unicode
+
     # Update heading if requested
     if new_heading.strip():
-        paras[start_idx].text = new_heading.strip()
+        paras[start_idx].text = rich_text_to_plain_unicode(new_heading.strip())
 
     # Remove old body paragraphs strictly inside [start_idx + 1, end_idx)
     anchor_el = paras[start_idx]._element
@@ -485,7 +554,8 @@ def modify_docx_section(
         clean_lines = [scrub_placeholder_text(new_content)]
     insert_after = anchor_el
     for ln in clean_lines:
-        new_p = doc.add_paragraph(ln)
+        new_p = doc.add_paragraph()
+        render_rich_runs_docx(new_p, ln)
         new_p._element.getparent().remove(new_p._element)
         insert_after.addnext(new_p._element)
         insert_after = new_p._element

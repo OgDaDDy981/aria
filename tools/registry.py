@@ -15,7 +15,23 @@ from memory.logger import logger
 from safety.security import SideEffectCategory, classify_action_effect
 
 DEFAULT_TOOL_BUDGET = 8
-MAX_TOOL_BUDGET = 10
+MAX_TOOL_BUDGET = 8
+
+
+REQUEST_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "request_tool",
+        "description": "Load an additional registered ARIA tool on demand when the current 8-tool slice lacks a needed capability.",
+        "parameters": {
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": {"type": "string", "description": "Capability or exact tool name needed (e.g. 'code_runner', 'office_suite', 'powershell')."},
+            },
+        },
+    },
+}
 
 
 @dataclass
@@ -246,14 +262,44 @@ class ToolRegistry:
 
         return schema
 
+    def discover_tools(
+        self,
+        query: str,
+        *,
+        exclude: set[str] | None = None,
+        limit: int = 3,
+    ) -> list[str]:
+        """Rank registered tools (including dynamic MCP tools) matching a capability query for on-demand loading."""
+        excl = exclude or set()
+        q_low = str(query or "").strip().lower()
+        q_tokens = [t for t in q_low.replace("_", " ").replace("-", " ").split() if len(t) >= 2]
+        scored: list[tuple[float, str]] = []
+        for name, spec in sorted(self._tools.items()):
+            if name in excl:
+                continue
+            blob = " ".join([name, spec.description, " ".join(spec.capabilities), " ".join(spec.action_specs.keys())]).lower()
+            score = 0.0
+            if q_low and q_low == name.lower():
+                score += 10.0
+            for tk in q_tokens:
+                if tk in name.lower():
+                    score += 3.0
+                if tk in blob:
+                    score += 1.0
+            if score > 0:
+                scored.append((score, name))
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        return [n for _, n in scored[:max(1, int(limit or 3))]]
+
     def get_ollama_tools(
         self,
         names: list[str] | None = None,
         *,
         contract: Any = None,
         max_tools: int | None = None,
+        include_request_tool: bool = False,
     ) -> list[dict[str, Any]]:
-        """Return compact, contract-budgeted Ollama function tool schemas (capped <= 10)."""
+        """Return compact, deterministically ordered, contract-budgeted Ollama tool schemas (hard cap <= 8)."""
         if names is not None and len(names) == 0:
             return []
         if names is not None:
@@ -261,7 +307,7 @@ class ToolRegistry:
         elif contract is not None and not getattr(contract, "allow_unscoped_tools", False):
             selected = list(dict.fromkeys(getattr(contract, "allowed_tools", []) or []))
         else:
-            selected = list(self._tools.keys())
+            selected = sorted(self._tools.keys())
 
         if contract is not None:
             forbidden = set(getattr(contract, "forbidden_tools", []) or [])
@@ -270,11 +316,14 @@ class ToolRegistry:
         else:
             budget_raw = max_tools if max_tools is not None else MAX_TOOL_BUDGET
         cap = min(max(1, int(budget_raw or DEFAULT_TOOL_BUDGET)), MAX_TOOL_BUDGET)
+        if include_request_tool and len(self._tools) > cap and cap > 1:
+            domain_cap = cap - 1
+        else:
+            domain_cap = cap
 
+        selected = sorted(selected[:domain_cap])
         schemas: list[dict[str, Any]] = []
         for n in selected:
-            if len(schemas) >= cap:
-                break
             spec = self._tools.get(n)
             if not spec:
                 continue
@@ -286,6 +335,8 @@ class ToolRegistry:
                     "parameters": self._project_schema_for_contract(spec, contract),
                 },
             })
+        if include_request_tool and len(self._tools) > domain_cap and len(schemas) < MAX_TOOL_BUDGET:
+            schemas.append(copy.deepcopy(REQUEST_TOOL_SCHEMA))
         return schemas
 
     @staticmethod

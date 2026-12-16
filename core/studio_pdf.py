@@ -38,7 +38,9 @@ def _markdown_inline_to_html(text: str) -> str:
         return tok
 
     work = re.sub(r"\$\$(.+?)\$\$", lambda m: _stash(m, True), raw, flags=re.DOTALL)
+    work = re.sub(r"\\\[(.+?)\\\]", lambda m: _stash(m, True), work, flags=re.DOTALL)
     work = re.sub(r"(?<!\$)\$([^$\n]{1,220}?)\$(?!\$)", lambda m: _stash(m, False), work)
+    work = re.sub(r"\\\(([^\n]{1,220}?)\\\)", lambda m: _stash(m, False), work)
 
     esc = html.escape(work)
     esc = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", esc)
@@ -79,8 +81,10 @@ def build_studio_pdf_html(
 
     katex_css = (WEB_DIR / "vendor" / "katex" / "katex.min.css").resolve().as_uri()
     katex_js = (WEB_DIR / "vendor" / "katex" / "katex.min.js").resolve().as_uri()
-    title_clean = scrub_placeholder_text(sdoc.title or "Document")
-    safe_running_title = title_clean.replace('"', "'")[:70]
+    from core.doc_formatting import make_short_header, rich_text_to_plain_unicode
+
+    title_clean = rich_text_to_plain_unicode(scrub_placeholder_text(sdoc.title or "Document")) or "Document"
+    safe_running_title = make_short_header(title_clean, max_chars=45).replace('"', "'")
 
     parts: list[str] = [
         f"""<header class="doc-header">
@@ -310,12 +314,12 @@ def build_studio_pdf_html(
     if (typeof katex !== "undefined") {{
       document.querySelectorAll(".katex-math-inline").forEach((el) => {{
         try {{
-          katex.render(el.dataset.expr || "", el, {{ throwOnError: false, displayMode: false }});
+          katex.render(el.dataset.expr || "", el, {{ throwOnError: false, displayMode: false, output: "html" }});
         }} catch (_) {{ el.textContent = el.dataset.expr || ""; }}
       }});
       document.querySelectorAll(".katex-math-display").forEach((el) => {{
         try {{
-          katex.render(el.dataset.expr || "", el, {{ throwOnError: false, displayMode: true }});
+          katex.render(el.dataset.expr || "", el, {{ throwOnError: false, displayMode: true, output: "html" }});
         }} catch (_) {{ el.textContent = el.dataset.expr || ""; }}
       }});
     }} else {{

@@ -297,6 +297,42 @@ def build_task_contract(
         )
         ctr.validate()
         return ctr
+    if decision.kind == "deterministic_undo":
+        ctr = TaskContract(
+            raw_command=raw,
+            normalized_command=cmd,
+            intent=IntentCategory.FILE_MANAGEMENT,
+            response_mode=ResponseMode.ACTION_RESULT,
+            objective="Revert latest logged file operation cleanly via Rollback Journal",
+            subject="rollback latest file operation",
+            requested_action="undo_rollback",
+            action_mode="executable",
+            exclusions=exclusions,
+            allowed_tools=["file_manager"],
+            forbidden_tools=["content_generator", "office_suite"],
+            required_outcomes=[OutcomeRequirement("file_op", "Latest logged file operation restored via rollback journal")],
+            fast_path={"kind": "deterministic_undo", **decision.payload},
+        )
+        ctr.validate()
+        return ctr
+    if decision.kind == "deterministic_routine":
+        r_name = str(decision.payload.get("routine_name") or "").strip()
+        ctr = TaskContract(
+            raw_command=raw,
+            normalized_command=cmd,
+            intent=IntentCategory.COMBINED_WORKFLOW,
+            response_mode=ResponseMode.ACTION_RESULT,
+            objective=f"Replay verified procedural routine '{r_name}'",
+            subject=r_name,
+            requested_action="replay_routine",
+            action_mode="executable",
+            exclusions=exclusions,
+            allowed_tools=["file_manager", "desktop_automation", "browser_control", "office_suite", "code_runner", "visualizer", "system_info"],
+            required_outcomes=[OutcomeRequirement("operation_verified", f"Routine '{r_name}' executed and verified")],
+            fast_path={"kind": "deterministic_routine", **decision.payload},
+        )
+        ctr.validate()
+        return ctr
     if decision.kind == "deterministic_sysinfo":
         ctr = TaskContract(
             raw_command=raw,
@@ -650,13 +686,15 @@ def build_task_contract(
             doc_spec = detect_document_request(f"create a {'pdf' if 'pdf' in aff_l else 'word document'} on {raw}", has_attachments=False)
     if doc_spec is not None:
         save_folder = getattr(doc_spec, "save_dir", "") or extract_requested_save_dir(raw)
+        clean_title_str = getattr(doc_spec, "clean_title", "") or doc_spec.topic
         ctr = TaskContract(
             raw_command=raw,
             normalized_command=cmd,
             intent=IntentCategory.DOCUMENT_MODIFICATION if doc_spec.edit_active_word else IntentCategory.DOCUMENT_CREATION,
             response_mode=ResponseMode.ARTIFACT_RESULT,
-            objective=f"{'Edit active Word document' if doc_spec.edit_active_word else 'Create and verify'} {doc_spec.doc_type.upper()} document on '{doc_spec.topic}'" + (f" saved in {save_folder}" if save_folder else ""),
-            subject=doc_spec.topic,
+            objective=f"{'Edit active Word document' if doc_spec.edit_active_word else 'Create and verify'} {doc_spec.doc_type.upper()} document on '{clean_title_str}'" + (f" saved in {save_folder}" if save_folder else ""),
+            subject=clean_title_str,
+            topic=clean_title_str,
             requested_action="modify_document" if doc_spec.edit_active_word else f"create_{doc_spec.doc_type}",
             action_mode="creative",
             application="Microsoft Word" if doc_spec.doc_type == "docx" and doc_spec.open_app else "",
@@ -665,6 +703,14 @@ def build_task_contract(
             constraints={
                 "requested_mode": mode_hint,
                 "wants_visuals": bool(doc_spec.wants_visuals or "diagram" in aff_l or "chart" in aff_l or "graph" in aff_l),
+                "clean_title": clean_title_str,
+                "short_header": getattr(doc_spec, "short_header", "") or clean_title_str[:45],
+                "filename_stem": getattr(doc_spec, "filename_stem", ""),
+                **({"slide_count": doc_spec.slide_count} if getattr(doc_spec, "slide_count", None) else {}),
+                **({"page_count": doc_spec.page_count} if getattr(doc_spec, "page_count", None) else {}),
+                **({"speaker_count": doc_spec.speaker_count} if getattr(doc_spec, "speaker_count", None) else {}),
+                **({"duration_minutes": doc_spec.duration_minutes} if getattr(doc_spec, "duration_minutes", None) else {}),
+                **({"example_count": doc_spec.example_count} if getattr(doc_spec, "example_count", None) else {}),
                 **({"save_directory": save_folder} if save_folder else {}),
             },
             deliverables=[DeliverableSpec(type=DeliverableType.DOCUMENT, required=True, detail=f"{doc_spec.doc_type.upper()} artifact")],
@@ -1131,7 +1177,16 @@ def build_task_contract(
         and re.search(r"\b(?:powerpoint|presentation|pptx?|slide\s*deck|slides|excel|spreadsheet|\.xlsx|workbook|tracker)\b|\.(?:pptx?|ppt)\b", aff_l)
     )
     if (_has_explicit_office_creation_intent(aff_l, has_attachments=has_att, exclusions=excl_set) or create_mode_office) and not sig["has_domain_nav"] and not sig["has_comm"]:
+        from core.doc_formatting import build_validated_document_metadata, extract_document_numerics
+
         save_folder = extract_requested_save_dir(raw)
+        num_meta = extract_document_numerics(raw)
+        inferred_dt = (
+            "pptx"
+            if re.search(r"\b(?:powerpoint|presentation|pptx?|slide\s*deck|pitch\s*deck|slides)\b|\.(?:pptx?|ppt)\b", aff_l)
+            else ("pdf" if re.search(r"\bpdf\b|\.pdf\b", aff_l) else ("xlsx" if re.search(r"\b(?:excel|spreadsheet|workbook|\.xlsx)\b", aff_l) else "docx"))
+        )
+        doc_meta = build_validated_document_metadata(raw, doc_type=inferred_dt, style="slides" if inferred_dt == "pptx" else "report", save_dir=save_folder)
         att_sources = [
             {
                 "kind": "attached_file",
@@ -1160,8 +1215,9 @@ def build_task_contract(
             normalized_command=cmd,
             intent=IntentCategory.DOCUMENT_CREATION if not has_att else IntentCategory.COMBINED_WORKFLOW,
             response_mode=ResponseMode.ARTIFACT_RESULT,
-            objective=raw,
-            subject=clean_topic or raw[:80],
+            objective=f"Create verified {inferred_dt.upper()} document on '{doc_meta.clean_title}'" + (f" saved in {save_folder}" if save_folder else ""),
+            subject=doc_meta.clean_title,
+            topic=doc_meta.clean_title,
             requested_action="create_artifact",
             action_mode="creative",
             entities=entities,
@@ -1173,6 +1229,14 @@ def build_task_contract(
             route_confidence=RouteConfidence.HIGH_DETERMINISTIC,
             constraints={
                 "grounded_in_attachments": has_att,
+                "clean_title": doc_meta.clean_title,
+                "short_header": doc_meta.short_header,
+                "filename_stem": doc_meta.filename_stem,
+                **({"slide_count": num_meta["slide_count"]} if num_meta.get("slide_count") is not None else {}),
+                **({"page_count": num_meta["page_count"]} if num_meta.get("page_count") is not None else {}),
+                **({"speaker_count": num_meta["speaker_count"]} if num_meta.get("speaker_count") is not None else {}),
+                **({"duration_minutes": num_meta["duration_minutes"]} if num_meta.get("duration_minutes") is not None else {}),
+                **({"example_count": num_meta["example_count"]} if num_meta.get("example_count") is not None else {}),
                 **({"save_directory": save_folder} if save_folder else {}),
             },
             allowed_tools=["content_generator", "office_suite", "file_manager", "desktop_automation"],
@@ -1290,7 +1354,10 @@ def build_task_contract(
             tools_needed = ["file_manager"]
             if sig["has_office"] and "create_document" not in excl_set:
                 tools_needed.extend(["content_generator", "office_suite"])
-            if sig["has_exec"] and "execute_code" not in excl_set:
+            needs_escape_code = sig["has_exec"] or bool(
+                re.search(r"\b(?:csv|json|xml|yaml|batch|bulk|transform|convert\s+images?|resize|merge|aggregate|parse|filter\s+rows|powershell|automate)\b", aff_l)
+            )
+            if needs_escape_code and "execute_code" not in excl_set:
                 tools_needed.append("code_runner")
             if sig["has_visual"] and not code_only_visual:
                 tools_needed.append("visualizer")
@@ -1299,10 +1366,17 @@ def build_task_contract(
         elif sig["has_app_control"] or sig["has_setting_op"] or sig["has_ui_op"] or sig["operate_mode"]:
             chosen_intent = IntentCategory.DESKTOP_OPERATION
             needs_sys = bool(re.search(r"\b(?:cpu|ram|gpu|vram|disk|storage|battery|hardware|specs|diagnostics)\b", aff_l))
-            tools_needed = ["desktop_automation"] + (["system_info"] if needs_sys else [])
+            needs_escape = bool(re.search(r"\b(?:csv|json|batch|bulk|powershell|python|script|process\s+files|transform|convert)\b", aff_l)) and "execute_code" not in excl_set
+            tools_needed = ["desktop_automation"] + (["system_info"] if needs_sys else []) + (["code_runner", "file_manager"] if needs_escape else [])
             if sig["has_ui_op"] and "open_browser" not in excl_set and not app and sig["domain_or_url_spans"]:
                 tools_needed.append("browser_control")
             outcomes.append(OutcomeRequirement("desktop_action_verified", "Requested desktop/UI operation verified"))
+
+        elif re.search(r"\b(?:csv|json|batch|bulk|powershell|python|script|transform|aggregate|compute|calculate|extract)\b", aff_l) and "execute_code" not in excl_set:
+            # Universal Escape Hatch: custom data/file/computational tasks lacking a dedicated tool use sandboxed code_runner
+            chosen_intent = IntentCategory.CODE_EXECUTION
+            tools_needed = ["code_runner", "file_manager"]
+            outcomes.append(OutcomeRequirement("code_ran", "Sandboxed script executed and verified on disk/stdout"))
 
         tools_needed = list(dict.fromkeys(t for t in tools_needed if t in known_tools))
         if not tools_needed:
@@ -1420,8 +1494,23 @@ def build_task_contract(
                 "Tools: browser_control(navigate,get_state,click,fill,press,search_and_select,media_control,download_file,extract_page,search_extract); "
                 "desktop_automation(open_app,close_app,list_windows,focus_window,arrange_window,inspect_controls,click_control,type_text,shortcut,capture_and_read,whatsapp_message); "
                 "file_manager(list,read,read_pdf,create,write,copy,move,rename,delete,organize_preview,organize_apply,archive_*); "
-                "office_suite(docx,xlsx,pptx,pdf); content_generator; code_runner(python,c,cpp); visualizer; system_info."
+                "office_suite(docx,xlsx,pptx,pdf); content_generator; code_runner(python,c,cpp,powershell); visualizer; system_info."
             )
+            _CONTRACT_SCHEMA = {
+                "type": "object",
+                "required": ["intent", "action_mode", "allowed_tools"],
+                "properties": {
+                    "intent": {"type": "string"},
+                    "action_mode": {"type": "string"},
+                    "target_resource": {"type": "string"},
+                    "subject": {"type": "string"},
+                    "objective": {"type": "string"},
+                    "exclusions": {"type": "array", "items": {"type": "string"}},
+                    "allowed_tools": {"type": "array", "items": {"type": "string"}},
+                    "deliverables": {"type": "array", "items": {"type": "string"}},
+                    "ambiguities": {"type": "array", "items": {"type": "string"}},
+                },
+            }
             prompt = (
                 "Resolve the user's semantic intent into a structured operational plan without altering protected literals or overriding negations.\n"
                 f"Request: {raw}\n"
@@ -1433,15 +1522,27 @@ def build_task_contract(
                 f"{cap_summary}\n"
                 'JSON schema: {"intent":"general_conversation|knowledge_explanation|code_generation|file_management|document_creation|document_modification|code_execution|browser_operation|communication|web_research|desktop_operation|combined_workflow|visualization","action_mode":"conversational|explanatory|analytical|creative|executable|preparation","target_resource":"...","subject":"...","objective":"...","exclusions":[],"allowed_tools":["tool1"],"deliverables":["markdown|file|source_code|action|mathematical_graph"],"required_outcomes":[{"key":"site_loaded|target_disambiguated|message_prepared|message_sent|browser_action_verified|desktop_action_verified|file_op|file_verified|code_ran|visual_rendered|source_accessed|no_prohibited_action","name":"..."}],"ambiguities":[]}'
             )
-            jr_raw = inference_manager.generate_json(
-                prompt=prompt,
-                system_prompt=(
-                    "Classify user intent semantically: distinguish explaining how to do something from asking to execute it; "
-                    "honor negations/exclusions (e.g. 'don't send it' => preparation mode + exclusion send_message); "
-                    "preserve domains, recipients, paths, and quoted payloads verbatim; never mark executable tasks complete on prose alone."
-                ),
-                max_tokens=320,
-            )
+            try:
+                jr_raw = inference_manager.generate_json(
+                    prompt=prompt,
+                    system_prompt=(
+                        "Classify user intent semantically: distinguish explaining how to do something from asking to execute it; "
+                        "honor negations/exclusions (e.g. 'don't send it' => preparation mode + exclusion send_message); "
+                        "preserve domains, recipients, paths, and quoted payloads verbatim; never mark executable tasks complete on prose alone."
+                    ),
+                    max_tokens=320,
+                    json_schema=_CONTRACT_SCHEMA,
+                )
+            except TypeError:
+                jr_raw = inference_manager.generate_json(
+                    prompt=prompt,
+                    system_prompt=(
+                        "Classify user intent semantically: distinguish explaining how to do something from asking to execute it; "
+                        "honor negations/exclusions (e.g. 'don't send it' => preparation mode + exclusion send_message); "
+                        "preserve domains, recipients, paths, and quoted payloads verbatim; never mark executable tasks complete on prose alone."
+                    ),
+                    max_tokens=320,
+                )
             if isinstance(jr_raw, str):
                 from models.base_client import LLMResponse
                 jr_raw = LLMResponse(text=jr_raw, model="json", provider="local", success=True)

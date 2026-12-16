@@ -341,6 +341,7 @@
                   <strong id="studio-title">Workspace Preview</strong>
                 </div>
                 <div class="studio-head-actions">
+                  <button type="button" id="btn-studio-revise" class="tiny-btn hidden" title="Revise highlighted text selection in place">Revise Selection</button>
                   <button type="button" id="btn-studio-save" class="tiny-btn accent hidden">Save Changes</button>
                   <button type="button" id="btn-studio-bookmark" class="tiny-btn hidden">Bookmark</button>
                   <button type="button" id="btn-studio-close" class="tiny-btn" title="Close Studio (Esc)">✕</button>
@@ -581,6 +582,29 @@
                       <span>Enabled</span>
                     </label>
                   </div>
+                  <div class="setting-row">
+                    <div>
+                      <strong>Smart Idle Unload Timeout</strong>
+                      <p>Keep the active model warm across turns, then unload automatically when idle to free VRAM.</p>
+                    </div>
+                    <select id="set-idle-unload-seconds" class="input-field compact">
+                      <option value="60">1 minute</option>
+                      <option value="180" selected>3 minutes (Default)</option>
+                      <option value="300">5 minutes</option>
+                      <option value="600">10 minutes</option>
+                      <option value="0">Never auto-unload</option>
+                    </select>
+                  </div>
+                  <div class="setting-row">
+                    <div>
+                      <strong>Automatic GPU Pressure Yield</strong>
+                      <p>Unload resident model weights automatically if free GPU VRAM drops below safe headroom.</p>
+                    </div>
+                    <label class="toggle">
+                      <input id="set-auto-gpu-yield" type="checkbox" checked />
+                      <span>Enabled</span>
+                    </label>
+                  </div>
                   <div id="profile-adaptation-banner" class="notice-banner">Status loading...</div>
                 </div>
               </div>
@@ -700,6 +724,16 @@
                       <label class="toggle"><input id="set-mcp-enabled" type="checkbox" /><span>Enable MCP Client</span></label>
                     </div>
                   </div>
+                  <div class="setting-row">
+                    <div>
+                      <strong>Live Browser CDP Profile Handoff (Opt-In)</strong>
+                      <p>Attach Playwright to a user-launched Chrome/Edge remote-debugging session so logged-in tabs work seamlessly behind ARIA approval gates.</p>
+                    </div>
+                    <div class="row-actions wrap">
+                      <label class="toggle"><input id="set-browser-cdp-enabled" type="checkbox" /><span>Use CDP Session</span></label>
+                      <input id="set-browser-cdp-url" type="text" class="input-field compact" value="http://127.0.0.1:9222" placeholder="http://127.0.0.1:9222" aria-label="CDP Endpoint URL" />
+                    </div>
+                  </div>
                 </div>
               </div>
 
@@ -800,8 +834,9 @@
         <div id="insp-context-label" class="insp-context-label hidden"></div>
 
         <div id="insp-plan-block" class="insp-block hidden">
-          <div class="block-label">EXECUTION PLAN</div>
+          <div class="block-label">EXECUTION PLAN &amp; SUB-GOALS</div>
           <ul id="insp-plan-list" class="plan-list"></ul>
+          <div id="insp-task-graph" class="task-graph-list hidden"></div>
         </div>
 
         <div class="insp-block grow">

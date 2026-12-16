@@ -165,6 +165,11 @@ class DesktopAutomationTool:
                     if target:
                         self._app_cache[key] = target
                         self._save_cache()
+                        try:
+                            from memory.database import db
+                            db.save_env_hint("app_path", key, f"App '{app_name}' launches reliably from '{target}'", metadata={"exe": target})
+                        except Exception:
+                            pass
                         return target
 
         # Search Registry App Paths
@@ -175,25 +180,33 @@ class DesktopAutomationTool:
                     if val and os.path.exists(val):
                         self._app_cache[key] = val
                         self._save_cache()
+                        try:
+                            from memory.database import db
+                            db.save_env_hint("app_path", key, f"App '{app_name}' resolves from App Paths '{val}'", metadata={"exe": val})
+                        except Exception:
+                            pass
                         return val
             except OSError:
                 continue
 
         return f"{key}.exe" if not key.endswith(".exe") and ":" not in key else key
 
-    # ── Priority 1: Direct App Launch, Verify Window, Arrange & Close ─────────
-
     def _open_app(self, params: dict[str, Any]) -> ToolResult:
         app_name = str(params.get("app_name") or "").strip()
         if not app_name:
             return ToolResult(success=False, error="app_name is required.")
 
-        exe = self._resolve_app_executable(app_name)
+        # Priority 2 (OS-native Windows protocol deep link e.g. ms-settings:display)
+        low_app = app_name.lower()
+        is_protocol = any(low_app.startswith(p) for p in ("ms-settings:", "ms-clock:", "calculator:"))
+        exe = app_name if is_protocol else self._resolve_app_executable(app_name)
         logger.info(f"Launching '{app_name}' -> {exe}", "DESKTOP")
         pid = 0
         try:
             os.startfile(exe)
         except Exception as start_err:
+            if is_protocol:
+                return ToolResult(success=False, error=f"Could not open Windows protocol '{app_name}': {start_err}")
             try:
                 flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
                 proc = subprocess.Popen(
@@ -208,15 +221,23 @@ class DesktopAutomationTool:
             except Exception as e:
                 return ToolResult(success=False, error=f"Could not launch '{app_name}' ({exe}): {e} ({start_err})")
 
-        # Verify window appears (or process exists for UWP apps like Calculator)
-        target_stem = Path(exe).stem.lower()
-        deadline = time.time() + 12.0
+        # Verify window appears (or process exists for UWP / protocol deep links)
+        proto_hints = {
+            "ms-settings:": ("settings", "systemsettings"),
+            "ms-clock:": ("clock", "wintime"),
+            "calculator:": ("calculator", "calc"),
+        }
+        win_pattern, target_stem = next(
+            ((wp, ps) for pfx, (wp, ps) in proto_hints.items() if low_app.startswith(pfx)),
+            (app_name, Path(exe).stem.lower()),
+        )
+        deadline = time.time() + (4.0 if is_protocol else 12.0)
         win_title = ""
         proc_found = False
         while time.time() < deadline:
             if self._cancel_event and self._cancel_event.is_set():
                 return ToolResult(success=False, error="Cancelled while waiting for application window.")
-            w = find_window_by_pattern(app_name)
+            w = find_window_by_pattern(win_pattern)
             if w:
                 win_title = w.title
                 force_activate_window(w)
@@ -227,7 +248,7 @@ class DesktopAutomationTool:
             for p in psutil.process_iter(["name"]):
                 try:
                     pname = (p.info["name"] or "").lower()
-                    if target_stem in pname or app_name.lower() in pname:
+                    if (target_stem and target_stem in pname) or (not is_protocol and low_app in pname):
                         proc_found = True
                         break
                 except Exception:

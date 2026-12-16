@@ -508,12 +508,22 @@ class OrchestratorVisualsMixin:
         last_bad_json = ""
 
         ctx.inference_calls += 1
-        jr_raw = self.inference.generate_json(
-            prompt=base_prompt,
-            system_prompt=sys_json,
-            max_tokens=950,
-            cancel_event=ctx.cancel_event,
-        )
+        from core.task_graph import VISUAL_SPEC_JSON_SCHEMA
+        try:
+            jr_raw = self.inference.generate_json(
+                prompt=base_prompt,
+                system_prompt=sys_json,
+                max_tokens=950,
+                cancel_event=ctx.cancel_event,
+                json_schema=VISUAL_SPEC_JSON_SCHEMA,
+            )
+        except TypeError:
+            jr_raw = self.inference.generate_json(
+                prompt=base_prompt,
+                system_prompt=sys_json,
+                max_tokens=950,
+                cancel_event=ctx.cancel_event,
+            )
         jr = parse_llm_json_response(jr_raw)
         ctx.total_tokens += jr.tokens_used
         if jr.user_cancelled or ctx.cancel_event.is_set():
@@ -1152,8 +1162,20 @@ class OrchestratorVisualsMixin:
         ctx.inference_calls += 1
         brief_vis = bool(re.search(r"\b(brief|briefly|concise|concisely|short|quick|summary|summarize|in\s+(?:\d+|one|two|three)\s+sentences?)\b", command, re.I))
         p2_max_tokens = 260 if brief_vis else 950
-        _p_cfg = self._inference_profile_dict()
+        _p_cfg = self._inference_profile_dict(ctx.task_demand, ctx.locked_num_ctx)
         _p2_budget = max(768, int(_p_cfg.get("num_ctx") or 4096) - p2_max_tokens - (len(full_sys_prompt) // 4) - 180)
+        # Silent deterministic math/logic computation anchor for visual+math explanations
+        req_m_hint = str((contract.constraints or {}).get("requested_mode") or "auto").lower()
+        is_complex_math = False
+        if req_m_hint != "quick":
+            from core.math_verifier import verify_math_or_logic_query
+            m_ver = verify_math_or_logic_query(command)
+            if m_ver and m_ver.get("verification_block"):
+                phase2_msgs[-1]["content"] = (
+                    f"{command}\n\n[VERIFIED COMPUTATION ANCHOR — USE THESE EXACT NUMBERS IN EXPLANATION]:\n"
+                    f"{m_ver['verification_block']}"
+                )
+                is_complex_math = m_ver.get("kind") in ("linear_algebra", "calculus_integral", "calculus_derivative", "quadratic")
         trimmed_phase2 = self._trim_messages(phase2_msgs, token_budget=_p2_budget)
         resp = self._call_structured_chat(
             messages=trimmed_phase2,
@@ -1162,6 +1184,8 @@ class OrchestratorVisualsMixin:
             on_token=on_tok,
             cancel_event=ctx.cancel_event,
             ctx=ctx,
+            complex_reasoning=is_complex_math,
+            requested_mode=req_m_hint,
         )
         if buf:
             emit({"type": "answer_delta", "message_id": msg_id, "delta": "".join(buf)})
@@ -1231,9 +1255,11 @@ class OrchestratorVisualsMixin:
         elif not ctx.components and not offline_data_missing and visual_is_optional and ans:
             ans = "> *Visual Note: An inline diagram could not be structured automatically; clear explanation follows.*\n\n" + ans
 
+        chips = self._build_contextual_action_chips(ans, contract, [], list(ctx.components))
+        ctx.action_chips = chips
         emit({"type": "verification_result", "verified": vrep.verified, "summary": vrep.summary, "checks": vrep.checks, "outcomes": vrep.outcomes, "overall_status": vrep.overall_status, "verified_basis": vrep.verified_basis, "delivery_stage": vrep.delivery_stage})
-        emit({"type": "answer_completed", "message_id": msg_id, "content": ans, "components": list(ctx.components)})
-        emit({"type": "final_answer", "content": ans, "verified": vrep.verified, "components": list(ctx.components), "activity": list(ctx.activity)})
+        emit({"type": "answer_completed", "message_id": msg_id, "content": ans, "components": list(ctx.components), "action_chips": chips})
+        emit({"type": "final_answer", "content": ans, "verified": vrep.verified, "components": list(ctx.components), "activity": list(ctx.activity), "action_chips": chips})
         return ExecutionResult(
             command=command,
             success=vrep.verified,
@@ -1254,6 +1280,7 @@ class OrchestratorVisualsMixin:
             activity=list(ctx.activity),
             contract=contract.to_dict(),
             response_mode=contract.response_mode,
+            action_chips=chips,
         )
 
 
@@ -1555,14 +1582,15 @@ class OrchestratorVisualsMixin:
 
         ctx.inference_calls += 1
         quick_mode = bool((contract.constraints or {}).get("concise_quick_mode"))
+        req_mode_h = str((contract.constraints or {}).get("requested_mode") or ("quick" if quick_mode else "auto")).lower()
         chat_max_tokens = (
             420 if quick_mode
             else (
                 2200 if contract.response_mode == ResponseMode.PROGRAMMING
-                else (1600 if contract.response_mode in (ResponseMode.DETAILED_EXPLANATION, ResponseMode.TUTORIAL, ResponseMode.COMPARISON) else 1024)
+                else (1600 if contract.response_mode in (ResponseMode.DETAILED_EXPLANATION, ResponseMode.TUTORIAL, ResponseMode.COMPARISON, ResponseMode.MATH_SOLUTION) else 1024)
             )
         )
-        _c_cfg = self._inference_profile_dict()
+        _c_cfg = self._inference_profile_dict(ctx.task_demand, ctx.locked_num_ctx)
         _eff_ctx = max(2048, int(_c_cfg.get("num_ctx") or 4096))
         _sys_toks = max(80, (len(sys_prompt or "") + 3) // 4)
         _min_chat_in = 520 if _eff_ctx <= 2500 else 900
@@ -1570,6 +1598,17 @@ class OrchestratorVisualsMixin:
             chat_max_tokens,
             max(400 if quick_mode else 520, _eff_ctx - _sys_toks - _min_chat_in - 96),
         )
+        # Silent deterministic math/logic verification pass inserted ONLY into user turn (never static system prompt!)
+        is_complex_math = False
+        if not quick_mode:
+            from core.math_verifier import verify_math_or_logic_query
+            m_ver = verify_math_or_logic_query(command)
+            if m_ver and m_ver.get("verification_block"):
+                chat_msgs[-1]["content"] = (
+                    f"{command}\n\n[VERIFIED COMPUTATION ANCHOR — KEEP EVERY NUMBER EXACT]:\n"
+                    f"{m_ver['verification_block']}"
+                )
+                is_complex_math = m_ver.get("kind") in ("linear_algebra", "calculus_integral", "calculus_derivative", "quadratic")
         _chat_budget = max(480, _eff_ctx - chat_max_tokens - _sys_toks - 96)
         trimmed_chat_msgs = self._trim_messages(chat_msgs, token_budget=_chat_budget)
         resp = self._call_structured_chat(
@@ -1579,6 +1618,8 @@ class OrchestratorVisualsMixin:
             on_token=on_tok,
             cancel_event=ctx.cancel_event,
             ctx=ctx,
+            complex_reasoning=is_complex_math or (contract.response_mode == ResponseMode.MATH_SOLUTION),
+            requested_mode=req_mode_h,
         )
         if buf:
             emit({"type": "answer_delta", "message_id": msg_id, "delta": "".join(buf)})
@@ -1685,8 +1726,10 @@ class OrchestratorVisualsMixin:
                 })
             except Exception:
                 pass
-        emit({"type": "answer_completed", "message_id": msg_id, "content": ans, "components": list(ctx.components)})
-        emit({"type": "final_answer", "content": ans, "verified": ok_final, "verification": v_dict, "components": list(ctx.components)})
+        chips = self._build_contextual_action_chips(ans, contract, [], list(ctx.components))
+        ctx.action_chips = chips
+        emit({"type": "answer_completed", "message_id": msg_id, "content": ans, "components": list(ctx.components), "action_chips": chips})
+        emit({"type": "final_answer", "content": ans, "verified": ok_final, "verification": v_dict, "components": list(ctx.components), "action_chips": chips})
         return ExecutionResult(
             command=command,
             success=ok_final,
@@ -1712,6 +1755,7 @@ class OrchestratorVisualsMixin:
             activity=list(ctx.activity),
             contract=contract.to_dict(),
             response_mode=contract.response_mode,
+            action_chips=chips,
         )
 
 

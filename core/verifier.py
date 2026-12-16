@@ -1149,12 +1149,20 @@ class VerificationEngine:
                 detail = "Output file verified on disk" if f_ok else "Document verification failed, mismatched, or missing"
 
             elif key in ("code_ran", "tests_passed"):
-                c_ok = any(
-                    s.get("success") and int((s.get("data") or {}).get("returncode", 0) or 0) == 0
-                    for s in code_steps
-                )
+                def _code_step_ok(s: dict[str, Any]) -> bool:
+                    if not s.get("success"):
+                        return False
+                    d = s.get("data") or {}
+                    rc = d.get("return_code", d.get("returncode", 0))
+                    if int(rc or 0) != 0:
+                        return False
+                    cf = d.get("changed_files")
+                    if isinstance(cf, list) and cf:
+                        return all(Path(str(p)).exists() for p in cf)
+                    return True
+                c_ok = any(_code_step_ok(s) for s in code_steps)
                 status = OutcomeStatus.VERIFIED if c_ok else OutcomeStatus.FAILED
-                detail = "Compiled and test cases verified (exit code 0)" if c_ok else "Code execution/testing failed"
+                detail = "Compiled/executed and output verified (exit code 0)" if c_ok else "Code execution/testing failed"
 
             elif key == "visual_rendered":
                 valid_comps = [c for c in comps if _component_has_valid_payload(c)]
@@ -1382,7 +1390,7 @@ class VerificationEngine:
                 m_ok = any(
                     s.get("tool_name") in ("calculator", "code_runner")
                     and s.get("success")
-                    and (s.get("tool_name") != "code_runner" or int((s.get("data") or {}).get("returncode", 0) or 0) == 0)
+                    and (s.get("tool_name") != "code_runner" or int((s.get("data") or {}).get("return_code", (s.get("data") or {}).get("returncode", 0)) or 0) == 0)
                     for s in step_records
                 )
                 status = OutcomeStatus.VERIFIED if m_ok else OutcomeStatus.FAILED
@@ -1649,7 +1657,7 @@ class VerificationEngine:
                     s.get("tool_name") in op_tools
                     and s.get("success")
                     and (
-                        (s.get("tool_name") == "code_runner" and int((s.get("data") or {}).get("returncode", 0) or 0) == 0)
+                        (s.get("tool_name") == "code_runner" and int((s.get("data") or {}).get("return_code", (s.get("data") or {}).get("returncode", 0)) or 0) == 0)
                         or (s.get("tool_name") == "system_info" and bool(s.get("data")))
                         or (s.get("tool_name") == "file_manager" and bool(s.get("data")))
                         or (s.get("tool_name") == "office_suite" and (bool((s.get("data") or {}).get("file_path")) or (s.get("params") or {}).get("mode") == "edit_active_word"))
@@ -1702,6 +1710,11 @@ class VerificationEngine:
 
         ext = path.suffix.lower()
         try:
+            from core.doc_formatting import extract_document_numerics
+            from core.template_intel import post_render_qa_audit
+
+            is_tpl = bool((meta or {}).get("used_template", False))
+
             if ext == ".docx":
                 import docx
                 doc = docx.Document(str(path))
@@ -1712,12 +1725,13 @@ class VerificationEngine:
                             if c.text.strip():
                                 texts.append(c.text.strip())
                 joined = "\n".join(texts)
+                qa_ok, qa_issues = post_render_qa_audit(path, "docx", template_mode=is_tpl)
                 bad, reason = ContentValidator.is_placeholder(joined)
                 unresolved = ContentValidator.find_unresolved_templates(joined)
                 wc = len(joined.split())
                 headings = sum(1 for p in doc.paragraphs if p.style and p.style.name.startswith("Heading"))
-                if bad or unresolved or wc < 20:
-                    detail = reason or (f"Unresolved templates: {unresolved}" if unresolved else f"Too short ({wc} words)")
+                if not qa_ok or bad or unresolved or wc < 20:
+                    detail = "; ".join(qa_issues) if not qa_ok else (reason or (f"Unresolved templates: {unresolved}" if unresolved else f"Too short ({wc} words)"))
                     return {"target": path.name, "passed": False, "detail": f"DOCX invalid ({detail})"}
                 return {
                     "target": path.name,
@@ -1744,11 +1758,10 @@ class VerificationEngine:
                 import pptx
                 prs = pptx.Presentation(str(path))
                 count = len(prs.slides)
-                m_cnt = re.search(r"(\d+)[\s-]slide", command, re.IGNORECASE)
-                if m_cnt:
-                    req = int(m_cnt.group(1))
-                    if count != req:
-                        return {"target": path.name, "passed": False, "detail": f"Requested {req} slides, found {count}"}
+                num_req = extract_document_numerics(command).get("slide_count")
+                if num_req and count != int(num_req):
+                    return {"target": path.name, "passed": False, "detail": f"Requested {num_req} slides, found {count}"}
+                qa_ok, qa_issues = post_render_qa_audit(path, "pptx", template_mode=is_tpl)
                 slide_texts = [
                     sh.text_frame.text.strip()
                     for s in prs.slides
@@ -1756,16 +1769,19 @@ class VerificationEngine:
                     if sh.has_text_frame and sh.text_frame.text.strip()
                 ]
                 bad, reason = ContentValidator.is_placeholder(" ".join(slide_texts))
-                if bad or count < 2:
-                    return {"target": path.name, "passed": False, "detail": f"PPTX invalid: {reason or 'too few slides'}"}
+                if not qa_ok or bad or count < 2:
+                    detail = "; ".join(qa_issues) if not qa_ok else (reason or "too few slides")
+                    return {"target": path.name, "passed": False, "detail": f"PPTX invalid: {detail}"}
                 return {"target": path.name, "passed": True, "detail": f"PPTX verified ({count} slides, {size:,} B)"}
 
             if ext == ".pdf":
                 import pypdf
                 reader = pypdf.PdfReader(str(path))
                 txt = " ".join((p.extract_text() or "").strip() for p in reader.pages)
-                if len(reader.pages) < 1 or len(txt.split()) < 10:
-                    return {"target": path.name, "passed": False, "detail": "PDF empty or unreadable"}
+                qa_ok, qa_issues = post_render_qa_audit(path, "pdf")
+                if not qa_ok or len(reader.pages) < 1 or len(txt.split()) < 10:
+                    detail = "; ".join(qa_issues) if not qa_ok else "PDF empty or unreadable"
+                    return {"target": path.name, "passed": False, "detail": detail}
                 return {"target": path.name, "passed": True, "detail": f"PDF verified ({len(reader.pages)} pages, {size:,} B)"}
 
             if ext in (".txt", ".md", ".py", ".c", ".cpp"):

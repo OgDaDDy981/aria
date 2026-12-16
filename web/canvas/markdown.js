@@ -293,7 +293,7 @@
         return `<div class="canvas-error" style="margin:8px 0">Unsupported chart pseudo-syntax (<code>${escapeHtml(lang)}</code>) was not rendered as a chart.</div>`;
       }
 
-      const canRun = ["python", "py", "c", "cpp", "c++"].includes(low);
+      const canRun = ["python", "py", "c", "cpp", "c++", "powershell", "ps1"].includes(low);
       const runnableBtn = canRun
         ? `<button type="button" class="tiny-btn run-code-btn" data-lang="${escapeHtml(low)}" title="Run inside sandboxed code_runner">Run</button>`
         : "";

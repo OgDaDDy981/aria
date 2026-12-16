@@ -98,8 +98,9 @@
   }
 
   async function runCodeSnippetInAria(codeText, lang, wrapEl = null) {
-    const cleanLang = String(lang || "python").toLowerCase().trim();
-    const runnable = ["python", "py", "c", "c++", "cpp"].includes(cleanLang);
+    const rawLang = String(lang || "python").toLowerCase().trim();
+    const cleanLang = rawLang === "ps1" ? "powershell" : rawLang;
+    const runnable = ["python", "py", "c", "c++", "cpp", "powershell"].includes(cleanLang);
     if (runnable) {
       let outBox = wrapEl?.querySelector(".code-run-output");
       if (wrapEl && !outBox) {
@@ -1003,6 +1004,11 @@
   function resetInspector(contextLabel = "") {
     $("#insp-plan-block").classList.add("hidden");
     $("#insp-plan-list").innerHTML = "";
+    const tg = $("#insp-task-graph");
+    if (tg) {
+      tg.innerHTML = "";
+      tg.classList.add("hidden");
+    }
     $("#insp-steps-list").innerHTML = `<div class="empty-hint">Live tool calls, safety checks, recovery attempts, and disk verification results appear here.</div>`;
     $("#insp-verify-block").classList.add("hidden");
     $("#insp-verify-checks").innerHTML = "";
@@ -1042,6 +1048,10 @@
     if (Array.isArray(snap.plan) && snap.plan.length) {
       $("#insp-plan-block").classList.remove("hidden");
       $("#insp-plan-list").innerHTML = snap.plan.map((s) => `<li><strong>${esc(s.tool || "step")}:</strong> ${esc(s.title)}</li>`).join("");
+    }
+    if (Array.isArray(snap.task_graph) && snap.task_graph.length) {
+      $("#insp-plan-block").classList.remove("hidden");
+      window.AriaAtelier?.renderTaskGraphChecklist?.($("#insp-task-graph"), snap.task_id || "", snap.task_graph);
     }
     if (Array.isArray(snap.steps) && snap.steps.length) {
       for (const s of snap.steps) {
@@ -1146,6 +1156,7 @@
       finalAnswer: prevSt.finalAnswer || "",
       components: Array.isArray(initialSnap?.components) ? [...initialSnap.components] : [...(prevSt.components || [])],
       activity: Array.isArray(initialSnap?.activity) ? [...initialSnap.activity] : [...(prevSt.activity || [])],
+      taskGraph: Array.isArray(initialSnap?.task_graph) ? [...initialSnap.task_graph] : [...(prevSt.taskGraph || [])],
       artifacts: Array.isArray(initialSnap?.artifacts) ? [...initialSnap.artifacts] : [...(prevSt.artifacts || [])],
       attachments: Array.isArray(initialSnap?.attachments) ? [...initialSnap.attachments] : [...(prevSt.attachments || [])],
       command: initialSnap?.command || prevSt.command || state.activeTask?.command || "",
@@ -1220,6 +1231,12 @@
       if (evt.type === "plan_ready" && Array.isArray(evt.steps) && evt.steps.length && isViewingThisConv) {
         $("#insp-plan-block").classList.remove("hidden");
         $("#insp-plan-list").innerHTML = evt.steps.map((s) => `<li><strong>${esc(s.tool || "step")}:</strong> ${esc(s.title)}</li>`).join("");
+      } else if (evt.type === "task_graph_update") {
+        if (Array.isArray(evt.subgoals)) st.taskGraph = [...evt.subgoals];
+        if (isViewingThisConv && st.taskGraph.length) {
+          $("#insp-plan-block")?.classList.remove("hidden");
+          window.AriaAtelier?.renderTaskGraphChecklist?.($("#insp-task-graph"), taskId, st.taskGraph);
+        }
       } else if (evt.type === "activity_update") {
         if (Array.isArray(evt.items)) st.activity = [...evt.items];
         if (isViewingThisConv) {
@@ -1435,6 +1452,11 @@
               liveCard.appendChild(rec);
             }
             attachAssistantActionBar(liveCard, out, cmdLabel, attList);
+            if (Array.isArray(evt.task_graph) && evt.task_graph.length) {
+              st.taskGraph = evt.task_graph;
+              $("#insp-plan-block")?.classList.remove("hidden");
+              window.AriaAtelier?.renderTaskGraphChecklist?.($("#insp-task-graph"), taskId, st.taskGraph);
+            }
             window.AriaAtelier?.decorateAssistantMessage?.(liveCard, out, {
               components: comps,
               activity: act,
@@ -1447,10 +1469,18 @@
               sources: evt.verification?.sources || evt.contract?.sources || [],
               coverage: evt.verification?.coverage || evt.contract?.coverage || null,
               command: cmdLabel,
+              taskGraph: evt.task_graph || st.taskGraph || [],
+              actionChips: evt.action_chips || [],
+              pendingClarification: evt.pending_clarification || null,
             });
             window.AriaAtelier?.refreshTimeline?.();
             scrollFeedToBottomIfNear(false);
           } else {
+            if (Array.isArray(evt.task_graph) && evt.task_graph.length) {
+              st.taskGraph = evt.task_graph;
+              $("#insp-plan-block")?.classList.remove("hidden");
+              window.AriaAtelier?.renderTaskGraphChecklist?.($("#insp-task-graph"), taskId, st.taskGraph);
+            }
             appendMessage("assistant", out, metaStr, arts, {
               showRecovery: showRec,
               command: cmdLabel,
@@ -1467,6 +1497,9 @@
               sources: evt.verification?.sources || evt.contract?.sources || [],
               coverage: evt.verification?.coverage || evt.contract?.coverage || null,
               command: cmdLabel,
+              taskGraph: evt.task_graph || st.taskGraph || [],
+              actionChips: evt.action_chips || [],
+              pendingClarification: evt.pending_clarification || null,
             });
           }
 
@@ -1865,6 +1898,9 @@
               sources: meta.verification?.sources || meta.contract?.sources || [],
               coverage: meta.verification?.coverage || meta.contract?.coverage || null,
               command: meta.command || "",
+              taskGraph: meta.task_graph || [],
+              actionChips: meta.action_chips || [],
+              pendingClarification: meta.pending_clarification || null,
             }
           );
         }
@@ -2191,6 +2227,8 @@
       }
       $("#set-profile").value = s.performance_profile || "balanced";
       $("#set-auto-adapt").checked = Boolean(s.auto_adapt_profile);
+      if ($("#set-idle-unload-seconds")) $("#set-idle-unload-seconds").value = String(s.idle_unload_seconds ?? 180);
+      if ($("#set-auto-gpu-yield")) $("#set-auto-gpu-yield").checked = s.auto_gpu_yield !== false;
       $("#set-sandbox").checked = Boolean(s.sandbox_enabled);
       $("#set-autonomy").value = s.autonomy_level || "medium";
       $("#set-remote").checked = Boolean(s.remote_access_enabled);
@@ -2198,6 +2236,8 @@
       if ($("#set-screen-peek")) $("#set-screen-peek").checked = Boolean(s.remote_screen_peek_enabled);
       if ($("#set-global-hotkey")) $("#set-global-hotkey").checked = Boolean(s.global_hotkey_enabled);
       if ($("#set-mcp-enabled")) $("#set-mcp-enabled").checked = Boolean(s.mcp_enabled);
+      if ($("#set-browser-cdp-enabled")) $("#set-browser-cdp-enabled").checked = Boolean(s.browser_cdp_enabled);
+      if ($("#set-browser-cdp-url")) $("#set-browser-cdp-url").value = s.browser_cdp_url || "http://127.0.0.1:9222";
       loadCompanionInfo();
       $("#set-tts").checked = Boolean(s.voice_tts_enabled);
       $("#set-voice-lang").value = s.voice_language || "auto";
@@ -2935,6 +2975,8 @@
     $("#set-theme").onchange = (e) => { applyTheme(e.target.value); saveSettingsPatch({ theme: e.target.value }); };
     $("#set-profile").onchange = (e) => saveSettingsPatch({ performance_profile: e.target.value });
     $("#set-auto-adapt").onchange = (e) => saveSettingsPatch({ auto_adapt_profile: e.target.checked });
+    $("#set-idle-unload-seconds")?.addEventListener("change", (e) => saveSettingsPatch({ idle_unload_seconds: Number(e.target.value) }));
+    $("#set-auto-gpu-yield")?.addEventListener("change", (e) => saveSettingsPatch({ auto_gpu_yield: e.target.checked }));
     $("#set-sandbox").onchange = (e) => saveSettingsPatch({ sandbox_enabled: e.target.checked });
     $("#set-autonomy").onchange = (e) => saveSettingsPatch({ autonomy_level: e.target.value });
     $("#set-remote").onchange = (e) => saveSettingsPatch({ remote_access_enabled: e.target.checked }).then(() => loadCompanionInfo(true));
@@ -2945,6 +2987,8 @@
     $("#set-screen-peek")?.addEventListener("change", (e) => saveSettingsPatch({ remote_screen_peek_enabled: e.target.checked }));
     $("#set-global-hotkey")?.addEventListener("change", (e) => saveSettingsPatch({ global_hotkey_enabled: e.target.checked }));
     $("#set-mcp-enabled")?.addEventListener("change", (e) => saveSettingsPatch({ mcp_enabled: e.target.checked }));
+    $("#set-browser-cdp-enabled")?.addEventListener("change", (e) => saveSettingsPatch({ browser_cdp_enabled: e.target.checked }));
+    $("#set-browser-cdp-url")?.addEventListener("change", (e) => saveSettingsPatch({ browser_cdp_url: e.target.value.trim() || "http://127.0.0.1:9222" }));
     $("#btn-dry-run")?.addEventListener("click", (e) => {
       state.dryRunMode = !state.dryRunMode;
       e.currentTarget.setAttribute("aria-pressed", String(state.dryRunMode));
@@ -3293,6 +3337,7 @@
         selectConversation,
         createNewChat,
         executeCommand,
+        runCodeSnippet: runCodeSnippetInAria,
         loadMemories,
         saveSettingsPatch,
         formatRelTime,

@@ -105,6 +105,8 @@ class BrowserControlTool:
         self.inference = inference_manager
         self._lock = threading.Lock()
         self._playwright = None
+        self._cdp_browser = None
+        self._using_cdp = False
         self._context = None
         self._page = None
         self._current_headless: bool | None = None
@@ -289,22 +291,53 @@ class BrowserControlTool:
             return "msedge"
         return ""
 
-    def _ensure_page_on_worker(self, headless: bool = True, browser_channel: str = ""):
+    def _ensure_page_on_worker(self, headless: bool = True, browser_channel: str = "", use_cdp: bool | None = None, cdp_url: str = ""):
+        try:
+            from memory.database import db
+            cdp_on = bool(use_cdp) if use_cdp is not None else bool(db.get_pref("browser_cdp_enabled", False))
+            resolved_cdp_url = str(cdp_url or db.get_pref("browser_cdp_url", "http://127.0.0.1:9222") or "http://127.0.0.1:9222").strip()
+        except Exception:
+            cdp_on = bool(use_cdp)
+            resolved_cdp_url = str(cdp_url or "http://127.0.0.1:9222").strip()
+
         pref = self._normalize_channel(browser_channel)
         if self._page is not None:
             try:
                 is_dead = self._page.is_closed()
             except Exception:
                 is_dead = True
-            mismatch_mode = (self._current_headless is not None and self._current_headless != headless)
-            mismatch_ch = bool(pref and self._current_channel and self._current_channel != pref)
-            if not is_dead and not mismatch_mode and not mismatch_ch:
+            mismatch_mode = (not self._using_cdp) and (self._current_headless is not None and self._current_headless != headless)
+            mismatch_ch = (not self._using_cdp) and bool(pref and self._current_channel and self._current_channel != pref)
+            mismatch_cdp = self._using_cdp != cdp_on
+            if not is_dead and not mismatch_mode and not mismatch_ch and not mismatch_cdp:
                 return self._page
             self._close_browser_on_worker()
 
         from playwright.sync_api import sync_playwright
 
         self._playwright = sync_playwright().start()
+
+        # Opt-in live browser session handoff over Chrome DevTools Protocol (CDP)
+        if cdp_on:
+            try:
+                browser = self._playwright.chromium.connect_over_cdp(resolved_cdp_url)
+                self._cdp_browser = browser
+                self._using_cdp = True
+                self._context = browser.contexts[0] if browser.contexts else browser.new_context()
+                self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
+                self._page.set_default_timeout(12000)
+                self._current_headless = False
+                self._current_channel = "cdp"
+                logger.info(f"Playwright connected via CDP handoff to {resolved_cdp_url}", "BROWSER")
+                return self._page
+            except Exception as cdp_err:
+                self._close_browser_on_worker()
+                raise RuntimeError(
+                    f"Could not attach over CDP at {resolved_cdp_url}: {cdp_err}. "
+                    "Start Chrome/Edge with --remote-debugging-port=9222 or disable Live Browser CDP Handoff in Settings."
+                ) from cdp_err
+
+        self._using_cdp = False
         BROWSER_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
         channels = ["chrome", "msedge", None] if pref == "chrome" else ["msedge", "chrome", None]
         last_err = None
@@ -1865,17 +1898,30 @@ class BrowserControlTool:
             return ToolResult(success=False, error=f"Browser SoM click failed: {e}")
 
     def _close_browser_on_worker(self) -> None:
-        for obj_name in ("_page", "_context", "_playwright"):
-            obj = getattr(self, obj_name, None)
-            if obj is not None:
+        if self._using_cdp:
+            # Disconnect CDP client cleanly WITHOUT closing the user's open Chrome/Edge session
+            self._page = None
+            self._context = None
+            self._cdp_browser = None
+            self._using_cdp = False
+            if self._playwright is not None:
                 try:
-                    if obj_name == "_playwright":
-                        obj.stop()
-                    else:
-                        obj.close()
+                    self._playwright.stop()
                 except Exception:
                     pass
-                setattr(self, obj_name, None)
+                self._playwright = None
+        else:
+            for obj_name in ("_page", "_context", "_playwright"):
+                obj = getattr(self, obj_name, None)
+                if obj is not None:
+                    try:
+                        if obj_name == "_playwright":
+                            obj.stop()
+                        else:
+                            obj.close()
+                    except Exception:
+                        pass
+                    setattr(self, obj_name, None)
         self._current_headless = None
         self._current_channel = ""
         self._last_obs = None

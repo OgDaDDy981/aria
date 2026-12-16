@@ -18,13 +18,16 @@
   let activeMenuEl = null;
   let studioState = {
     open: false,
-    mode: "empty", // empty | text | preview | visual
+    mode: "empty", // empty | text | preview | visual | markdown
     title: "",
     path: "",
     artifactId: "",
     component: null,
     code: "",
     lang: "",
+    onApply: null,
+    slideNumber: null,
+    sectionTitle: "",
   };
   let vaultSearchTimer = null;
   let bookmarkSearchTimer = null;
@@ -1574,6 +1577,13 @@
       }
     });
     $("#btn-studio-close")?.addEventListener("click", () => toggleStudio(false));
+    $("#btn-studio-revise")?.addEventListener("click", () => reviseHighlightedStudioSelection());
+    const studioBody = $("#studio-body");
+    if (studioBody && typeof MutationObserver === "function") {
+      new MutationObserver(() => {
+        $("#btn-studio-revise")?.classList.toggle("hidden", !$("#studio-editor"));
+      }).observe(studioBody, { childList: true });
+    }
 
     $("#topbar-project-select")?.addEventListener("change", (e) => setActiveProject(e.target.value));
     $("#project-filter-select")?.addEventListener("change", (e) => setActiveProject(e.target.value));
@@ -1749,10 +1759,315 @@
     initStudioResizer();
   }
 
+  function openMarkdownInStudio(markdown, title = "Draft Response", onApply = null) {
+    const cleanTitle = title || "Draft Response";
+    studioState = {
+      open: true,
+      mode: "markdown",
+      title: cleanTitle,
+      path: "",
+      artifactId: "",
+      component: null,
+      code: String(markdown || ""),
+      lang: "markdown",
+      onApply: typeof onApply === "function" ? onApply : null,
+      slideNumber: null,
+      sectionTitle: "",
+    };
+    if (ctx && ctx.state.view !== "command") ctx.switchView("command");
+    toggleStudio(true);
+    _resetStudioHeader({ badge: "MARKDOWN", title: cleanTitle, canSave: false, canBookmark: true });
+    const body = $("#studio-body");
+    if (!body) return;
+    const lines = studioState.code.split("\n").length;
+    body.innerHTML =
+      `<textarea id="studio-editor" class="studio-editor" spellcheck="true">${esc(studioState.code)}</textarea>` +
+      `<div class="studio-meta-bar"><span>Highlight any paragraph &amp; click Revise Selection (${lines} lines)</span>` +
+      `<div style="display:flex;gap:6px"><button type="button" class="tiny-btn act-studio-copy">Copy</button>` +
+      `${studioState.onApply ? `<button type="button" class="tiny-btn accent act-studio-apply">Apply Draft</button>` : ""}</div></div>`;
+    $("#btn-studio-revise")?.classList.remove("hidden");
+    body.querySelector(".act-studio-copy")?.addEventListener("click", () => {
+      const val = $("#studio-editor")?.value ?? studioState.code;
+      navigator.clipboard?.writeText(val);
+      ctx?.toast?.("Copied revised text", "ok");
+    });
+    body.querySelector(".act-studio-apply")?.addEventListener("click", () => {
+      const val = $("#studio-editor")?.value ?? studioState.code;
+      studioState.code = val;
+      studioState.onApply?.(val);
+      ctx?.toast?.("Applied revision cleanly", "ok");
+    });
+  }
+
+  async function reviseHighlightedStudioSelection() {
+    if (!ctx) return;
+    const ta = $("#studio-editor");
+    if (!ta) {
+      ctx.toast("Open an editable text, code, or markdown buffer in Studio first.", "err");
+      return;
+    }
+    const fullText = ta.value || "";
+    let start = typeof ta.selectionStart === "number" ? ta.selectionStart : 0;
+    let end = typeof ta.selectionEnd === "number" ? ta.selectionEnd : 0;
+    if (start === end) {
+      if (!fullText.trim()) {
+        ctx.toast("Nothing in the editor to revise.", "err");
+        return;
+      }
+      // Mobile/no-selection fallback: isolate the paragraph surrounding the cursor (or entire short snippet)
+      if (fullText.length <= 1200) {
+        start = 0;
+        end = fullText.length;
+      } else {
+        const pStart = fullText.lastIndexOf("\n\n", Math.max(0, start - 1));
+        const pEnd = fullText.indexOf("\n\n", start);
+        start = pStart >= 0 ? pStart + 2 : 0;
+        end = pEnd >= 0 ? pEnd : fullText.length;
+      }
+    }
+    const selection = fullText.slice(start, end);
+    if (!selection.trim()) {
+      ctx.toast("Select a non-empty paragraph, equation, or code block to revise.", "err");
+      return;
+    }
+    const dlg = await ctx.promptInputDialog({
+      title: `Revise Selection (${selection.length} chars)`,
+      label1: "Instruction (e.g., simplify math, fix bug, make concise)",
+      val1: "",
+    });
+    const instruction = (dlg?.val1 || "").trim();
+    if (!instruction) return;
+    const btn = $("#btn-studio-revise");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Revising…";
+    }
+    try {
+      const res = await ctx.api("/api/studio/revise_selection", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          selection,
+          before_context: fullText.slice(Math.max(0, start - 500), start),
+          after_context: fullText.slice(end, Math.min(fullText.length, end + 500)),
+          instruction,
+          file_path: studioState.path || "",
+          slide_number: studioState.slideNumber || undefined,
+          section_title: studioState.sectionTitle || "",
+          title: studioState.title || "",
+        }),
+      });
+      const revised = typeof res.revised_text === "string" ? res.revised_text : "";
+      if (!revised) {
+        ctx.toast(res.error || "Could not revise selection.", "err");
+        return;
+      }
+      ta.value = fullText.slice(0, start) + revised + fullText.slice(end);
+      studioState.code = ta.value;
+      ta.focus();
+      ta.setSelectionRange(start, start + revised.length);
+      if (studioState.path) {
+        $("#btn-studio-save")?.classList.remove("hidden");
+      }
+      studioState.onApply?.(ta.value);
+      ctx.toast("Revised selected text in place.", "ok");
+    } catch (e) {
+      ctx.toast(e.message || "Revision failed.", "err");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Revise Selection";
+      }
+    }
+  }
+
+  function renderTaskGraphChecklist(container, taskId, subgoals) {
+    if (!container) return;
+    const list = Array.isArray(subgoals) ? subgoals : [];
+    if (!list.length) {
+      container.innerHTML = "";
+      container.classList.add("hidden");
+      return;
+    }
+    container.classList.remove("hidden");
+    container.innerHTML = list
+      .map((sg, idx) => {
+        const st = String(sg.status || "pending").toLowerCase();
+        const mark = st === "completed" ? "☑" : st === "failed" ? "⚠" : st === "running" ? "⟳" : "☐";
+        const canRetry = Boolean(taskId) && (st === "failed" || st === "completed" || st === "pending");
+        return (
+          `<div class="task-graph-item status-${esc(st)}" data-step-id="${esc(sg.id || idx + 1)}">` +
+          `<span class="tg-check" aria-hidden="true">${mark}</span>` +
+          `<div class="tg-main">` +
+          `<div class="tg-obj">${esc(sg.objective || `Step ${idx + 1}`)}</div>` +
+          `<div class="tg-meta"><span>${esc(sg.domain || "general")}</span>${sg.artifact_path ? `<span>• ${esc(String(sg.artifact_path).split(/[\\/]/).pop())}</span>` : ""}${sg.error ? `<span class="tg-err">• ${esc(sg.error)}</span>` : ""}</div>` +
+          `</div>` +
+          (canRetry ? `<button type="button" class="tiny-btn step-retry-btn" data-step-id="${esc(sg.id || "")}" data-obj="${esc(sg.objective || "")}" title="Retry or tweak just this step">Retry Step</button>` : "") +
+          `</div>`
+        );
+      })
+      .join("");
+    container.querySelectorAll(".step-retry-btn").forEach((b) => {
+      b.onclick = async () => {
+        const sid = b.dataset.stepId;
+        const curObj = b.dataset.obj || "";
+        const dlg = await ctx?.promptInputDialog?.({
+          title: `Retry Sub-Goal (${sid})`,
+          label1: "Objective (edit if needed)",
+          val1: curObj,
+        });
+        if (!dlg || !dlg.val1?.trim()) return;
+        b.disabled = true;
+        b.textContent = "Retrying…";
+        try {
+          const res = await ctx.api(`/api/tasks/${encodeURIComponent(taskId)}/retry_step`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ step_id: sid, edited_objective: dlg.val1.trim() }),
+          });
+          if (Array.isArray(res.task_graph)) {
+            renderTaskGraphChecklist(container, taskId, res.task_graph);
+          }
+          ctx?.toast?.(res.success ? "Sub-goal step succeeded." : (res.error || "Sub-goal retry finished with issues."), res.success ? "ok" : "err");
+          if (res.success && ctx?.state?.activeConversationId) {
+            ctx.loadConversations?.();
+          }
+        } catch (err) {
+          ctx?.toast?.(err.message || "Retry failed", "err");
+          b.disabled = false;
+          b.textContent = "Retry Step";
+        }
+      };
+    });
+  }
+
+  function renderDisambiguationCard(card, pendingClarification) {
+    card.querySelector(".disambiguation-card")?.remove();
+    if (!pendingClarification || !Array.isArray(pendingClarification.choices) || !pendingClarification.choices.length) return;
+    const box = document.createElement("div");
+    box.className = "disambiguation-card";
+    box.innerHTML =
+      `<div class="disambig-title">${esc(pendingClarification.question || "Choose the intended target:")}</div>` +
+      `<div class="disambig-chips">` +
+      pendingClarification.choices
+        .map((c, idx) => {
+          const label = String(c?.label || c?.name || c?.value || `Option ${idx + 1}`);
+          const detail = String(c?.detail || "");
+          return (
+            `<button type="button" class="quick-pick-chip" data-idx="${idx}">` +
+            `<span>${esc(label)}</span>` +
+            (detail ? `<small>${esc(detail)}</small>` : "") +
+            `</button>`
+          );
+        })
+        .join("") +
+      `</div>`;
+    box.querySelectorAll(".quick-pick-chip").forEach((b) => {
+      b.onclick = () => {
+        const choice = pendingClarification.choices[Number(b.dataset.idx)];
+        if (!choice || !ctx) return;
+        if (ctx.state?.isExecuting) {
+          ctx.toast("Wait for the current task to finish first.", "err");
+          return;
+        }
+        const nextCmd =
+          choice.command ||
+          (pendingClarification.base_command
+            ? `${pendingClarification.base_command} (use exact target: ${choice.value || choice.label})`
+            : String(choice.value || choice.label || ""));
+        box.querySelectorAll("button").forEach((btn) => (btn.disabled = true));
+        b.classList.add("selected");
+        ctx.executeCommand(nextCmd);
+      };
+    });
+    const actionBar = card.querySelector(".msg-action-bar");
+    if (actionBar) card.insertBefore(box, actionBar);
+    else card.appendChild(box);
+  }
+
+  function renderContextualActionChips(card, actionChips, rawMarkdown, richOpts = {}) {
+    card.querySelector(".contextual-action-chips")?.remove();
+    const chips = Array.isArray(actionChips) ? actionChips.filter(Boolean) : [];
+    if (!chips.length) return;
+    const strip = document.createElement("div");
+    strip.className = "contextual-action-chips";
+    strip.setAttribute("aria-label", "Suggested follow-up actions");
+    strip.innerHTML = chips
+      .slice(0, 4)
+      .map((c, idx) => `<button type="button" class="ctx-chip" data-idx="${idx}" title="${esc(c.hint || c.label || "")}">${esc(c.label || "Action")}</button>`)
+      .join("");
+    strip.querySelectorAll(".ctx-chip").forEach((b) => {
+      b.onclick = () => {
+        const c = chips[Number(b.dataset.idx)];
+        if (!c || !ctx) return;
+        const action = String(c.action || "");
+        if (action === "run_code") {
+          const runBtn = card.querySelector(".run-code-btn");
+          if (runBtn) {
+            runBtn.click();
+            return;
+          }
+          if (ctx.runCodeSnippet && (c.code || rawMarkdown)) {
+            if (c.code) {
+              ctx.runCodeSnippet(c.code, c.language || "python", null);
+              return;
+            }
+            const m = String(rawMarkdown).match(/```([a-zA-Z0-9_+#-]*)\n([\s\S]*?)```/);
+            if (m) {
+              ctx.runCodeSnippet(m[2], m[1] || "python", null);
+              return;
+            }
+          }
+        }
+        if (action === "edit_studio" || action === "open_studio_markdown") {
+          openMarkdownInStudio(rawMarkdown, richOpts.command || "Response Draft", (revised) => {
+            const bodyEl = card.querySelector(".msg-body");
+            if (bodyEl && window.AriaMarkdown?.renderInto) {
+              window.AriaMarkdown.renderInto(bodyEl, revised, { streaming: false });
+            }
+          });
+          return;
+        }
+        const followCmd = c.command || c.prompt;
+        if (followCmd) {
+          if (ctx.state?.isExecuting) {
+            ctx.toast("A task is already running.", "err");
+            return;
+          }
+          ctx.executeCommand(followCmd, { attachments: richOpts.attachments || [] });
+        }
+      };
+    });
+    card.appendChild(strip);
+  }
+
+  const _baseDecorateAssistantMessage = decorateAssistantMessage;
+  decorateAssistantMessage = function (card, rawMarkdown, richOpts = {}) {
+    _baseDecorateAssistantMessage(card, rawMarkdown, richOpts);
+    if (Array.isArray(richOpts.taskGraph) && richOpts.taskGraph.length) {
+      let tgWrap = card.querySelector(".msg-task-graph-slot");
+      if (!tgWrap) {
+        tgWrap = document.createElement("div");
+        tgWrap.className = "msg-task-graph-slot task-graph-list";
+        const body = card.querySelector(".msg-body");
+        if (body && body.nextSibling) card.insertBefore(tgWrap, body.nextSibling);
+        else card.appendChild(tgWrap);
+      }
+      renderTaskGraphChecklist(tgWrap, richOpts.taskId || "", richOpts.taskGraph);
+    }
+    if (richOpts.pendingClarification) {
+      renderDisambiguationCard(card, richOpts.pendingClarification);
+    }
+    if (Array.isArray(richOpts.actionChips) && richOpts.actionChips.length) {
+      renderContextualActionChips(card, richOpts.actionChips, rawMarkdown, richOpts);
+    }
+  };
+
   function init(appCtx) {
     ctx = appCtx;
     window.openComponentInStudio = openComponentInStudio;
     window.openCodeInStudio = openCodeInStudio;
+    window.openMarkdownInStudio = openMarkdownInStudio;
     window.openPathInStudio = openPathInStudio;
     applyMotionMode(localStorage.getItem("aria_motion_mode") || "full");
     bindAtelierEvents();
@@ -1776,10 +2091,12 @@
     renderCitedVaultChips,
     attachUserMessageUI,
     decorateAssistantMessage,
+    renderTaskGraphChecklist,
     switchLibraryTab,
     openArtifactInStudio: (art) => openPathInStudio(art.file_path, art.name, art.id),
     openComponentInStudio,
     openCodeInStudio,
+    openMarkdownInStudio,
     getExtraPaletteItems,
   };
 })();

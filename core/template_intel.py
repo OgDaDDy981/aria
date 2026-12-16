@@ -706,56 +706,203 @@ def fit_slides_to_slot_budgets(
     exact_slide_limit: int | None = None,
 ) -> list[dict[str, Any]]:
     """
-    Prevent slide text overflow cleanly without truncating important points:
-      - Tightens overly wordy bullets when exact_slide_limit must stay rigid.
-      - Splits long bullet lists into automatic clean '(cont.)' continuation slides
-        whenever slide count is flexible.
-      - Computes a bounded body font size (>= 12.0 pt readable floor).
+    Measured box-fit layout planner for presentation slides:
+      - Assigns/preserves immutable slide_id and keeps visuals/diagrams bound to owning slide records
+      - Condenses only at complete sentence boundaries when rigid exact_slide_limit applies
+        (NEVER truncates mid-sentence or mid-clause)
+      - Dynamically steps font size (15.0 -> 14.0 -> 13.0 -> 12.0 pt) using glyph measurements
+      - Splits overflow cleanly between complete bullets onto continuation slides (`(cont.)`)
+        when slide count is flexible, preserving omitted detail in Speaker Notes.
     """
+    from core.doc_formatting import (
+        condense_at_sentence_boundary,
+        measure_pptx_text_block,
+        rich_text_to_plain_unicode,
+    )
+
     fitted: list[dict[str, Any]] = []
     can_split = exact_slide_limit is None or len(slides_data) < (exact_slide_limit - 1)
 
-    for s in slides_data:
-        raw_title = scrub_placeholder_text(s.get("title") or "") or "Overview"
+    for s_idx, s in enumerate(slides_data, start=1):
+        base_id = str(s.get("slide_id") or f"slide_{s_idx}")
+        raw_title = rich_text_to_plain_unicode(scrub_placeholder_text(s.get("title") or "")) or "Overview"
         raw_pts = [scrub_placeholder_text(p) for p in (s.get("points") or s.get("bullets") or [])]
         raw_pts = [p for p in raw_pts if p]
+        raw_callouts = [scrub_placeholder_text(c) for c in (s.get("callouts") or []) if scrub_placeholder_text(c)]
+        raw_eqs = [str(e).strip() for e in (s.get("display_equations") or []) if str(e).strip()]
         notes = scrub_placeholder_text(s.get("notes") or "")
+        overflow_notes: list[str] = list(s.get("overflow_notes") or [])
 
-        # Compact ultra-long individual bullet items gently
+        visual_kind = str(s.get("visual_kind") or "none")
+        visual_query = str(s.get("visual_query") or "")
+        visual_spec = s.get("visual_spec")
+        attached_img = s.get("attached_image")
+        has_visual = bool(attached_img or (visual_kind in ("web_photo", "vector_diagram") and (visual_query or visual_spec)))
+        if len(raw_pts) >= 2 and not has_visual and s.get("reserve_visual_width"):
+            has_visual = True
+
+        # Inner text box dimensions on our 13.333" x 7.5" widescreen grid
+        text_w_in = 5.45 if has_visual else 11.0
+        base_text_h_in = 4.42
+        if raw_callouts:
+            base_text_h_in -= 0.88
+        if raw_eqs:
+            base_text_h_in -= 1.02
+        base_text_h_in = max(2.1, base_text_h_in)
+
+        # Normalize extremely dense paragraphs at complete sentence boundaries only when rigid limit forces it
         norm_pts: list[str] = []
         for pt in raw_pts:
-            words = pt.split()
-            if len(words) > max_words_per_bullet + 6:
-                norm_pts.append(" ".join(words[: max_words_per_bullet + 4]) + ".")
+            plain_wc = len(rich_text_to_plain_unicode(pt).split())
+            if not can_split and plain_wc > max_words_per_bullet + 6:
+                compacted = condense_at_sentence_boundary(pt, max_words_per_bullet + 4)
+                if len(rich_text_to_plain_unicode(compacted).split()) < plain_wc:
+                    overflow_notes.append(rich_text_to_plain_unicode(pt))
+                norm_pts.append(compacted)
             else:
                 norm_pts.append(pt)
 
-        # Split onto continuation slide when overflowing capacity & slide budget allows
-        if can_split and len(norm_pts) > max_bullets_per_slide:
-            chunks = [norm_pts[i : i + max_bullets_per_slide] for i in range(0, len(norm_pts), max_bullets_per_slide)]
+        def _pick_font_size(pts_chunk: list[str], h_in: float) -> tuple[float, bool]:
+            cand_sizes = (14.5, 13.5, 12.5, 12.0) if has_visual else (15.5, 14.5, 13.5, 12.5, 12.0)
+            for fsz in cand_sizes:
+                m = measure_pptx_text_block(
+                    pts_chunk,
+                    text_w_in,
+                    h_in,
+                    fsz,
+                    font_name="Segoe UI",
+                    space_before_pt=7.0 if has_visual else 8.0,
+                    line_spacing=1.18,
+                    bullet_prefix=True,
+                )
+                if m["fits"]:
+                    return fsz, True
+            return 12.0, False
+
+        def _make_record(
+            *,
+            sid: str,
+            stitle: str,
+            chunk: list[str],
+            fsz: float,
+            is_parent: bool,
+            extra_notes: list[str],
+        ) -> dict[str, Any]:
+            rec = {
+                "slide_id": sid,
+                "title": stitle,
+                "points": chunk,
+                "callouts": raw_callouts if is_parent else [],
+                "display_equations": raw_eqs if is_parent else [],
+                "notes": notes if is_parent else "",
+                "overflow_notes": extra_notes,
+                "font_size_pt": max(12.0, fsz),
+                "visual_kind": visual_kind if is_parent else "none",
+                "visual_query": visual_query if is_parent else "",
+                "visual_spec": visual_spec if is_parent else None,
+                "attached_image": attached_img if is_parent else None,
+            }
+            if s.get("speaker_tag"):
+                rec["speaker_tag"] = s["speaker_tag"]
+            return rec
+
+        fsz_all, fits_all = _pick_font_size(norm_pts, base_text_h_in)
+        over_bullet_cap = len(norm_pts) > max_bullets_per_slide
+        if fits_all and not over_bullet_cap:
+            fitted.append(_make_record(
+                sid=base_id,
+                stitle=raw_title,
+                chunk=norm_pts,
+                fsz=fsz_all,
+                is_parent=True,
+                extra_notes=overflow_notes,
+            ))
+            continue
+
+        if can_split and len(norm_pts) >= 2:
+            # Partition bullets greedily at measured height + bullet count ceiling cleanly
+            chunks: list[list[str]] = []
+            cur_chunk: list[str] = []
+            for pt in norm_pts:
+                trial = cur_chunk + [pt]
+                # Parent slide may hold visual/callout/eq; continuation slides get full 11.0" width & full 4.42" height
+                is_first = len(chunks) == 0
+                w_use = text_w_in if is_first else 11.0
+                h_use = base_text_h_in if is_first else 4.42
+                cap_bullets = max_bullets_per_slide if is_first else (max_bullets_per_slide + 1)
+                m_try = measure_pptx_text_block(
+                    trial,
+                    w_use,
+                    h_use,
+                    12.0,
+                    font_name="Segoe UI",
+                    space_before_pt=7.0 if (is_first and has_visual) else 8.0,
+                    line_spacing=1.18,
+                    bullet_prefix=True,
+                )
+                if cur_chunk and (len(trial) > cap_bullets or not m_try["fits"]):
+                    chunks.append(cur_chunk)
+                    cur_chunk = [pt]
+                else:
+                    cur_chunk = trial
+            if cur_chunk:
+                chunks.append(cur_chunk)
+
             for idx_c, chunk in enumerate(chunks):
-                suffix = "" if idx_c == 0 else " (cont.)"
-                wc = sum(len(x.split()) for x in chunk)
-                fsize = 16.0 if wc <= 65 else (14.0 if wc <= 95 else 12.5)
-                fitted.append({
-                    "title": f"{raw_title}{suffix}",
-                    "points": chunk,
-                    "notes": notes if idx_c == 0 else "",
-                    "font_size_pt": max(12.0, fsize),
-                })
+                is_first = idx_c == 0
+                suffix = "" if is_first else (f" (cont. {idx_c})" if len(chunks) > 2 else " (cont.)")
+                sid = base_id if is_first else f"{base_id}_c{idx_c}"
+                w_use = text_w_in if is_first else 11.0
+                h_use = base_text_h_in if is_first else 4.42
+                fsz_c, _ = _pick_font_size(chunk, h_use) if is_first else (
+                    next(
+                        (
+                            f for f in (15.5, 14.5, 13.5, 12.5, 12.0)
+                            if measure_pptx_text_block(chunk, w_use, h_use, f, bullet_prefix=True)["fits"]
+                        ),
+                        12.0,
+                    ),
+                    True,
+                )
+                fitted.append(_make_record(
+                    sid=sid,
+                    stitle=f"{raw_title}{suffix}",
+                    chunk=chunk,
+                    fsz=fsz_c,
+                    is_parent=is_first,
+                    extra_notes=overflow_notes if is_first else [],
+                ))
         else:
-            trimmed = norm_pts[:max_bullets_per_slide]
-            wc = sum(len(x.split()) for x in trimmed)
-            fsize = 16.0 if wc <= 65 else (14.0 if wc <= 95 else (12.5 if wc <= max_slide_words else 12.0))
-            if wc > max_slide_words + 25 and trimmed:
-                budget_per = max(10, max_slide_words // len(trimmed))
-                trimmed = [" ".join(x.split()[:budget_per]) for x in trimmed]
-            fitted.append({
-                "title": raw_title,
-                "points": trimmed,
-                "notes": notes,
-                "font_size_pt": max(12.0, fsize),
-            })
+            # Rigid slide budget: select complete bullets that fit within 12.0pt box, moving omitted bullets to Speaker Notes
+            kept_pts: list[str] = []
+            dropped_pts: list[str] = list(overflow_notes)
+            for pt in norm_pts[:max_bullets_per_slide]:
+                trial = kept_pts + [pt]
+                m_try = measure_pptx_text_block(
+                    trial,
+                    text_w_in,
+                    base_text_h_in,
+                    12.0,
+                    font_name="Segoe UI",
+                    space_before_pt=7.0 if has_visual else 8.0,
+                    line_spacing=1.18,
+                    bullet_prefix=True,
+                )
+                if m_try["fits"] or not kept_pts:
+                    kept_pts = trial
+                else:
+                    dropped_pts.append(rich_text_to_plain_unicode(pt))
+            for rem_pt in norm_pts[max_bullets_per_slide:]:
+                dropped_pts.append(rich_text_to_plain_unicode(rem_pt))
+            fsz_k, _ = _pick_font_size(kept_pts, base_text_h_in)
+            fitted.append(_make_record(
+                sid=base_id,
+                stitle=raw_title,
+                chunk=kept_pts,
+                fsz=fsz_k,
+                is_parent=True,
+                extra_notes=dropped_pts,
+            ))
 
     if exact_slide_limit and exact_slide_limit >= 2:
         max_content = exact_slide_limit - 1
@@ -763,42 +910,154 @@ def fit_slides_to_slot_budgets(
     return fitted
 
 
-def post_render_qa_audit(file_path: str | Path, doc_type: str) -> tuple[bool, list[str]]:
+def post_render_qa_audit(
+    file_path: str | Path,
+    doc_type: str,
+    *,
+    template_mode: bool = False,
+) -> tuple[bool, list[str]]:
     """
-    Re-open a generated .pptx, .docx, or .pdf artifact and fail if leftover
-    placeholder junk, unreplaced {{tags}}, or empty content slipped through.
+    Fail-closed on-disk QA audit across .pptx, .docx, and .pdf:
+      1. File exists & non-empty
+      2. Zero placeholder junk or unreplaced {{tags}}
+      3. Zero raw LaTeX delimiters/commands or raw Markdown tokens inside XML runs / extracted text
+      4. Zero mid-sentence truncation artifacts (dangling connectors, unfinished clauses)
+      5. Clean short filename/title/running header (zero prompt leakage; <=45 char single-line header)
+      6. Measured bounding-box fit & zero inter-shape overlap on .pptx slides
+      7. Embedded media relationships resolve to non-empty decodable image bytes via Pillow
     """
+    import io
+    import zipfile
+    from PIL import Image
+    from core.doc_formatting import (
+        detect_raw_markup_leaks,
+        has_dangling_clause_ending,
+        has_prompt_leakage,
+        inspect_pptx_slide_geometry,
+    )
+
     p = Path(file_path)
     issues: list[str] = []
     if not p.exists() or p.stat().st_size == 0:
         return False, ["Output file does not exist or is zero bytes."]
     ext = (doc_type or p.suffix.lstrip(".")).lower()
 
+    stem_leak, stem_reason = has_prompt_leakage(p.stem.replace("_", " "))
+    if stem_leak:
+        issues.append(f"Filename leaked prompt instructions: {stem_reason}")
+
     texts: list[str] = []
+    prose_segments: list[str] = []
+    media_issues: list[str] = []
+
     try:
         if ext == "pptx":
             from pptx import Presentation
+
             prs = Presentation(str(p))
-            for s in prs.slides:
+            slide_w_in = float(prs.slide_width) / 914400.0
+            slide_h_in = float(prs.slide_height) / 914400.0
+
+            with zipfile.ZipFile(str(p), "r") as zf:
+                media_names = [nm for nm in zf.namelist() if nm.startswith("ppt/media/")]
+                for nm in media_names:
+                    try:
+                        raw_b = zf.read(nm)
+                        if not raw_b:
+                            media_issues.append(f"Empty embedded PPTX media: {nm}")
+                            continue
+                        with Image.open(io.BytesIO(raw_b)) as im:
+                            im.verify()
+                    except Exception as me:
+                        media_issues.append(f"Corrupt embedded PPTX media '{nm}': {me}")
+
+            for s_idx, s in enumerate(prs.slides, start=1):
+                geom_issues = inspect_pptx_slide_geometry(s, slide_w_in, slide_h_in, template_mode=template_mode)
+                for gi in geom_issues:
+                    issues.append(f"Slide {s_idx}: {gi}")
+
                 for sh in s.shapes:
-                    if sh.has_text_frame and sh.text_frame.text.strip():
-                        texts.append(sh.text_frame.text.strip())
+                    if not sh.has_text_frame:
+                        continue
+                    t = sh.text_frame.text.strip()
+                    if not t:
+                        continue
+                    texts.append(t)
+                    runs_all = [r for para in sh.text_frame.paragraphs for r in para.runs]
+                    is_code = bool(runs_all) and all((getattr(r.font, "name", "") or "").lower() == "consolas" for r in runs_all)
+                    if not is_code:
+                        for leak in detect_raw_markup_leaks(t):
+                            issues.append(f"Slide {s_idx} {leak}")
+                        for para in sh.text_frame.paragraphs:
+                            pt_s = (para.text or "").strip()
+                            if pt_s:
+                                prose_segments.append(pt_s)
+                if s.has_notes_slide and s.notes_slide.notes_text_frame:
+                    nt = (s.notes_slide.notes_text_frame.text or "").strip()
+                    if nt:
+                        for leak in detect_raw_markup_leaks(nt):
+                            issues.append(f"Slide {s_idx} notes {leak}")
+
         elif ext == "docx":
             from docx import Document
+
+            with zipfile.ZipFile(str(p), "r") as zf:
+                media_names = [nm for nm in zf.namelist() if nm.startswith("word/media/")]
+                for nm in media_names:
+                    try:
+                        raw_b = zf.read(nm)
+                        if not raw_b:
+                            media_issues.append(f"Empty embedded DOCX media: {nm}")
+                            continue
+                        with Image.open(io.BytesIO(raw_b)) as im:
+                            im.verify()
+                    except Exception as me:
+                        media_issues.append(f"Corrupt embedded DOCX media '{nm}': {me}")
+
             doc = Document(str(p))
-            texts.extend(para.text.strip() for para in doc.paragraphs if para.text.strip())
+            for para in doc.paragraphs:
+                pt = (para.text or "").strip()
+                if not pt:
+                    continue
+                texts.append(pt)
+                runs_all = list(para.runs)
+                is_code = bool(runs_all) and all((getattr(r.font, "name", "") or "").lower() == "consolas" for r in runs_all)
+                if not is_code:
+                    for leak in detect_raw_markup_leaks(pt):
+                        issues.append(f"DOCX paragraph {leak}")
+                    style_nm = str(getattr(para.style, "name", "") or "").lower()
+                    if "heading" not in style_nm and "title" not in style_nm:
+                        prose_segments.append(pt)
+            for sec in doc.sections:
+                for container in (sec.header, sec.footer):
+                    for para in container.paragraphs:
+                        pt = (para.text or "").strip()
+                        if pt:
+                            texts.append(pt)
+                            leaked_h, reason_h = has_prompt_leakage(pt)
+                            if leaked_h:
+                                issues.append(f"DOCX header/footer prompt leakage: {reason_h}")
             for tbl in doc.tables:
                 for row in tbl.rows:
                     for cell in row.cells:
-                        if cell.text.strip():
-                            texts.append(cell.text.strip())
+                        ct = cell.text.strip()
+                        if ct:
+                            texts.append(ct)
+                            for leak in detect_raw_markup_leaks(ct):
+                                issues.append(f"DOCX table {leak}")
+
         elif ext == "pdf":
             import pypdf
+
             reader = pypdf.PdfReader(str(p))
-            for pg in reader.pages:
+            for pg_i, pg in enumerate(reader.pages, start=1):
                 t = (pg.extract_text() or "").strip()
                 if t:
                     texts.append(t)
+                    for leak in detect_raw_markup_leaks(t):
+                        # PDF Studio renders KaTeX glyphs; flag unrendered raw LaTeX/Markdown leaks if ReportLab fallback left them
+                        if leak.startswith("Raw LaTeX:") or leak.startswith("Raw Markdown: **") or leak.startswith("Raw Markdown: ##"):
+                            issues.append(f"PDF page {pg_i} {leak}")
     except Exception as e:
         return False, [f"Failed reopening {ext.upper()} for QA audit: {e}"]
 
@@ -809,4 +1068,14 @@ def post_render_qa_audit(file_path: str | Path, doc_type: str) -> tuple[bool, li
     unreplaced = PLACEHOLDER_TAG_RE.findall(joined)
     if unreplaced:
         issues.append(f"Unreplaced template tags remaining: {', '.join(unreplaced[:5])}")
-    return len(issues) == 0, issues
+
+    for seg in prose_segments:
+        trunc, t_reason = has_dangling_clause_ending(seg)
+        if trunc:
+            issues.append(f"Mid-sentence truncation detected: {t_reason}")
+            break
+
+    issues.extend(media_issues)
+    # Deduplicate preserving order cleanly
+    deduped = list(dict.fromkeys(issues))
+    return len(deduped) == 0, deduped

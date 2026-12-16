@@ -22,10 +22,10 @@ from tools.registry import ToolResult
 
 
 class CodeRunnerTool:
-    DESCRIPTION = "Write, compile (C/C++), run, and test Python, C, or C++ code in the sandbox workspace."
-    CAPABILITIES = ["write_code", "compile_c_cpp", "execute_python", "run_test_cases"]
+    DESCRIPTION = "Write, compile (C/C++), and run sandboxed Python, C, C++, or PowerShell scripts/escape-hatch data tasks."
+    CAPABILITIES = ["write_code", "compile_c_cpp", "execute_python", "execute_powershell", "run_test_cases", "data_processing"]
     SIDE_EFFECTS = "writes_code_and_runs_local_binary"
-    VERIFICATION_CAPABILITIES = ["compiler_exit_code", "test_case_stdout_assertions"]
+    VERIFICATION_CAPABILITIES = ["compiler_exit_code", "test_case_stdout_assertions", "created_files_on_disk"]
     SAFE_TO_RETRY = True
     ACTION_SPECS = {
         "": {"summary": "Write, compile, and run code in sandbox workspace", "required_params": ["code"], "effect_category": SideEffectCategory.CODE_EXEC, "side_effects": "local_code_exec", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
@@ -34,9 +34,11 @@ class CodeRunnerTool:
         "type": "object",
         "required": ["code"],
         "properties": {
-            "language": {"type": "string", "enum": ["python", "c", "cpp"]},
-            "code": {"type": "string", "description": "Source code to run."},
-            "script_name": {"type": "string", "description": "Workspace filename (e.g. script.py)."},
+            "language": {"type": "string", "enum": ["python", "c", "cpp", "powershell"]},
+            "code": {"type": "string", "description": "Source code or PowerShell script to run."},
+            "script_name": {"type": "string", "description": "Workspace filename (e.g. script.py, batch.ps1)."},
+            "working_dir": {"type": "string", "description": "Optional sandbox working directory (Documents, Desktop, Downloads, workspace)."},
+            "target_paths": {"type": "array", "items": {"type": "string"}, "description": "Optional files to snapshot for Undo before script execution."},
             "description": {"type": "string"},
             "test_cases": {
                 "type": "array",
@@ -71,23 +73,46 @@ class CodeRunnerTool:
         lang = lang or "python"
 
         if not script_name:
-            ext_map = {"python": ".py", "c": ".c", "cpp": ".cpp"}
+            ext_map = {"python": ".py", "c": ".c", "cpp": ".cpp", "powershell": ".ps1"}
             script_name = f"aria_program{ext_map.get(lang, '.py')}"
 
         # Security validation
-        if lang == "python":
+        if lang == "powershell":
+            sec = self.security.validate_powershell_code(code)
+        elif lang == "python":
             sec = self.security.validate_python_code(code)
         else:
             sec = self.security.validate_c_code(code)
         if not sec.allowed:
             return ToolResult(success=False, error=sec.reason)
 
+        cwd_param = str(params.get("working_dir") or "").strip()
+        run_cwd = self.sandbox.resolve_safe_path(cwd_param, default_dir=WORKSPACE_DIR) if cwd_param else WORKSPACE_DIR
+        ok_cwd, err_cwd = self.sandbox.validate_path(str(run_cwd), "write")
+        if not ok_cwd:
+            return ToolResult(success=False, error=err_cwd)
+        run_cwd.mkdir(parents=True, exist_ok=True)
+
+        # Pre-change rollback snapshots for declared target_paths so Undo restores safely
+        from safety.rollback import snapshot_before_overwrite
+        raw_targets = params.get("target_paths") or []
+        snap_count = 0
+        for tp in (raw_targets if isinstance(raw_targets, list) else []):
+            tp_p = self.sandbox.resolve_safe_path(str(tp), default_dir=run_cwd)
+            ok_tp, err_tp = self.sandbox.validate_path(str(tp_p), "write")
+            if not ok_tp:
+                return ToolResult(success=False, error=err_tp)
+            if snapshot_before_overwrite(tp_p, op_type="overwrite", detail=f"Pre-script snapshot ({script_name})"):
+                snap_count += 1
+
         script_path = self.sandbox.resolve_safe_path(script_name, default_dir=WORKSPACE_DIR)
         script_path.parent.mkdir(parents=True, exist_ok=True)
         script_path.write_text(code, encoding="utf-8")
 
+        if lang == "powershell":
+            return self._run_powershell(script_path, params, run_cwd=run_cwd, snapshots=snap_count)
         if lang == "python":
-            return self._run_python(script_path, params)
+            return self._run_python(script_path, params, run_cwd=run_cwd, snapshots=snap_count)
         return self._compile_and_run_c(script_path, lang, params)
 
     @staticmethod
@@ -105,10 +130,12 @@ class CodeRunnerTool:
             return [str(a) for a in raw]
         return []
 
-    def _run_python(self, script_path: Path, params: dict[str, Any]) -> ToolResult:
+    def _run_python(self, script_path: Path, params: dict[str, Any], *, run_cwd: Path | None = None, snapshots: int = 0) -> ToolResult:
         test_cases = params.get("test_cases") or []
         stdin_val = params.get("stdin")
         args = self._parse_args(params.get("args"))
+        cwd = run_cwd or script_path.parent
+        before_files = {p.name: p.stat().st_mtime_ns for p in cwd.iterdir() if p.is_file()} if cwd.exists() else {}
 
         if test_cases:
             return self._execute_test_cases([sys.executable, str(script_path)], script_path, test_cases)
@@ -122,16 +149,28 @@ class CodeRunnerTool:
                 capture_output=True,
                 text=True,
                 timeout=SCRIPT_TIMEOUT_SECONDS,
-                cwd=str(script_path.parent),
+                cwd=str(cwd),
                 env=env,
             )
             stdout = res.stdout.strip()
             stderr = res.stderr.strip()
+            changed_files = [
+                str(p) for p in cwd.iterdir()
+                if p.is_file() and (p.name not in before_files or p.stat().st_mtime_ns != before_files[p.name])
+            ] if cwd.exists() else []
             if res.returncode == 0:
                 return ToolResult(
                     success=True,
                     output=stdout or "Python script exited with code 0 (no stdout).",
-                    data={"file_path": str(script_path), "stdout": stdout, "stderr": stderr, "return_code": 0, "source_role": "executed_source"},
+                    data={
+                        "file_path": str(script_path),
+                        "stdout": stdout,
+                        "stderr": stderr,
+                        "return_code": 0,
+                        "changed_files": changed_files,
+                        "rollback_snapshots": snapshots,
+                        "source_role": "executed_source",
+                    },
                     verified=True,
                     verification_summary=f"Executed {script_path.name} with exit code 0.",
                     source_role="executed_source",
@@ -144,6 +183,55 @@ class CodeRunnerTool:
             )
         except subprocess.TimeoutExpired:
             return ToolResult(success=False, error=f"Script timed out after {SCRIPT_TIMEOUT_SECONDS}s")
+
+    def _run_powershell(self, script_path: Path, params: dict[str, Any], *, run_cwd: Path | None = None, snapshots: int = 0) -> ToolResult:
+        ps_exe = shutil.which("powershell.exe") or shutil.which("powershell") or shutil.which("pwsh")
+        if not ps_exe:
+            return ToolResult(success=False, error="PowerShell executable not found on host.")
+        cwd = run_cwd or script_path.parent
+        before_files = {p.name: p.stat().st_mtime_ns for p in cwd.iterdir() if p.is_file()} if cwd.exists() else {}
+        args = self._parse_args(params.get("args"))
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        try:
+            res = subprocess.run(
+                [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script_path), *args],
+                input=params.get("stdin"),
+                capture_output=True,
+                text=True,
+                timeout=SCRIPT_TIMEOUT_SECONDS,
+                cwd=str(cwd),
+                creationflags=flags,
+            )
+            stdout = res.stdout.strip()
+            stderr = res.stderr.strip()
+            changed_files = [
+                str(p) for p in cwd.iterdir()
+                if p.is_file() and (p.name not in before_files or p.stat().st_mtime_ns != before_files[p.name])
+            ] if cwd.exists() else []
+            if res.returncode == 0:
+                return ToolResult(
+                    success=True,
+                    output=stdout or f"PowerShell script '{script_path.name}' exited with code 0.",
+                    data={
+                        "file_path": str(script_path),
+                        "stdout": stdout,
+                        "stderr": stderr,
+                        "return_code": 0,
+                        "changed_files": changed_files,
+                        "rollback_snapshots": snapshots,
+                        "source_role": "executed_source",
+                    },
+                    verified=True,
+                    verification_summary=f"Executed {script_path.name} cleanly (exit 0).",
+                    source_role="executed_source",
+                )
+            return ToolResult(
+                success=False,
+                error=f"PowerShell failed (exit {res.returncode}): {stderr or stdout}",
+                data={"file_path": str(script_path), "stdout": stdout, "stderr": stderr, "return_code": res.returncode},
+            )
+        except subprocess.TimeoutExpired:
+            return ToolResult(success=False, error=f"PowerShell script timed out after {SCRIPT_TIMEOUT_SECONDS}s")
 
     def _compile_and_run_c(self, src_path: Path, lang: str, params: dict[str, Any]) -> ToolResult:
         compiler = shutil.which("g++" if lang == "cpp" else "gcc")

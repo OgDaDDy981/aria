@@ -22,10 +22,12 @@ CONTENT_SYSTEM_PROMPT = """You are ARIA's technical and academic writer.
 Write substantive, accurate, well-structured content directly addressing the topic.
 
 Requirements:
+- Begin Line 1 with a concise '# Clean Topic Title' (3 to 7 words max, topic only — NEVER repeat request phrasing, speaker counts, durations, or save destinations).
 - Use clean Markdown: # Title, ## Section Headings, ### Subheadings, - Bullet Points, | Tables |, > Callouts, and fenced ```lang code blocks when showing code.
 - Mathematical formulas, LaTeX (e.g. \\frac{1}{2}, x^{2}, |\\psi\\rangle), code blocks, and JSON examples are encouraged whenever appropriate for the topic.
+- For presentation slides (`style == slides`): keep slide bullets concise and complete (3-5 bullets, 8-15 words per bullet, complete sentences with no trailing '...'), include `Speaker Notes: ...` (2-3 spoken sentences) per slide, and use short conceptual slide titles.
 - Never output placeholder markers, ellipses ("..."), stubs, "[insert ...]", or "TODO" items.
-- Do NOT write conversational meta-talk like "Here are your notes:" — begin directly with the content.
+- Do NOT write conversational meta-talk like "Here are your notes:" — begin directly with '# Title'.
 - If an exact slide count is requested, generate the exact number of content sections (## Slide Title) needed."""
 
 _BASE_PROMPT_TEMPLATE = (
@@ -264,13 +266,28 @@ class ContentGeneratorTool:
                 },
             )
 
-        structured = parse_markdown_to_structured_doc(best_text, fallback_title=topic.title(), subject=topic)
+        from core.doc_formatting import build_validated_document_metadata
+        meta = build_validated_document_metadata(
+            topic,
+            doc_type="pptx" if style == "slides" else "docx",
+            style=style,
+            explicit_title="",
+        )
+        structured = parse_markdown_to_structured_doc(best_text, fallback_title=meta.clean_title, subject=meta.clean_title)
+        final_meta = build_validated_document_metadata(
+            topic,
+            doc_type="pptx" if style == "slides" else "docx",
+            style=style,
+            explicit_title=structured.title,
+        )
         return ToolResult(
             success=True,
             output=best_text,
             data={
                 "content": best_text,
-                "title": structured.title,
+                "title": final_meta.clean_title,
+                "short_header": final_meta.short_header,
+                "filename_stem": final_meta.filename_stem,
                 "word_count": best_val.word_count,
                 "section_count": max(best_val.section_count, len(structured.sections)),
                 "tokens_used": total_tokens,
@@ -318,7 +335,8 @@ class ContentGeneratorTool:
         if getattr(plan_resp, "user_cancelled", False) or (cancel_event and cancel_event.is_set()):
             return ToolResult(success=False, error="Content generation cancelled by user.", data={"failure_kind": "cancelled", "timings": timings})
 
-        doc_title = topic.strip().rstrip(".?!").title()
+        from core.doc_formatting import build_validated_document_metadata
+        doc_title = build_validated_document_metadata(topic, doc_type="docx", style=style).clean_title
         section_titles: list[str] = []
         if plan_resp.success:
             from models.base_client import LLMResponse as _LLMResp, parse_llm_json_response
@@ -436,13 +454,17 @@ class ContentGeneratorTool:
                 data={"validation": final_val.to_dict(), "failure_kind": "deterministic_validation", "timings": timings, "partial_content": merged},
             )
 
+        from core.doc_formatting import build_validated_document_metadata
         structured = parse_markdown_to_structured_doc(merged, fallback_title=doc_title, subject=topic)
+        final_meta = build_validated_document_metadata(topic, doc_type="pptx" if style == "slides" else "docx", style=style, explicit_title=structured.title)
         return ToolResult(
             success=True,
             output=merged,
             data={
                 "content": merged,
-                "title": structured.title,
+                "title": final_meta.clean_title,
+                "short_header": final_meta.short_header,
+                "filename_stem": final_meta.filename_stem,
                 "word_count": final_val.word_count,
                 "section_count": len(structured.sections),
                 "tokens_used": total_tokens,

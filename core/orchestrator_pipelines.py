@@ -833,8 +833,19 @@ class OrchestratorPipelinesMixin:
         emit: Callable[[dict[str, Any]], None],
     ) -> ExecutionResult:
         t0 = ctx.started_at
+        from core.doc_formatting import build_validated_document_metadata
+
+        plan_meta = build_validated_document_metadata(
+            command,
+            doc_type=spec.doc_type,
+            style=spec.style,
+            explicit_title=getattr(spec, "clean_title", "") or spec.topic,
+            save_dir=getattr(spec, "save_dir", ""),
+        )
+        clean_subj = plan_meta.clean_title
+
         plan_steps = [
-            {"step": 1, "title": f"Prepare structured {spec.style} content on {spec.topic[:45]}", "tool": "content_generator"},
+            {"step": 1, "title": f"Prepare structured {spec.style} content on {clean_subj[:45]}", "tool": "content_generator"},
             {"step": 2, "title": f"Render and format {spec.doc_type.upper()} document", "tool": "office_suite"},
             {"step": 3, "title": "Reopen and verify file contents on disk", "tool": "verifier"},
         ]
@@ -847,27 +858,75 @@ class OrchestratorPipelinesMixin:
             return self._finalize_result(command, ctx, [], "", cancelled=True, emit=emit)
 
         # Step 1: Content generation (1 inference call, bounded retries inside ContentGeneratorTool)
-        self._push_activity(ctx, emit, f"Generating {spec.style} on {spec.topic[:40]}", "running")
-        emit({"type": "task_stage", "stage": "generating", "message": f"Preparing detailed {spec.style} on {spec.topic[:45]}..."})
-        extra_instr_parts: list[str] = []
+        self._push_activity(ctx, emit, f"Generating {spec.style} on {clean_subj[:40]}", "running")
+        emit({"type": "task_stage", "stage": "generating", "message": f"Preparing detailed {spec.style} on {clean_subj[:45]}..."})
+
+        explicit_sc = getattr(spec, "slide_count", None)
+        sp_cnt = int(getattr(spec, "speaker_count", None) or 0)
+        dur_mins = int(getattr(spec, "duration_minutes", None) or 0)
+        ex_cnt = int(getattr(spec, "example_count", None) or 0)
+        pg_cnt = getattr(spec, "page_count", None)
+
+        extra_instr_parts: list[str] = [
+            f"Begin Line 1 with '# {clean_subj}' (concise clean topic title only; zero prompt meta-text)."
+        ]
         if spec.doc_type == "pptx":
-            sc_cnt = int(spec.slide_count or 6)
-            target_sec_cnt = max(3, sc_cnt - 1)
-            extra_instr_parts.append(
-                f"Structure as {target_sec_cnt} concise presentation slides using '## Slide Title' headings, "
-                "each with 3 to 5 crisp bullet points and clean takeaways."
-            )
+            if explicit_sc:
+                sc_cnt = int(explicit_sc)
+                target_sec_cnt = max(2, sc_cnt - 1)
+                extra_instr_parts.append(
+                    f"Structure as {target_sec_cnt} concise presentation slides using '## Slide Title' headings "
+                    "plus 'Speaker Notes:' (2-3 spoken sentences) on every slide."
+                )
+            elif sp_cnt >= 2:
+                per_sp = 3 if (dur_mins >= sp_cnt * 4 or sp_cnt <= 3) else 2
+                sc_cnt = min(16, 3 + sp_cnt * per_sp)
+                target_sec_cnt = sc_cnt - 1
+                pace_hint = f" (~{round(dur_mins / sp_cnt, 1)} min per speaker)" if dur_mins else ""
+                extra_instr_parts.append(
+                    f"Design a multi-speaker presentation with {target_sec_cnt} content slides using '## Slide Title' headings: "
+                    f"start with '## Agenda & Presenter Roadmap', then dedicated presenter sections across all {sp_cnt} speakers{pace_hint} "
+                    f"('## Speaker 1: ...', ..., {per_sp} slides per speaker), and close with '## Key Takeaways & Summary'. "
+                    "Keep bullets concise (3-5 complete bullets per slide, 8-15 words each), concrete conceptual titles, "
+                    "and include substantive 'Speaker Notes:' (2-3 spoken sentences) under every slide."
+                )
+            elif dur_mins:
+                sc_cnt = min(14, max(5, round(dur_mins / 1.5) + 1))
+                target_sec_cnt = sc_cnt - 1
+                extra_instr_parts.append(
+                    f"Structure for a {dur_mins}-minute talk as {target_sec_cnt} concise slides using '## Slide Title' headings "
+                    "(including Agenda and Key Takeaways), 3-5 complete bullets each, plus 'Speaker Notes:' on every slide."
+                )
+            elif ex_cnt:
+                sc_cnt = min(14, max(6, ex_cnt + 4))
+                target_sec_cnt = sc_cnt - 1
+                extra_instr_parts.append(
+                    f"Structure as {target_sec_cnt} concise slides using '## Slide Title' headings covering {ex_cnt} concrete worked examples, "
+                    "each with 3-5 complete bullets and 'Speaker Notes:'."
+                )
+            else:
+                extra_instr_parts.append(
+                    "Structure as 5 to 7 concise presentation slides using '## Slide Title' headings, "
+                    "each with 3 to 5 crisp complete bullet points and 'Speaker Notes:'."
+                )
+        else:
+            if ex_cnt:
+                extra_instr_parts.append(f"Include {ex_cnt} concrete worked examples with complete explanations.")
+            if pg_cnt:
+                extra_instr_parts.append(f"Provide thorough depth appropriate for roughly {int(pg_cnt)} pages.")
+
+        eff_length = "long" if (spec.doc_type == "pptx" and (sp_cnt >= 2 or dur_mins >= 12 or (explicit_sc or 0) >= 9)) else spec.length
         cg_params: dict[str, Any] = {
-            "topic": spec.topic,
+            "topic": clean_subj,
             "style": spec.style,
-            "length": spec.length,
+            "length": eff_length,
             **({"extra_instructions": " ".join(extra_instr_parts)} if extra_instr_parts else {}),
             "_cancel_event": ctx.cancel_event,
             "_pause_event": ctx.pause_event,
             "_context_note": context_note[:1200],
             "_progress_callback": lambda msg: emit({"type": "step_progress", "tool": "content_generator", "message": msg}),
         }
-        emit({"type": "tool_call", "step": 1, "tool": "content_generator", "params": {"topic": spec.topic, "style": spec.style, "length": spec.length}})
+        emit({"type": "tool_call", "step": 1, "tool": "content_generator", "params": {"topic": clean_subj, "style": spec.style, "length": eff_length}})
         st1 = time.perf_counter()
         cg_res: ToolResult = self.tools.execute("content_generator", cg_params)
         dur1 = int((time.perf_counter() - st1) * 1000)
@@ -920,11 +979,19 @@ class OrchestratorPipelinesMixin:
         if not self._wait_if_paused(ctx, emit):
             return self._finalize_result(command, ctx, [step1_rec], "", cancelled=True, emit=emit)
 
-        # Step 2: Deterministic document construction
+        # Step 2: Deterministic document construction (validated metadata, clean filenames, record-bound visuals)
         self._push_activity(ctx, emit, "Content generated & validated", "completed")
         self._push_activity(ctx, emit, f"Building {spec.doc_type.upper()} document", "running")
         emit({"type": "task_stage", "stage": "rendering", "message": f"Creating and formatting the {spec.doc_type.upper()} document..."})
-        title_clean = str((cg_res.data or {}).get("title") or spec.topic.title()).strip()
+        meta_final = build_validated_document_metadata(
+            command,
+            doc_type=spec.doc_type,
+            style=spec.style,
+            explicit_title=str((cg_res.data or {}).get("title") or clean_subj),
+            save_dir=getattr(spec, "save_dir", ""),
+        )
+        title_clean = meta_final.clean_title
+        short_header = meta_final.short_header
         ext = f".{spec.doc_type}"
         save_dir_name = (
             getattr(spec, "save_dir", "")
@@ -946,7 +1013,7 @@ class OrchestratorPipelinesMixin:
             if save_dir_name and not any(sep in filename for sep in ("/", "\\", ":")):
                 filename = f"{save_dir_name}/{filename}"
         else:
-            smart = generate_smart_filename(topic=spec.topic, title=title_clean, doc_type=spec.doc_type, style=spec.style)
+            smart = generate_smart_filename(topic=clean_subj, title=title_clean, doc_type=spec.doc_type, style=spec.style)
             cand_path = target_base_dir / smart
             if cand_path.exists():
                 stem = cand_path.stem
@@ -961,10 +1028,13 @@ class OrchestratorPipelinesMixin:
             "doc_type": spec.doc_type,
             "filename": filename,
             "title": title_clean,
+            "short_header": short_header,
             "content": cg_res.output,
             "open_app": spec.open_app,
             "mode": "edit_active_word" if spec.edit_active_word else "create",
             **({"slide_count": spec.slide_count} if spec.slide_count else {}),
+            **({"speaker_count": sp_cnt} if sp_cnt else {}),
+            **({"duration_minutes": dur_mins} if dur_mins else {}),
         }
         # Detect theme / saved Template Library name / photo & diagram enrichment cleanly
         low_cmd = (command or "").lower()
@@ -992,17 +1062,39 @@ class OrchestratorPipelinesMixin:
             or bool(re.search(r"\b(?:with\s+(?:photos?|images?|pictures?)|include\s+(?:photos?|images?)|real\s+images?)\b", low_cmd))
         )
         if wants_web_photos:
-            from tools.web_images import should_use_vector_diagram
-            q_list: list[str] = []
-            if spec.topic and not should_use_vector_diagram(spec.topic):
-                q_list.append(spec.topic[:80])
-            for h_raw in re.findall(r"^#{1,3}\s+(.+)$", cg_res.output or "", re.MULTILINE):
-                h_clean = re.sub(r"^(?:Slide\s*\d+\s*[:\-]\s*|[#*\d.\s]+)", "", h_raw, flags=re.I).strip()
-                if h_clean and h_clean.lower() not in (spec.topic.lower(), title_clean.lower()) and not should_use_vector_diagram(h_clean):
-                    if f"{spec.topic[:32]} {h_clean}"[:80] not in q_list:
-                        q_list.append(f"{spec.topic[:32]} {h_clean}"[:80])
-                if len(q_list) >= (3 if spec.doc_type == "pptx" else 2):
-                    break
+            from tools.web_images import build_grounded_visual_query, should_use_vector_diagram
+
+            q_list: list[Any] = []
+            if spec.doc_type == "pptx":
+                # Build concrete domain-grounded queries mapped strictly by immutable slide_id
+                slide_blocks = re.split(r"^##\s+", cg_res.output or "", flags=re.MULTILINE)
+                slide_idx_c = 0
+                for blk in slide_blocks[1:]:
+                    lines_b = [ln.strip() for ln in blk.splitlines() if ln.strip()]
+                    if not lines_b:
+                        continue
+                    slide_idx_c += 1
+                    st_raw = re.sub(r"^(?:Slide\s*\d+\s*[:\-]\s*|[#*\d.\s]+)", "", lines_b[0], flags=re.I).strip()
+                    bullets_b = [ln[2:].strip() for ln in lines_b[1:] if ln.startswith(("- ", "* ", "• "))]
+                    v_kind, v_query = build_grounded_visual_query(title_clean, st_raw, bullets_b)
+                    if v_kind != "none" and v_query and len(q_list) < 3:
+                        q_list.append({
+                            "slide_id": f"slide_{slide_idx_c}",
+                            "visual_kind": v_kind,
+                            "query": v_query,
+                        })
+                if not q_list and not should_use_vector_diagram(title_clean):
+                    q_list.append(title_clean[:80])
+            else:
+                if title_clean and not should_use_vector_diagram(title_clean):
+                    q_list.append(title_clean[:80])
+                for h_raw in re.findall(r"^#{1,3}\s+(.+)$", cg_res.output or "", re.MULTILINE):
+                    h_clean = re.sub(r"^(?:Slide\s*\d+\s*[:\-]\s*|[#*\d.\s]+)", "", h_raw, flags=re.I).strip()
+                    vk, vq = build_grounded_visual_query(title_clean, h_clean, [])
+                    if vk == "web_photo" and vq and vq not in q_list:
+                        q_list.append(vq[:80])
+                    if len(q_list) >= 2:
+                        break
             if q_list:
                 off_params["image_queries"] = q_list
 

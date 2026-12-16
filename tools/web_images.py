@@ -42,7 +42,46 @@ BLOCKED_STOCK_DOMAINS = (
     "canstockphoto.",
     "bigstockphoto.",
     "plus.unsplash.com",
+    "slideshare.net",
+    "slideplayer.",
+    "slidetodoc.",
+    "slidesgo.com",
+    "canva.com",
+    "pinterest.",
+    "pinimg.com",
+    "pngtree.com",
+    "cleanpng.com",
+    "kisspng.com",
+    "vectorstock.com",
+    "freepik.com",
+    "scribd.com",
+    "coursehero.com",
+    "chegg.com",
+    "studocu.com",
+    "clipart-library.",
+    "clipartmax.",
+    "clipartkey.",
 )
+
+_IRRELEVANT_IMAGE_META_RE = re.compile(
+    r"\b(?:powerpoint|ppt\s+template|slide\s+deck|google\s+slides|slides\s+template|"
+    r"clip\s*art|cartoon|coloring\s+page|worksheet|meme|banner\s+template|i\.ytimg\.com|wallpapers?\.com)\b",
+    re.IGNORECASE,
+)
+
+_NON_VISUAL_SLIDE_TITLE_RE = re.compile(
+    r"^(?:agenda|outline|table\s+of\s+contents|contents|overview|introduction|summary|conclusion|"
+    r"key\s+takeaways|takeaways|references|bibliography|thank\s+you|questions|q\s*&\s*a|roadmap)\b",
+    re.IGNORECASE,
+)
+
+_POETIC_QUERY_NOISE = frozenset({
+    "the", "and", "for", "with", "from", "into", "about", "understanding", "exploring", "unlocking",
+    "deep", "dive", "journey", "essence", "secret", "secrets", "horizon", "horizons", "future",
+    "modern", "world", "role", "power", "impact", "overview", "introduction", "summary", "conclusion",
+    "basics", "fundamentals", "principles", "key", "takeaways", "applications", "examples", "section",
+    "slide", "presentation", "speaker", "speakers", "minutes", "detailed", "simple", "concept",
+})
 
 _VECTOR_DIAGRAM_CUE_RE = re.compile(
     r"\b(?:flowchart|flow\s+chart|block\s+diagram|architecture\s+diagram|pipeline\s+diagram|"
@@ -73,9 +112,85 @@ def is_watermarked_or_blocked_url(url: str) -> bool:
         return True
     if any(bad in host for bad in BLOCKED_STOCK_DOMAINS):
         return True
-    if any(tok in raw for tok in ("watermark", "/wm/", "preview-watermark")):
+    if any(tok in raw for tok in ("watermark", "/wm/", "preview-watermark", "clipart")):
         return True
     return False
+
+
+def build_grounded_visual_query(core_subject: str, slide_title: str = "", bullets: list[str] | None = None) -> tuple[str, str]:
+    """
+    Build a domain-anchored visual plan `(visual_kind, query)` from concrete domain nouns,
+    skipping structural/poetic words so search never degrades into off-topic clip-art.
+    """
+    subj = re.sub(r"\s+", " ", str(core_subject or "").strip())
+    st = re.sub(r"^(?:Slide\s*\d+\s*[:\-]\s*|Speaker\s*\d+\s*[:\-]\s*)", "", str(slide_title or ""), flags=re.I).strip()
+    if st and _NON_VISUAL_SLIDE_TITLE_RE.match(st):
+        return "none", ""
+
+    subj_words = [w for w in re.findall(r"[A-Za-z0-9\-]{2,}", subj) if w.lower() not in _POETIC_QUERY_NOISE]
+    st_words = [w for w in re.findall(r"[A-Za-z0-9\-]{3,}", st) if w.lower() not in _POETIC_QUERY_NOISE]
+    bullet_text = " ".join(str(b or "") for b in (bullets or [])[:4])
+    combo = f"{subj} {st} {bullet_text}".strip()
+
+    if should_use_vector_diagram(combo):
+        q = " ".join(dict.fromkeys(subj_words[:4] + st_words[:4])) or subj or st
+        return "vector_diagram", q[:80]
+
+    # Anchor subtitle tokens strictly to domain vocabulary (core_subject + bullet content)
+    # so metaphorical/poetic slide headers cannot hijack image queries into off-topic hits.
+    subj_lc = {w.lower() for w in subj_words}
+    subj_stems = {w[:5] for w in subj_lc if len(w) >= 5}
+    raw_b_words = [w for w in re.findall(r"[A-Za-z0-9\-]{4,}", bullet_text) if w.lower() not in _POETIC_QUERY_NOISE]
+    b_lc = {w.lower() for w in raw_b_words}
+    b_stems = {w[:5] for w in b_lc if len(w) >= 5}
+    anchor_stems = subj_stems | b_stems
+    anchor_words = subj_lc | b_lc
+
+    grounded_st = [
+        w for w in st_words
+        if w.lower() not in subj_lc
+        and (
+            not raw_b_words
+            or w.lower() in anchor_words
+            or (len(w) >= 5 and w.lower()[:5] in anchor_stems)
+            or (w.isupper() and len(w) <= 5)
+        )
+    ]
+    concrete_bullets = [w for w in raw_b_words if w.lower() not in subj_lc]
+    extra_words = grounded_st if grounded_st else concrete_bullets
+
+    q_tokens = list(dict.fromkeys(subj_words[:4] + extra_words[:3]))
+    query = " ".join(q_tokens).strip() or subj
+    if not query:
+        return "none", ""
+    return "web_photo", query[:80]
+
+
+def score_image_candidate_relevance(cand: dict[str, Any], query: str, core_subject: str = "") -> float:
+    """Score candidate relevance against domain terms; reject slide templates, clip-art, and zero-match hits."""
+    title_t = str(cand.get("title") or "")
+    attr_t = str(cand.get("attribution") or cand.get("source") or "")
+    url_t = str(cand.get("url") or "")
+    meta_blob = f"{title_t} {attr_t} {url_t}".lower()
+
+    if is_watermarked_or_blocked_url(url_t) or _IRRELEVANT_IMAGE_META_RE.search(meta_blob):
+        return -1.0
+
+    # Domain keywords from core subject and query
+    src_str = f"{core_subject} {query}".lower()
+    domain_words = [w for w in re.findall(r"[a-z0-9]{3,}", src_str) if w not in _POETIC_QUERY_NOISE]
+    if not domain_words:
+        return 1.0
+
+    subj_words = [w for w in re.findall(r"[a-z0-9]{3,}", core_subject.lower()) if w not in _POETIC_QUERY_NOISE]
+    hits = sum(1 for w in set(domain_words) if w in meta_blob)
+    subj_hits = sum(1 for w in set(subj_words) if w in meta_blob) if subj_words else hits
+
+    if hits == 0:
+        return -1.0
+    if subj_words and subj_hits == 0 and hits < 2:
+        return -1.0
+    return float(hits) + (0.5 * float(subj_hits))
 
 
 def _search_wikimedia_commons(query: str, limit: int = 6) -> list[dict[str, Any]]:
@@ -144,11 +259,9 @@ def _search_ddgs_images(query: str, limit: int = 6, *, wide: bool = False) -> li
             if is_watermarked_or_blocked_url(img_url) or (src_url and is_watermarked_or_blocked_url(src_url)):
                 continue
             low_meta = f"{h.get('title') or ''} {img_url} {src_url}".lower()
-            if "i.ytimg.com" in low_meta or "wallpapers.com" in low_meta:
+            if _IRRELEVANT_IMAGE_META_RE.search(low_meta):
                 continue
-            if q_words and not any(w in low_meta for w in q_words):
-                continue
-            results.append({
+            cand_obj = {
                 "url": img_url,
                 "title": str(h.get("title") or query).strip(),
                 "source": str(h.get("source") or "Web Search"),
@@ -156,7 +269,10 @@ def _search_ddgs_images(query: str, limit: int = 6, *, wide: bool = False) -> li
                 "attribution": str(h.get("source") or urlparse(img_url).netloc),
                 "width": int(h.get("width") or 0),
                 "height": int(h.get("height") or 0),
-            })
+            }
+            if score_image_candidate_relevance(cand_obj, query) <= 0:
+                continue
+            results.append(cand_obj)
     except Exception as e:
         logger.debug(f"DDGS image search error for {query!r}: {e}", "IMAGES")
     return results[:limit]
@@ -281,11 +397,13 @@ def fetch_web_images(
     min_width: int = 400,
     min_height: int = 280,
     orientation: str = "landscape",
+    core_subject: str = "",
     candidate_override: Optional[list[dict[str, Any]]] = None,
 ) -> list[dict[str, Any]]:
     """
     Search free high-resolution images (Wikimedia Commons -> DDGS -> optional Pexels/Unsplash),
-    filter out watermarked stock sites, validate via Pillow, and return center-cropped local files.
+    filter out watermarked/clipart/slide-screenshot sites, score domain relevance,
+    validate via Pillow, and return center-cropped local files.
     """
     clean_q = re.sub(r"\s+", " ", str(query or "").strip())
     if not clean_q:
@@ -300,10 +418,19 @@ def fetch_web_images(
         if len(candidates) < count:
             candidates.extend(_search_optional_stock_providers(clean_q, limit=count * 2))
 
+    # Rank and filter candidates by domain relevance before downloading
+    scored_candidates: list[tuple[float, dict[str, Any]]] = []
+    for cand in candidates:
+        rel_sc = score_image_candidate_relevance(cand, clean_q, core_subject=core_subject)
+        if rel_sc < 0:
+            continue
+        scored_candidates.append((rel_sc, cand))
+    scored_candidates.sort(key=lambda pair: pair[0], reverse=True)
+
     prepared: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
     with httpx.Client(timeout=10.0, headers=_HEADERS, follow_redirects=True) as dl:
-        for cand in candidates:
+        for _score, cand in scored_candidates:
             if len(prepared) >= count:
                 break
             u = str(cand.get("url") or "").strip()
@@ -339,5 +466,6 @@ def fetch_web_images(
                     "source": cand.get("source") or "",
                     "license": cand.get("license") or "",
                     "url": u,
+                    "relevance_score": _score,
                 })
     return prepared

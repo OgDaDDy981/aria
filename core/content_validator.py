@@ -280,7 +280,7 @@ class ContentValidator:
 
     @classmethod
     def is_invalid_title(cls, title: str) -> Tuple[bool, str]:
-        """Check if a document title is empty, an ellipsis, or an explicit placeholder."""
+        """Check if a document title is empty, an ellipsis, placeholder, or leaked user prompt instructions."""
         if not title or not title.strip():
             return True, "Title is empty"
         cleaned = title.strip()
@@ -293,6 +293,13 @@ class ContentValidator:
                 return True, f"Title matches placeholder pattern: '{cleaned}'"
         if cls.find_unresolved_templates(cleaned):
             return True, f"Title contains unresolved template variable: '{cleaned}'"
+        try:
+            from core.doc_formatting import has_prompt_leakage
+            leaked, leak_reason = has_prompt_leakage(cleaned)
+            if leaked:
+                return True, leak_reason
+        except Exception:
+            pass
         return False, ""
 
     @classmethod

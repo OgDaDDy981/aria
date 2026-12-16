@@ -90,6 +90,8 @@ class ExecutionResult:
     activity: list[dict[str, Any]] = field(default_factory=list)
     contract: dict[str, Any] = field(default_factory=dict)
     response_mode: str = ""
+    task_graph: list[dict[str, Any]] = field(default_factory=list)
+    action_chips: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -125,6 +127,10 @@ class _ExecutionContext:
     last_tps: float = 0.0
     prefix_reused_turns: int = 0
     routine_replayed_id: str = ""
+    task_demand: str = "normal"
+    locked_num_ctx: Optional[int] = None
+    task_graph: list[dict[str, Any]] = field(default_factory=list)
+    action_chips: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _friendly_error_summary(raw_error: str, doc_type: str = "document") -> str:

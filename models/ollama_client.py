@@ -440,17 +440,19 @@ class OllamaClient(BaseLLMClient):
         num_ctx: int = 4096,
         think: bool = False,
         keep_alive: str | int = "5m",
+        json_schema: Optional[dict[str, Any]] = None,
     ) -> LLMResponse:
         full_system = (system_prompt or "") + (
-            "\n\nRespond STRICTLY with a valid JSON object. No prose outside JSON."
+            "\n\nRespond STRICTLY with a valid JSON object matching the required schema. No prose outside JSON."
         )
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": full_system.strip()},
             {"role": "user", "content": prompt},
         ]
+        fmt: str | dict[str, Any] = json_schema if (isinstance(json_schema, dict) and json_schema) else "json"
         resp = self.chat(
             messages=messages,
-            response_format="json",
+            response_format=fmt,
             num_ctx=num_ctx,
             max_tokens=max_tokens,
             temperature=0.1,

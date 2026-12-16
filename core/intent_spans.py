@@ -374,4 +374,11 @@ class DocumentRequestSpec:
     filename_hint: str = ""
     wants_visuals: bool = False
     save_dir: str = ""  # "", "Desktop", "Downloads", "Documents", "Workspace"
+    clean_title: str = ""
+    short_header: str = ""
+    filename_stem: str = ""
+    page_count: Optional[int] = None
+    speaker_count: Optional[int] = None
+    duration_minutes: Optional[int] = None
+    example_count: Optional[int] = None
 

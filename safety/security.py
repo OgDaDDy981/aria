@@ -481,7 +481,15 @@ class SecurityEngine:
         return ValidationResult(True, PermissionLevel.AUTO, "OK", risk_level="low")
 
     def validate_app_launch(self, app_name: str) -> ValidationResult:
-        base = app_name.lower().strip().split("\\")[-1].split("/")[-1]
+        raw_app = str(app_name or "").strip()
+        low = raw_app.lower()
+        safe_protocols = ("ms-settings:", "ms-clock:", "calculator:")
+        if any(low.startswith(p) for p in safe_protocols) and re.fullmatch(r"[a-z0-9\-_:/.=?&]+", low):
+            return ValidationResult(True, PermissionLevel.AUTO, f"Safe Windows protocol deep link '{raw_app}'", risk_level="low")
+        if any(low.startswith(bad) for bad in ("javascript:", "vbscript:", "file:", "ms-msdt:", "search-ms:")):
+            return ValidationResult(False, PermissionLevel.BLOCK, f"Blocked unsafe protocol handler: '{raw_app}'", risk_level="critical")
+
+        base = low.split("\\")[-1].split("/")[-1]
         blocked_utils = {"regedit", "regedit.exe", "diskpart", "diskpart.exe", "format.com", "format.exe", "bcdedit", "bcdedit.exe", "cmd.exe", "cmd", "powershell.exe", "powershell"}
         if base in blocked_utils:
             return ValidationResult(False, PermissionLevel.BLOCK, f"Blocked shell/system utility: '{app_name}'", risk_level="critical")
@@ -493,6 +501,62 @@ class SecurityEngine:
         if self._autonomy() == "high":
             return ValidationResult(True, PermissionLevel.AUTO, "High autonomy", risk_level="medium")
         return ValidationResult(True, PermissionLevel.ASK, f"Launch application '{app_name}'?", risk_level="medium")
+
+    def validate_powershell_code(self, code: str) -> ValidationResult:
+        """Static inspection enforcing sandbox rules and ASK confirmation for mutating PowerShell scripts."""
+        raw = str(code or "")
+        lower = raw.lower()
+        blocked_ps = (
+            "invoke-expression",
+            "iex ",
+            "iex(",
+            "-encodedcommand",
+            "-enc ",
+            "format-volume",
+            "clear-disk",
+            "stop-computer",
+            "restart-computer",
+            "new-localuser",
+            "add-localgroupmember",
+            "set-mppreference",
+            "disable-windowsdefender",
+            "reg.exe delete",
+            "reg.exe add",
+            "vssadmin",
+            "bcdedit",
+            "cipher /w",
+        )
+        for pat in blocked_ps:
+            if pat in lower:
+                return ValidationResult(
+                    False, PermissionLevel.BLOCK,
+                    f"Blocked unsafe PowerShell pattern: '{pat.strip()}'",
+                    risk_level="critical",
+                )
+        for blocked_dir in BLOCKED_PATHS:
+            if blocked_dir.lower() in lower:
+                return ValidationResult(
+                    False, PermissionLevel.BLOCK,
+                    f"Blocked PowerShell reference to protected system path '{blocked_dir}'",
+                    risk_level="critical",
+                )
+        if re.search(r"\b(?:invoke-webrequest|invoke-restmethod|iwr|irm|curl|wget|start-bitstransfer)\b.*\|.*\b(?:iex|invoke-expression|pwsh|powershell)\b", lower):
+            return ValidationResult(
+                False, PermissionLevel.BLOCK,
+                "Blocked remote download-and-execute PowerShell pipeline.",
+                risk_level="critical",
+            )
+        mutating_ps = re.search(
+            r"\b(?:remove-item|del|ri|rm|move-item|mv|mi|rename-item|rni|copy-item|cp|cpi|set-content|sc|out-file|add-content|clear-content|new-object\s+.*wscript\.shell|stop-process)\b",
+            lower,
+        )
+        if mutating_ps:
+            return ValidationResult(
+                True, PermissionLevel.ASK,
+                f"PowerShell script performs filesystem/process mutation ('{mutating_ps.group(0)}'). Confirm execution.",
+                risk_level="medium",
+            )
+        return ValidationResult(True, PermissionLevel.AUTO, "PowerShell static safety check passed", risk_level="low")
 
     def validate_python_code(self, code: str) -> ValidationResult:
         """AST-level inspection preventing naive import/eval bypasses."""
@@ -664,7 +728,7 @@ class SecurityEngine:
             return vr
 
         if tool_name == "code_runner":
-            lang = str(params.get("language", "python")).lower()
+            lang = str(params.get("language", "python")).lower().strip()
             code = str(params.get("code", ""))
             packages = params.get("packages") or []
             if packages:
@@ -673,8 +737,46 @@ class SecurityEngine:
                     "high", "install_packages", "code_runner", ",".join(str(p) for p in packages),
                     effect_category=SideEffectCategory.PACKAGE_INSTALL,
                 )
-            vr = self.validate_c_code(code) if lang in ("c", "cpp", "c++") else self.validate_python_code(code)
-            vr.effect_category = SideEffectCategory.CODE_EXEC
+            working_dir = str(params.get("working_dir") or "").strip()
+            target_paths = params.get("target_paths") or []
+            if working_dir:
+                ok_w, err_w = self.sandbox.validate_path(str(self.sandbox.resolve_safe_path(working_dir)), "write")
+                if not ok_w:
+                    return ValidationResult(False, PermissionLevel.BLOCK, err_w, risk_level="critical", effect_category=SideEffectCategory.CODE_EXEC)
+            for tp in (target_paths if isinstance(target_paths, list) else []):
+                ok_t, err_t = self.sandbox.validate_path(str(self.sandbox.resolve_safe_path(str(tp))), "write")
+                if not ok_t:
+                    return ValidationResult(False, PermissionLevel.BLOCK, err_t, risk_level="critical", effect_category=SideEffectCategory.FILE_WRITE)
+
+            if lang == "powershell":
+                vr = self.validate_powershell_code(code)
+            elif lang in ("c", "cpp", "c++"):
+                vr = self.validate_c_code(code)
+            else:
+                vr = self.validate_python_code(code)
+            vr.effect_category = SideEffectCategory.FILE_WRITE if target_paths else SideEffectCategory.CODE_EXEC
+
+            # Mutating user directories/target_paths outside workspace triggers user confirmation + rollback snapshot
+            if target_paths and vr.allowed:
+                return _finalize_ask(
+                    f"Execute {lang} script affecting {len(target_paths)} target path(s)",
+                    "medium",
+                    f"code_runner:{lang}",
+                    "code_runner",
+                    str(target_paths[0]),
+                    code[:200],
+                    effect_category=vr.effect_category,
+                )
+            if vr.permission == PermissionLevel.ASK and vr.allowed:
+                return _finalize_ask(
+                    vr.reason,
+                    vr.risk_level,
+                    f"code_runner:{lang}",
+                    "code_runner",
+                    str(params.get("script_name") or lang),
+                    code[:200],
+                    effect_category=vr.effect_category,
+                )
             return vr
 
         if tool_name == "app_launcher" or tool_name == "desktop_automation":

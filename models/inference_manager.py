@@ -77,22 +77,30 @@ class InferenceManager:
 
     # ── Profile & Hardware Adaptation ─────────────────────────────────────────
 
-    def get_profile_config(self) -> tuple[str, dict[str, Any], str]:
+    def get_profile_config(
+        self,
+        task_demand: str = "normal",
+        ctx_override: Optional[int] = None,
+    ) -> tuple[str, dict[str, Any], str]:
         """
         Return (effective_profile_name, config_dict, adaptation_reason).
-        Automatically steps down to 'eco' when on battery or when RAM/VRAM headroom is tight.
+        Automatically steps down to 'eco' on battery/RAM stress and tiers `num_ctx` cleanly by
+        `task_demand` ('quick' <= 4096, 'normal' profile baseline, 'heavy' 8192-16384 within VRAM limits).
         """
         configured = self._profile_name
         reason = "User configured"
+        demand = str(task_demand or "normal").strip().lower()
+        if demand not in ("quick", "normal", "heavy"):
+            demand = "normal"
 
         already_loaded = False
         already_resident_pct = 0.0
+        metrics: dict[str, Any] | None = None
         if self._auto_adapt and configured != "eco":
             metrics = hardware_monitor.get_live_metrics(gpu_poll_interval_s=10.0)
             free_ram = float(metrics.get("ram_free_gb", 8.0) or 8.0)
             gpu = metrics.get("gpu", {})
             free_vram = int(gpu.get("vram_free_mb", 6000) if gpu.get("available") else 6000)
-            total_vram = int(gpu.get("vram_total_mb", 0) if gpu.get("available") else 0)
             on_battery = bool(metrics.get("on_battery", False))
             if not self._active_model_in_session and gpu.get("available") and free_vram < 2500 and self.is_online():
                 loaded = OllamaClient.get_loaded_models(self._base_url)
@@ -100,10 +108,10 @@ class InferenceManager:
                     if m.get("name") == self._primary_model:
                         already_loaded = True
                         loaded_ctx = int(m.get("context_length", 0) or 0)
-                        sz = float(m.get("size", 0) or 0)
-                        sz_vram = float(m.get("size_vram", 0) or 0)
+                        sz = float(m.get("size_mb", 0) or m.get("size", 0) or 0)
+                        sz_v = float(m.get("vram_mb", 0) or m.get("size_vram", 0) or 0)
                         if sz > 0:
-                            already_resident_pct = round((sz_vram / sz) * 100.0, 1)
+                            already_resident_pct = round((sz_v / sz) * 100.0, 1)
                         if loaded_ctx in (1024, 2048, 3072, 4096, 6144, 8192, 12288, 16384):
                             self._session_ctx = loaded_ctx
                         break
@@ -122,14 +130,39 @@ class InferenceManager:
                 reason = f"Auto-stepped down to Balanced (free RAM {free_ram:.1f} GB)"
 
         cfg = dict(PERFORMANCE_PROFILES[configured])
+        if ctx_override is not None and int(ctx_override) >= 1024:
+            cfg["num_ctx"] = int(ctx_override)
+            cfg["ctx_tier"] = demand
+            return configured, cfg, f"{reason} (locked task num_ctx={int(ctx_override)})"
+
+        # Tier num_ctx by task demand while honoring 6 GB VRAM spill safety
+        if metrics is None:
+            metrics = hardware_monitor.get_live_metrics(gpu_poll_interval_s=10.0)
+        gpu = metrics.get("gpu", {})
+        free_vram = int(gpu.get("vram_free_mb", 6000) if gpu.get("available") else 6000)
+        total_vram = int(gpu.get("vram_total_mb", 0) if gpu.get("available") else 0)
+        free_ram = float(metrics.get("ram_free_gb", 8.0) or 8.0)
+        ollama_env = get_ollama_runtime_status()
+
+        if demand == "quick":
+            cfg["num_ctx"] = min(int(cfg.get("num_ctx", 4096)), 4096)
+            cfg["ctx_tier"] = "quick"
+            return configured, cfg, f"{reason} (compact 4K quick tier)"
+
+        if demand == "heavy" and configured != "eco":
+            if not (gpu.get("available") and not already_loaded and free_vram < 2400):
+                target_heavy = 16384 if (total_vram >= 5500 and free_ram >= 3.2 and (free_vram >= 4200 or (already_loaded and already_resident_pct >= 92.0 and free_vram >= 1800))) else (
+                    12288 if (total_vram >= 5500 and free_ram >= 2.8 and (free_vram >= 3500 or (already_loaded and already_resident_pct >= 90.0 and free_vram >= 1300))) else 8192
+                )
+                if ollama_env.get("kv_cache_optimized") and free_ram >= float(cfg.get("min_free_ram_gb", 2.5)):
+                    if not gpu.get("available") or (total_vram >= 5500 and (free_vram >= 2800 or (already_loaded and already_resident_pct >= 90.0 and free_vram >= 1000))):
+                        cfg["num_ctx"] = max(int(cfg.get("num_ctx", 4096)), target_heavy)
+                        cfg["ctx_tier"] = f"heavy_{cfg['num_ctx']}"
+                        kv_t = ollama_env["effective"]["OLLAMA_KV_CACHE_TYPE"]
+                        return configured, cfg, f"{reason} (heavy num_ctx={cfg['num_ctx']} with {kv_t} KV cache)"
+
         if self._auto_adapt:
             if not self._active_model_in_session and self._session_ctx is None:
-                metrics = hardware_monitor.get_live_metrics(gpu_poll_interval_s=10.0)
-                gpu = metrics.get("gpu", {})
-                free_vram = int(gpu.get("vram_free_mb", 6000) if gpu.get("available") else 6000)
-                total_vram = int(gpu.get("vram_total_mb", 0) if gpu.get("available") else 0)
-                free_ram = float(metrics.get("ram_free_gb", 8.0) or 8.0)
-                ollama_env = get_ollama_runtime_status()
                 max_auto_ctx = int(cfg.get("max_auto_ctx", cfg["num_ctx"]) or cfg["num_ctx"])
                 if gpu.get("available") and free_vram < 2500 and int(cfg.get("num_ctx", 4096)) > 2048 and not already_loaded:
                     self._session_ctx = 2048
@@ -150,6 +183,7 @@ class InferenceManager:
             if self._session_ctx is not None:
                 cfg["num_ctx"] = int(self._session_ctx)
 
+        cfg["ctx_tier"] = demand
         return configured, cfg, reason
 
     def set_profile(self, profile_name: str, auto_adapt: Optional[bool] = None) -> None:
@@ -240,14 +274,46 @@ class InferenceManager:
             self._session_ctx = None
         return unloaded
 
+    def check_gpu_pressure_yield(self, metrics: Optional[dict[str, Any]] = None) -> list[str]:
+        """Unload idle Ollama model immediately when another GPU app exerts heavy VRAM/GPU pressure."""
+        if self._is_inferring or not bool(db.get_pref("auto_gpu_yield", True)):
+            return []
+        snap = metrics or hardware_monitor.get_live_metrics(gpu_poll_interval_s=8.0)
+        gpu = snap.get("gpu") or {}
+        if not gpu.get("available"):
+            return []
+        util = int(gpu.get("gpu_util_pct", 0) or 0)
+        free_mb = int(gpu.get("vram_free_mb", 9999) or 9999)
+        if util < 75 and free_mb >= 450:
+            return []
+        loaded = self.get_loaded_models()
+        if not loaded:
+            return []
+        unloaded = self.unload_idle_models()
+        if unloaded:
+            logger.info(f"Yielded GPU VRAM under pressure (util={util}%, free={free_mb}MB): unloaded {unloaded}", "INFERENCE")
+        return unloaded
+
+    def _effective_idle_limit(self, cfg: dict[str, Any]) -> float:
+        try:
+            pref_val = float(db.get_pref("idle_unload_seconds", 0) or 0)
+            if pref_val >= 30:
+                return pref_val
+        except Exception:
+            pass
+        return float(cfg.get("idle_unload_seconds", 300))
+
     def _idle_reaper_loop(self) -> None:
-        """Low-overhead idle watchdog; sleeps 30s at a time and unloads models after inactivity."""
+        """Low-overhead idle watchdog; unloads models on configurable idle timeout or heavy external GPU pressure."""
         while not self._stop_reaper.wait(timeout=30.0):
             try:
-                if self._is_inferring or not self._last_inference_ts:
+                if self._is_inferring:
+                    continue
+                self.check_gpu_pressure_yield()
+                if not self._last_inference_ts:
                     continue
                 _, cfg, _ = self.get_profile_config()
-                idle_limit = float(cfg.get("idle_unload_seconds", 300))
+                idle_limit = self._effective_idle_limit(cfg)
                 if (time.time() - self._last_inference_ts) >= idle_limit:
                     loaded = self.get_loaded_models()
                     if loaded:
@@ -286,9 +352,10 @@ class InferenceManager:
         fn: Callable[[OllamaClient, dict[str, Any]], LLMResponse],
         task_complexity: str = "normal",
         prefix_hash: str = "",
+        ctx_override: Optional[int] = None,
     ) -> LLMResponse:
         with self._inference_lock:
-            eff_name, cfg, reason = self.get_profile_config()
+            eff_name, cfg, reason = self.get_profile_config(task_demand=task_complexity, ctx_override=ctx_override)
             target_model = self.select_runtime_model(cfg)
 
             # Enforce single-model VRAM discipline: unload different model before loading new one
@@ -346,6 +413,28 @@ class InferenceManager:
                     self._stats["last_prompt_eval_tok_per_s"] = ptps
                     self._stats["kv_cache_hit_likely"] = bool(prompt_toks >= 256 and ptps >= 1500.0)
 
+    @staticmethod
+    def _resolve_selective_think(
+        cfg: dict[str, Any],
+        *,
+        explicit_think: Optional[bool],
+        complex_reasoning: bool = False,
+        requested_mode: str = "auto",
+        is_tool_turn: bool = False,
+    ) -> bool:
+        """
+        Keep extended thinking OFF by default in Quick/Auto/Balanced and tool-calling turns;
+        enable ONLY on complex math/logic/planning turns inside Performance mode.
+        """
+        if explicit_think is not None:
+            return bool(explicit_think)
+        req_l = str(requested_mode or "auto").strip().lower()
+        if req_l == "quick" or is_tool_turn:
+            return False
+        if bool(cfg.get("complex_think", False)) and complex_reasoning:
+            return True
+        return bool(cfg.get("think", False))
+
     def chat(
         self,
         messages: list[dict[str, Any]],
@@ -355,12 +444,22 @@ class InferenceManager:
         on_token: Optional[Callable[[str, int], None]] = None,
         cancel_event: Optional[threading.Event] = None,
         think: Optional[bool] = None,
+        complex_reasoning: bool = False,
+        requested_mode: str = "auto",
+        task_demand: str = "normal",
+        num_ctx_override: Optional[int] = None,
     ) -> LLMResponse:
         """Send structured multi-turn system/user/assistant messages via Ollama /api/chat."""
         if cancel_event and cancel_event.is_set():
             return LLMResponse(text="", model=self._primary_model, provider="ollama", success=False, error="Cancelled by user", user_cancelled=True)
         def _run(client: OllamaClient, cfg: dict[str, Any]) -> LLMResponse:
-            use_think = cfg["think"] if think is None else think
+            use_think = self._resolve_selective_think(
+                cfg,
+                explicit_think=think,
+                complex_reasoning=complex_reasoning,
+                requested_mode=requested_mode,
+                is_tool_turn=False,
+            )
             full_msgs = list(messages or [])
             if system_prompt:
                 if not full_msgs or full_msgs[0].get("role") != "system":
@@ -383,7 +482,9 @@ class InferenceManager:
         )
         return self._prepare_model_and_run(
             _run,
+            task_complexity=task_demand,
             prefix_hash=self._compute_prefix_hash(sys_text, None),
+            ctx_override=num_ctx_override,
         )
 
     def chat_with_tools(
@@ -395,15 +496,18 @@ class InferenceManager:
         on_token: Optional[Callable[[str, int], None]] = None,
         cancel_event: Optional[threading.Event] = None,
         think: Optional[bool] = None,
+        requested_mode: str = "auto",
+        task_demand: str = "normal",
+        num_ctx_override: Optional[int] = None,
     ) -> LLMResponse:
         def _run(client: OllamaClient, cfg: dict[str, Any]) -> LLMResponse:
-            if think is not None:
-                use_think = bool(think)
-            elif self._profile_name in ("eco", "balanced"):
-                # Deterministic non-thinking execution in Eco/Balanced (prevents latency spikes & KV breaks)
-                use_think = bool(cfg.get("think", False))
-            else:
-                use_think = bool(cfg.get("complex_think", False)) if complex_reasoning else bool(cfg.get("think", False))
+            use_think = self._resolve_selective_think(
+                cfg,
+                explicit_think=think,
+                complex_reasoning=complex_reasoning,
+                requested_mode=requested_mode,
+                is_tool_turn=True if think is None else False,
+            )
             return client.chat(
                 messages=messages,
                 tools=tools,
@@ -419,7 +523,9 @@ class InferenceManager:
         sys_text = str(messages[0].get("content", "")) if messages and messages[0].get("role") == "system" else ""
         return self._prepare_model_and_run(
             _run,
+            task_complexity=task_demand,
             prefix_hash=self._compute_prefix_hash(sys_text, tools),
+            ctx_override=num_ctx_override,
         )
 
     def generate(
@@ -431,9 +537,19 @@ class InferenceManager:
         on_token: Optional[Callable[[str, int], None]] = None,
         cancel_event: Optional[threading.Event] = None,
         think: Optional[bool] = None,
+        complex_reasoning: bool = False,
+        requested_mode: str = "auto",
+        task_demand: str = "normal",
+        num_ctx_override: Optional[int] = None,
     ) -> LLMResponse:
         def _run(client: OllamaClient, cfg: dict[str, Any]) -> LLMResponse:
-            use_think = cfg["think"] if think is None else think
+            use_think = self._resolve_selective_think(
+                cfg,
+                explicit_think=think,
+                complex_reasoning=complex_reasoning,
+                requested_mode=requested_mode,
+                is_tool_turn=False,
+            )
             return client.generate(
                 prompt=prompt,
                 system_prompt=system_prompt,
@@ -445,7 +561,7 @@ class InferenceManager:
                 keep_alive=cfg["keep_alive"],
             )
 
-        return self._prepare_model_and_run(_run)
+        return self._prepare_model_and_run(_run, task_complexity=task_demand, ctx_override=num_ctx_override)
 
     def generate_json(
         self,
@@ -454,6 +570,8 @@ class InferenceManager:
         task_type: str = "tool_calling",
         max_tokens: Optional[int] = None,
         cancel_event: Optional[threading.Event] = None,
+        json_schema: Optional[dict[str, Any]] = None,
+        task_demand: str = "normal",
     ) -> LLMResponse:
         def _run(client: OllamaClient, cfg: dict[str, Any]) -> LLMResponse:
             return client.generate_json(
@@ -464,9 +582,14 @@ class InferenceManager:
                 num_ctx=int(cfg["num_ctx"]),
                 think=False,
                 keep_alive=cfg["keep_alive"],
+                json_schema=json_schema,
             )
 
-        return self._prepare_model_and_run(_run)
+        return self._prepare_model_and_run(
+            _run,
+            task_complexity=task_demand,
+            prefix_hash=self._compute_prefix_hash(system_prompt or "", None),
+        )
 
     def generate_vision(
         self,
@@ -524,8 +647,12 @@ class InferenceManager:
                 "flash_attention": ollama_env["effective"]["OLLAMA_FLASH_ATTENTION"] == "1",
                 "kv_cache_type": ollama_env["effective"]["OLLAMA_KV_CACHE_TYPE"],
                 "num_parallel": int(ollama_env["effective"]["OLLAMA_NUM_PARALLEL"]),
+                "max_loaded_models": int(ollama_env["effective"]["OLLAMA_MAX_LOADED_MODELS"]),
+                "no_cloud": ollama_env["effective"]["OLLAMA_NO_CLOUD"] == "1",
                 "optimized": bool(ollama_env["kv_cache_optimized"]),
                 "prefix_reuse_rate_pct": self._stats.get("prefix_reuse_rate_pct", 0.0),
+                "idle_unload_seconds": int(self._effective_idle_limit(cfg)),
+                "auto_gpu_yield": bool(db.get_pref("auto_gpu_yield", True)),
             },
             "stats": dict(self._stats),
         }

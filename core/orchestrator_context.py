@@ -95,10 +95,24 @@ class OrchestratorContextMixin:
         return ""
 
 
-    def _inference_profile_dict(self) -> dict[str, Any]:
-        """Extract the profile dict from `inference.get_profile_config()` (handles `(name, cfg, reason)` tuple or `cfg` dict)."""
+    def _inference_profile_dict(
+        self,
+        task_demand: str = "normal",
+        ctx_override: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Extract the profile dict from `inference.get_profile_config()` (handles optional tier args safely)."""
         try:
-            res = self.inference.get_profile_config() if hasattr(self.inference, "get_profile_config") else {}
+            fn = getattr(self.inference, "get_profile_config", None)
+            if not callable(fn):
+                return {}
+            import inspect
+            sig = inspect.signature(fn)
+            kw: dict[str, Any] = {}
+            if "task_demand" in sig.parameters:
+                kw["task_demand"] = task_demand
+            if "ctx_override" in sig.parameters and ctx_override is not None:
+                kw["ctx_override"] = ctx_override
+            res = fn(**kw)
             if isinstance(res, tuple):
                 for item in res:
                     if isinstance(item, dict):
@@ -180,8 +194,12 @@ class OrchestratorContextMixin:
 
 
     @staticmethod
-    def _format_non_authoritative_context(context_bundle: dict[str, Any] | None, att_ctx: str = "") -> str:
-        """Format clearly delimited, non-authoritative reference memory, compacted session state & artifacts."""
+    def _format_non_authoritative_context(
+        context_bundle: dict[str, Any] | None,
+        att_ctx: str = "",
+        env_hints: list[dict[str, Any]] | None = None,
+    ) -> str:
+        """Format clearly delimited, non-authoritative reference memory, compacted session state, hints & artifacts."""
         parts: list[str] = []
         if context_bundle:
             roll = context_bundle.get("compacted_session_state") if isinstance(context_bundle.get("compacted_session_state"), dict) else {}
@@ -213,6 +231,10 @@ class OrchestratorContextMixin:
                     for r in refs
                 ]
                 parts.append("[RECENT CONVERSATION ARTIFACTS - REFERENCE ONLY]\n" + "\n".join(ref_lines))
+        if env_hints:
+            hint_lines = [f"- [{h.get('category', 'env')}] {str(h.get('hint_text', ''))[:200]}" for h in env_hints[:4] if h.get("hint_text")]
+            if hint_lines:
+                parts.append("[LOCAL ENVIRONMENT & RECOVERY HINTS - REFERENCE ONLY]\n" + "\n".join(hint_lines))
         if att_ctx:
             parts.append(att_ctx)
         return "\n\n".join(parts)
@@ -547,6 +569,8 @@ class OrchestratorContextMixin:
         on_token: Optional[Callable[[str, int], None]] = None,
         cancel_event: Optional[threading.Event] = None,
         ctx: Optional[_ExecutionContext] = None,
+        complex_reasoning: bool = False,
+        requested_mode: str = "auto",
     ) -> LLMResponse:
         """Send structured multi-turn system/user/assistant messages cleanly, with legacy fallback for test fakes."""
         self._write_diagnostic_trace(
@@ -561,12 +585,26 @@ class OrchestratorContextMixin:
         )
         chat_fn = getattr(self.inference, "chat", None)
         if callable(chat_fn):
+            import inspect
+            sig = inspect.signature(chat_fn)
+            has_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            extra_kw: dict[str, Any] = {}
+            cand = {
+                "complex_reasoning": complex_reasoning,
+                "requested_mode": requested_mode,
+                "task_demand": ctx.task_demand if ctx else "normal",
+                "num_ctx_override": ctx.locked_num_ctx if ctx else None,
+            }
+            for k, v in cand.items():
+                if v is not None and (has_kw or k in sig.parameters):
+                    extra_kw[k] = v
             return chat_fn(
                 messages=messages,
                 system_prompt=system_prompt,
                 max_tokens=max_tokens,
                 on_token=on_token,
                 cancel_event=cancel_event,
+                **extra_kw,
             )
         # Fallback for minimal unit-test mocks implementing only generate()
         hist_lines = []
@@ -629,23 +667,36 @@ class OrchestratorContextMixin:
 
 
     @staticmethod
-    def _compact_tool_history(messages: list[dict[str, Any]], keep_last: int = 2) -> list[dict[str, Any]]:
-        """Compress intermediate tool observations older than the last `keep_last` tool messages."""
+    def _compact_tool_history(messages: list[dict[str, Any]], keep_last: int = 1) -> list[dict[str, Any]]:
+        """
+        Fold intermediate bulky tool observations older than the latest `keep_last` tool turns
+        into concise 1-line factual summaries preserving key URLs, file paths, element counts, and diffs.
+        """
         if not messages:
             return []
         tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
         if len(tool_indices) <= keep_last:
             return [dict(m) for m in messages]
-        compact_indices = set(tool_indices[:-keep_last])
+        compact_indices = set(tool_indices[:-keep_last] if keep_last > 0 else tool_indices)
         out: list[dict[str, Any]] = []
         for idx, m in enumerate(messages):
             mc = dict(m)
             if idx in compact_indices:
                 txt = str(mc.get("content") or "")
-                if len(txt) > 220:
+                if len(txt) > 160 or "\n" in txt:
                     lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
-                    head = " | ".join(lines[:2])[:180]
-                    mc["content"] = f"[Earlier tool observation compressed] {head}"
+                    url_m = re.search(r"https?://[^\s|]+", txt)
+                    file_m = re.search(r"[A-Za-z]:\\[^\n|]+|/[^\s|]+\.\w{2,5}", txt)
+                    core_bits = []
+                    if lines:
+                        core_bits.append(lines[0][:110])
+                    if url_m and url_m.group(0) not in (lines[0] if lines else ""):
+                        core_bits.append(f"url={url_m.group(0)[:70]}")
+                    if file_m and file_m.group(0) not in (lines[0] if lines else ""):
+                        core_bits.append(f"path={file_m.group(0)[:70]}")
+                    if len(lines) > 1 and len(" | ".join(core_bits)) < 140:
+                        core_bits.append(lines[1][:70])
+                    mc["content"] = "[Folded step obs] " + " | ".join(core_bits)[:180]
             out.append(mc)
         return out
 
