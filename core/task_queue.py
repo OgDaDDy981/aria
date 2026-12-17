@@ -7,9 +7,11 @@ import os
 import subprocess
 import threading
 import time
+import weakref
 from typing import Any, Callable, Optional
 
 from core.intent import build_task_contract
+from core.lifecycle import lifecycle_manager
 from memory.database import db
 from memory.logger import logger
 from safety.security import PermissionLevel
@@ -92,6 +94,16 @@ class BackgroundTaskQueue:
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        try:
+            self_ref = weakref.ref(self)
+            lifecycle_manager.register_shutdown_hook(
+                f"task_queue:{id(self)}",
+                lambda r=self_ref: (r().stop() if r() is not None else None),
+                priority=42,
+                idle_reclaim=False,
+            )
+        except Exception:
+            pass
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -99,10 +111,20 @@ class BackgroundTaskQueue:
         self._stop.clear()
         self._thread = threading.Thread(target=self._loop, daemon=True, name="ARIA-Task-Queue")
         self._thread.start()
+        try:
+            lifecycle_manager.register_thread("task-queue", self._thread, stop_fn=self.stop, join_timeout=1.2)
+        except Exception:
+            pass
 
     def stop(self) -> None:
         self._stop.set()
         self._wake.set()
+        th = self._thread
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            try:
+                th.join(timeout=1.2)
+            except Exception:
+                pass
 
     def wake(self) -> None:
         self._wake.set()

@@ -11,8 +11,10 @@ import ctypes.wintypes as wintypes
 import os
 import re
 import threading
+import weakref
 from typing import Callable, Optional
 
+from core.lifecycle import lifecycle_manager
 from memory.logger import logger
 
 MOD_ALT = 0x0001
@@ -50,6 +52,16 @@ class GlobalHotkeyManager:
         self._thread_id: int = 0
         self._enabled: bool = False
         self._lock = threading.Lock()
+        try:
+            self_ref = weakref.ref(self)
+            lifecycle_manager.register_shutdown_hook(
+                f"ambient_hotkey:{id(self)}",
+                lambda r=self_ref: (r().stop() if r() is not None else None),
+                priority=44,
+                idle_reclaim=False,
+            )
+        except Exception:
+            pass
 
     def is_running(self) -> bool:
         with self._lock:
@@ -71,15 +83,27 @@ class GlobalHotkeyManager:
             self._enabled = True
             self._thread = threading.Thread(target=self._win32_loop, args=(hotkey,), daemon=True, name="ARIA-Hotkey")
             self._thread.start()
+            th = self._thread
+        try:
+            lifecycle_manager.register_thread("ambient-hotkey", th, stop_fn=self.stop, join_timeout=1.0)
+        except Exception:
+            pass
 
     def stop(self) -> None:
         tid = 0
+        th = None
         with self._lock:
             self._enabled = False
             tid = self._thread_id
+            th = self._thread
         if os.name == "nt" and tid:
             try:
                 ctypes.windll.user32.PostThreadMessageW(tid, WM_QUIT, 0, 0)
+            except Exception:
+                pass
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            try:
+                th.join(timeout=1.0)
             except Exception:
                 pass
 

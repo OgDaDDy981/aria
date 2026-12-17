@@ -13,20 +13,39 @@ import re
 import shutil
 import subprocess
 import urllib.parse
+import weakref
 from pathlib import Path
 from typing import Any
+
+from core.lifecycle import lifecycle_manager
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 
 def find_agent_browser_binary() -> str | None:
-    """Locate `agent-browser` executable across PATH and global npm/cargo directories."""
-    for name in ("agent-browser", "agent-browser.cmd", "agent-browser.exe"):
+    """Locate `agent-browser` executable, preferring native .exe over .cmd shims on Windows."""
+    def _prefer_native(found_path: str) -> str:
+        p = Path(found_path)
+        if os.name == "nt" and p.suffix.lower() in (".cmd", ".bat"):
+            for native in (
+                p.parent / "node_modules" / "agent-browser" / "bin" / "agent-browser-win32-x64.exe",
+                p.parent / "node_modules" / "agent-browser" / "bin" / "agent-browser-win32-arm64.exe",
+                p.parent / "node_modules" / "agent-browser" / "node_modules" / "@agent-browser" / "cli-win32-x64-msvc" / "bin" / "agent-browser-win32-x64.exe",
+            ):
+                try:
+                    if native.is_file():
+                        return str(native)
+                except OSError:
+                    pass
+        return str(p)
+
+    for name in ("agent-browser", "agent-browser.exe", "agent-browser.cmd"):
         found = shutil.which(name)
         if found:
-            return found
+            return _prefer_native(found)
     if os.name == "nt":
         candidates = [
+            Path(os.environ.get("APPDATA", "")) / "npm" / "node_modules" / "agent-browser" / "bin" / "agent-browser-win32-x64.exe",
             Path(os.environ.get("APPDATA", "")) / "npm" / "agent-browser.cmd",
             Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Links" / "agent-browser.exe",
             Path.home() / ".cargo" / "bin" / "agent-browser.exe",
@@ -34,7 +53,7 @@ def find_agent_browser_binary() -> str | None:
         for cand in candidates:
             try:
                 if cand.is_file():
-                    return str(cand)
+                    return _prefer_native(str(cand))
             except OSError:
                 pass
     return None
@@ -50,13 +69,15 @@ def classify_semantic_control(role: str, tag: str, name: str, href_path: str = "
     hp_l = hp.lower()
     clean_path = hp_l.split("?", 1)[0].split("#", 1)[0].rstrip("/")
 
+    if r in ("button", "switch", "checkbox", "radio", "menuitem", "option"):
+        return "button"
     if r == "searchbox" or ("search" in r and t in ("input", "textarea")):
         return "searchbox"
     if t == "select" or r == "combobox":
         if "search" in nm_l:
             return "searchbox"
         return "combobox"
-    if r == "textbox" or t in ("input", "textarea"):
+    if r == "textbox" or (r in ("", "control") and t in ("input", "textarea")):
         if "search" in nm_l:
             return "searchbox"
         return "textbox"
@@ -113,9 +134,19 @@ def classify_semantic_control(role: str, tag: str, name: str, href_path: str = "
 
 
 _SNAPSHOT_LINE_RE = re.compile(
-    r"^\s*(?:[-*]\s*)?(?P<role>[A-Za-z0-9_-]+)\s*(?:\"([^\"]*)\"|'([^']*)')?\s*(?:\[(?:ref=)?@?(?P<ref>e\d+)\])?(?P<tail>.*)$"
+    r"^\s*(?:[-*]\s*)?(?P<role>[A-Za-z0-9_-]+)(?:\s+(?:\"((?:[^\"\\]|\\.)*)\"|'((?:[^'\\]|\\.)*)'))?(?P<tail>.*)$"
 )
 _AT_REF_LINE_RE = re.compile(r"^\s*(?:[-*+~]\s*)?\[?@(e\d+)\]?\s+([A-Za-z0-9_-]+)\s*(.*)$")
+
+_CHROME_BOILERPLATE_LABELS: frozenset[str] = frozenset({
+    "skip navigation", "guide", "navigation menu", "sign in", "log in", "login",
+    "create account", "register", "home", "shorts", "subscriptions", "library",
+    "history", "you", "your videos", "watch later", "liked videos", "trending",
+    "settings", "help", "send feedback", "about", "press", "copyright",
+    "contact us", "creators", "advertise", "developers", "terms", "privacy",
+    "policy & safety", "test new features", "search with your voice",
+    "youtube home", "back to top", "skip to content", "cookie preferences",
+})
 
 
 class AgentBrowserDriver:
@@ -137,6 +168,22 @@ class AgentBrowserDriver:
         self._session_active = False
         self._current_url = ""
         self._health_cache: dict[str, Any] | None = None
+        env = dict(os.environ)
+        env["AGENT_BROWSER_NO_VERSION_CHECK"] = "1"
+        env["AGENT_BROWSER_IDLE_TIMEOUT_MS"] = "300000"
+        env["OLLAMA_NO_CLOUD"] = "1"
+        env["AGENT_BROWSER_DEFAULT_TIMEOUT"] = "10000"
+        self._env_cache: dict[str, str] = env
+        try:
+            self_ref = weakref.ref(self)
+            lifecycle_manager.register_shutdown_hook(
+                f"agent_browser_drv:{self._session}:{id(self)}",
+                lambda r=self_ref: (r().close_all() if (r() is not None and getattr(r(), "_session_active", False)) else False),
+                priority=19,
+                idle_reclaim=True,
+            )
+        except Exception:
+            pass
 
     @property
     def binary(self) -> str | None:
@@ -150,10 +197,7 @@ class AgentBrowserDriver:
         return bool(self.binary)
 
     def _build_env(self) -> dict[str, str]:
-        env = dict(os.environ)
-        env["AGENT_BROWSER_NO_VERSION_CHECK"] = "1"
-        env["OLLAMA_NO_CLOUD"] = "1"
-        return env
+        return self._env_cache
 
     def _build_cmd(
         self,
@@ -261,7 +305,7 @@ class AgentBrowserDriver:
         target = str(url or "").strip()
         if target and not target.startswith(("http://", "https://", "file://")):
             target = "https://" + target
-        ok, out, _, err = self._run_cli(["open", target], headed=headed, timeout=14.0)
+        ok, out, _, err = self._run_cli(["open", target], headed=headed, timeout=16.0)
         if not ok:
             return {"success": False, "error": err or f"Failed to open {target}", "url": target}
         self._session_active = True
@@ -294,6 +338,8 @@ class AgentBrowserDriver:
             return {"success": False, "error": f"Invalid element ref '{ref}'."}
         highlighted = self.highlight(norm, headed=headed) if highlight_first else False
         ok, out, _, err = self._run_cli(["click", norm], headed=headed, timeout=8.0)
+        if ok:
+            self._session_active = True
         return {
             "success": ok,
             "ref": norm.lstrip("@"),
@@ -308,24 +354,39 @@ class AgentBrowserDriver:
         if not norm:
             return {"success": False, "error": f"Invalid element ref '{ref}'."}
         highlighted = self.highlight(norm, headed=headed) if highlight_first else False
+        ok1, out1, _, err1 = self._run_cli(["fill", norm, str(value)], headed=headed, timeout=7.0)
+        if not ok1:
+            return {"success": False, "ref": norm.lstrip("@"), "agent_ref": norm, "highlighted": highlighted, "error": err1}
+        self._session_active = True
+        ok, out, err = ok1, out1, err1
         if press_enter:
-            # Prefer atomic batch execution when filling + submitting search queries
-            batch_payload = json.dumps([["fill", norm, str(value)], ["press", "Enter"]])
-            ok, out, _, err = self._run_cli(["batch", batch_payload], headed=headed, timeout=9.0)
-            if not ok and ("unknown command" in err.lower() or "unrecognized" in err.lower() or "batch" in err.lower()):
-                ok1, out1, _, err1 = self._run_cli(["fill", norm, str(value)], headed=headed, timeout=6.0)
-                if not ok1:
-                    return {"success": False, "ref": norm.lstrip("@"), "agent_ref": norm, "highlighted": highlighted, "error": err1}
-                ok2, out2, _, err2 = self._run_cli(["press", "Enter"], headed=headed, timeout=5.0)
-                ok, out, err = ok2, f"{out1}\n{out2}".strip(), err2
-        else:
-            ok, out, _, err = self._run_cli(["fill", norm, str(value)], headed=headed, timeout=7.0)
+            ok2, out2, _, err2 = self._run_cli(["press", "Enter"], headed=headed, timeout=5.0)
+            ok = ok2
+            out = f"{out1}\n{out2}".strip()
+            err = err2
         return {
             "success": ok,
             "ref": norm.lstrip("@"),
             "agent_ref": norm,
             "highlighted": highlighted,
             "submitted": bool(ok and press_enter),
+            "output": out,
+            "error": err,
+        }
+
+    def type_text(self, ref: str, text: str, *, headed: bool = True, highlight_first: bool = True) -> dict[str, Any]:
+        norm = self.format_at_ref(ref)
+        if not norm:
+            return {"success": False, "error": f"Invalid element ref '{ref}'."}
+        highlighted = self.highlight(norm, headed=headed) if highlight_first else False
+        ok, out, _, err = self._run_cli(["type", norm, str(text)], headed=headed, timeout=8.0)
+        if ok:
+            self._session_active = True
+        return {
+            "success": ok,
+            "ref": norm.lstrip("@"),
+            "agent_ref": norm,
+            "highlighted": highlighted,
             "output": out,
             "error": err,
         }
@@ -347,43 +408,72 @@ class AgentBrowserDriver:
         ok, out, _, err = self._run_cli(["back"], headed=headed, timeout=8.0)
         return {"success": ok, "url": self.get_url(), "output": out, "error": err}
 
-    def eval_fast(self, js_expr: str, *, timeout: float = 3.5) -> dict[str, Any]:
-        """Execute synchronous DOM evaluation in <100ms (never uses waiting Playwright locators)."""
-        ok, out, parsed, err = self._run_cli(["eval", js_expr], json_output=True, timeout=timeout)
-        if parsed is None and out:
+    @staticmethod
+    def _unwrap_eval_payload(parsed: dict[str, Any] | None, out: str) -> dict[str, Any] | None:
+        """Unwrap `agent-browser --json eval` outer `{success, data: {lifecycle, origin, result}}` envelope."""
+        candidate: Any = parsed
+        if candidate is None and out:
             try:
-                val = json.loads(out)
-                if isinstance(val, dict):
-                    parsed = val
+                candidate = json.loads(out)
             except Exception:
-                # Sometimes CLI prints wrapper text before/after JSON object
                 m = re.search(r"\{[\s\S]*\}", out)
                 if m:
                     try:
-                        v2 = json.loads(m.group(0))
-                        if isinstance(v2, dict):
-                            parsed = v2
+                        candidate = json.loads(m.group(0))
                     except Exception:
-                        pass
-        return {"success": ok, "data": parsed, "raw": out, "error": err}
+                        candidate = None
+        if not isinstance(candidate, dict):
+            return {"result": candidate} if candidate is not None else None
+        if "success" in candidate and "data" in candidate:
+            candidate = candidate.get("data")
+        if isinstance(candidate, dict) and "result" in candidate and (
+            "lifecycle" in candidate or "origin" in candidate or len(candidate) <= 4
+        ):
+            candidate = candidate.get("result")
+        if isinstance(candidate, str):
+            s = candidate.strip()
+            if s.startswith(("{", "[")):
+                try:
+                    candidate = json.loads(s)
+                except Exception:
+                    return {"result": candidate}
+            else:
+                return {"result": candidate}
+        if isinstance(candidate, dict):
+            return candidate
+        if candidate is not None:
+            return {"result": candidate}
+        return None
+
+    def eval_fast(self, js_expr: str, *, timeout: float = 3.5) -> dict[str, Any]:
+        """Execute synchronous DOM evaluation in <100ms (never uses waiting Playwright locators)."""
+        ok, out, parsed, err = self._run_cli(["eval", js_expr], json_output=True, timeout=timeout)
+        if not ok and isinstance(parsed, dict) and parsed.get("error"):
+            err = str(parsed.get("error") or err)
+        unwrapped = self._unwrap_eval_payload(parsed, out)
+        return {"success": ok, "data": unwrapped, "raw": out, "error": err}
 
     def probe_media_fast(self) -> dict[str, Any]:
-        """Single synchronous DOM media check over document + open shadowRoots (< 100ms, never blocks)."""
+        """Single synchronous DOM media check over document + shadow hosts (< 100ms, never blocks)."""
         js = (
             "(() => {"
-            "const all=[]; const q=[document]; const seen=new Set([document]);"
-            "for(let i=0;i<q.length&&i<25;i++){const r=q[i];if(!r||!r.querySelectorAll)continue;"
-            "r.querySelectorAll('video,audio').forEach(m=>all.push(m));"
-            "for(const n of r.querySelectorAll('*')){if(n.shadowRoot&&!seen.has(n.shadowRoot)){seen.add(n.shadowRoot);q.push(n.shadowRoot);}}}"
+            "const isReady=m=>{if(!m)return false;const hasSrc=Boolean(m.currentSrc||m.src||m.srcObject||m.readyState>0||(isFinite(m.duration)&&m.duration>0)||m.currentTime>0||!m.paused);if(!hasSrc)return false;const r=m.getBoundingClientRect?m.getBoundingClientRect():null;if(r&&(r.width===0||r.height===0||(r.width<260&&r.height<160)))return false;if(m.closest&&m.closest('[class*=\"miniplayer\" i],ytd-miniplayer'))return false;return true;};"
+            "const all=Array.from(document.querySelectorAll('video,audio')).filter(isReady);"
+            "if(!all.length){const nodes=document.getElementsByTagName('*');"
+            "for(let i=0;i<nodes.length&&all.length<4;i++){const sr=nodes[i].shadowRoot;"
+            "if(sr){sr.querySelectorAll('video,audio').forEach(m=>{if(isReady(m))all.push(m);});}}}"
+            "if(!all.length)return JSON.stringify({has_media:false,media_count:0,paused:true,current_time:0,currentTime:0,url:location.href});"
             "all.sort((a,b)=>((!b.paused&&!b.ended?1:0)-(!a.paused&&!a.ended?1:0)));"
-            "const m=all[0]||null;"
+            "const m=all[0];const ct=Number(m.currentTime||0);"
             "const ch=document.querySelector('#owner #channel-name a,[data-channel-owner],ytd-channel-name #text');"
             "const h1=document.querySelector('h1[data-media-title],h1');"
-            "const ct=m?Number(m.currentTime||0):0;"
-            "return JSON.stringify({has_media:Boolean(m),media_count:all.length,tag:m?m.tagName.toLowerCase():'',"
-            "paused:m?Boolean(m.paused):true,ended:m?Boolean(m.ended):false,muted:m?Boolean(m.muted):false,"
-            "current_time:ct,currentTime:ct,duration:(m&&isFinite(m.duration))?Number(m.duration):0,"
-            "ready_state:m?Number(m.readyState||0):0,channel_name:ch?(ch.textContent||'').trim():'',"
+            "const ad=Boolean(document.querySelector('.ad-showing,button.ytp-ad-skip-button,button[aria-label*=\"Skip Ad\" i],[data-ad-showing=\"true\"]'));"
+            "const msState=(navigator.mediaSession&&navigator.mediaSession.playbackState)?navigator.mediaSession.playbackState:'none';"
+            "return JSON.stringify({has_media:true,media_count:all.length,tag:m.tagName.toLowerCase(),"
+            "paused:Boolean(m.paused),ended:Boolean(m.ended),muted:Boolean(m.muted),"
+            "current_time:ct,currentTime:ct,duration:isFinite(m.duration)?Number(m.duration):0,"
+            "ready_state:Number(m.readyState||0),ad_showing:ad,media_session_state:msState,"
+            "channel_name:ch?(ch.textContent||'').trim():'',"
             "media_title:(h1&&h1.textContent?h1.textContent:document.title||'').trim(),url:location.href});"
             "})()"
         )
@@ -392,37 +482,76 @@ class AgentBrowserDriver:
             return {"has_media": False, "playing_advancing": False, "error": res.get("error") or "eval failed"}
         return res["data"]
 
-    def snapshot_interactive(self, *, max_items: int = 32) -> dict[str, Any]:
-        """Run `agent-browser snapshot -i` and enrich refs with href paths + semantic roles cleanly."""
-        ok, out, _, err = self._run_cli(["snapshot", "-i"], timeout=6.0)
+    def snapshot_interactive(self, *, max_items: int = 36) -> dict[str, Any]:
+        """Run `agent-browser snapshot -i -u`, extract single-pass DOM/media state, and rank controls."""
+        ok, out, _, err = self._run_cli(["snapshot", "-i", "-u"], timeout=6.0)
         if not ok:
             return {"success": False, "error": err or "snapshot failed", "elements": [], "url": self.get_url()}
-        # Lightweight synchronous DOM pass to extract href paths for links in viewport so 4B knows link targets
+        # Single lightweight DOM pass: URL, title, live media state, auth/dialogs, and href/bbox fallback
         meta_res = self.eval_fast(
             "(() => {"
-            "const rows=[]; document.querySelectorAll('a[href],button,input,textarea,[role=\"searchbox\"],[role=\"tab\"],video,audio').forEach(el=>{"
-            "if(rows.length>=60)return; const r=el.getBoundingClientRect(); if(r.width<3||r.height<3)return;"
+            "const isReady=m=>{if(!m)return false;const hasSrc=Boolean(m.currentSrc||m.src||m.srcObject||m.readyState>0||(isFinite(m.duration)&&m.duration>0)||m.currentTime>0||!m.paused);if(!hasSrc)return false;const r=m.getBoundingClientRect?m.getBoundingClientRect():null;if(r&&(r.width===0||r.height===0||(r.width<260&&r.height<160)))return false;if(m.closest&&m.closest('[class*=\"miniplayer\" i],ytd-miniplayer'))return false;return true;};"
+            "const rows=[]; const q=[document]; const seen=new Set([document]); const media=[];"
+            "for(let i=0;i<q.length&&i<20;i++){const root=q[i]; if(!root||!root.querySelectorAll)continue;"
+            "root.querySelectorAll('video,audio').forEach(m=>{if(isReady(m))media.push(m);});"
+            "for(const n of root.querySelectorAll('*')){if(n.shadowRoot&&!seen.has(n.shadowRoot)){seen.add(n.shadowRoot);q.push(n.shadowRoot);}}}"
+            "media.sort((a,b)=>((!b.paused&&!b.ended?1:0)-(!a.paused&&!a.ended?1:0)));"
+            "const m=media[0]||null; const ct=m?Number(m.currentTime||0):0;"
+            "const ch=document.querySelector('#owner #channel-name a,[data-channel-owner],ytd-channel-name #text');"
+            "const h1=document.querySelector('h1[data-media-title],h1');"
+            "const dlgs=Array.from(document.querySelectorAll('[role=\"dialog\"],dialog[open],[aria-modal=\"true\"]')).filter(d=>{const r=d.getBoundingClientRect();return r.width>40&&r.height>40;}).slice(0,3);"
+            "const hasPass=Boolean(document.querySelector('input[type=\"password\"]'));"
+            "const isVis=el=>{if(!el)return false;const r=el.getBoundingClientRect();if(r.width<4||r.height<4)return false;"
+            "const st=window.getComputedStyle(el);if(st.display==='none'||st.visibility==='hidden'||parseFloat(st.opacity)<0.05)return false;"
+            "if(el.closest('[aria-hidden=\"true\"],[hidden]'))return false;return true;};"
+            "const vlines=[]; const seenTxt=new Set();"
+            "document.querySelectorAll('h1,h2,h3,[role=\"status\"],[role=\"alert\"],[data-media-title],#video-title,ytd-video-meta-block,#metadata-line').forEach(el=>{"
+            "if(vlines.length>=12)return; if(!isVis(el))return;"
+            "const t=(el.innerText||el.textContent||'').replace(/\\s+/g,' ').trim().slice(0,100);"
+            "if(t&&!seenTxt.has(t.toLowerCase())){seenTxt.add(t.toLowerCase());vlines.push(t);}});"
+            "document.querySelectorAll('a[href],button,input,textarea,select,[role=\"button\"],[role=\"link\"],[role=\"menuitem\"],[role=\"searchbox\"],[role=\"combobox\"],[role=\"textbox\"],[role=\"tab\"],video,audio').forEach(el=>{"
+            "if(rows.length>=220)return; if(!isVis(el))return; const r=el.getBoundingClientRect();"
             "const rawHref=el.getAttribute('href')||''; let hp='';"
             "try{if(rawHref&&!/^javascript:/i.test(rawHref)&&rawHref!=='#'){const u=new URL(el.href||rawHref,location.href);hp=(u.pathname||'/')+(u.search||'');}}catch(e){}"
+            "let nm=(el.getAttribute('aria-label')||el.getAttribute('placeholder')||el.innerText||'').replace(/\\s+/g,' ').trim();"
+            "if(!nm&&(el.tagName==='A'||el.getAttribute('role')==='link')){"
+            "const card=el.closest('ytd-video-renderer,ytd-rich-item-renderer,ytd-compact-video-renderer,article,[role=\"listitem\"]');"
+            "const hdr=card&&card.querySelector('h1,h2,h3,h4,#video-title,[id*=\"title\" i]');"
+            "if(hdr)nm=(hdr.innerText||hdr.getAttribute('aria-label')||'').replace(/\\s+/g,' ').trim();}"
             "rows.push({tag:el.tagName.toLowerCase(),role:(el.getAttribute('role')||'').toLowerCase(),"
-            "name:(el.getAttribute('aria-label')||el.innerText||el.placeholder||'').replace(/\\s+/g,' ').trim().slice(0,90),"
-            "href_path:hp.slice(0,90),cx:Math.round(r.left+r.width/2),cy:Math.round(r.top+r.height/2),"
+            "name:nm.slice(0,96),visible:true,"
+            "href_path:hp.slice(0,110),in_dialog:Boolean(el.closest('[role=\"dialog\"],dialog[open],[aria-modal=\"true\"]')),"
+            "in_viewport:(r.bottom>=0&&r.top<=(window.innerHeight||900)&&r.right>=0&&r.left<=(window.innerWidth||1440)),"
+            "cx:Math.round(r.left+r.width/2),cy:Math.round(r.top+r.height/2),"
             "bbox:[Math.round(r.left),Math.round(r.top),Math.round(r.right),Math.round(r.bottom)]});});"
-            "return JSON.stringify({url:location.href,title:document.title||'',rows:rows,has_media:Boolean(document.querySelector('video,audio'))});"
+            "return JSON.stringify({url:location.href,title:document.title||'',rows:rows,visible_lines:vlines,"
+            "dialogs:dlgs.map(d=>(d.innerText||'').replace(/\\s+/g,' ').trim().slice(0,100)),"
+            "auth_required:hasPass,"
+            "media_state:{has_media:Boolean(m),media_count:media.length,tag:m?m.tagName.toLowerCase():'',"
+            "paused:m?Boolean(m.paused):true,ended:m?Boolean(m.ended):false,muted:m?Boolean(m.muted):false,"
+            "current_time:ct,currentTime:ct,duration:(m&&isFinite(m.duration))?Number(m.duration):0,"
+            "ready_state:m?Number(m.readyState||0):0,channel_name:ch?(ch.textContent||'').trim():'',"
+            "media_title:(h1&&h1.textContent?h1.textContent:document.title||'').trim(),url:location.href}});"
             "})()",
             timeout=3.0,
         )
         meta_data = meta_res.get("data") if isinstance(meta_res.get("data"), dict) else {}
         url_now = str(meta_data.get("url") or self.get_url() or "")
+        if url_now:
+            self._current_url = url_now
         title_now = str(meta_data.get("title") or self.get_title() or "")
         dom_rows = list(meta_data.get("rows") or [])
+        vlines = [str(x) for x in (meta_data.get("visible_lines") or []) if x]
         elements = self.parse_snapshot(out, dom_rows=dom_rows, max_items=max_items)
-        media_st = self.probe_media_fast() if meta_data.get("has_media") else {"has_media": False, "paused": True, "current_time": 0.0, "currentTime": 0.0}
+        media_st = meta_data.get("media_state") if isinstance(meta_data.get("media_state"), dict) else {"has_media": False, "paused": True, "current_time": 0.0, "currentTime": 0.0}
         return {
             "success": True,
             "url": url_now,
             "title": title_now,
             "elements": elements,
+            "visible_lines": vlines,
+            "dialogs": list(meta_data.get("dialogs") or []),
+            "auth_required": bool(meta_data.get("auth_required")),
             "media_state": media_st,
             "has_active_player": bool(media_st.get("has_media")),
             "raw_snapshot": out[:1800],
@@ -436,6 +565,16 @@ class AgentBrowserDriver:
         if not self._session_active:
             return True
         ok, _, _, _ = self._run_cli(["close"], include_session_flags=True, timeout=5.0)
+        self._session_active = False
+        self._current_url = ""
+        return ok
+
+    def close_all(self) -> bool:
+        """Force-close all `agent-browser` sessions & daemons cleanly on ARIA idle reclaim / shutdown."""
+        if not self.binary:
+            self._session_active = False
+            return True
+        ok, _, _, _ = self._run_cli(["close", "--all"], include_session_flags=False, timeout=3.5)
         self._session_active = False
         self._current_url = ""
         return ok
@@ -455,25 +594,154 @@ class AgentBrowserDriver:
             s = "e" + s
         return f"@{s}" if re.fullmatch(r"e\d+", s) else ""
 
+    @staticmethod
+    def _rank_score_element(el: dict[str, Any], *, order_idx: int, has_media: bool = False) -> tuple[int, int]:
+        """Site-agnostic relevance score prioritizing inputs, dialogs, content/playable items over chrome."""
+        role = str(el.get("role") or "").lower()
+        ckind = str(el.get("control_kind") or "").lower()
+        name = str(el.get("name") or "").strip()
+        nm_l = name.lower()
+        hp = str(el.get("href_path") or "").lower()
+        score = 30
+
+        if el.get("in_dialog"):
+            score += 120
+        if ckind == "searchbox" or role in ("searchbox", "combobox"):
+            score += 105
+        elif ckind == "textbox" or role == "textbox":
+            score += 90
+        elif ckind == "media_player" or (
+            has_media and role in ("button", "slider") and any(k in nm_l for k in ("play", "pause", "mute", "unmute", "volume", "seek", "fullscreen"))
+        ):
+            score += 85
+        elif ckind == "playable_item_link":
+            score += 78
+        elif ckind == "channel_link":
+            score += 68
+        elif ckind == "section_tab" or role == "tab":
+            score += 60
+        elif role == "button":
+            score += 48 if nm_l not in _CHROME_BOILERPLATE_LABELS else -40
+        elif role == "link":
+            if nm_l in _CHROME_BOILERPLATE_LABELS or hp in ("/", "", "/feed/subscriptions", "/feed/history", "/feed/you", "/shorts"):
+                score -= 50
+            elif hp and len(name) >= 12:
+                score += 52
+            elif len(name) >= 8:
+                score += 40
+            else:
+                score += 10
+
+        if any(k in nm_l for k in ("sign in", "log in", "create account", "skip navigation", "search with your voice", "settings", "youtube home")):
+            score -= 60
+        if any(k in hp for k in ("/signin", "/login", "accounts.google.", "/about", "/t/terms", "/t/privacy", "/howyoutubeworks")):
+            score -= 70
+        if not name and not hp:
+            score -= 80
+        # Prefer elements confirmed visible in DOM (with valid center/bbox) ahead of hidden/zero-size controls
+        if el.get("center"):
+            score += 18
+        elif has_dom_rows := bool(el.get("_has_dom_rows")):
+            if has_dom_rows and role not in ("searchbox", "combobox", "textbox"):
+                score -= 45
+        return (score, -order_idx)
+
+    @classmethod
+    def rank_snapshot_elements(
+        cls,
+        elements: list[dict[str, Any]],
+        *,
+        max_items: int = 36,
+        has_media: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Sort parsed elements by site-agnostic task relevance and cap at <= max_items (~40)."""
+        if not elements:
+            return []
+        scored = [
+            (cls._rank_score_element(el, order_idx=idx, has_media=has_media), idx, el)
+            for idx, el in enumerate(elements)
+        ]
+        ranked = sorted(scored, key=lambda x: (-x[0][0], x[1]))
+        return [item[2] for item in ranked[:max_items]]
+
+    @staticmethod
+    def _extract_snapshot_attrs(tail: str) -> tuple[str, str, dict[str, str]]:
+        """Extract `ref=eN`, `url=...`, and attribute flags from any `agent-browser` bracket blocks."""
+        eid = ""
+        url_val = ""
+        attrs: dict[str, str] = {}
+        for blk in re.findall(r"\[([^\]]+)\]", str(tail or "")):
+            for part in blk.split(","):
+                p = part.strip()
+                if not p:
+                    continue
+                if "=" in p:
+                    k, v = p.split("=", 1)
+                    kl = k.strip().lower()
+                    vs = v.strip().strip("'\"")
+                    attrs[kl] = vs
+                    if kl == "ref":
+                        m_ref = re.fullmatch(r"@?(e\d+)", vs)
+                        if m_ref:
+                            eid = m_ref.group(1)
+                    elif kl in ("url", "href"):
+                        url_val = vs
+                else:
+                    pl = p.lower()
+                    attrs[pl] = "true"
+                    m_ref = re.fullmatch(r"(?:ref=)?@?(e\d+)", pl)
+                    if m_ref and not eid:
+                        eid = m_ref.group(1)
+        if not url_val:
+            mh = re.search(r"(?:href=|/url:\s*)['\"]?([^'\"\s\]]+)", str(tail or ""))
+            if mh:
+                url_val = mh.group(1)
+        return eid, url_val, attrs
+
     @classmethod
     def parse_snapshot(
         cls,
         raw_text: str,
         *,
         dom_rows: list[dict[str, Any]] | None = None,
-        max_items: int = 32,
+        max_items: int = 36,
     ) -> list[dict[str, Any]]:
-        """Parse compact `agent-browser snapshot -i` output into structured semantic elements."""
+        """Parse compact `agent-browser snapshot -i -u` output (or JSON) into ranked semantic elements."""
         dom_by_name: dict[str, dict[str, Any]] = {}
+        dom_by_kind_name: dict[tuple[str, str], dict[str, Any]] = {}
+        has_media = False
         for row in (dom_rows or []):
             nm = str(row.get("name") or "").strip().lower()
-            if nm and nm not in dom_by_name:
-                dom_by_name[nm] = row
+            rtag = str(row.get("tag") or "").strip().lower()
+            rrole = str(row.get("role") or "").strip().lower()
+            if nm:
+                if nm not in dom_by_name:
+                    dom_by_name[nm] = row
+                if rrole and (rrole, nm) not in dom_by_kind_name:
+                    dom_by_kind_name[(rrole, nm)] = row
+                if rtag and (rtag, nm) not in dom_by_kind_name:
+                    dom_by_kind_name[(rtag, nm)] = row
+            if rtag in ("video", "audio"):
+                has_media = True
+
+        text_source = str(raw_text or "")
+        refs_meta: dict[str, dict[str, Any]] = {}
+        if text_source.lstrip().startswith("{"):
+            try:
+                env = json.loads(text_source)
+                if isinstance(env, dict):
+                    d = env.get("data") if isinstance(env.get("data"), dict) else env
+                    if isinstance(d.get("refs"), dict):
+                        refs_meta = d["refs"]
+                    if isinstance(d.get("snapshot"), str):
+                        text_source = d["snapshot"]
+            except Exception:
+                pass
 
         elements: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
-        for raw_line in str(raw_text or "").splitlines():
-            if len(elements) >= max_items:
+        for raw_line in text_source.splitlines():
+            if len(elements) >= 220:
                 break
             line = raw_line.rstrip()
             if not line.strip():
@@ -485,34 +753,65 @@ class AgentBrowserDriver:
             role = ""
             name = ""
             href_inline = ""
+            attrs: dict[str, str] = {}
             if m_at:
                 eid = m_at.group(1)
                 role = m_at.group(2).lower()
                 tail = m_at.group(3)
                 mq = re.search(r"[\"']([^\"']*)[\"']", tail)
                 name = mq.group(1) if mq else tail.strip()
-                mh = re.search(r"href=['\"]?([^'\"\s]+)", tail)
+                mh = re.search(r"(?:href=|url=)['\"]?([^'\"\s\]]+)", tail)
                 if mh:
                     href_inline = mh.group(1)
-            elif m_std and m_std.group("ref"):
-                eid = m_std.group("ref")
+            elif m_std:
                 role = (m_std.group("role") or "control").lower()
-                name = (m_std.group(2) if m_std.group(2) is not None else (m_std.group(3) or "")).strip()
+                raw_name = m_std.group(2) if m_std.group(2) is not None else (m_std.group(3) or "")
+                name = raw_name.replace('\\"', '"').replace("\\'", "'").strip()
                 tail = m_std.group("tail") or ""
-                mh = re.search(r"(?:href=|/url:\s*)['\"]?([^'\"\s]+)", tail)
-                if mh:
-                    href_inline = mh.group(1)
+                eid, href_inline, attrs = cls._extract_snapshot_attrs(tail)
+                if not eid:
+                    continue
             else:
                 continue
 
             if not eid or eid in seen_ids:
                 continue
-            # Filter noisy generic non-navigating list/container entries lacking destination/actionable role
-            if role in ("listitem", "generic", "region", "group", "none", "presentation") and not href_inline:
+            ref_info = refs_meta.get(eid) if isinstance(refs_meta.get(eid), dict) else {}
+            if not name and ref_info.get("name"):
+                name = str(ref_info.get("name") or "").strip()
+            if not href_inline and ref_info.get("url"):
+                href_inline = str(ref_info.get("url") or "").strip()
+
+            if role in ("heading", "listitem", "generic", "region", "group", "none", "presentation") and not href_inline:
+                continue
+            # Drop completely unlabeled non-input controls so LLM never clicks invisible/empty links
+            if not name and role not in ("searchbox", "combobox", "textbox", "canvas", "video", "audio"):
                 continue
 
             seen_ids.add(eid)
-            meta = dom_by_name.get(name.lower(), {}) if name else {}
+            nm_l = name.lower()
+            meta: dict[str, Any] = {}
+            if nm_l:
+                role_tags = {
+                    "button": ("button", "summary"),
+                    "link": ("link", "a"),
+                    "tab": ("tab", "a"),
+                    "combobox": ("combobox", "searchbox", "input", "select", "textarea"),
+                    "searchbox": ("searchbox", "combobox", "input", "textarea"),
+                    "textbox": ("textbox", "input", "textarea"),
+                }.get(role, (role,))
+                for rk in role_tags:
+                    if (rk, nm_l) in dom_by_kind_name:
+                        meta = dom_by_kind_name[(rk, nm_l)]
+                        break
+                if not meta and nm_l in dom_by_name:
+                    cand = dom_by_name[nm_l]
+                    ctag = str(cand.get("tag") or "").lower()
+                    if not (role == "button" and ctag in ("input", "textarea", "select", "a")):
+                        meta = cand
+            # When live DOM visibility sweep ran, skip controls that do not exist visibly in the DOM
+            if dom_rows and not meta and role in ("link", "button", "tab", "menuitem"):
+                continue
             hp = href_inline or str(meta.get("href_path") or "")
             if hp.startswith(("http://", "https://")):
                 try:
@@ -530,11 +829,26 @@ class AgentBrowserDriver:
                 "role": role,
                 "control_kind": ckind,
                 "name": name[:96],
-                "href_path": hp[:90],
+                "href_path": hp[:110],
                 "bbox": bbox,
                 "center": center,
-                "enabled": "[disabled]" not in line.lower(),
-                "focused": "[focused]" in line.lower(),
-                "in_viewport": True,
+                "in_dialog": bool(meta.get("in_dialog")),
+                "_has_dom_rows": bool(dom_rows),
+                "enabled": "disabled" not in attrs and "[disabled]" not in line.lower(),
+                "focused": "focused" in attrs or "[focused]" in line.lower(),
+                "in_viewport": bool(meta.get("in_viewport", True)),
             })
-        return elements
+        # Deduplicate links sharing identical destination href_path (keeping highest-signal titled match)
+        dedup_elements: list[dict[str, Any]] = []
+        seen_hrefs: set[str] = set()
+        for el in cls.rank_snapshot_elements(elements, max_items=max_items * 2, has_media=has_media):
+            el.pop("_has_dom_rows", None)
+            hp_key = str(el.get("href_path") or "").strip()
+            if hp_key and el.get("role") == "link" and hp_key in seen_hrefs:
+                continue
+            if hp_key and el.get("role") == "link":
+                seen_hrefs.add(hp_key)
+            dedup_elements.append(el)
+            if len(dedup_elements) >= max_items:
+                break
+        return dedup_elements

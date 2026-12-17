@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import subprocess
 import threading
 import time
 from typing import Any, Callable, Optional
@@ -22,6 +23,7 @@ from typing import Any, Callable, Optional
 import httpx
 
 os.environ["OLLAMA_NO_CLOUD"] = "1"
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 from config import DEFAULT_MODEL, OLLAMA_BASE_URL
 from core.content_validator import _PROTOCOL_TOKEN_RE, sanitize_model_output
@@ -123,18 +125,76 @@ class OllamaClient(BaseLLMClient):
 
     @staticmethod
     def unload_model(model_name: str, base_url: str = OLLAMA_BASE_URL) -> bool:
-        """Immediately release VRAM/RAM held by `model_name` via keep_alive=0."""
+        """Immediately release VRAM/RAM held by `model_name` via keep_alive=0 (with `ollama stop` fallback)."""
         if not model_name:
             return False
         try:
-            with httpx.Client(timeout=5.0) as client:
+            with httpx.Client(timeout=3.0) as client:
                 r = client.post(
                     f"{base_url.rstrip('/')}/api/generate",
                     json={"model": model_name, "keep_alive": 0},
                 )
-                return r.status_code == 200
+                if r.status_code == 200:
+                    return True
+        except Exception:
+            pass
+        try:
+            proc = subprocess.run(
+                ["ollama", "stop", str(model_name)],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                creationflags=CREATE_NO_WINDOW,
+                shell=False,
+            )
+            return proc.returncode == 0
         except Exception:
             return False
+
+    @staticmethod
+    def unload_all_models(base_url: str = OLLAMA_BASE_URL) -> list[str]:
+        """Query /api/ps and unload every active Ollama model from VRAM/RAM immediately."""
+        unloaded: list[str] = []
+        for m in OllamaClient.get_loaded_models(base_url):
+            name = str(m.get("name") or "").strip()
+            if name and OllamaClient.unload_model(name, base_url):
+                unloaded.append(name)
+        return unloaded
+
+    @staticmethod
+    def stop_ollama_daemon(pid: int = 0) -> bool:
+        """Stop background Ollama daemon processes (used when ARIA owns Ollama or user enabled exit stop)."""
+        stopped = False
+        if pid and pid > 0:
+            try:
+                from core.lifecycle import _terminate_pid_best_effort
+                if _terminate_pid_best_effort(int(pid), wait_s=1.5):
+                    stopped = True
+            except Exception:
+                pass
+        if os.name == "nt":
+            try:
+                for img in ("ollama.exe", "ollama_app.exe"):
+                    res = subprocess.run(
+                        ["taskkill", "/F", "/IM", img],
+                        capture_output=True,
+                        text=True,
+                        timeout=2.0,
+                        creationflags=CREATE_NO_WINDOW,
+                        shell=False,
+                    )
+                    if res.returncode == 0:
+                        stopped = True
+            except Exception:
+                pass
+        else:
+            try:
+                res = subprocess.run(["pkill", "-f", "ollama serve"], capture_output=True, text=True, timeout=2.0, shell=False)
+                if res.returncode == 0:
+                    stopped = True
+            except Exception:
+                pass
+        return stopped
 
     @staticmethod
     def pull_model(

@@ -14,10 +14,12 @@ import tempfile
 import threading
 import time
 import wave
+import weakref
 from pathlib import Path
 from typing import Any, Optional
 
 from config import TEMP_DIR, VOICE_MODELS_DIR
+from core.lifecycle import lifecycle_manager
 from memory.database import db
 from memory.logger import logger
 
@@ -39,6 +41,23 @@ class VoiceManager:
         self._stop_reaper = threading.Event()
         self._reaper = threading.Thread(target=self._idle_unload_loop, daemon=True, name="ARIA-Voice-Reaper")
         self._reaper.start()
+        try:
+            self_ref = weakref.ref(self)
+            lifecycle_manager.register_thread("voice-reaper", self._reaper, stop_fn=self._stop_reaper.set, join_timeout=0.8)
+            lifecycle_manager.register_shutdown_hook(
+                f"voice_idle:{id(self)}",
+                lambda r=self_ref: (r().release_resources() if (r() is not None and not lifecycle_manager._shutting_down) else None),
+                priority=35,
+                idle_reclaim=True,
+            )
+            lifecycle_manager.register_shutdown_hook(
+                f"voice_shutdown:{id(self)}",
+                lambda r=self_ref: (r().shutdown() if r() is not None else None),
+                priority=36,
+                idle_reclaim=False,
+            )
+        except Exception:
+            pass
 
     def _idle_unload_loop(self) -> None:
         """Unload Whisper model from RAM after 120s of inactivity."""
@@ -49,11 +68,30 @@ class VoiceManager:
                     self._whisper_model_name = ""
                     logger.info("Unloaded idle faster-whisper model from RAM", "VOICE")
 
-    def shutdown(self) -> None:
-        self._stop_reaper.set()
+    def release_resources(self) -> None:
+        """Release mic stream, TTS subprocess, and Whisper memory without stopping the idle thread."""
         self.stop_speaking()
+        self._recording = False
+        if self._rec_stream is not None:
+            try:
+                self._rec_stream.stop()
+                self._rec_stream.close()
+            except Exception:
+                pass
+            self._rec_stream = None
         with self._lock:
             self._whisper_model = None
+            self._whisper_model_name = ""
+            self._rec_frames.clear()
+
+    def shutdown(self) -> None:
+        self._stop_reaper.set()
+        self.release_resources()
+        if self._reaper.is_alive() and self._reaper is not threading.current_thread():
+            try:
+                self._reaper.join(timeout=0.8)
+            except Exception:
+                pass
 
     def list_microphones(self) -> list[dict[str, Any]]:
         try:
@@ -214,9 +252,18 @@ class VoiceManager:
 
     def stop_speaking(self) -> None:
         self._is_speaking = False
-        if self._tts_proc is not None:
+        proc = self._tts_proc
+        if proc is not None:
             try:
-                self._tts_proc.terminate()
+                proc.terminate()
+                proc.wait(timeout=0.6)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            try:
+                lifecycle_manager.unregister_process(proc)
             except Exception:
                 pass
             self._tts_proc = None
@@ -236,9 +283,14 @@ class VoiceManager:
                 "--length_scale", str(length_scale),
                 "--output_file", str(wav_path),
             ]
-            self._tts_proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
-            self._tts_proc.communicate(input=text, timeout=30)
-            self._tts_proc = None
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+            self._tts_proc = proc
+            lifecycle_manager.register_process(proc, "piper-tts", category="voice")
+            try:
+                proc.communicate(input=text, timeout=30)
+            finally:
+                lifecycle_manager.unregister_process(proc)
+                self._tts_proc = None
             if wav_path.exists() and wav_path.stat().st_size > 44:
                 with wave.open(str(wav_path), "rb") as wf:
                     sr = wf.getframerate()

@@ -17,6 +17,7 @@ import sqlite3
 import threading
 import time
 import uuid
+import weakref
 from pathlib import Path
 from typing import Any, Optional
 
@@ -228,6 +229,30 @@ class AriaDatabase:
         self._wal_initialized = False
         self._init_schema()
         self._migrate_legacy_files()
+        try:
+            from core.lifecycle import lifecycle_manager
+            self_ref = weakref.ref(self)
+            lifecycle_manager.register_shutdown_hook(
+                f"db_wal:{id(self)}",
+                lambda r=self_ref: (r().checkpoint_and_close() if r() is not None else None),
+                priority=92,
+                idle_reclaim=False,
+            )
+        except Exception:
+            pass
+
+    def checkpoint_and_close(self) -> dict[str, Any]:
+        """Flush SQLite WAL safely into the main DB on exit via TRUNCATE checkpoint."""
+        with self._lock:
+            if not self.db_path.exists():
+                return {"checkpointed": False, "reason": "db_missing"}
+            conn = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
+            try:
+                row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+                conn.commit()
+                return {"checkpointed": True, "wal_result": list(row) if row is not None else []}
+            finally:
+                conn.close()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)

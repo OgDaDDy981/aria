@@ -16,9 +16,49 @@ from pathlib import Path
 from typing import Any
 
 from config import SCRIPT_TIMEOUT_SECONDS, WORKSPACE_DIR
+from core.lifecycle import lifecycle_manager
 from memory.logger import logger
 from safety.security import Sandbox, SecurityEngine, SideEffectCategory
 from tools.registry import ToolResult
+
+
+def _run_tracked_subprocess(
+    cmd: list[str],
+    *,
+    cwd: str,
+    timeout: float,
+    env: dict[str, str] | None = None,
+    input_text: str | None = None,
+    name: str = "sandbox_exec",
+) -> subprocess.CompletedProcess[str]:
+    """Run a child command via Popen registered in LifecycleManager so shutdown kills it."""
+    merged_env = dict(env if env is not None else os.environ)
+    merged_env.setdefault("OLLAMA_NO_CLOUD", "1")
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=cwd,
+        env=merged_env,
+        creationflags=flags,
+        shell=False,
+    )
+    lifecycle_manager.register_process(proc, name, category="sandbox")
+    try:
+        stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout or "", stderr or "")
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+        raise
+    finally:
+        lifecycle_manager.unregister_process(proc)
 
 
 class CodeRunnerTool:
@@ -143,14 +183,13 @@ class CodeRunnerTool:
         try:
             env = os.environ.copy()
             env["PYTHONIOENCODING"] = "utf-8"
-            res = subprocess.run(
+            res = _run_tracked_subprocess(
                 [sys.executable, str(script_path), *args],
-                input=stdin_val,
-                capture_output=True,
-                text=True,
+                input_text=stdin_val,
                 timeout=SCRIPT_TIMEOUT_SECONDS,
                 cwd=str(cwd),
                 env=env,
+                name=f"python:{script_path.name}",
             )
             stdout = res.stdout.strip()
             stderr = res.stderr.strip()
@@ -191,16 +230,13 @@ class CodeRunnerTool:
         cwd = run_cwd or script_path.parent
         before_files = {p.name: p.stat().st_mtime_ns for p in cwd.iterdir() if p.is_file()} if cwd.exists() else {}
         args = self._parse_args(params.get("args"))
-        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         try:
-            res = subprocess.run(
+            res = _run_tracked_subprocess(
                 [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script_path), *args],
-                input=params.get("stdin"),
-                capture_output=True,
-                text=True,
+                input_text=params.get("stdin"),
                 timeout=SCRIPT_TIMEOUT_SECONDS,
                 cwd=str(cwd),
-                creationflags=flags,
+                name=f"powershell:{script_path.name}",
             )
             stdout = res.stdout.strip()
             stderr = res.stderr.strip()
@@ -246,12 +282,11 @@ class CodeRunnerTool:
         compile_cmd = [compiler, "-Wall", "-Wextra", "-O2", str(src_path), "-o", str(exe_path)]
         logger.info(f"Compiling {src_path.name} with {Path(compiler).name}", "CODE_RUNNER")
         try:
-            comp = subprocess.run(
+            comp = _run_tracked_subprocess(
                 compile_cmd,
-                capture_output=True,
-                text=True,
                 timeout=30,
                 cwd=str(src_path.parent),
+                name=f"compile:{src_path.name}",
             )
         except Exception as e:
             return ToolResult(success=False, error=f"Compilation failed to start: {e}")
@@ -274,13 +309,12 @@ class CodeRunnerTool:
         stdin_val = params.get("stdin")
         args = self._parse_args(params.get("args"))
         try:
-            run_res = subprocess.run(
+            run_res = _run_tracked_subprocess(
                 [str(exe_path), *args],
-                input=stdin_val,
-                capture_output=True,
-                text=True,
+                input_text=stdin_val,
                 timeout=SCRIPT_TIMEOUT_SECONDS,
                 cwd=str(src_path.parent),
+                name=f"bin:{exe_path.name}",
             )
             stdout = run_res.stdout.strip()
             stderr = run_res.stderr.strip()
@@ -327,13 +361,12 @@ class CodeRunnerTool:
             expected = tc.get("expected_stdout")
             tc_args = [str(a) for a in (tc.get("args") or [])]
             try:
-                res = subprocess.run(
+                res = _run_tracked_subprocess(
                     [*cmd, *tc_args],
-                    input=stdin_val,
-                    capture_output=True,
-                    text=True,
+                    input_text=stdin_val,
                     timeout=SCRIPT_TIMEOUT_SECONDS,
                     cwd=str(src_path.parent),
+                    name=f"testcase:{src_path.name}#{idx}",
                 )
                 out = res.stdout.strip()
                 err = res.stderr.strip()

@@ -483,6 +483,7 @@ class OrchestratorContextMixin:
         """Update structured runtime observation state from latest tool output cleanly."""
         data = res.data if isinstance(res.data, dict) else {}
         ctx_upd = res.context_updates if isinstance(res.context_updates, dict) else {}
+        prev_el_map = dict(ctx.op_context.get("interactive_elements") or {}) if isinstance(ctx.op_context.get("interactive_elements"), dict) else {}
         prev_url = str(ctx.op_context.get("url") or "")
         new_url = str(data.get("current_url") or ctx_upd.get("current_url") or data.get("url") or ctx_upd.get("url") or "")
         if new_url and prev_url and new_url != prev_url:
@@ -570,7 +571,7 @@ class OrchestratorContextMixin:
             ctx.op_context["last_post_click_delta"] = dict(data["post_click_delta"])
         if tool_name == "browser_control" and data.get("dead_click"):
             u_dead = str(data.get("url_before") or data.get("url") or ctx.op_context.get("url") or "")
-            raw_ref = str(data.get("target_ref") or params.get("element_id") or "").strip().strip("[]")
+            raw_ref = str(data.get("target_ref") or params.get("element_id") or params.get("ref") or "").strip().strip("[]").lstrip("@")
             if raw_ref.startswith("el-") and raw_ref[3:].isdigit():
                 raw_ref = "e" + raw_ref[3:]
             if u_dead and raw_ref:
@@ -591,10 +592,34 @@ class OrchestratorContextMixin:
                 bool(ctx.op_context.get("page_is_messaging_or_form"))
                 or any(w in fname for w in ("message", "chat", "reply", "comment", "post", "composer"))
             )
-        if tool_name == "browser_control" and str(params.get("action") or "").lower() in ("fill", "type_and_submit") and params.get("value"):
-            ctx.op_context["staged_payload"] = str(params["value"])
-            if data.get("readback_matched") or data.get("evidence_level") in ("input_accepted", "app_state_achieved"):
-                ctx.op_context["message_prepared"] = True
+        if tool_name == "browser_control":
+            b_act = str(params.get("action") or "").lower()
+            ref_k = str(data.get("target_ref") or params.get("element_id") or params.get("ref") or "").strip().strip("[]").lstrip("@")
+            tgt_meta = prev_el_map.get(ref_k) if ref_k and isinstance(prev_el_map.get(ref_k), dict) else {}
+            if not tgt_meta and ref_k:
+                cur_el_map = ctx.op_context.get("interactive_elements") if isinstance(ctx.op_context.get("interactive_elements"), dict) else {}
+                tgt_meta = cur_el_map.get(ref_k) if isinstance(cur_el_map.get(ref_k), dict) else {}
+            tgt_ckind = str(tgt_meta.get("control_kind") or "").lower()
+            tgt_role = str(tgt_meta.get("role") or params.get("role") or "").lower()
+            tgt_name = str(tgt_meta.get("name") or params.get("name") or "").lower()
+            acted_search = bool(
+                res.success
+                and b_act in ("fill", "fill_ref", "type", "type_and_submit", "click", "click_ref")
+                and (
+                    tgt_ckind == "searchbox"
+                    or tgt_role in ("searchbox", "combobox")
+                    or ("search" in tgt_name and not any(w in tgt_name for w in ("message", "chat", "send", "password")))
+                )
+            )
+            if acted_search:
+                ctx.op_context["focused_known"] = True
+                ctx.op_context["focused_is_search"] = True
+                ctx.op_context["focused_is_form"] = False
+                ctx.op_context["focused_is_composer"] = False
+            elif res.success and b_act in ("fill", "fill_ref", "type", "type_and_submit") and params.get("value"):
+                ctx.op_context["staged_payload"] = str(params["value"])
+                if data.get("readback_matched") or data.get("evidence_level") in ("input_accepted", "app_state_achieved"):
+                    ctx.op_context["message_prepared"] = True
         if data.get("auth_required") or (isinstance(data.get("auth_state"), dict) and any(data["auth_state"].get(k) for k in ("has_login_form", "has_2fa", "has_captcha", "session_expired"))):
             ctx.op_context["auth_state"] = dict(data.get("auth_state") or {})
             ctx.op_context["auth_required"] = True
@@ -977,14 +1002,21 @@ class OrchestratorContextMixin:
         safe_tools = {"file_manager", "desktop_automation", "office_suite", "code_runner", "browser_control"}
         if any(s.get("tool_name") not in safe_tools for s in step_records):
             return
-        # Never persist credential inputs, passwords, or literal messaging steps
+        # Never persist credential inputs, passwords, ephemeral test URLs, or dynamic DOM-ref click recipes
+        cmd_l = (command or "").lower()
+        if any(tok in cmd_l for tok in ("127.0.0.1", "localhost", ".local")):
+            return
         for s in step_records:
             p = s.get("params") or {}
             tname = str(s.get("tool_name") or "")
             act = str(p.get("action") or p.get("operation") or "").lower()
             if act in ("whatsapp_message", "send_whatsapp", "type_password") or "password" in json.dumps(p).lower():
                 return
-            if tname == "browser_control" and act in ("fill", "press", "click") and any(k in str(p).lower() for k in ("send", "submit", "login", "password")):
+            if tname in ("browser_control", "desktop_automation") and (
+                act in ("click", "click_ref", "fill", "fill_ref", "type_and_submit", "open_result_and_verify", "search_on_page", "som_click")
+                or p.get("element_id")
+                or p.get("ref")
+            ):
                 return
         # Must include at least 2 concrete non-trivial actions
         saved_steps = []

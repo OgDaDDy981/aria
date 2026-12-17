@@ -10,9 +10,11 @@ from __future__ import annotations
 import ctypes
 import threading
 import time
+import weakref
 from typing import Any, Callable, Optional
 
 from core.hardware import hardware_monitor
+from core.lifecycle import lifecycle_manager
 from memory.logger import logger
 from safety.security import PermissionLevel, SecurityEngine
 
@@ -52,6 +54,16 @@ class RoutineScheduler:
         self._idle_threshold_s = idle_threshold_s
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        try:
+            self_ref = weakref.ref(self)
+            lifecycle_manager.register_shutdown_hook(
+                f"scheduler:{id(self)}",
+                lambda r=self_ref: (r().stop() if r() is not None else None),
+                priority=40,
+                idle_reclaim=False,
+            )
+        except Exception:
+            pass
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -59,9 +71,19 @@ class RoutineScheduler:
         self._stop.clear()
         self._thread = threading.Thread(target=self._loop, daemon=True, name="ARIA-Scheduler")
         self._thread.start()
+        try:
+            lifecycle_manager.register_thread("scheduler", self._thread, stop_fn=self.stop, join_timeout=1.2)
+        except Exception:
+            pass
 
     def stop(self) -> None:
         self._stop.set()
+        th = self._thread
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            try:
+                th.join(timeout=1.2)
+            except Exception:
+                pass
 
     def run_due_schedules_once(self, *, now: float | None = None, idle_s_override: float | None = None) -> list[dict[str, Any]]:
         """Evaluate all enabled schedules due at `now` and run permitted routines safely."""

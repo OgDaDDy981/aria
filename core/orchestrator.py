@@ -836,16 +836,27 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             routine_match = db.match_routine(effective_command) if hasattr(db, "match_routine") else None
             initial_replay_steps: list[dict[str, Any]] = []
             if routine_match and (routine_match.get("workflow") or {}).get("steps"):
-                done_replay, replay_res, initial_replay_steps = self._try_execute_procedural_routine(
-                    command=effective_command,
-                    match=routine_match,
-                    ctx=ctx,
-                    contract=contract,
-                    rec_engine=rec_engine,
-                    emit=emit,
+                wf_meta = routine_match.get("workflow") or {}
+                wf_steps = wf_meta.get("steps") or []
+                is_auto_brittle = bool(wf_meta.get("auto_learned")) and any(
+                    str(st.get("tool_name") or "") in ("browser_control", "desktop_automation")
+                    and (
+                        str((st.get("params") or {}).get("action") or "").lower() in ("click", "click_ref", "fill", "fill_ref", "type_and_submit", "open_result_and_verify", "search_on_page", "som_click")
+                        or any(tok in str((st.get("params") or {}).get("url") or "") for tok in ("127.0.0.1", "localhost", ".local"))
+                    )
+                    for st in wf_steps if isinstance(st, dict)
                 )
-                if done_replay and replay_res is not None:
-                    return replay_res
+                if not is_auto_brittle:
+                    done_replay, replay_res, initial_replay_steps = self._try_execute_procedural_routine(
+                        command=effective_command,
+                        match=routine_match,
+                        ctx=ctx,
+                        contract=contract,
+                        rec_engine=rec_engine,
+                        emit=emit,
+                    )
+                    if done_replay and replay_res is not None:
+                        return replay_res
 
             # ── Multi-Goal Task Graph Decomposition & Checkpointed Execution ──
             from core.task_graph import decompose_compound_command
@@ -958,16 +969,23 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
 
         # Unified side-effect ledger: never duplicate an already-committed OR uncertainly-committed consequential action
         action_name = str(validated_args.get("action") or validated_args.get("operation") or "").strip().lower()
+        norm_ref_tid = str(
+            validated_args.get("element_id")
+            or validated_args.get("ref")
+            or validated_args.get("control_id")
+            or ""
+        ).strip().strip("[]").lstrip("@")
         target_id = str(
             ctx.op_context.get("recipient")
             or ctx.op_context.get("active_chat_header")
             or validated_args.get("recipient")
             or getattr(sec, "bound_target", "")
-            or validated_args.get("element_id")
+            or norm_ref_tid
             or validated_args.get("selector")
             or validated_args.get("control_name")
             or validated_args.get("file_path")
             or validated_args.get("filename")
+            or validated_args.get("url")
             or ""
         ).strip().lower()
         payload_txt = str(
@@ -1616,7 +1634,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                         if labeled_cnt >= 3:
                             som_blk = (
                                 f"SET-OF-MARK BLOCKED: {labeled_cnt} labeled interactive refs are already available. "
-                                "Select one directly using click_ref / fill_ref instead of running Set-of-Mark."
+                                "Select one directly using click / fill instead of running Set-of-Mark."
                             )
                             emit({"type": "step_progress", "step": len(step_records) + 1, "tool": tool_name, "message": som_blk, "iteration": iteration})
                             messages.append({"role": "tool", "content": f"ERROR: {som_blk}"})
@@ -1631,7 +1649,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     if last_readonly_obs_sig == obs_sig:
                         loop_msg = (
                             f"LOOP CIRCUIT BREAKER: Blocked consecutive read-only '{act_lower_pre}' call on unchanged state ({state_key or 'current'}). "
-                            "Execute a concrete action next (`search_on_page`, `click_ref`, `fill_ref`, `open_result_and_verify`) or conclude."
+                            "Every interactive action already returns the updated screen — execute a concrete action next (`click`, `fill`, `press`, `scroll`, or `navigate`) or conclude."
                         )
                         emit({"type": "step_progress", "step": len(step_records) + 1, "tool": tool_name, "message": loop_msg, "iteration": iteration})
                         messages.append({"role": "tool", "content": f"ERROR: {loop_msg}"})
@@ -1737,6 +1755,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                 tgt_ref = str(
                     t_data.get("target_ref")
                     or exec_params.get("element_id")
+                    or exec_params.get("ref")
                     or exec_params.get("control_id")
                     or exec_params.get("control_name")
                     or (f"som#{exec_params.get('som_index')}" if exec_params.get("som_index") is not None else "")
@@ -1909,33 +1928,54 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                 elif len(obs) > obs_cap:
                     obs = obs[:obs_cap] + "\n[... truncated ...]"
 
-                # Stall detection & loop-break strategy shift after 2 consecutive zero-diff interactive steps
+                # Stall detection & self-correcting rail: adapt at 2 zero-change actions, stop cleanly at 3
                 act_lower = str(exec_params.get("action") or exec_params.get("operation") or "").lower()
                 is_interactive_step = actual_tool in ("browser_control", "desktop_automation") and act_lower not in (
                     "get_state", "inspect_controls", "list_windows", "som_inspect", "screenshot", "capture_and_read"
                 )
+                made_progress = bool(
+                    t_res.success
+                    and (
+                        t_data.get("state_changed") is True
+                        or t_data.get("changed") is True
+                        or t_data.get("navigated") is True
+                        or has_pl_flag
+                    )
+                )
                 if is_interactive_step:
-                    if t_res.success and t_data.get("state_changed") is True:
+                    if made_progress:
                         ctx.zero_diff_streak = 0
-                    elif t_data.get("state_changed") is False or not t_res.success:
+                    elif t_data.get("state_changed") is False or t_data.get("changed") is False or not t_res.success:
                         ctx.zero_diff_streak += 1
                     else:
                         ctx.zero_diff_streak = 0
                 elif t_res.success and actual_tool not in ("browser_control", "desktop_automation"):
                     ctx.zero_diff_streak = 0
 
-                if ctx.zero_diff_streak >= 2:
+                if ctx.zero_diff_streak >= 3:
+                    cur_state = str(ctx.op_context.get("url") or ctx.op_context.get("window_title") or "current state")
+                    last_diag = str(t_res.error or t_data.get("dead_click_notice") or "action produced no state change")
+                    stall_stop = (
+                        f"Stopped after 3 consecutive actions produced zero state change on {cur_state}: {last_diag}."
+                    )
+                    explicit_error = stall_stop
+                    final_answer = stall_stop
+                    halt_loop_now = True
+                    break
+                elif ctx.zero_diff_streak == 2:
                     stall_hint = ""
-                    if not som_attempted and actual_tool in ("browser_control", "desktop_automation"):
+                    labeled_key = "last_labeled_browser_refs" if actual_tool == "browser_control" else "last_labeled_desktop_refs"
+                    labeled_cnt = int(ctx.op_context.get(labeled_key) or 0)
+                    if not som_attempted and actual_tool in ("browser_control", "desktop_automation") and labeled_cnt < 3:
                         som_attempted = True
                         aspec_som = self.tools.get_action_spec(actual_tool, {"action": "som_inspect"})
                         if aspec_som:
                             som_res = self.tools.execute(actual_tool, {"action": "som_inspect", "objective": command[:160]}, trusted_meta={"task_id": ctx.task_id})
                             if som_res.success and som_res.output:
-                                stall_hint = f"\nON-DEMAND SET-OF-MARK VISUAL GROUNDING:\n{som_res.output[:1200]}"
+                                stall_hint = f"\nON-DEMAND SET-OF-MARK VISUAL GROUNDING (<3 accessible refs):\n{som_res.output[:1200]}"
                     obs += (
-                        "\n\nSTALL DETECTED (2+ consecutive zero-diff actions): Do NOT repeat the same target/action. "
-                        "Shift strategy immediately: try an exact keyboard shortcut, refresh element/control refs, use Set-of-Mark index targets, or escalate cleanly to the user."
+                        "\n\nSTALL DETECTED (2 consecutive zero-change actions): Adapt strategy immediately — "
+                        "dismiss any modal/popup, submit with Enter or a different input/link, or scroll to reveal new content."
                         + stall_hint
                     )
 

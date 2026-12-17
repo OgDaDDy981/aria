@@ -261,7 +261,7 @@ class RecoveryEngine:
         # 7. Bounded AI-guided parameter repair (only for safe pre-commit locator/parameter mismatches, max 1 time per tool per task)
         if tool_name in ("content_generator", "office_suite") or tool_name in self._ai_repair_used:
             return False, tool_name, params, "No safe automated recovery available."
-        if self.inference is None:
+        if self.inference is None or not callable(getattr(self.inference, "generate_json", None)):
             return False, tool_name, params, "No inference manager available for parameter repair."
 
         self._ai_repair_used.add(tool_name)

@@ -370,23 +370,32 @@ class HardwareMonitor:
                 trafi_ver = "installed"
 
         # 4. Instant Everything NTFS File Search (`es.exe` -> os.scandir fallback)
+        from core.lifecycle import lifecycle_manager
         es_bin = FileManagerTool._find_everything_es_binary()
         es_reachable = False
-        es_note = "Not installed (Python os.scandir fallback active)"
-        if es_bin:
-            try:
-                proc = subprocess.run(
-                    [es_bin, "-n", "1", "*.ini"],
-                    capture_output=True,
-                    text=True,
-                    timeout=2.0,
-                    shell=False,
-                    creationflags=(0x08000000 if os.name == "nt" else 0),
-                )
-                es_reachable = proc.returncode == 0
-                es_note = f"Ready ({es_bin})" if es_reachable else f"Installed at {es_bin}, Everything service not reachable (os.scandir fallback active)"
-            except Exception as exc:
-                es_note = f"Installed at {es_bin}, IPC check error ({exc}); using os.scandir"
+        if not lifecycle_manager.everything_enabled:
+            es_note = "Disabled by user setting (pure Python os.scandir active; zero extra RAM)"
+        else:
+            es_note = "Not installed (Python os.scandir fallback active)"
+            if es_bin:
+                try:
+                    proc = subprocess.run(
+                        [es_bin, "-n", "1", "*.ini"],
+                        capture_output=True,
+                        text=True,
+                        timeout=2.0,
+                        shell=False,
+                        creationflags=(0x08000000 if os.name == "nt" else 0),
+                    )
+                    es_reachable = proc.returncode == 0
+                    if es_reachable:
+                        es_note = f"Ready ({es_bin})"
+                    elif lifecycle_manager.manage_everything_lifecycle and FileManagerTool._find_everything_gui_binary(es_bin):
+                        es_note = f"Idle / On-Demand ({es_bin}; starts lazily on search)"
+                    else:
+                        es_note = f"Installed at {es_bin}, Everything service not reachable (os.scandir fallback active)"
+                except Exception as exc:
+                    es_note = f"Installed at {es_bin}, IPC check error ({exc}); using os.scandir"
 
         # 5. On-demand 2B Visual GUI Grounding (`MAI-UI-2B`, keep_alive=0 -> Set-of-Mark fallback)
         mai_info = (inference_diagnostics or {}).get("mai_ui_2b") if isinstance(inference_diagnostics, dict) else None
@@ -430,8 +439,12 @@ class HardwareMonitor:
                 "id": "es.exe",
                 "name": "Instant NTFS Search",
                 "installed": bool(es_bin),
-                "active": bool(es_bin and es_reachable),
-                "status_label": "Active: Everything es.exe" if (es_bin and es_reachable) else "Fallback: os.scandir",
+                "active": bool(lifecycle_manager.everything_enabled and es_bin and es_reachable),
+                "status_label": (
+                    "Disabled (os.scandir mode)"
+                    if not lifecycle_manager.everything_enabled
+                    else ("Active: Everything es.exe" if (es_bin and es_reachable) else ("Idle (On-Demand)" if (es_bin and lifecycle_manager.manage_everything_lifecycle) else "Fallback: os.scandir"))
+                ),
                 "detail": es_note,
                 "version": "",
                 "install_cmd": "winget install voidtools.Everything.Cli",
@@ -455,6 +468,7 @@ class HardwareMonitor:
             "total_count": len(engines),
             "vram_isolation_policy": "keep_alive=0 (<3 labeled refs gate; primary qwen3.5:4b stays VRAM resident)",
             "cdp_auto_connect": bool(cdp_enabled),
+            "lifecycle": lifecycle_manager.get_managed_status(),
         }
 
 

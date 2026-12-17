@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import uuid
 import zipfile
 from collections import defaultdict
@@ -19,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from config import APP_DATA_DIR, DESKTOP_DIR, DOCUMENTS_DIR, DOWNLOADS_DIR, ROLLBACK_DIR, WORKSPACE_DIR
+from core.lifecycle import lifecycle_manager
 from safety.rollback import make_rollback_backup, record_file_op, write_rollback_manifest
 from safety.security import Sandbox, SideEffectCategory
 from tools.registry import ToolResult
@@ -76,7 +78,10 @@ def _sha256_file(path: Path) -> str:
 
 
 class FileManagerTool:
-    DESCRIPTION = "Manage sandbox files/folders: read, write, list, search, copy, move, rename, delete, zip, organize."
+    DESCRIPTION = (
+        "Manage and search local files/folders (`search` uses Everything `es.exe` fast index when available, with scandir fallback): "
+        "read, read_pdf, write, create, list, search, exists, inspect, copy, move, rename, delete, mkdir, archive, organize."
+    )
     CAPABILITIES = [
         "file_create", "file_read", "pdf_read", "list_dir", "search_files",
         "copy_move_rename_delete", "duplicates_hash", "archive_zip", "two_phase_organize",
@@ -88,8 +93,8 @@ class FileManagerTool:
         "read": {"summary": "Read text file", "required_params": ["filename"], "effect_category": SideEffectCategory.READ_ONLY, "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
         "read_pdf": {"summary": "Extract text from PDF", "required_params": ["filename"], "effect_category": SideEffectCategory.READ_ONLY, "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
         "list": {"summary": "List directory", "required_params": [], "effect_category": SideEffectCategory.READ_ONLY, "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
-        "search": {"summary": "Search files", "required_params": [], "effect_category": SideEffectCategory.READ_ONLY, "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
-        "find": {"summary": "Find files", "required_params": [], "effect_category": SideEffectCategory.READ_ONLY, "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "search": {"summary": "Fast local file search (uses Everything es.exe index)", "required_params": [], "effect_category": SideEffectCategory.READ_ONLY, "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "find": {"summary": "Fast local file lookup (uses Everything es.exe index)", "required_params": [], "effect_category": SideEffectCategory.READ_ONLY, "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
         "exists": {"summary": "Check path exists", "any_of_params": [["filename", "directory"]], "effect_category": SideEffectCategory.READ_ONLY, "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
         "inspect": {"summary": "Inspect file metadata", "any_of_params": [["filename", "directory"]], "effect_category": SideEffectCategory.READ_ONLY, "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
         "duplicates": {"summary": "Find duplicate files by SHA-256", "required_params": [], "effect_category": SideEffectCategory.READ_ONLY, "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
@@ -305,6 +310,94 @@ class FileManagerTool:
         return None
 
     @staticmethod
+    def _find_everything_gui_binary(es_bin: str | None = None) -> str | None:
+        """Locate Voidtools Everything GUI/service user-mode binary (`Everything.exe`)."""
+        for name in ("Everything.exe", "everything.exe"):
+            found = shutil.which(name)
+            if found:
+                return found
+        if es_bin:
+            try:
+                sib = Path(es_bin).resolve().parent / "Everything.exe"
+                if sib.is_file():
+                    return str(sib)
+            except OSError:
+                pass
+        if os.name == "nt":
+            candidates = [
+                Path(r"C:\Program Files\Everything\Everything.exe"),
+                Path(r"C:\Program Files (x86)\Everything\Everything.exe"),
+                Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Everything" / "Everything.exe",
+            ]
+            for cand in candidates:
+                try:
+                    if cand.is_file():
+                        return str(cand)
+                except OSError:
+                    continue
+        return None
+
+    @staticmethod
+    def _is_es_ipc_ready(es_bin: str) -> bool:
+        """Check cleanly whether Everything IPC is currently reachable via `es.exe`."""
+        try:
+            proc = subprocess.run(
+                [es_bin, "-n", "1", "*"],
+                capture_output=True,
+                text=True,
+                timeout=1.2,
+                shell=False,
+                creationflags=(0x08000000 if os.name == "nt" else 0),
+            )
+            return proc.returncode == 0
+        except Exception:
+            return False
+
+    def ensure_everything_ready(self, *, es_bin: str | None = None, wait_timeout_s: float = 2.5) -> bool:
+        """Lazily start user-mode Everything on demand without touching external pre-existing instances."""
+        if not lifecycle_manager.everything_enabled:
+            return False
+        es_exe = es_bin or self._find_everything_es_binary()
+        if not es_exe:
+            return False
+        if self._is_es_ipc_ready(es_exe):
+            return True
+        if not lifecycle_manager.manage_everything_lifecycle:
+            return False
+        gui_exe = self._find_everything_gui_binary(es_exe)
+        if not gui_exe:
+            return False
+        try:
+            proc = subprocess.Popen(
+                [gui_exe, "-startup", "-first-instance"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=(0x08000000 if os.name == "nt" else 0),
+                shell=False,
+            )
+        except Exception:
+            return False
+
+        lifecycle_manager.everything_started_by_aria = True
+        lifecycle_manager.everything_pid = int(getattr(proc, "pid", 0) or 0)
+        lifecycle_manager.everything_exe = str(gui_exe)
+        lifecycle_manager.register_process(
+            proc,
+            "Everything.exe",
+            category="everything",
+            owned=True,
+            stop_fn=lambda: lifecycle_manager.stop_owned_everything(timeout_s=1.8),
+        )
+
+        deadline = time.monotonic() + min(2.5, max(0.3, float(wait_timeout_s or 2.5)))
+        while time.monotonic() < deadline:
+            if self._is_es_ipc_ready(es_exe):
+                return True
+            time.sleep(0.15)
+        return self._is_es_ipc_ready(es_exe)
+
+    @staticmethod
     def _sanitize_es_query(raw: str) -> str:
         """Strip control chars, shell metacharacters, and leading dashes for safe argv passing."""
         cleaned = re.sub(r"[\x00-\x1f\x7f\"'`|;&><$]+", " ", str(raw or "")).strip()
@@ -315,53 +408,71 @@ class FileManagerTool:
 
     def _search_via_es(self, query: str, roots: list[Path], *, limit: int = 30) -> tuple[bool, list[str]]:
         """Execute <10ms indexed NTFS search via Voidtools `es.exe` (strict shell=False list argv)."""
+        if not lifecycle_manager.everything_enabled:
+            return False, []
         es_bin = self._find_everything_es_binary()
         if not es_bin:
             return False, []
         safe_q = self._sanitize_es_query(query)
         if not safe_q:
             return False, []
-        cmd = [es_bin, "-n", str(limit), "-sort", "dm", "-full-path-and-name", safe_q]
-        if len(roots) == 1:
-            cmd.extend(["-path", str(roots[0])])
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=3.5,
-                shell=False,
-                creationflags=(0x08000000 if os.name == "nt" else 0),
-            )
-        except Exception:
+        safe_roots = [r for r in roots if r.exists()]
+        if not safe_roots:
             return False, []
-        if proc.returncode != 0:
+        cmd_base = [es_bin, "-n", str(limit), "-sort", "dm", "-full-path-and-name", safe_q]
+        resolved_roots = [r.resolve() for r in safe_roots]
+
+        def _query_all_roots() -> tuple[bool, list[str]]:
+            out_paths: list[str] = []
+            ok_any = False
+            # Query es.exe scoped per root (1-4 roots, <10ms each) so global matches don't crowd out target folders
+            for rt in resolved_roots:
+                cmd = [*cmd_base, "-path", str(rt)]
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        timeout=3.5,
+                        shell=False,
+                        creationflags=(0x08000000 if os.name == "nt" else 0),
+                    )
+                except Exception:
+                    continue
+                if proc.returncode != 0:
+                    continue
+                ok_any = True
+                raw_out = (proc.stdout or "").strip()
+                if not raw_out:
+                    continue
+                if raw_out.startswith("[") or raw_out.startswith("{"):
+                    try:
+                        parsed = json.loads(raw_out)
+                        items = parsed.get("results", parsed.get("items", [])) if isinstance(parsed, dict) else parsed
+                        if isinstance(items, list):
+                            for item in items:
+                                if isinstance(item, str):
+                                    out_paths.append(item)
+                                elif isinstance(item, dict):
+                                    fp = item.get("full_path") or item.get("path") or item.get("name")
+                                    if fp:
+                                        out_paths.append(str(fp))
+                    except Exception:
+                        out_paths.extend(ln.strip() for ln in raw_out.splitlines() if ln.strip())
+                else:
+                    out_paths.extend(ln.strip() for ln in raw_out.splitlines() if ln.strip())
+            return ok_any, out_paths
+
+        any_es_ok, raw_paths = _query_all_roots()
+        if not any_es_ok and lifecycle_manager.manage_everything_lifecycle:
+            if self.ensure_everything_ready(es_bin=es_bin, wait_timeout_s=2.5):
+                any_es_ok, raw_paths = _query_all_roots()
+
+        if not any_es_ok:
             return False, []
 
-        raw_out = (proc.stdout or "").strip()
-        if not raw_out:
-            return True, []
-
-        raw_paths: list[str] = []
-        if raw_out.startswith("[") or raw_out.startswith("{"):
-            try:
-                parsed = json.loads(raw_out)
-                items = parsed.get("results", parsed.get("items", [])) if isinstance(parsed, dict) else parsed
-                if isinstance(items, list):
-                    for item in items:
-                        if isinstance(item, str):
-                            raw_paths.append(item)
-                        elif isinstance(item, dict):
-                            fp = item.get("full_path") or item.get("path") or item.get("name")
-                            if fp:
-                                raw_paths.append(str(fp))
-            except Exception:
-                raw_paths = []
-        if not raw_paths:
-            raw_paths = [ln.strip() for ln in raw_out.splitlines() if ln.strip()]
-
-        resolved_roots = [r.resolve() for r in roots if r.exists()]
         matches: list[str] = []
+        seen_matches: set[str] = set()
         for cand in raw_paths:
             p = Path(cand)
             if not p.is_file():
@@ -369,13 +480,16 @@ class FileManagerTool:
             ok, _ = self.sandbox.validate_path(str(p), "search")
             if not ok:
                 continue
-            if resolved_roots:
-                try:
-                    rp = p.resolve()
-                    if not any(rp == r or r in rp.parents for r in resolved_roots):
-                        continue
-                except OSError:
+            try:
+                rp = p.resolve()
+                if not any(rp == r or r in rp.parents for r in resolved_roots):
                     continue
+                key_p = str(rp).lower()
+            except OSError:
+                continue
+            if key_p in seen_matches:
+                continue
+            seen_matches.add(key_p)
             matches.append(str(p))
             if len(matches) >= limit:
                 break
@@ -415,7 +529,20 @@ class FileManagerTool:
         raw_query = str(params.get("query") or params.get("filename") or "").strip()
         query = raw_query.lower()
         directory = str(params.get("directory") or "").strip()
-        roots = [self.sandbox.resolve_safe_path(directory)] if directory else [DOWNLOADS_DIR, DOCUMENTS_DIR, WORKSPACE_DIR, DESKTOP_DIR]
+        project_root = Path(__file__).resolve().parent.parent
+        if directory:
+            resolved_dir = self.sandbox.resolve_safe_path(directory)
+            roots = [resolved_dir]
+            if directory.lower() == "workspace" and project_root.exists() and project_root != resolved_dir:
+                ok_b, _ = self.sandbox.validate_path(str(project_root), "search")
+                if ok_b:
+                    roots = [project_root]
+        else:
+            roots = [DOWNLOADS_DIR, DOCUMENTS_DIR, WORKSPACE_DIR, DESKTOP_DIR]
+            if project_root.exists() and project_root not in roots:
+                ok_b, _ = self.sandbox.validate_path(str(project_root), "search")
+                if ok_b:
+                    roots.append(project_root)
 
         used_es = False
         es_ok, matches = self._search_via_es(raw_query, roots, limit=30)

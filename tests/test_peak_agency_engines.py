@@ -286,7 +286,7 @@ class TestPeakAgencyEngines(unittest.TestCase):
 
             ck = tool.execute({"action": "click_ref", "app_name": "Notepad", "control_id": "e1"})
             self.assertTrue(ck.success)
-            self.assertTrue(any("--headed" in c and "--cursor-overlay" in c and "click" in c for c in calls))
+            self.assertTrue(any("--headed" in c and "click" in c and "--cursor-overlay" not in c and "--json" not in c for c in calls))
 
             sv = tool.execute({"action": "type_text", "app_name": "Notepad", "control_id": "e2", "content": "Hello"})
             self.assertTrue(sv.success)

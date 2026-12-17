@@ -19,6 +19,7 @@ from typing import Any
 from PIL import Image, ImageDraw
 
 from config import APP_NAME, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, PROJECT_DIR, SERVER_HOST, WINDOW_HEIGHT, WINDOW_WIDTH
+from core.lifecycle import lifecycle_manager
 from memory.logger import logger
 from server import app, backend, find_available_port, register_server_controller, resolve_desired_bind_host
 
@@ -147,7 +148,7 @@ class _EmbeddedServerController:
 
 def _start_embedded_server(port: int) -> Any:
     ctrl = _EmbeddedServerController(port, resolve_desired_bind_host())
-    register_server_controller(ctrl.current_host, ctrl.rebind, port=port)
+    register_server_controller(ctrl.current_host, ctrl.rebind, port=port, shutdown_fn=ctrl.shutdown)
     return ctrl
 
 
@@ -246,6 +247,17 @@ def _run_desktop_shell(port: int, smoke_window: bool = False) -> None:
 
     backend.set_hotkey_focus_callback(_raise_quick_overlay)
 
+    def _on_window_closed():
+        try:
+            backend.shutdown(reason="window_closed")
+        except Exception:
+            pass
+
+    try:
+        window.events.closed += _on_window_closed
+    except Exception:
+        pass
+
     try:
         webview.start(on_loaded, window, gui="edgechromium")
     finally:
@@ -254,7 +266,7 @@ def _run_desktop_shell(port: int, smoke_window: bool = False) -> None:
                 tray_icon.stop()
             except Exception:
                 pass
-        backend.shutdown()
+        backend.shutdown(reason="desktop_shell_exit")
 
 
 def main() -> None:
@@ -266,6 +278,9 @@ def main() -> None:
 
     port = args.port or find_available_port()
     srv = _start_embedded_server(port)
+    lifecycle_manager.install_exit_handlers(
+        on_exit_cb=lambda reason: (backend.shutdown(reason=reason), srv.shutdown())
+    )
     logger.info(f"ARIA backend running on http://{SERVER_HOST}:{port}", "MAIN")
 
     if args.server_only:
@@ -275,14 +290,14 @@ def main() -> None:
         except KeyboardInterrupt:
             pass
         finally:
-            backend.shutdown()
+            backend.shutdown(reason="server_only_exit")
             srv.shutdown()
         return
 
     try:
         _run_desktop_shell(port, smoke_window=args.smoke_window)
     finally:
-        backend.shutdown()
+        backend.shutdown(reason="main_exit")
         srv.shutdown()
 
 

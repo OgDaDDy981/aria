@@ -47,6 +47,7 @@ from config import (
 )
 from core.canvas_schema import get_public_component_registry
 from core.hardware import hardware_monitor
+from core.lifecycle import lifecycle_manager
 from core.orchestrator import Orchestrator
 from core.task_manager import ACTIVE_TASK_STATES, TERMINAL_TASK_STATES, TaskState, task_manager
 from core.voice import voice_manager
@@ -158,15 +159,40 @@ class AriaBackend:
             approval_cb=self._ask_permission_web,
         )
 
+        try:
+            prefs = db.get_all_prefs()
+            lifecycle_manager.configure_from_prefs(prefs)
+        except Exception:
+            prefs = {}
+
+        lifecycle_manager.register_shutdown_hook(
+            "backend_emergency_stop",
+            lambda: self.emergency_stop(wait_timeout=1.0),
+            priority=10,
+            idle_reclaim=False,
+        )
+
         self._ensure_ollama_running()
         self._reconcile_model_selection()
 
         try:
-            prefs = db.get_all_prefs()
+            prefs = prefs or db.get_all_prefs()
             if prefs.get("mcp_enabled", False):
                 self.mcp_mgr.sync_with_registry(db, self.tools, mcp_enabled=True)
             if prefs.get("global_hotkey_enabled", False):
                 self.hotkey_mgr.apply_config(True, str(prefs.get("global_hotkey", "Alt+Space")))
+            if (
+                prefs.get("start_everything_with_aria", False)
+                and prefs.get("everything_enabled", True)
+                and prefs.get("manage_everything_lifecycle", True)
+            ):
+                fm = self.tools.get_tool("file_manager")
+                if fm and hasattr(fm, "ensure_everything_ready"):
+                    threading.Thread(
+                        target=lambda: fm.ensure_everything_ready(wait_timeout_s=2.0),
+                        daemon=True,
+                        name="ARIA-Everything-Warmup",
+                    ).start()
             self.task_queue.start()
             self.scheduler.start()
         except Exception:
@@ -211,11 +237,22 @@ class AriaBackend:
                 env = os.environ.copy()
                 from config import validate_ollama_runtime_env
                 validate_ollama_runtime_env(env=env, apply=True)
-                subprocess.Popen([exe, "serve"], env=env, creationflags=flags)
+                proc = subprocess.Popen(
+                    [exe, "serve"],
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=flags,
+                    shell=False,
+                )
+                lifecycle_manager.ollama_started_by_aria = True
+                lifecycle_manager.ollama_pid = int(getattr(proc, "pid", 0) or 0)
+                lifecycle_manager.register_process(proc, "ollama_serve", category="llm", owned=True)
                 for _ in range(10):
                     time.sleep(0.4)
                     if self.inference.is_online(force_refresh=True):
-                        logger.info("Started local Ollama service.", "SYSTEM")
+                        logger.info("Started local Ollama service (ARIA-managed).", "SYSTEM")
                         return
         except Exception as e:
             logger.warning(f"Could not start Ollama automatically: {e}", "SYSTEM")
@@ -335,23 +372,9 @@ class AriaBackend:
             pass
         return cancelled
 
-    def shutdown(self) -> None:
+    def shutdown(self, reason: str = "backend_shutdown") -> dict[str, Any]:
         self.emergency_stop(wait_timeout=1.0)
-        try:
-            self.task_queue.stop()
-            self.scheduler.stop()
-            self.hotkey_mgr.stop()
-            self.mcp_mgr.shutdown()
-        except Exception:
-            pass
-        try:
-            browser = self.tools.get_tool("browser_control")
-            if browser:
-                browser._close_browser()
-        except Exception:
-            pass
-        voice_manager.shutdown()
-        self.inference.shutdown()
+        return lifecycle_manager.shutdown_all(reason=reason, timeout_s=4.5)
 
 
 backend = AriaBackend()
@@ -375,12 +398,13 @@ _PUBLIC_COMPANION_SHELL_PATHS = frozenset({
     "/api/companion/session",
 })
 
-_SERVER_CTRL: dict[str, Any] = {"get_host": None, "rebind": None, "port": SERVER_PORT}
+_SERVER_CTRL: dict[str, Any] = {"get_host": None, "rebind": None, "shutdown": None, "port": SERVER_PORT}
 
 
-def register_server_controller(get_host_fn: Any, rebind_fn: Any, port: int = SERVER_PORT) -> None:
+def register_server_controller(get_host_fn: Any, rebind_fn: Any, port: int = SERVER_PORT, shutdown_fn: Any = None) -> None:
     _SERVER_CTRL["get_host"] = get_host_fn
     _SERVER_CTRL["rebind"] = rebind_fn
+    _SERVER_CTRL["shutdown"] = shutdown_fn
     _SERVER_CTRL["port"] = int(port or SERVER_PORT)
 
 
@@ -613,6 +637,7 @@ def api_diagnostics():
         "inference": inf_diag,
         "voice": voice_manager.get_voice_status(),
         "accelerators": accel,
+        "lifecycle": accel.get("lifecycle") or lifecycle_manager.get_managed_status(),
     })
 
 
@@ -620,7 +645,36 @@ def api_diagnostics():
 def api_doctor():
     inf_diag = backend.inference.get_diagnostics()
     cdp_on = bool(db.get_pref("browser_cdp_enabled", False))
-    return jsonify(hardware_monitor.get_accelerator_status(inference_diagnostics=inf_diag, cdp_enabled=cdp_on))
+    doc = hardware_monitor.get_accelerator_status(inference_diagnostics=inf_diag, cdp_enabled=cdp_on)
+    doc["loaded_models"] = inf_diag.get("loaded_models", [])
+    return jsonify(doc)
+
+
+@app.route("/api/system/reclaim", methods=["POST"])
+def api_system_reclaim():
+    res = lifecycle_manager.reclaim_idle_resources(timeout_s=4.0)
+    res["lifecycle"] = lifecycle_manager.get_managed_status()
+    res["inference"] = backend.inference.get_diagnostics()
+    return jsonify(res)
+
+
+@app.route("/api/system/shutdown", methods=["POST"])
+def api_system_shutdown():
+    srv_stop = _SERVER_CTRL.get("shutdown")
+
+    def _do_shutdown() -> None:
+        time.sleep(0.08)
+        try:
+            backend.shutdown(reason="api_system_shutdown")
+        finally:
+            if callable(srv_stop):
+                try:
+                    srv_stop()
+                except Exception:
+                    pass
+
+    threading.Thread(target=_do_shutdown, daemon=True, name="ARIA-API-Shutdown").start()
+    return jsonify({"success": True, "shutting_down": True})
 
 
 @app.route("/api/eval/scorecard", methods=["GET"])
@@ -2264,6 +2318,10 @@ def api_get_settings():
     prefs.setdefault("auto_gpu_yield", True)
     prefs.setdefault("browser_cdp_enabled", False)
     prefs.setdefault("browser_cdp_url", "http://127.0.0.1:9222")
+    prefs.setdefault("manage_everything_lifecycle", True)
+    prefs.setdefault("everything_enabled", True)
+    prefs.setdefault("start_everything_with_aria", False)
+    prefs.setdefault("stop_ollama_on_exit", False)
     return jsonify(prefs)
 
 
@@ -2298,6 +2356,21 @@ def api_update_settings():
         db.set_pref("global_hotkey", hk_res["hotkey"])
     if "mcp_enabled" in data:
         backend.mcp_mgr.sync_with_registry(db, backend.tools, mcp_enabled=bool(updated.get("mcp_enabled", False)))
+    lifecycle_manager.configure_from_prefs(updated)
+    if "everything_enabled" in data and not bool(updated.get("everything_enabled", True)):
+        lifecycle_manager.stop_owned_everything(timeout_s=1.8)
+    if (
+        data.get("start_everything_with_aria") is True
+        and bool(updated.get("everything_enabled", True))
+        and bool(updated.get("manage_everything_lifecycle", True))
+    ):
+        fm = backend.tools.get_tool("file_manager")
+        if fm and hasattr(fm, "ensure_everything_ready"):
+            threading.Thread(
+                target=lambda: fm.ensure_everything_ready(wait_timeout_s=2.0),
+                daemon=True,
+                name="ARIA-Everything-Warmup",
+            ).start()
     if "remote_access_enabled" in data or "companion_mode" in data or "companion_same_network" in data:
         _sync_server_listener_binding()
     return jsonify({"success": True, "settings": updated})
@@ -3249,12 +3322,24 @@ def find_available_port(preferred: int = SERVER_PORT) -> int:
 def start_server(port: int | None = None) -> None:
     chosen = port or SERVER_PORT
     host = resolve_desired_bind_host()
-    register_server_controller(lambda: host, None, chosen)
     from werkzeug.serving import make_server
     srv = make_server(host, chosen, app, threaded=True)
     srv.allow_reuse_address = True
+    register_server_controller(lambda: host, None, chosen, shutdown_fn=srv.shutdown)
+    lifecycle_manager.install_exit_handlers(
+        on_exit_cb=lambda reason: (srv.shutdown(), backend.shutdown(reason=reason))
+    )
     logger.info(f"ARIA server listening on http://{host}:{chosen}", "SERVER")
-    srv.serve_forever()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        backend.shutdown(reason="server_exit")
+        try:
+            srv.server_close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

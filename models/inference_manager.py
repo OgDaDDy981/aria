@@ -10,6 +10,7 @@ import hashlib
 import json
 import threading
 import time
+import weakref
 from typing import Any, Callable, Optional
 
 from config import (
@@ -20,6 +21,7 @@ from config import (
     get_ollama_runtime_status,
 )
 from core.hardware import hardware_monitor
+from core.lifecycle import _terminate_pid_best_effort, lifecycle_manager
 from memory.database import db
 from memory.logger import logger
 from models.base_client import LLMResponse
@@ -81,6 +83,34 @@ class InferenceManager:
         self._stop_reaper = threading.Event()
         self._reaper_thread = threading.Thread(target=self._idle_reaper_loop, daemon=True, name="ARIA-VRAM-Reaper")
         self._reaper_thread.start()
+        try:
+            self_ref = weakref.ref(self)
+            lifecycle_manager.register_thread(
+                "vram-reaper",
+                self._reaper_thread,
+                stop_fn=self._stop_reaper.set,
+                join_timeout=0.8,
+            )
+            lifecycle_manager.register_shutdown_hook(
+                "inference_vram_reclaim",
+                lambda r=self_ref: (r().unload_idle_models() if (r() is not None and not lifecycle_manager._shutting_down) else []),
+                priority=29,
+                idle_reclaim=True,
+            )
+            lifecycle_manager.register_shutdown_hook(
+                "inference_shutdown",
+                lambda r=self_ref: (r().shutdown() if r() is not None else None),
+                priority=30,
+                idle_reclaim=False,
+            )
+            lifecycle_manager.register_shutdown_hook(
+                "ollama_daemon_exit",
+                lambda r=self_ref: (r()._stop_owned_or_configured_ollama() if r() is not None else False),
+                priority=88,
+                idle_reclaim=False,
+            )
+        except Exception:
+            pass
 
     # ── Profile & Hardware Adaptation ─────────────────────────────────────────
 
@@ -270,12 +300,9 @@ class InferenceManager:
 
     def unload_idle_models(self) -> list[str]:
         """Unload any loaded Ollama models immediately to free GPU VRAM and RAM."""
-        unloaded: list[str] = []
-        for m in self.get_loaded_models():
-            name = m.get("name", "")
-            if name and OllamaClient.unload_model(name, self._base_url):
-                unloaded.append(name)
-                logger.info(f"Unloaded model '{name}' from VRAM/RAM", "INFERENCE")
+        unloaded = OllamaClient.unload_all_models(self._base_url)
+        for name in unloaded:
+            logger.info(f"Unloaded model '{name}' from VRAM/RAM", "INFERENCE")
         with self._state_lock:
             self._active_model_in_session = ""
             self._session_ctx = None
@@ -329,10 +356,39 @@ class InferenceManager:
             except Exception:
                 pass
 
+    def _stop_owned_or_configured_ollama(self) -> dict[str, Any]:
+        """Terminate ARIA-spawned Ollama serve (or any Ollama background process if opted in)."""
+        stopped = False
+        reason = "kept external ollama running"
+        if lifecycle_manager.stop_ollama_on_exit:
+            stopped = OllamaClient.stop_ollama_daemon(pid=lifecycle_manager.ollama_pid)
+            lifecycle_manager.ollama_started_by_aria = False
+            lifecycle_manager.ollama_pid = 0
+            reason = "stop_ollama_on_exit enabled"
+        elif lifecycle_manager.ollama_started_by_aria and lifecycle_manager.ollama_pid:
+            stopped = _terminate_pid_best_effort(lifecycle_manager.ollama_pid, wait_s=1.5)
+            lifecycle_manager.ollama_started_by_aria = False
+            lifecycle_manager.ollama_pid = 0
+            reason = "ollama_started_by_aria owned process"
+        return {"stopped": stopped, "reason": reason}
+
     def shutdown(self) -> None:
         self._stop_reaper.set()
+        try:
+            self.unload_idle_models()
+        except Exception:
+            pass
+        if self._reaper_thread.is_alive() and self._reaper_thread is not threading.current_thread():
+            try:
+                self._reaper_thread.join(timeout=0.8)
+            except Exception:
+                pass
         for c in list(self._clients.values()):
-            c.close()
+            try:
+                c.close()
+            except Exception:
+                pass
+        self._cached_online = None
 
     def _get_client(self, model_name: str) -> OllamaClient:
         with self._state_lock:

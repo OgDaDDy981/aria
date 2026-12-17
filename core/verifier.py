@@ -1074,6 +1074,8 @@ class VerificationEngine:
                         and (
                             bool((s.get("data") or {}).get("results"))
                             or len(str((s.get("data") or {}).get("text") or "").strip()) >= 40
+                            or int((s.get("data") or {}).get("length") or 0) >= 40
+                            or len(str(s.get("output") or "").strip()) >= 60
                             or bool((s.get("data") or {}).get("visible_lines"))
                         )
                         for s in browser_steps
@@ -1142,8 +1144,6 @@ class VerificationEngine:
                     if not st.get("success"):
                         return False
                     d = st.get("data") or {}
-                    if d.get("ad_showing"):
-                        return False
                     act = str((st.get("params") or {}).get("action") or "").lower()
                     if act in ("media_control", "media_action") and bool(d.get("playing_advancing")):
                         return True
@@ -1155,7 +1155,7 @@ class VerificationEngine:
                 play_ok = any(_step_proves_playing(s) for s in browser_steps)
                 live_probe: dict[str, Any] = {}
                 has_hard_fail = any(
-                    not s.get("success") and any(k in str(s.get("error") or "").lower() for k in ("not found", "ad", "blocked", "timeout"))
+                    not s.get("success") and any(k in str(s.get("error") or "").lower() for k in ("not found", "blocked", "timeout"))
                     for s in browser_steps
                 )
                 if not play_ok and not has_hard_fail and self.tools is not None and any(s.get("success") for s in browser_steps):
@@ -1165,7 +1165,6 @@ class VerificationEngine:
                         if (
                             live_probe.get("has_media")
                             and not live_probe.get("paused")
-                            and not live_probe.get("ad_showing")
                             and (live_probe.get("playing_advancing") or float(live_probe.get("current_time_t2") or live_probe.get("current_time") or 0) > 0)
                         ):
                             play_ok = True

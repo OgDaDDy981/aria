@@ -11,8 +11,10 @@ import json
 import os
 import subprocess
 import threading
+import weakref
 from typing import Any, Optional
 
+from core.lifecycle import lifecycle_manager
 from memory.logger import logger
 from safety.security import PermissionLevel, SideEffectCategory
 from tools.registry import ToolRegistry, ToolResult
@@ -46,6 +48,7 @@ class StdioMCPClient:
             env=run_env,
             creationflags=flags,
         )
+        lifecycle_manager.register_process(self._proc, f"mcp:{self.name}", category="mcp", stop_fn=self.close)
         self._rpc("initialize", {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
@@ -95,20 +98,22 @@ class StdioMCPClient:
 
     def close(self) -> None:
         if self._proc is not None:
-            for stream in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
+            proc_ref = self._proc
+            for stream in (proc_ref.stdin, proc_ref.stdout, proc_ref.stderr):
                 if stream is not None:
                     try:
                         stream.close()
                     except Exception:
                         pass
             try:
-                self._proc.terminate()
-                self._proc.wait(timeout=1.5)
+                proc_ref.terminate()
+                proc_ref.wait(timeout=1.5)
             except Exception:
                 try:
-                    self._proc.kill()
+                    proc_ref.kill()
                 except Exception:
                     pass
+            lifecycle_manager.unregister_process(proc_ref)
             self._proc = None
 
 
@@ -172,6 +177,16 @@ class MCPAdapterManager:
     def __init__(self) -> None:
         self._clients: dict[str, StdioMCPClient] = {}
         self._registered_names: list[str] = []
+        try:
+            self_ref = weakref.ref(self)
+            lifecycle_manager.register_shutdown_hook(
+                f"mcp_adapter_manager:{id(self)}",
+                lambda r=self_ref: (r().shutdown() if r() is not None else None),
+                priority=55,
+                idle_reclaim=True,
+            )
+        except Exception:
+            pass
 
     def sync_with_registry(self, db_obj: Any, registry: ToolRegistry, *, mcp_enabled: bool = False) -> list[str]:
         self.shutdown()

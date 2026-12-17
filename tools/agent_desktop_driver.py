@@ -12,20 +12,38 @@ import os
 import re
 import shutil
 import subprocess
+import weakref
 from pathlib import Path
 from typing import Any
+
+from core.lifecycle import lifecycle_manager
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 
 def find_agent_desktop_binary() -> str | None:
-    """Locate `agent-desktop` binary across PATH and standard Windows binary paths."""
+    """Locate `agent-desktop` binary, preferring native .exe over .cmd shims on Windows."""
+    def _prefer_native(found_path: str) -> str:
+        p = Path(found_path)
+        if os.name == "nt" and p.suffix.lower() in (".cmd", ".bat"):
+            for native in (
+                p.parent / "node_modules" / "agent-desktop" / "bin" / "agent-desktop-win32-x64.exe",
+                p.parent / "node_modules" / "agent-desktop" / "bin" / "agent-desktop-win32-arm64.exe",
+            ):
+                try:
+                    if native.is_file():
+                        return str(native)
+                except OSError:
+                    pass
+        return str(p)
+
     for name in ("agent-desktop", "agent-desktop.exe", "agent-desktop.cmd"):
         found = shutil.which(name)
         if found:
-            return found
+            return _prefer_native(found)
     if os.name == "nt":
         candidates = [
+            Path(os.environ.get("APPDATA", "")) / "npm" / "node_modules" / "agent-desktop" / "bin" / "agent-desktop-win32-x64.exe",
             Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Links" / "agent-desktop.exe",
             Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WindowsApps" / "agent-desktop.exe",
             Path(os.environ.get("APPDATA", "")) / "npm" / "agent-desktop.cmd",
@@ -34,7 +52,7 @@ def find_agent_desktop_binary() -> str | None:
         for cand in candidates:
             try:
                 if cand.is_file():
-                    return str(cand)
+                    return _prefer_native(str(cand))
             except OSError:
                 pass
     return None
@@ -47,12 +65,30 @@ _AT_DESKTOP_LINE_RE = re.compile(r"^\s*(?:[-*]\s*)?\[?@?(?P<ref>(?:e|c)\d+)\]?\s
 
 
 class AgentDesktopDriver:
-    """Subprocess adapter for `agent-desktop` native Windows GUI automation."""
+    """Subprocess adapter for `agent-desktop` native Windows GUI automation (v1.4.1 JSON CLI)."""
 
-    def __init__(self, *, binary: str | None = None) -> None:
+    def __init__(self, *, binary: str | None = None, session: str = "aria_dt") -> None:
         self._explicit_binary = binary
         self._binary_cache: str | None = binary
         self._health_cache: dict[str, Any] | None = None
+        self._session = re.sub(r"[^A-Za-z0-9_-]", "", session or "aria_dt") or "aria_dt"
+        self._snapshot_id: str = ""
+        self._ref_map: dict[str, str] = {}
+        try:
+            self_ref = weakref.ref(self)
+            lifecycle_manager.register_shutdown_hook(
+                f"agent_desktop:{self._session}:{id(self)}",
+                lambda r=self_ref: (r().shutdown() if r() is not None else None),
+                priority=25,
+                idle_reclaim=True,
+            )
+        except Exception:
+            pass
+
+    def shutdown(self) -> None:
+        """Clear cached desktop session/snapshot refs and release state."""
+        self._snapshot_id = ""
+        self._ref_map.clear()
 
     @property
     def binary(self) -> str | None:
@@ -81,8 +117,7 @@ class AgentDesktopDriver:
         args: list[str],
         *,
         headed: bool = False,
-        cursor_overlay: bool = False,
-        json_output: bool = False,
+        include_session: bool = False,
         timeout: float = 8.0,
     ) -> dict[str, Any]:
         exe = self.binary
@@ -98,10 +133,8 @@ class AgentDesktopDriver:
         cmd = [exe]
         if headed:
             cmd.append("--headed")
-        if cursor_overlay:
-            cmd.append("--cursor-overlay")
-        if json_output:
-            cmd.append("--json")
+        if include_session and self._session:
+            cmd.extend(["--session", self._session])
         cmd.extend(str(a) for a in args)
 
         try:
@@ -116,22 +149,32 @@ class AgentDesktopDriver:
             )
             out = (proc.stdout or "").strip()
             err = (proc.stderr or "").strip()
-            combined = f"{out}\n{err}".strip()
             parsed: dict[str, Any] | list[Any] | None = None
-            if json_output and out:
+            if out and out.lstrip().startswith(("{", "[")):
                 try:
                     parsed = json.loads(out)
                 except Exception:
                     parsed = None
 
-            if proc.returncode != 0:
+            json_err_txt = ""
+            if isinstance(parsed, dict) and parsed.get("ok") is False:
+                err_obj = parsed.get("error")
+                if isinstance(err_obj, dict):
+                    code = str(err_obj.get("code") or "").strip()
+                    msg = str(err_obj.get("message") or "").strip()
+                    json_err_txt = f"{code}: {msg}".strip(": ")
+                elif err_obj:
+                    json_err_txt = str(err_obj)
+
+            combined = f"{json_err_txt}\n{out}\n{err}".strip()
+            if proc.returncode != 0 or (isinstance(parsed, dict) and parsed.get("ok") is False):
                 denied = self._is_policy_denied(combined)
                 smart_ctrl = any(tok in combined.lower() for tok in ("smart app control", "4551", "blocked by your organization"))
                 err_msg = (
                     "Access denied by Windows UIPI / privilege policy (target window is elevated or protected). "
                     "Do not retry automated clicks on an elevated window without matching privileges."
                     if denied
-                    else (err or out or f"agent-desktop exited with code {proc.returncode}")
+                    else (json_err_txt or err or out or f"agent-desktop exited with code {proc.returncode}")
                 )
                 return {
                     "success": False,
@@ -204,73 +247,99 @@ class AgentDesktopDriver:
         self._health_cache = dict(info)
         return info
 
-    @staticmethod
-    def format_at_ref(ref: str) -> str:
+    def format_at_ref(self, ref: str) -> str:
         s = str(ref or "").strip().strip("[]")
         if not s:
             return ""
-        if s.startswith("@"):
-            s = s[1:]
-        if re.fullmatch(r"(?:e|c)\d+", s):
-            return f"@{s}"
-        if s.isdigit():
-            return f"@e{s}"
-        return f"@{s}"
+        if s.startswith("@") and ":" in s:
+            return s
+        bare = s[1:] if s.startswith("@") else s
+        if bare.isdigit():
+            bare = f"e{bare}"
+        if bare in self._ref_map:
+            return self._ref_map[bare]
+        if bare.startswith("c") and ("e" + bare[1:]) in self._ref_map:
+            return self._ref_map["e" + bare[1:]]
+        if self._snapshot_id and re.fullmatch(r"(?:e|c)\d+", bare):
+            short_id = "e" + bare[1:] if bare.startswith("c") else bare
+            return f"@{self._snapshot_id}:{short_id}"
+        return f"@{bare}"
 
     def list_apps(self) -> dict[str, Any]:
-        res = self._run_cli(["list-apps"], json_output=True, timeout=5.0)
-        return res
+        return self._run_cli(["list-apps"], timeout=5.0)
 
     def list_windows(self) -> dict[str, Any]:
-        res = self._run_cli(["list-windows"], json_output=True, timeout=5.0)
-        return res
+        return self._run_cli(["list-windows"], timeout=5.0)
 
-    def launch(self, app_name: str) -> dict[str, Any]:
-        return self._run_cli(["launch", str(app_name).strip()], timeout=8.0)
+    def launch(self, app_name: str, *, activate: bool = True) -> dict[str, Any]:
+        args = ["launch", "--app", str(app_name).strip()]
+        if activate:
+            args.append("--activate")
+        return self._run_cli(args, include_session=True, timeout=10.0)
 
     def snapshot(self, app_name: str = "") -> dict[str, Any]:
-        args = ["snapshot"]
+        args = ["snapshot", "-i", "--compact", "--include-bounds"]
         if app_name:
             args.extend(["--app", str(app_name).strip()])
-        res = self._run_cli(args, json_output=True, timeout=6.0)
+        res = self._run_cli(args, include_session=True, timeout=7.0)
         if not res["success"]:
-            return {**res, "elements": []}
-        elements = self.parse_snapshot(res.get("output") or "", raw_json=res.get("data"))
-        return {**res, "elements": elements}
+            return {**res, "elements": [], "snapshot_id": ""}
+        snap_id = ""
+        raw_d = res.get("data")
+        if isinstance(raw_d, dict):
+            inner = raw_d.get("data") if isinstance(raw_d.get("data"), dict) else raw_d
+            snap_id = str(inner.get("snapshot_id") or "")
+        elements = self.parse_snapshot(res.get("output") or "", raw_json=raw_d, max_items=40)
+        if snap_id:
+            self._snapshot_id = snap_id
+        self._ref_map = {}
+        for el in elements:
+            eid = str(el.get("id") or "")
+            aref = str(el.get("agent_ref") or "")
+            if eid and aref:
+                self._ref_map[eid] = aref
+        return {**res, "snapshot_id": snap_id, "elements": elements}
 
-    def click(self, ref: str, *, headed: bool = True, cursor_overlay: bool = True) -> dict[str, Any]:
+    def click(self, ref: str, *, headed: bool = True, cursor_overlay: bool = False) -> dict[str, Any]:
         norm = self.format_at_ref(ref)
         if not norm:
             return {"success": False, "fallback_needed": False, "policy_denied": False, "error": f"Invalid control ref '{ref}'."}
-        res = self._run_cli(["click", norm], headed=headed, cursor_overlay=cursor_overlay, timeout=7.0)
-        res["ref"] = norm.lstrip("@")
+        res = self._run_cli(["click", norm], headed=headed, include_session=bool(self._snapshot_id), timeout=7.0)
+        res["ref"] = norm.split(":")[-1].lstrip("@")
         res["agent_ref"] = norm
         return res
 
     def invoke(self, ref: str) -> dict[str, Any]:
+        """`agent-desktop v1.4.1` `click` performs accessibility press/invoke cleanly."""
+        return self.click(ref, headed=False)
+
+    def set_value(self, ref: str, value: str, *, headed: bool = False) -> dict[str, Any]:
         norm = self.format_at_ref(ref)
         if not norm:
             return {"success": False, "fallback_needed": False, "policy_denied": False, "error": f"Invalid control ref '{ref}'."}
-        res = self._run_cli(["invoke", norm], timeout=6.0)
-        res["ref"] = norm.lstrip("@")
+        res = self._run_cli(["set-value", norm, str(value)], headed=headed, include_session=bool(self._snapshot_id), timeout=6.0)
+        res["ref"] = norm.split(":")[-1].lstrip("@")
         res["agent_ref"] = norm
         return res
 
-    def set_value(self, ref: str, value: str) -> dict[str, Any]:
+    def type_text(self, ref: str, text: str, *, headed: bool = True) -> dict[str, Any]:
         norm = self.format_at_ref(ref)
         if not norm:
             return {"success": False, "fallback_needed": False, "policy_denied": False, "error": f"Invalid control ref '{ref}'."}
-        res = self._run_cli(["set-value", norm, str(value)], timeout=6.0)
-        res["ref"] = norm.lstrip("@")
+        res = self._run_cli(["type", norm, str(text)], headed=headed, include_session=bool(self._snapshot_id), timeout=8.0)
+        res["ref"] = norm.split(":")[-1].lstrip("@")
         res["agent_ref"] = norm
         return res
+
+    def press_key(self, key_combo: str, *, headed: bool = True) -> dict[str, Any]:
+        return self._run_cli(["press", str(key_combo or "return").strip()], headed=headed, timeout=5.0)
 
     def check(self, ref: str) -> dict[str, Any]:
         norm = self.format_at_ref(ref)
         if not norm:
             return {"success": False, "fallback_needed": False, "policy_denied": False, "error": f"Invalid control ref '{ref}'."}
-        res = self._run_cli(["check", norm], timeout=6.0)
-        res["ref"] = norm.lstrip("@")
+        res = self._run_cli(["check", norm], include_session=bool(self._snapshot_id), timeout=6.0)
+        res["ref"] = norm.split(":")[-1].lstrip("@")
         res["agent_ref"] = norm
         return res
 
@@ -280,22 +349,107 @@ class AgentDesktopDriver:
         raw_text: str,
         *,
         raw_json: Any = None,
-        max_items: int = 32,
+        max_items: int = 40,
     ) -> list[dict[str, Any]]:
-        """Parse `agent-desktop snapshot` JSON or text lines into normalized UIA controls."""
+        """Parse `agent-desktop snapshot` v1.4.1 tree JSON, flat `elements`, or text lines."""
         elements: list[dict[str, Any]] = []
-        if isinstance(raw_json, dict) and isinstance(raw_json.get("elements"), list):
-            raw_list = raw_json["elements"]
-        elif isinstance(raw_json, list):
-            raw_list = raw_json
-        else:
-            raw_list = []
+        payload = raw_json
+        if payload is None and raw_text and str(raw_text).lstrip().startswith(("{", "[")):
+            try:
+                payload = json.loads(raw_text)
+            except Exception:
+                payload = None
+
+        snap_id = ""
+        tree_root = None
+        raw_list: list[Any] = []
+        if isinstance(payload, dict):
+            inner = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+            snap_id = str(inner.get("snapshot_id") or "")
+            if isinstance(inner.get("tree"), dict):
+                tree_root = inner["tree"]
+            elif isinstance(inner.get("elements"), list):
+                raw_list = inner["elements"]
+            elif isinstance(payload.get("elements"), list):
+                raw_list = payload["elements"]
+        elif isinstance(payload, list):
+            raw_list = payload
+
+        def _qualify(raw_r: str) -> str:
+            r = str(raw_r or "").lstrip("@")
+            if ":" in r:
+                return f"@{r}"
+            if snap_id:
+                return f"@{snap_id}:{r}"
+            return f"@{r}"
+
+        if isinstance(tree_root, dict):
+            stack: list[dict[str, Any]] = [tree_root]
+            seen_refs: set[str] = set()
+            interactive_roles = {
+                "button", "edit", "textbox", "searchbox", "combobox", "checkbox",
+                "radiobutton", "tabitem", "tab", "menuitem", "listitem", "link",
+                "slider", "switch", "toggle", "document", "spinner",
+            }
+            while stack and len(elements) < 160:
+                node = stack.pop(0)
+                if not isinstance(node, dict):
+                    continue
+                children = node.get("children")
+                if isinstance(children, list):
+                    for ch in children:
+                        if isinstance(ch, dict):
+                            stack.append(ch)
+                ref_val = str(node.get("ref") or "").strip()
+                if not ref_val:
+                    continue
+                role = str(node.get("role") or node.get("control_type") or "Control")
+                name = str(node.get("name") or node.get("title") or "").strip()
+                if role.lower() in ("pane", "group", "window", "custom") and not name:
+                    continue
+                short_ref = ref_val.split(":")[-1].lstrip("@")
+                if short_ref in seen_refs:
+                    continue
+                seen_refs.add(short_ref)
+                b = node.get("bounds") or node.get("bbox") or node.get("rect")
+                bbox: list[int] | None = None
+                center: list[int] | None = None
+                if isinstance(b, dict):
+                    x, y = int(b.get("x", 0)), int(b.get("y", 0))
+                    w, h = int(b.get("width", 0)), int(b.get("height", 0))
+                    if w > 0 and h > 0:
+                        bbox = [x, y, x + w, y + h]
+                        center = [x + w // 2, y + h // 2]
+                elif isinstance(b, (list, tuple)) and len(b) == 4:
+                    bbox = [int(b[0]), int(b[1]), int(b[2]), int(b[3])]
+                    center = [int((b[0] + b[2]) / 2), int((b[1] + b[3]) / 2)]
+                pri = 2 if role.lower() in interactive_roles else 0
+                if name:
+                    pri += 1
+                elements.append({
+                    "_pri": pri,
+                    "id": short_ref,
+                    "ref": short_ref,
+                    "agent_ref": _qualify(ref_val),
+                    "control_type": role,
+                    "name": name[:96],
+                    "bbox": bbox,
+                    "center": center,
+                    "states": list(node.get("states") or []),
+                })
+            elements.sort(key=lambda item: -int(item.get("_pri", 0)))
+            elements = elements[:max_items]
+            for el in elements:
+                el.pop("_pri", None)
+            if elements:
+                return elements
 
         for idx, item in enumerate(raw_list[:max_items], 1):
             if not isinstance(item, dict):
                 continue
             ref_raw = str(item.get("ref") or item.get("id") or f"e{idx}").lstrip("@")
-            cid = ref_raw if ref_raw.startswith(("c", "e")) else f"c{idx}"
+            short_ref = ref_raw.split(":")[-1]
+            cid = short_ref if short_ref.startswith(("c", "e")) else f"c{idx}"
             bbox = item.get("bbox") or item.get("rect")
             center = item.get("center")
             if not center and isinstance(bbox, (list, tuple)) and len(bbox) == 4:
@@ -303,7 +457,7 @@ class AgentDesktopDriver:
             elements.append({
                 "id": cid,
                 "ref": cid,
-                "agent_ref": f"@{ref_raw}",
+                "agent_ref": _qualify(ref_raw),
                 "control_type": str(item.get("role") or item.get("control_type") or "Control"),
                 "name": str(item.get("name") or item.get("title") or "")[:96],
                 "bbox": list(bbox) if isinstance(bbox, (list, tuple)) and len(bbox) == 4 else None,
@@ -329,7 +483,7 @@ class AgentDesktopDriver:
                 elements.append({
                     "id": rid,
                     "ref": rid,
-                    "agent_ref": f"@{rid}",
+                    "agent_ref": _qualify(rid),
                     "control_type": role,
                     "name": name[:96],
                     "bbox": None,
@@ -342,7 +496,7 @@ class AgentDesktopDriver:
                 elements.append({
                     "id": rid,
                     "ref": rid,
-                    "agent_ref": f"@{rid}",
+                    "agent_ref": _qualify(rid),
                     "control_type": role,
                     "name": name[:96],
                     "bbox": None,

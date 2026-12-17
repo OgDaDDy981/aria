@@ -605,6 +605,16 @@
                       <span>Enabled</span>
                     </label>
                   </div>
+                  <div class="setting-row">
+                    <div>
+                      <strong>Also Stop Ollama Background Process on ARIA Exit</strong>
+                      <p>ARIA always unloads all GPU VRAM weights on exit. Turn ON to also terminate external Ollama background processes when ARIA closes.</p>
+                    </div>
+                    <label class="toggle">
+                      <input id="set-stop-ollama-on-exit" type="checkbox" />
+                      <span>Stop on Exit</span>
+                    </label>
+                  </div>
                   <div id="profile-adaptation-banner" class="notice-banner">Status loading...</div>
                 </div>
               </div>
@@ -734,6 +744,25 @@
                       <input id="set-browser-cdp-url" type="text" class="input-field compact" value="http://127.0.0.1:9222" placeholder="http://127.0.0.1:9222" aria-label="CDP Endpoint URL" />
                     </div>
                   </div>
+                  <div class="setting-row">
+                    <div>
+                      <strong>Manage Everything Lifecycle with ARIA (Auto-Start on Demand, Exit on Close)</strong>
+                      <p>Start user-mode Voidtools Everything only when ARIA searches files and exit cleanly when ARIA closes (0 MB RAM leftover).</p>
+                    </div>
+                    <div class="row-actions wrap">
+                      <label class="toggle"><input id="set-manage-everything-lifecycle" type="checkbox" checked /><span>Auto-Manage</span></label>
+                      <label class="toggle"><input id="set-start-everything-with-aria" type="checkbox" /><span>Start on Launch</span></label>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div>
+                      <strong>Enable Voidtools Everything (<code>es.exe</code>) NTFS Indexer</strong>
+                      <p>Turn OFF to disable Everything completely and use pure Python <code>os.scandir</code> file search for zero extra background RAM.</p>
+                    </div>
+                    <div class="row-actions">
+                      <label class="toggle"><input id="set-everything-enabled" type="checkbox" checked /><span>Enabled</span></label>
+                    </div>
+                  </div>
                 </div>
               </div>
 
@@ -798,7 +827,12 @@
                 <div class="setting-group">
                   <div id="diagnostics-cards" class="metrics-grid"></div>
                   <div id="doctor-engines-list" class="data-list monospace-list"></div>
-                  <button id="btn-refresh-diag" class="btn-ghost">Refresh Diagnostics &amp; Doctor</button>
+                  <h3 style="margin-top:12px;font-size:0.9rem;">ARIA-Managed Active Processes &amp; Resources</h3>
+                  <div id="doctor-lifecycle-list" class="data-list monospace-list"></div>
+                  <div class="row-actions">
+                    <button id="btn-refresh-diag" class="btn-ghost">Refresh Diagnostics &amp; Doctor</button>
+                    <button id="btn-reclaim-idle" type="button" class="btn-primary">Stop All Background Tools Now</button>
+                  </div>
                 </div>
               </div>
 

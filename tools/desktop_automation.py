@@ -232,13 +232,21 @@ class DesktopAutomationTool:
             assert drv is not None
             ad_res = drv.launch(app_name)
             if ad_res.get("success"):
+                obs_state = self._capture_desktop_state_ad(drv, app_name)
+                ctrl_block = obs_state["controls_text"]
                 return ToolResult(
                     success=True,
-                    output=f"Launched '{app_name}' via agent-desktop",
+                    output=f"Launched '{app_name}' via agent-desktop (changed=True)\n{ctrl_block}",
                     data={
                         "app_name": app_name,
                         "backend": "agent-desktop",
                         "process_active": True,
+                        "changed": True,
+                        "state_changed": True,
+                        "snapshot_id": obs_state["snapshot_id"],
+                        "controls": obs_state["controls"],
+                        "elements": obs_state["elements"],
+                        "labeled_control_count": obs_state["labeled_count"],
                         "evidence_level": "app_state_achieved",
                     },
                     context_updates={"last_app_name": app_name},
@@ -621,6 +629,64 @@ class DesktopAutomationTool:
         app = Application(backend="uia").connect(handle=w._hWnd)
         return app.window(handle=w._hWnd), w
 
+    def _capture_desktop_state_ad(
+        self,
+        drv: AgentDesktopDriver,
+        app_name: str,
+        *,
+        prev_sig: tuple[tuple[str, str, str], ...] | None = None,
+    ) -> dict[str, Any]:
+        """Capture fresh compact `agent-desktop` snapshot + Action-Returns-State diff."""
+        snap = drv.snapshot(app_name=app_name)
+        if not snap.get("success"):
+            return {
+                "success": False,
+                "policy_denied": bool(snap.get("policy_denied")),
+                "fallback_needed": bool(snap.get("fallback_needed")),
+                "error": str(snap.get("error") or ""),
+                "snapshot_id": "",
+                "elements": [],
+                "controls": [],
+                "labeled_count": 0,
+                "changed": True,
+                "controls_text": "",
+            }
+        elems = list(snap.get("elements") or [])
+        self._last_controls = {}
+        controls: list[str] = []
+        sig_items: list[tuple[str, str, str]] = []
+        for el in elems[:36]:
+            cid = str(el.get("id") or "")
+            ctype = str(el.get("control_type") or "Control")
+            label = str(el.get("name") or "")
+            ctr = el.get("center")
+            coord_s = f" @({ctr[0]},{ctr[1]})" if isinstance(ctr, (list, tuple)) and len(ctr) >= 2 else ""
+            controls.append(f"[{cid}] {ctype} {label!r}{coord_s}")
+            self._last_controls[cid] = {**el, "app_name": app_name, "backend": "agent-desktop"}
+            sig_items.append((cid, ctype, label))
+        curr_sig = tuple(sig_items)
+        labeled_cnt = sum(
+            1 for e in elems
+            if str(e.get("name") or "").strip()
+            and not str(e.get("name") or "").startswith("(")
+            and str(e.get("control_type") or "").lower() not in ("text", "custom")
+        )
+        changed = True if prev_sig is None else (curr_sig != prev_sig)
+        ctrl_text = f"Controls in '{app_name}' (agent-desktop):\n" + ("\n".join(f"  {c}" for c in controls) or "(no named controls found)")
+        return {
+            "success": True,
+            "policy_denied": False,
+            "fallback_needed": False,
+            "error": "",
+            "snapshot_id": str(snap.get("snapshot_id") or ""),
+            "elements": elems[:36],
+            "controls": controls,
+            "labeled_count": labeled_cnt,
+            "changed": changed,
+            "sig": curr_sig,
+            "controls_text": ctrl_text,
+        }
+
     def _inspect_controls(self, params: dict[str, Any]) -> ToolResult:
         app_name = str(params.get("app_name") or "").strip()
         if not app_name:
@@ -628,32 +694,18 @@ class DesktopAutomationTool:
         if self._should_use_agent_desktop(params):
             drv = self._get_agent_desktop()
             assert drv is not None
-            snap = drv.snapshot(app_name=app_name)
-            if snap.get("policy_denied"):
+            st = self._capture_desktop_state_ad(drv, app_name)
+            if st.get("policy_denied"):
                 return ToolResult(
                     success=False,
-                    error=str(snap.get("error") or "UIPI access denied inspecting elevated window."),
+                    error=str(st.get("error") or "UIPI access denied inspecting elevated window."),
                     data={"policy_denied": True, "backend": "agent-desktop", "evidence_level": "none"},
                 )
-            if snap.get("success"):
-                elems = list(snap.get("elements") or [])
-                self._last_controls = {}
-                controls: list[str] = []
-                for el in elems[:30]:
-                    cid = str(el.get("id") or "")
-                    ctype = str(el.get("control_type") or "Control")
-                    label = str(el.get("name") or "")
-                    ctr = el.get("center")
-                    coord_s = f" @({ctr[0]},{ctr[1]})" if isinstance(ctr, (list, tuple)) and len(ctr) >= 2 else ""
-                    controls.append(f"[{cid}] {ctype} {label!r}{coord_s}")
-                    self._last_controls[cid] = {**el, "app_name": app_name, "backend": "agent-desktop"}
-                labeled_cnt = sum(
-                    1 for e in elems
-                    if str(e.get("name") or "").strip()
-                    and not str(e.get("name") or "").startswith("(")
-                    and str(e.get("control_type") or "").lower() not in ("text", "custom")
-                )
-                out_txt = f"Controls in '{app_name}' (agent-desktop):\n" + ("\n".join(f"  {c}" for c in controls) or "(no named controls found)")
+            if st.get("success"):
+                elems = st["elements"]
+                controls = st["controls"]
+                labeled_cnt = st["labeled_count"]
+                out_txt = st["controls_text"]
                 som_triggered = False
                 som_marks: list[dict[str, Any]] = []
                 if labeled_cnt < 3 and params.get("auto_som", True):
@@ -671,8 +723,9 @@ class DesktopAutomationTool:
                     data={
                         "window_title": app_name,
                         "backend": "agent-desktop",
+                        "snapshot_id": st["snapshot_id"],
                         "controls": controls,
-                        "elements": elems[:30],
+                        "elements": elems,
                         "labeled_control_count": labeled_cnt,
                         "som_triggered": som_triggered,
                         "marks": som_marks,
@@ -682,8 +735,8 @@ class DesktopAutomationTool:
                     },
                     verified=True,
                 )
-            if not snap.get("fallback_needed"):
-                logger.warning(f"agent-desktop snapshot failed ({snap.get('error')}); falling back to pywinauto.", "DESKTOP")
+            if not st.get("fallback_needed"):
+                logger.warning(f"agent-desktop snapshot failed ({st.get('error')}); falling back to pywinauto.", "DESKTOP")
         try:
             uia_win, gw_win = self._connect_uia_window(app_name)
             if not uia_win:
@@ -801,19 +854,27 @@ class DesktopAutomationTool:
 
     def _click_control(self, params: dict[str, Any]) -> ToolResult:
         app_name = str(params.get("app_name") or "").strip()
-        ctrl_id = str(params.get("control_id") or params.get("ref") or "").strip().strip("[]").lstrip("@")
+        raw_ref = str(params.get("control_id") or params.get("ref") or "").strip().strip("[]").lstrip("@")
+        ctrl_id = raw_ref.split(":")[-1] if ":" in raw_ref else raw_ref
         ctrl = str(params.get("control_name") or "").strip()
-        if not ctrl_id and ctrl and ctrl.strip("[]").lstrip("@") in self._last_controls:
-            ctrl_id = ctrl.strip("[]").lstrip("@")
+        if not ctrl_id and ctrl:
+            maybe_id = ctrl.strip("[]").lstrip("@").split(":")[-1]
+            if maybe_id in self._last_controls:
+                ctrl_id = maybe_id
 
         cached_meta = self._last_controls.get(ctrl_id) if ctrl_id else None
         if self._should_use_agent_desktop(params) and (
-            (cached_meta and cached_meta.get("backend") == "agent-desktop") or (ctrl_id and re.fullmatch(r"(?:e|c)\d+", ctrl_id))
+            (cached_meta and cached_meta.get("backend") == "agent-desktop")
+            or (cached_meta is None and ctrl_id and re.fullmatch(r"(?:e|c)\d+", ctrl_id))
         ):
             drv = self._get_agent_desktop()
             assert drv is not None
-            ad_ref = str((cached_meta or {}).get("agent_ref") or f"@{ctrl_id}")
-            ad_click = drv.click(ad_ref, headed=True, cursor_overlay=True)
+            ad_ref = str((cached_meta or {}).get("agent_ref") or (f"@{raw_ref}" if ":" in raw_ref else f"@{ctrl_id}"))
+            prev_sig = tuple(
+                (k, str(v.get("control_type") or ""), str(v.get("name") or ""))
+                for k, v in list(self._last_controls.items())[:36]
+            ) if self._last_controls else None
+            ad_click = drv.click(ad_ref, headed=True)
             if ad_click.get("policy_denied"):
                 return ToolResult(
                     success=False,
@@ -822,17 +883,28 @@ class DesktopAutomationTool:
                 )
             if ad_click.get("success"):
                 cname = str((cached_meta or {}).get("name") or ctrl or ctrl_id)
+                eff_app = app_name or str((cached_meta or {}).get("app_name") or "")
+                post = self._capture_desktop_state_ad(drv, eff_app, prev_sig=prev_sig) if eff_app else {
+                    "changed": True, "snapshot_id": "", "controls": [], "elements": [], "controls_text": ""
+                }
+                changed = bool(post.get("changed", True))
+                out_msg = f"Clicked [{ad_ref}] '{cname}' via agent-desktop (changed={changed})."
+                if post.get("controls_text"):
+                    out_msg += f"\n{post['controls_text']}"
                 return ToolResult(
                     success=True,
-                    output=f"Clicked [{ad_ref}] '{cname}' via agent-desktop (cursor_overlay=True).",
+                    output=out_msg,
                     data={
                         "control_id": ctrl_id,
                         "target_ref": ad_ref,
                         "control_name": cname,
                         "backend": "agent-desktop",
-                        "cursor_action": {"moved": True, "overlay": True},
-                        "state_changed": True,
-                        "evidence_level": "app_state_achieved",
+                        "changed": changed,
+                        "state_changed": changed,
+                        "snapshot_id": post.get("snapshot_id", ""),
+                        "controls": post.get("controls", []),
+                        "elements": post.get("elements", []),
+                        "evidence_level": "app_state_achieved" if changed else "input_issued",
                     },
                     verified=True,
                 )
@@ -1265,16 +1337,19 @@ class DesktopAutomationTool:
 
     def _type_text(self, params: dict[str, Any]) -> ToolResult:
         app_name = str(params.get("app_name") or "").strip()
-        ctrl_id = str(params.get("control_id") or params.get("ref") or "").strip().strip("[]").lstrip("@")
+        raw_ref = str(params.get("control_id") or params.get("ref") or "").strip().strip("[]").lstrip("@")
+        ctrl_id = raw_ref.split(":")[-1] if ":" in raw_ref else raw_ref
         control_name = str(params.get("control_name") or "").strip()
         text = str(params.get("content") or "")
         if not text:
             return ToolResult(success=False, error="No content provided to type.")
 
+        cached_meta = self._last_controls.get(ctrl_id) if ctrl_id else None
         if self._should_use_agent_desktop(params) and ctrl_id:
             drv = self._get_agent_desktop()
             assert drv is not None
-            ad_set = drv.set_value(f"@{ctrl_id}", text)
+            ad_ref = str((cached_meta or {}).get("agent_ref") or (f"@{raw_ref}" if ":" in raw_ref else f"@{ctrl_id}"))
+            ad_set = drv.set_value(ad_ref, text)
             if ad_set.get("policy_denied"):
                 return ToolResult(
                     success=False,
@@ -1282,10 +1357,27 @@ class DesktopAutomationTool:
                     data={"policy_denied": True, "backend": "agent-desktop", "evidence_level": "none"},
                 )
             if ad_set.get("success"):
+                eff_app = app_name or str((cached_meta or {}).get("app_name") or "")
+                post = self._capture_desktop_state_ad(drv, eff_app) if eff_app else {
+                    "snapshot_id": "", "controls": [], "elements": [], "controls_text": ""
+                }
+                out_msg = f"Set value ({len(text)} chars) on [{ad_ref}] via agent-desktop (changed=True)."
+                if post.get("controls_text"):
+                    out_msg += f"\n{post['controls_text']}"
                 return ToolResult(
                     success=True,
-                    output=f"Set value ({len(text)} chars) on [@{ctrl_id}] via agent-desktop.",
-                    data={"backend": "agent-desktop", "target_ref": f"@{ctrl_id}", "evidence_level": "input_accepted", "readback_matched": True},
+                    output=out_msg,
+                    data={
+                        "backend": "agent-desktop",
+                        "target_ref": ad_ref,
+                        "changed": True,
+                        "state_changed": True,
+                        "snapshot_id": post.get("snapshot_id", ""),
+                        "controls": post.get("controls", []),
+                        "elements": post.get("elements", []),
+                        "evidence_level": "input_accepted",
+                        "readback_matched": True,
+                    },
                     verified=True,
                 )
 

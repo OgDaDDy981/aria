@@ -2229,6 +2229,7 @@
       $("#set-auto-adapt").checked = Boolean(s.auto_adapt_profile);
       if ($("#set-idle-unload-seconds")) $("#set-idle-unload-seconds").value = String(s.idle_unload_seconds ?? 180);
       if ($("#set-auto-gpu-yield")) $("#set-auto-gpu-yield").checked = s.auto_gpu_yield !== false;
+      if ($("#set-stop-ollama-on-exit")) $("#set-stop-ollama-on-exit").checked = Boolean(s.stop_ollama_on_exit);
       $("#set-sandbox").checked = Boolean(s.sandbox_enabled);
       $("#set-autonomy").value = s.autonomy_level || "medium";
       $("#set-remote").checked = Boolean(s.remote_access_enabled);
@@ -2238,6 +2239,9 @@
       if ($("#set-mcp-enabled")) $("#set-mcp-enabled").checked = Boolean(s.mcp_enabled);
       if ($("#set-browser-cdp-enabled")) $("#set-browser-cdp-enabled").checked = Boolean(s.browser_cdp_enabled);
       if ($("#set-browser-cdp-url")) $("#set-browser-cdp-url").value = s.browser_cdp_url || "http://127.0.0.1:9222";
+      if ($("#set-manage-everything-lifecycle")) $("#set-manage-everything-lifecycle").checked = s.manage_everything_lifecycle !== false;
+      if ($("#set-everything-enabled")) $("#set-everything-enabled").checked = s.everything_enabled !== false;
+      if ($("#set-start-everything-with-aria")) $("#set-start-everything-with-aria").checked = Boolean(s.start_everything_with_aria);
       loadCompanionInfo();
       $("#set-tts").checked = Boolean(s.voice_tts_enabled);
       $("#set-voice-lang").value = s.voice_language || "auto";
@@ -2414,6 +2418,32 @@
             } catch (_) {}
           });
         });
+      }
+
+      const lcBox = $("#doctor-lifecycle-list");
+      const lc = d.lifecycle || d.accelerators?.lifecycle || {};
+      if (lcBox) {
+        const loadedNames = (d.inference?.loaded_models || []).map((m) => m.name).join(", ") || "None (VRAM Idle)";
+        const vramTxt = gpu.available ? `${gpu.vram_used_mb || 0} / ${gpu.vram_total_mb || 0} MiB` : "Unavailable";
+        const evState = lc.everything_enabled === false
+          ? "Disabled (os.scandir mode)"
+          : (lc.everything_started_by_aria ? `ARIA-Managed Active (PID ${lc.everything_pid || "?"})` : "Idle / Not Running (On-Demand)");
+        const managedProcs = Array.isArray(lc.managed_processes) ? lc.managed_processes : [];
+        const browserProcs = managedProcs.filter((p) => p.category === "browser");
+        const procSummary = managedProcs.length
+          ? managedProcs.map((p) => `${p.name} (PID ${p.pid}, ${p.category})`).join(", ")
+          : "None (0 active child PIDs)";
+        const rows = [
+          ["Windows Job Object", lc.job_object_active ? (lc.job_self_assigned ? "Active & Bound (Kill-on-Close)" : "Active") : "Inactive"],
+          ["Everything Indexer", evState],
+          ["agent-browser / Browsers", browserProcs.length ? `${browserProcs.length} active` : "Idle"],
+          ["Ollama VRAM & Server", `${vramTxt} • Models: ${loadedNames} • Server: ${lc.ollama_started_by_aria ? `ARIA-Managed (PID ${lc.ollama_pid || "?"})` : "External / Idle"}`],
+          ["Managed Child Processes", procSummary],
+          ["Managed Background Threads", `${(lc.managed_threads || []).filter((t) => t.alive).length} active`],
+        ];
+        lcBox.innerHTML = rows
+          .map(([k, v]) => `<div class="data-row"><strong>${esc(k)}</strong><span>${esc(v)}</span></div>`)
+          .join("");
       }
     } catch (_) {}
   }
@@ -3005,6 +3035,7 @@
     $("#set-auto-adapt").onchange = (e) => saveSettingsPatch({ auto_adapt_profile: e.target.checked });
     $("#set-idle-unload-seconds")?.addEventListener("change", (e) => saveSettingsPatch({ idle_unload_seconds: Number(e.target.value) }));
     $("#set-auto-gpu-yield")?.addEventListener("change", (e) => saveSettingsPatch({ auto_gpu_yield: e.target.checked }));
+    $("#set-stop-ollama-on-exit")?.addEventListener("change", (e) => saveSettingsPatch({ stop_ollama_on_exit: e.target.checked }));
     $("#set-sandbox").onchange = (e) => saveSettingsPatch({ sandbox_enabled: e.target.checked });
     $("#set-autonomy").onchange = (e) => saveSettingsPatch({ autonomy_level: e.target.value });
     $("#set-remote").onchange = (e) => saveSettingsPatch({ remote_access_enabled: e.target.checked }).then(() => loadCompanionInfo(true));
@@ -3017,6 +3048,9 @@
     $("#set-mcp-enabled")?.addEventListener("change", (e) => saveSettingsPatch({ mcp_enabled: e.target.checked }));
     $("#set-browser-cdp-enabled")?.addEventListener("change", (e) => saveSettingsPatch({ browser_cdp_enabled: e.target.checked }));
     $("#set-browser-cdp-url")?.addEventListener("change", (e) => saveSettingsPatch({ browser_cdp_url: e.target.value.trim() || "http://127.0.0.1:9222" }));
+    $("#set-manage-everything-lifecycle")?.addEventListener("change", (e) => saveSettingsPatch({ manage_everything_lifecycle: e.target.checked }));
+    $("#set-everything-enabled")?.addEventListener("change", (e) => saveSettingsPatch({ everything_enabled: e.target.checked }));
+    $("#set-start-everything-with-aria")?.addEventListener("change", (e) => saveSettingsPatch({ start_everything_with_aria: e.target.checked }));
     $("#btn-dry-run")?.addEventListener("click", (e) => {
       state.dryRunMode = !state.dryRunMode;
       e.currentTarget.setAttribute("aria-pressed", String(state.dryRunMode));
@@ -3158,6 +3192,13 @@
       } catch (e) { toast(e.message, "err"); }
     };
     $("#btn-refresh-diag").onclick = loadDiagnostics;
+    $("#btn-reclaim-idle")?.addEventListener("click", async () => {
+      try {
+        const res = await api("/api/system/reclaim", { method: "POST" });
+        toast(`Reclaimed background tools & VRAM (${res.elapsed_ms ?? 0}ms, stopped ${res.processes_terminated ?? 0} process(es))`, "ok");
+        await Promise.all([loadDiagnostics(), refreshStatus()]);
+      } catch (e) { toast(`Reclaim failed: ${e.message}`, "err"); }
+    });
     $("#btn-refresh-audit").onclick = loadAudit;
     $("#btn-refresh-tasks").onclick = loadConversations;
 

@@ -131,6 +131,45 @@ _SUBMIT_KEY_RE = re.compile(
 )
 
 
+def _resolve_browser_element_context(params: dict[str, Any], ctx: dict[str, Any]) -> tuple[str, dict[str, Any], str, str, str]:
+    """Normalize element_id/ref (`@e5`, `[e5]`, `e5`, `el-5`) and resolve element metadata from context."""
+    raw_ref = str(params.get("element_id") or params.get("ref") or "").strip().strip("[]").lstrip("@")
+    el_map = ctx.get("interactive_elements") if isinstance(ctx.get("interactive_elements"), dict) else {}
+    el_meta: dict[str, Any] = {}
+    el_id = raw_ref
+    if raw_ref:
+        candidates = [raw_ref]
+        if raw_ref.startswith("el-") and raw_ref[3:].isdigit():
+            candidates.append("e" + raw_ref[3:])
+        elif raw_ref.startswith("e") and raw_ref[1:].isdigit():
+            candidates.append("el-" + raw_ref[1:])
+        for cand in candidates:
+            if cand in el_map and isinstance(el_map[cand], dict):
+                el_id = cand
+                el_meta = el_map[cand]
+                break
+            if f"@{cand}" in el_map and isinstance(el_map[f"@{cand}"], dict):
+                el_id = cand
+                el_meta = el_map[f"@{cand}"]
+                break
+    resolved_name = str(params.get("name") or el_meta.get("name") or ctx.get("target_label") or "").strip()
+    target_desc = " ".join(
+        str(x or "")
+        for x in (
+            params.get("name"),
+            el_meta.get("name"),
+            params.get("selector"),
+            el_id,
+            params.get("role") or el_meta.get("role"),
+            el_meta.get("type"),
+            ctx.get("target_label"),
+            ctx.get("effect_hint"),
+        )
+    ).strip()
+    unknown_ref = bool(el_id and el_map and not el_meta and not params.get("name"))
+    return el_id, el_meta, resolved_name, target_desc, ("1" if unknown_ref else "")
+
+
 def classify_action_effect(
     tool_name: str,
     params: dict[str, Any] | None = None,
@@ -213,14 +252,14 @@ def classify_action_effect(
         if act == "select_option":
             return SideEffectCategory.UI_INPUT
         if act in ("fill", "fill_ref", "type_and_submit"):
-            el_id = str(p.get("element_id") or p.get("ref") or "").strip().strip("[]").lstrip("@")
-            el_map = ctx.get("interactive_elements") if isinstance(ctx.get("interactive_elements"), dict) else {}
-            el_meta = el_map.get(el_id) if el_id else {}
-            r_name = str(p.get("name") or (el_meta or {}).get("name") or "").lower()
-            r_role = str(p.get("role") or (el_meta or {}).get("role") or "").lower()
-            r_type = str((el_meta or {}).get("type") or "").lower()
+            _, el_meta, _, _, _ = _resolve_browser_element_context(p, ctx)
+            r_name = str(p.get("name") or el_meta.get("name") or "").lower()
+            r_role = str(p.get("role") or el_meta.get("role") or "").lower()
+            r_type = str(el_meta.get("type") or "").lower()
+            r_kind = str(el_meta.get("control_kind") or "").lower()
             is_search_tgt = (
-                r_role == "searchbox"
+                r_role in ("searchbox", "combobox")
+                or r_kind == "searchbox"
                 or r_type == "search"
                 or ("search" in r_name and not any(w in r_name for w in ("message", "chat", "send", "password")))
                 or bool(ctx.get("focused_is_search"))
@@ -230,26 +269,14 @@ def classify_action_effect(
                 return SideEffectCategory.NAVIGATION
             return SideEffectCategory.EXTERNAL_TRANSMIT if wants_sub else SideEffectCategory.UI_INPUT
         if act in ("click", "click_ref", "som_click", "open_result_and_verify"):
-            el_id = str(p.get("element_id") or p.get("ref") or "").strip().strip("[]").lstrip("@")
-            el_map = ctx.get("interactive_elements") if isinstance(ctx.get("interactive_elements"), dict) else {}
-            el_meta = el_map.get(el_id) if el_id else {}
-            resolved_name = str(p.get("name") or (el_meta or {}).get("name") or ctx.get("target_label") or "").strip()
-            target_desc = " ".join(
-                str(x or "")
-                for x in (
-                    p.get("name"),
-                    (el_meta or {}).get("name"),
-                    p.get("selector"),
-                    el_id,
-                    p.get("role") or (el_meta or {}).get("role"),
-                    (el_meta or {}).get("type"),
-                    ctx.get("target_label"),
-                    ctx.get("effect_hint"),
-                )
-            ).strip()
-            if p.get("submit") or _CONSEQUENTIAL_CONTROL_RE.search(target_desc):
+            el_id, el_meta, resolved_name, target_desc, unk_flag = _resolve_browser_element_context(p, ctx)
+            ckind = str(el_meta.get("control_kind") or "").lower()
+            if p.get("submit") or (
+                _CONSEQUENTIAL_CONTROL_RE.search(target_desc)
+                and ckind not in ("playable_item_link", "channel_link", "section_tab")
+            ):
                 return SideEffectCategory.EXTERNAL_TRANSMIT
-            unknown_ref = bool(el_id and el_map and el_id not in el_map and not p.get("name"))
+            unknown_ref = bool(unk_flag)
             if ctx.get("ambiguous_effect") or not resolved_name or unknown_ref or _AMBIGUOUS_CONTROL_RE.match(resolved_name):
                 return SideEffectCategory.AMBIGUOUS_INTERACTIVE
             return SideEffectCategory.UI_INPUT
@@ -873,26 +900,11 @@ class SecurityEngine:
             action = str(params.get("action", "")).lower().strip()
             cur_url = str(params.get("url") or ctx.get("origin") or ctx.get("current_url") or ctx.get("url") or "")
             origin = self._origin_from_url(cur_url) or "current_page"
-            el_id = str(params.get("element_id") or "").strip().strip("[]")
             el_map = ctx.get("interactive_elements") if isinstance(ctx.get("interactive_elements"), dict) else {}
-            el_meta = el_map.get(el_id) if el_id else {}
-            el_meta_name = str((el_meta or {}).get("name") or "")
-            el_meta_role = str((el_meta or {}).get("role") or "")
-            el_meta_type = str((el_meta or {}).get("type") or "")
-            resolved_name = str(params.get("name") or el_meta_name or ctx.get("target_label") or "").strip()
-            target_desc = " ".join(
-                str(x or "")
-                for x in (
-                    params.get("name"),
-                    el_meta_name,
-                    params.get("selector"),
-                    el_id,
-                    params.get("role") or el_meta_role,
-                    el_meta_type,
-                    ctx.get("target_label"),
-                    ctx.get("effect_hint"),
-                )
-            ).strip()
+            el_id, el_meta, resolved_name, target_desc, unk_flag = _resolve_browser_element_context(params, ctx)
+            el_meta_name = str(el_meta.get("name") or "")
+            el_meta_role = str(el_meta.get("role") or "")
+            el_meta_type = str(el_meta.get("type") or "")
             op_details = dict(getattr(contract, "operation_details", {}) or {}) if contract is not None else {}
             payload_text = str(params.get("value") or op_details.get("message_payload") or ctx.get("staged_payload") or "")
 
@@ -907,8 +919,10 @@ class SecurityEngine:
                 )
 
             if action in ("click", "click_ref", "som_click"):
-                is_conseq = bool(params.get("submit")) or bool(_CONSEQUENTIAL_CONTROL_RE.search(target_desc))
-                unknown_ref = bool(el_id and el_map and el_id not in el_map)
+                ckind = str(el_meta.get("control_kind") or "").lower()
+                safe_nav_item = ckind in ("playable_item_link", "channel_link", "section_tab")
+                is_conseq = bool(params.get("submit")) or (bool(_CONSEQUENTIAL_CONTROL_RE.search(target_desc)) and not safe_nav_item)
+                unknown_ref = bool(el_id and el_map and not el_meta)
                 is_unlabeled = not resolved_name
                 is_ambig_label = bool(resolved_name) and bool(_AMBIGUOUS_CONTROL_RE.match(resolved_name))
                 is_unclassified_btn = bool(

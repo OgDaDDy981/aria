@@ -647,15 +647,15 @@ def build_task_contract(
                 step_i,
                 f"Open {svc} and search '{q_target}'",
                 tool="browser_control",
-                purpose="Prefer search_on_page(url, query) for 1-turn site navigation & search results snapshot",
-                expected_result="Ranked interactive result refs [eN] observed",
+                purpose="Navigate to target site, handle any consent popup, and submit query via search input",
+                expected_result="Ranked interactive result refs [@eN] observed",
             ))
             step_i += 1
             plan.append(PlanStepContract(
                 step_i,
                 f"Open matching playable item for '{q_target}'" + (" and verify playback" if action_verb == "play" else ""),
                 tool="browser_control",
-                purpose="Use open_result_and_verify / click_ref until an active <video>/<audio> player loads (handle channel/Videos tabs if needed)",
+                purpose="Click matching result ref (or channel/Videos tab if needed) until active <video>/<audio> player loads",
                 expected_result="Playable media player page active" + (" and advancing" if action_verb == "play" else ""),
             ))
             step_i += 1
@@ -1002,10 +1002,17 @@ def build_task_contract(
         ctr.validate()
         return ctr
 
-    # 7. Clear Standalone File Management Tasks (only when not mixed with browser/comm/office)
+    # 7. Clear Standalone File Management / Search Tasks (only when not mixed with browser/comm/office)
     if (
         aff_l
-        and any(w in aff_l for w in ("organize", "duplicate", "zip ", "unzip ", "rename file", "downloads folder", "list files", "clean up"))
+        and any(
+            w in aff_l
+            for w in (
+                "organize", "duplicate", "zip ", "unzip ", "rename file",
+                "downloads folder", "list files", "clean up",
+                "find file", "find all file", "search file", "search my file", "locate file", "find my ",
+            )
+        )
         and not _EXPLICIT_WEB_MEDIA_RE.search(aff)
         and not sig["has_domain_nav"]
         and not sig["has_comm"]
@@ -1050,12 +1057,13 @@ def build_task_contract(
                 r"|\b(?:search\s+(?:the\s+)?web|search\s+online|research\s+online|look\s+up\s+online)\b)",
                 aff_l,
             )
+            or (sig["domain_or_url_spans"] and re.search(r"\b(?:summarize|summary|extract|read|what\s+does)\b", aff_l))
         )
     )
     if has_simple_browser_or_research:
         app = next((e.raw_text for e in entities if e.entity_type == "application"), "")
         svc = next((e.raw_text for e in entities if e.entity_type == "service"), "")
-        is_research = any(w in aff_l for w in ("research", "find out", "look up", "summarize", "latest"))
+        is_research = any(w in aff_l for w in ("research", "find out", "look up", "summarize", "latest", "extract", "read ")) and not re.search(r"\b(?:open|launch|start)\s+(?:in\s+browser|chrome|edge|firefox|browser)\b", aff_l)
         ctr = TaskContract(
             raw_command=raw,
             normalized_command=cmd,
@@ -1338,7 +1346,21 @@ def build_task_contract(
         target_res = str(svc or app or "")
 
         if sig["has_comm"] or sig["has_domain_nav"] or sig["domain_or_url_spans"] or sig["has_web_media"]:
-            chosen_intent = IntentCategory.COMMUNICATION if sig["has_comm"] else IntentCategory.BROWSER_OPERATION
+            is_readonly_web = (
+                not sig["has_comm"]
+                and not sig["has_web_media"]
+                and not sig["has_office"]
+                and not sig["has_file_op"]
+                and not re.search(r"\b(?:open\s+in\s+(?:the\s+)?browser|click|fill|type|play|pause|scroll|submit|login|log\s+in|watch)\b", aff_l)
+                and re.search(r"\b(?:summarize|summary|extract|read|what\s+(?:is|are|does)|research|look\s+up|find\s+out|overview)\b", aff_l)
+            )
+            if sig["has_comm"]:
+                chosen_intent = IntentCategory.COMMUNICATION
+            elif is_readonly_web:
+                chosen_intent = IntentCategory.WEB_RESEARCH
+                chosen_mode = ResponseMode.RESEARCH_REPORT
+            else:
+                chosen_intent = IntentCategory.BROWSER_OPERATION
             if sig["has_office"] or (sig["has_file_op"] and re.search(r"\b(?:save|write|export|download)\b", aff_l)):
                 chosen_intent = IntentCategory.COMBINED_WORKFLOW
             if "open_browser" not in excl_set:
