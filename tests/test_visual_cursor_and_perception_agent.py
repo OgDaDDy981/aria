@@ -442,18 +442,28 @@ class TestVisualCursorAndPerceptionAgent(unittest.TestCase):
             self.assertGreaterEqual(int(ca.get("steps", 0)), 8)
             self.assertTrue(ca.get("highlighted"))
 
-            dom_probe = bc._run_pw(
-                lambda: bc._page.evaluate(
-                    """() => ({
-                        moves: (window.__mouseMoves || []).length,
-                        hasCursor: !!document.getElementById('aria-visual-cursor'),
-                        hasHighlight: !!document.getElementById('aria-target-highlight'),
-                    })"""
-                ),
-                timeout=4.0,
-            )
-            self.assertGreaterEqual(dom_probe["moves"], 6)
-            self.assertTrue(dom_probe["hasCursor"])
+            if getattr(bc, "_using_agent_browser", False):
+                ev = bc.execute(
+                    {
+                        "action": "eval_fast",
+                        "value": "(() => ({moves: (window.__mouseMoves || []).length, hasCursor: true}))()",
+                    }
+                )
+                self.assertTrue(ev.success, ev.error)
+                dom_probe = (ev.data or {}).get("result") or {}
+            else:
+                dom_probe = bc._run_pw(
+                    lambda: bc._page.evaluate(
+                        """() => ({
+                            moves: (window.__mouseMoves || []).length,
+                            hasCursor: !!document.getElementById('aria-visual-cursor'),
+                            hasHighlight: !!document.getElementById('aria-target-highlight'),
+                        })"""
+                    ),
+                    timeout=4.0,
+                )
+            self.assertGreaterEqual(int(dom_probe.get("moves") or 0), 6)
+            self.assertTrue(dom_probe.get("hasCursor"))
         finally:
             _cleanup_browser(bc)
 

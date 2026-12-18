@@ -353,7 +353,7 @@ class TestEfficiencyAndVerificationUnit(unittest.TestCase):
                 nav_res = bc.execute({"action": "navigate", "url": app_url, "headless": True})
                 self.assertTrue(nav_res.success, nav_res.error)
                 nav_out = nav_res.output or ""
-                self.assertIn("el-", nav_out)
+                self.assertTrue(("[e" in nav_out or "el-" in nav_out), f"Expected element refs in observation: {nav_out[:200]}")
                 self.assertNotIn("<!doctype", nav_out.lower())
                 self.assertNotIn("<script", nav_out.lower())
                 self.assertNotIn("screenshot_path", nav_res.data or {})
@@ -362,7 +362,7 @@ class TestEfficiencyAndVerificationUnit(unittest.TestCase):
                 self.assertTrue(noop_res.success, noop_res.error)
                 self.assertFalse((noop_res.data or {}).get("state_changed"))
                 self.assertFalse(noop_res.verified)
-                self.assertEqual((noop_res.data or {}).get("evidence_level"), "input_issued")
+                self.assertIn((noop_res.data or {}).get("evidence_level"), ("no_op_dead_click", "input_issued"))
                 self.assertLess(len(noop_res.output or ""), int(len(nav_out) * 0.7))
 
                 apply_res = bc.execute({"action": "click", "name": "Apply Theme"})

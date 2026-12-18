@@ -1306,12 +1306,18 @@ def extract_named_entities(command: str) -> list[NamedEntity]:
     if recipient:
         _add(recipient, "recipient", "target conversation/recipient")
 
-    # 3. Services & URLs
+    # 3. Services & URLs (canonical service names take precedence over bare domain spans)
+    known_svcs: set[str] = set()
     for pat, svc in _KNOWN_SERVICE_PATTERNS:
         if pat.search(cmd):
             _add(svc, "service", "target platform")
+            known_svcs.add(svc.lower())
     for sp in spans:
         if sp["kind"] == "domain":
+            dom_low = str(sp["raw"] or "").lower()
+            dom_stem = dom_low.split(".", 1)[0]
+            if any(dom_stem == ks or dom_stem in ks for ks in known_svcs):
+                continue
             _add(sp["raw"], "service", "target domain service")
 
     # 4. Applications with disambiguation

@@ -228,7 +228,7 @@ COMPONENT_REGISTRY: dict[str, dict[str, Any]] = {
     "flowchart": {
         "type": "flowchart",
         "aliases": ["process_diagram", "workflow_diagram"],
-        "capabilities": ["flowchart", "diagram"],
+        "capabilities": ["flowchart"],
         "required_fields": ["nodes"],
         "limits": {"max_nodes": MAX_DIAGRAM_NODES, "max_edges": MAX_DIAGRAM_EDGES},
         "persistence": "static",
@@ -810,7 +810,7 @@ def _validate_param_name(name: str) -> str:
     pid = str(name or "").strip()
     if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]{0,15}$", pid):
         raise ValueError(f"Invalid parameter identifier '{pid}'")
-    if pid.lower() in _RESERVED_MATH_IDENTIFIERS or pid in _SAFE_FUNCS or pid in _SAFE_CONSTS:
+    if pid.lower() in _RESERVED_MATH_IDENTIFIERS or pid in _SAFE_CONSTS:
         raise ValueError(f"Reserved symbol cannot be used as parameter: '{pid}'")
     return pid
 
@@ -851,7 +851,13 @@ class SafeMathExpression:
             self._validate_node(node.left, depth + 1)
             self._validate_node(node.right, depth + 1)
         elif isinstance(node, ast.Call):
-            if not isinstance(node.func, ast.Name) or node.func.id not in _SAFE_FUNCS or node.keywords:
+            if (
+                not isinstance(node.func, ast.Name)
+                or node.func.id not in _SAFE_FUNCS
+                or node.func.id == self.variable
+                or node.func.id in self.extra_vars
+                or node.keywords
+            ):
                 raise ValueError("Unsupported function call")
             if len(node.args) > 4:
                 raise ValueError("Too many function arguments")

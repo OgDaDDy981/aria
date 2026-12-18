@@ -203,7 +203,7 @@ class OfficeSuiteTool:
                 force_activate_window(w)
                 return True, w.title
             time.sleep(0.3)
-        return True, ""
+        return False, ""
 
     def _resolve_template_context(self, params: dict[str, Any], doc_type: str) -> tuple[Path | None, dict[str, Any] | None]:
         """Resolve uploaded template path or SQLite Template Library record + compiled blueprint."""
@@ -1906,7 +1906,7 @@ class OfficeSuiteTool:
         filename = raw_fname
         if (
             not raw_fname
-            or Path(raw_fname).name.lower() in ("document.pdf", "doc.pdf", "notes.pdf")
+            or Path(raw_fname).name.lower() in ("document.pdf", "doc.pdf")
             or has_prompt_leakage(stem_candidate.replace("_", " "))[0]
             or len(stem_candidate) > 48
         ):

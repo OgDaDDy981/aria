@@ -128,6 +128,20 @@ def _start_mock_web_server(state: _MockAriaUIState) -> tuple[ThreadingHTTPServer
                     },
                 )
                 return
+            if path == "/api/onboarding/check":
+                self._send_json(200, {"completed": True, "ollama_online": True, "installed_models": ["qwen3.5:4b"]})
+                return
+            if path == "/api/companion/events":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                try:
+                    self.wfile.write(b": connected\n\n")
+                    self.wfile.flush()
+                except OSError:
+                    pass
+                return
             if path == "/api/conversations":
                 self._send_json(200, {"conversations": list(state.conversations.values())})
                 return
@@ -188,6 +202,20 @@ def _start_mock_web_server(state: _MockAriaUIState) -> tuple[ThreadingHTTPServer
                 self._send_json(200, {"task_id": tid, "conversation_id": cid, "status": "queued"})
                 return
 
+            if path == "/api/onboarding/check":
+                self._send_json(200, {"completed": True, "ollama_online": True, "installed_models": ["qwen3.5:4b"]})
+                return
+            if path == "/api/companion/events":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                try:
+                    self.wfile.write(b": connected\n\n")
+                    self.wfile.flush()
+                except OSError:
+                    pass
+                return
             if path == "/api/conversations":
                 with state.lock:
                     cid = f"mock-conv-new-{len(state.conversations) + 1}"

@@ -243,7 +243,11 @@ def verify_visual_contract_alignment(
             )
 
         if (dv and dv.interactivity_required) and ctype in ("interactive_widget", "interactive_demo"):
-            if str(data.get("widget_type") or data.get("template") or "").lower() == "function_explorer" and not (data.get("parameters") or []):
+            if (
+                str(data.get("widget_type") or data.get("template") or "").lower() == "function_explorer"
+                and not (data.get("parameters") or [])
+                and (bool(data.get("constants")) or not (data.get("series") or data.get("expression")))
+            ):
                 return False, "Interactive explorer requested, but no interactive parameter sliders were configured."
 
         if ctype == "math_graph":
@@ -898,7 +902,11 @@ class VerificationEngine:
 
         if wants_c_test:
             code_steps = [s for s in step_records if s.get("tool_name") == "code_runner"]
-            if not code_steps or not any(s.get("success") and int((s.get("data") or {}).get("returncode", 0) or 0) == 0 for s in code_steps):
+            if not code_steps or not any(
+                s.get("success")
+                and int((s.get("data") or {}).get("return_code", (s.get("data") or {}).get("returncode", -1))) == 0
+                for s in code_steps
+            ):
                 report.verified = False
                 report.failures.append("Requested compiled/executed code verification, but execution did not succeed.")
 
@@ -1144,11 +1152,15 @@ class VerificationEngine:
                     if not st.get("success"):
                         return False
                     d = st.get("data") or {}
+                    ms = d.get("media_state") if isinstance(d.get("media_state"), dict) else {}
+                    if bool(d.get("ad_showing")) or bool(ms.get("ad_showing")):
+                        return False
                     act = str((st.get("params") or {}).get("action") or "").lower()
                     if act in ("media_control", "media_action") and bool(d.get("playing_advancing")):
-                        return True
-                    ms = d.get("media_state") if isinstance(d.get("media_state"), dict) else {}
-                    if ms.get("has_media") and not ms.get("paused") and float(ms.get("current_time") or 0) > 0:
+                        t1 = float(d.get("current_time_t1") or 0.0)
+                        t2 = float(d.get("current_time_t2") or 0.0)
+                        return t2 > t1 + 0.02
+                    if bool(d.get("playing_advancing")) and not bool(d.get("paused", ms.get("paused", True))):
                         return True
                     return False
 
@@ -1165,7 +1177,8 @@ class VerificationEngine:
                         if (
                             live_probe.get("has_media")
                             and not live_probe.get("paused")
-                            and (live_probe.get("playing_advancing") or float(live_probe.get("current_time_t2") or live_probe.get("current_time") or 0) > 0)
+                            and not live_probe.get("ad_showing")
+                            and bool(live_probe.get("playing_advancing"))
                         ):
                             play_ok = True
                 status = OutcomeStatus.VERIFIED if play_ok else OutcomeStatus.FAILED
@@ -1195,8 +1208,15 @@ class VerificationEngine:
                 d_checks = list(disk_checks or [])
                 all_disk_passed = bool(d_checks) and all(c.get("passed") for c in d_checks)
                 tgt_file = str(getattr(contract, "target_resource", "") or "").strip()
+                is_file_tgt = bool(
+                    tgt_file
+                    and Path(tgt_file).suffix.lower() in (
+                        ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt",
+                        ".pdf", ".txt", ".md", ".csv", ".py", ".c", ".cpp", ".ps1", ".zip", ".json",
+                    )
+                )
                 tgt_match = True
-                if tgt_file and d_checks:
+                if is_file_tgt and d_checks:
                     tgt_name = Path(tgt_file).name.casefold()
                     tgt_match = any(
                         Path(str(c.get("path") or c.get("target") or "")).name.casefold() == tgt_name

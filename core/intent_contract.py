@@ -624,7 +624,11 @@ def build_task_contract(
     )
     if is_media_action and not any(w in aff_l for w in ("word", ".docx", ".pdf", "spreadsheet", "powerpoint")):
         app = next((e.raw_text for e in entities if e.entity_type == "application"), "")
-        svc = next((e.raw_text for e in entities if e.entity_type in ("service", "domain", "url")), "YouTube" if "youtube" in aff_l else "")
+        svc = (
+            next((e.raw_text for e in entities if e.entity_type == "service"), None)
+            or next((e.raw_text for e in entities if e.entity_type in ("domain", "url")), None)
+            or ("YouTube" if "youtube" in aff_l else "")
+        )
         channel_ent = next((e for e in entities if e.entity_type == "youtube_channel"), None)
         title_ent = next((e for e in entities if e.entity_type == "media_title"), None)
         action_verb = "pause" if re.search(r"\bpause\b", aff_l) else ("resume" if re.search(r"\bresume\b", aff_l) else ("search" if re.search(r"\bsearch\b", aff_l) and not re.search(r"\bplay\b", aff_l) else "play"))
@@ -888,7 +892,14 @@ def build_task_contract(
             rmode = ResponseMode.TUTORIAL
         elif any(w in cmd_l for w in ("solve ", "integral", "derivative", "equation", "formula")):
             rmode = ResponseMode.MATH_SOLUTION
-        elif len(cmd.split()) <= 5 and any(g in cmd_l for g in ("hi", "hello", "hey", "thanks", "who are you")):
+        elif (
+            (len(cmd.split()) <= 5 and any(g in cmd_l for g in ("hi", "hello", "hey", "thanks", "who are you")))
+            or re.search(
+                r"^(?:hi|hello|hey)(?:[\s,!]+aria\b)?[\s,!.]*(?:how\s+can\s+you\s+help|what\s+can\s+you\s+do|who\s+are\s+you)\b"
+                r"|\b(?:how\s+can\s+you\s+help\s+me|what\s+can\s+you\s+do\s+for\s+me)\b",
+                cmd_l,
+            )
+        ):
             rmode = ResponseMode.SHORT_ANSWER
             intent_cat = IntentCategory.GENERAL_CONVERSATION
 
@@ -1342,7 +1353,11 @@ def build_task_contract(
         chosen_mode = ResponseMode.ACTION_RESULT
         action_mode = "preparation" if sem.get("preparation_only") else "executable"
         app = next((e.raw_text for e in entities if e.entity_type == "application"), "")
-        svc = op_details.get("service") or next((e.raw_text for e in entities if e.entity_type in ("domain", "service", "url")), "")
+        svc = (
+            op_details.get("service")
+            or next((e.raw_text for e in entities if e.entity_type == "service"), None)
+            or next((e.raw_text for e in entities if e.entity_type in ("domain", "url")), "")
+        )
         target_res = str(svc or app or "")
 
         if sig["has_comm"] or sig["has_domain_nav"] or sig["domain_or_url_spans"] or sig["has_web_media"]:

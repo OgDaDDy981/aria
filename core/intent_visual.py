@@ -507,10 +507,17 @@ def classify_deliverables(
     wants_inline_too = bool(
         re.search(r"\b(?:and\s+(?:also\s+)?(?:plot|render|show|display|draw)|in\s+(?:the\s+)?chat|visual\s+graph|using\s+equations\s+and\s+graphs)\b", low)
     )
+    _explicit_canvas_word_d = re.search(
+        r"\b(?:plot|graph|chart|diagrams?|diagrammatic(?:ally)?|schematics?|flowchart|interactive(?:ly)?|sliders?|widget|explorer|visuali[sz](?:e|ation)|illustrat(?:e|ions?|ive)|figures?|sketch(?:es)?|draw)\b",
+        low,
+    )
     code_only_visual = bool(
         code_requested
-        and _CODE_ONLY_LEAD_RE.search(_strip_polite_openers(cmd))
         and not wants_inline_too
+        and (
+            _CODE_ONLY_LEAD_RE.search(_strip_polite_openers(cmd))
+            or (_EDU_CODING_QA_RE.search(low) and not _explicit_canvas_word_d)
+        )
     )
 
     explicit_chart_type, explicit_chart_family = _detect_explicit_chart_type(cmd)
@@ -612,12 +619,14 @@ def classify_deliverables(
         and re.search(r"\b(?:show|display|preview|view|open|inspect|gallery|zoom|image|photo|picture|diagram|screenshot)\b", low)
     )
 
+    explicit_diag_word = bool(re.search(r"\b(?:diagram|block\s+diagram|architecture|memory\s+hierarchy|cache\s+mapping|datapath|topology)\b", low))
     is_diagram = (
         (not is_flowchart)
         and (not is_data_chart)
         and (not code_only_visual)
         and (not is_prob_dist)
         and (not inline_formula)
+        and (not (is_interactive and not explicit_diag_word))
         and bool(
             (has_struct_diagram_cue and (has_generic_diagram_word or has_illustration_word or re.search(r"\b(?:draw|show|explain)\b", eff_low)))
             or has_generic_diagram_word

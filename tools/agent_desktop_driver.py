@@ -110,7 +110,10 @@ class AgentDesktopDriver:
     @staticmethod
     def _is_policy_denied(text: str) -> bool:
         low = str(text or "").lower()
-        return any(tok in low for tok in ("policy_denied", "perm_denied", "uipi", "elevated", "access is denied"))
+        # Distinguishes `--headed` CLI policy guard from real Windows UIPI / elevation privilege denial.
+        if "requires --headed" in low or ("headless" in low and "focus_steal" in low):
+            return False
+        return any(tok in low for tok in ("perm_denied", "uipi", "elevated", "access is denied", "policy_denied"))
 
     def _run_cli(
         self,
@@ -268,28 +271,153 @@ class AgentDesktopDriver:
     def list_apps(self) -> dict[str, Any]:
         return self._run_cli(["list-apps"], timeout=5.0)
 
-    def list_windows(self) -> dict[str, Any]:
-        return self._run_cli(["list-windows"], timeout=5.0)
-
-    def launch(self, app_name: str, *, activate: bool = True) -> dict[str, Any]:
-        args = ["launch", "--app", str(app_name).strip()]
-        if activate:
-            args.append("--activate")
-        return self._run_cli(args, include_session=True, timeout=10.0)
-
-    def snapshot(self, app_name: str = "") -> dict[str, Any]:
-        args = ["snapshot", "-i", "--compact", "--include-bounds"]
+    def list_windows(self, *, app_name: str = "") -> dict[str, Any]:
+        args = ["list-windows"]
         if app_name:
             args.extend(["--app", str(app_name).strip()])
-        res = self._run_cli(args, include_session=True, timeout=7.0)
+        return self._run_cli(args, timeout=5.0)
+
+    def resolve_window(self, query: str) -> dict[str, Any] | None:
+        """Resolve human app alias/title (e.g. 'calc', 'Calculator', 'notepad') to live `agent-desktop` window metadata."""
+        q = str(query or "").strip().lower()
+        if not q:
+            return None
+        res = self.list_windows()
+        if not res.get("success"):
+            return None
+        raw_d = res.get("data")
+        items = raw_d.get("data") if isinstance(raw_d, dict) and isinstance(raw_d.get("data"), list) else (
+            raw_d.get("windows") if isinstance(raw_d, dict) and isinstance(raw_d.get("windows"), list) else (
+                raw_d if isinstance(raw_d, list) else []
+            )
+        )
+        aliases = {q, q.removesuffix(".exe")}
+        try:
+            from tools.window_patterns import APP_REGISTRY, TITLE_PATTERNS
+
+            mapped = str(APP_REGISTRY.get(q) or "").lower()
+            if mapped:
+                stem = Path(mapped).stem.lower().rstrip(":")
+                aliases.update({mapped, stem})
+            title_pats = list(TITLE_PATTERNS.get(q) or [])
+        except Exception:
+            title_pats = []
+
+        best: tuple[int, dict[str, Any]] | None = None
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            an = str(item.get("app_name") or "").strip().lower()
+            an_stem = an.removesuffix(".exe")
+            tt = str(item.get("title") or "").strip().lower()
+            score = 0
+            if an in aliases or an_stem in aliases:
+                score += 10
+            elif any(a and (a in an_stem or an_stem in a) for a in aliases if len(a) >= 3):
+                score += 6
+            if tt == q or any(a and a == tt for a in aliases):
+                score += 9
+            elif any(a and a in tt for a in aliases if len(a) >= 3):
+                score += 5
+            elif title_pats and any(str(pat).lower() in tt for pat in title_pats):
+                score += 5
+            if score <= 0:
+                continue
+            if item.get("is_focused"):
+                score += 2
+            if not item.get("minimized"):
+                score += 1
+            if best is None or score > best[0]:
+                best = (score, item)
+        return best[1] if best else None
+
+    def launch(self, app_name: str, *, activate: bool = True, headed: bool = True) -> dict[str, Any]:
+        target_app = str(app_name).strip()
+        try:
+            from tools.window_patterns import APP_REGISTRY
+
+            low = target_app.lower()
+            if low in APP_REGISTRY and not target_app.lower().endswith(".exe") and ":" not in target_app:
+                target_app = str(APP_REGISTRY[low])
+        except Exception:
+            pass
+        args = ["launch", "--app", target_app]
+        if activate and headed:
+            args.append("--activate")
+        res = self._run_cli(args, headed=headed, include_session=True, timeout=10.0)
+        if not res.get("success") and target_app != str(app_name).strip():
+            args2 = ["launch", "--app", str(app_name).strip()]
+            if activate and headed:
+                args2.append("--activate")
+            res = self._run_cli(args2, headed=headed, include_session=True, timeout=10.0)
+        return res
+
+    def focus_window(self, *, app_name: str = "", window_id: str = "", title: str = "", headed: bool = True) -> dict[str, Any]:
+        args = ["focus-window"]
+        wid = str(window_id or "").strip()
+        if not wid and (app_name or title):
+            resolved = self.resolve_window(app_name or title)
+            if resolved and resolved.get("id"):
+                wid = str(resolved["id"])
+        if wid:
+            args.extend(["--window-id", wid])
+        elif app_name:
+            args.extend(["--app", str(app_name).strip()])
+        elif title:
+            args.extend(["--title", str(title).strip()])
+        else:
+            return {"success": False, "fallback_needed": False, "policy_denied": False, "error": "window target required."}
+        return self._run_cli(args, headed=headed, include_session=True, timeout=6.0)
+
+    def close_app(self, app_name: str, *, window_id: str = "", force: bool = False) -> dict[str, Any]:
+        wid = str(window_id or "").strip()
+        resolved_app = str(app_name or "").strip()
+        if not wid and resolved_app:
+            resolved = self.resolve_window(resolved_app)
+            if resolved:
+                wid = str(resolved.get("id") or "")
+                resolved_app = str(resolved.get("app_name") or resolved_app)
+        args = ["close-app"]
+        if resolved_app:
+            args.extend(["--app", resolved_app])
+        if wid:
+            args.extend(["--window-id", wid])
+        if force:
+            args.append("--force")
+        return self._run_cli(args, headed=False, include_session=True, timeout=6.0)
+
+    def snapshot(self, app_name: str = "", *, window_id: str = "", headed: bool = False) -> dict[str, Any]:
+        args = ["snapshot", "-i", "--compact", "--include-bounds"]
+        resolved_meta: dict[str, Any] | None = None
+        wid = str(window_id or "").strip()
+        if wid:
+            args.extend(["--window-id", wid])
+        elif app_name:
+            resolved_meta = self.resolve_window(app_name)
+            if resolved_meta and resolved_meta.get("id"):
+                args.extend(["--window-id", str(resolved_meta["id"])])
+            else:
+                args.extend(["--app", str(app_name).strip()])
+        res = self._run_cli(args, headed=headed, include_session=True, timeout=7.0)
+        if (
+            not res.get("success")
+            and not wid
+            and app_name
+            and resolved_meta is None
+            and "app_not_found" in str(res.get("error") or "").lower()
+        ):
+            resolved_meta = self.resolve_window(app_name)
+            if resolved_meta and resolved_meta.get("id"):
+                args_retry = ["snapshot", "-i", "--compact", "--include-bounds", "--window-id", str(resolved_meta["id"])]
+                res = self._run_cli(args_retry, headed=headed, include_session=True, timeout=7.0)
         if not res["success"]:
-            return {**res, "elements": [], "snapshot_id": ""}
+            return {**res, "elements": [], "snapshot_id": "", "window_id": wid or (resolved_meta or {}).get("id", "")}
         snap_id = ""
         raw_d = res.get("data")
         if isinstance(raw_d, dict):
             inner = raw_d.get("data") if isinstance(raw_d.get("data"), dict) else raw_d
             snap_id = str(inner.get("snapshot_id") or "")
-        elements = self.parse_snapshot(res.get("output") or "", raw_json=raw_d, max_items=40)
+        elements = self.parse_snapshot(res.get("output") or "", raw_json=raw_d, max_items=50)
         if snap_id:
             self._snapshot_id = snap_id
         self._ref_map = {}
@@ -298,7 +426,15 @@ class AgentDesktopDriver:
             aref = str(el.get("agent_ref") or "")
             if eid and aref:
                 self._ref_map[eid] = aref
-        return {**res, "snapshot_id": snap_id, "elements": elements}
+        return {
+            **res,
+            "snapshot_id": snap_id,
+            "elements": elements,
+            "window_id": str((resolved_meta or {}).get("id") or wid or ""),
+            "resolved_app_name": str((resolved_meta or {}).get("app_name") or app_name or ""),
+            "window_title": str((resolved_meta or {}).get("title") or ""),
+            "pid": int((resolved_meta or {}).get("pid") or 0),
+        }
 
     def click(self, ref: str, *, headed: bool = True, cursor_overlay: bool = False) -> dict[str, Any]:
         norm = self.format_at_ref(ref)
@@ -342,6 +478,84 @@ class AgentDesktopDriver:
         res["ref"] = norm.split(":")[-1].lstrip("@")
         res["agent_ref"] = norm
         return res
+
+    def get_prop(self, ref: str, prop: str = "text") -> tuple[bool, str]:
+        norm = self.format_at_ref(ref)
+        if not norm:
+            return False, ""
+        valid_prop = prop if prop in ("text", "value", "title", "bounds", "role", "states") else "text"
+        res = self._run_cli(["get", norm, "--property", valid_prop], include_session=bool(self._snapshot_id), timeout=5.0)
+        if not res.get("success"):
+            return False, ""
+        raw_d = res.get("data")
+        if isinstance(raw_d, dict):
+            inner = raw_d.get("data") if isinstance(raw_d.get("data"), dict) else raw_d
+            for k in (valid_prop, "value", "text", "title"):
+                if k in inner and inner[k] is not None:
+                    return True, str(inner[k])
+        return False, ""
+
+    def mouse_move(self, x: int, y: int, *, headed: bool = True) -> dict[str, Any]:
+        return self._run_cli(["mouse-move", f"--xy={int(x)},{int(y)}"], headed=headed, include_session=True, timeout=5.0)
+
+    def mouse_click(self, x: int, y: int, *, button: str = "left", count: int = 1, headed: bool = True) -> dict[str, Any]:
+        btn = button if button in ("left", "right", "middle") else "left"
+        args = ["mouse-click", f"--xy={int(x)},{int(y)}", "--button", btn, "--count", str(max(1, int(count or 1)))]
+        return self._run_cli(args, headed=headed, include_session=True, timeout=6.0)
+
+    def hover(self, ref: str = "", *, xy: tuple[int, int] | None = None, headed: bool = True) -> dict[str, Any]:
+        args = ["hover"]
+        if xy is not None:
+            args.append(f"--xy={int(xy[0])},{int(xy[1])}")
+        elif ref:
+            norm = self.format_at_ref(ref)
+            if not norm:
+                return {"success": False, "fallback_needed": False, "policy_denied": False, "error": f"Invalid control ref '{ref}'."}
+            args.append(norm)
+        else:
+            return {"success": False, "fallback_needed": False, "policy_denied": False, "error": "ref or xy required for hover."}
+        return self._run_cli(args, headed=headed, include_session=bool(self._snapshot_id), timeout=6.0)
+
+    def drag(
+        self,
+        *,
+        from_ref: str = "",
+        to_ref: str = "",
+        from_xy: tuple[int, int] | None = None,
+        to_xy: tuple[int, int] | None = None,
+        duration_ms: int = 320,
+        headed: bool = True,
+    ) -> dict[str, Any]:
+        args = ["drag", "--duration", str(max(80, int(duration_ms or 320))), "--drop-delay", "120"]
+        if from_xy is not None:
+            args.append(f"--from-xy={int(from_xy[0])},{int(from_xy[1])}")
+        elif from_ref:
+            args.extend(["--from", self.format_at_ref(from_ref)])
+        else:
+            return {"success": False, "fallback_needed": False, "policy_denied": False, "error": "Source ref or coordinates required for drag."}
+        if to_xy is not None:
+            args.append(f"--to-xy={int(to_xy[0])},{int(to_xy[1])}")
+        elif to_ref:
+            args.extend(["--to", self.format_at_ref(to_ref)])
+        else:
+            return {"success": False, "fallback_needed": False, "policy_denied": False, "error": "Destination ref or coordinates required for drag."}
+        return self._run_cli(args, headed=headed, include_session=bool(self._snapshot_id), timeout=8.0)
+
+    def scroll(self, x: int, y: int, *, dy: int = -5, dx: int = 0, headed: bool = True) -> dict[str, Any]:
+        args = ["mouse-wheel", f"--x={int(x)}", f"--y={int(y)}", f"--dy={int(dy)}", f"--dx={int(dx)}"]
+        return self._run_cli(args, headed=headed, include_session=True, timeout=6.0)
+
+    def double_click(self, ref: str, *, headed: bool = True) -> dict[str, Any]:
+        norm = self.format_at_ref(ref)
+        if not norm:
+            return {"success": False, "fallback_needed": False, "policy_denied": False, "error": f"Invalid control ref '{ref}'."}
+        return self._run_cli(["double-click", norm], headed=headed, include_session=bool(self._snapshot_id), timeout=6.0)
+
+    def right_click(self, ref: str, *, headed: bool = True) -> dict[str, Any]:
+        norm = self.format_at_ref(ref)
+        if not norm:
+            return {"success": False, "fallback_needed": False, "policy_denied": False, "error": f"Invalid control ref '{ref}'."}
+        return self._run_cli(["right-click", norm], headed=headed, include_session=bool(self._snapshot_id), timeout=6.0)
 
     @classmethod
     def parse_snapshot(
@@ -387,11 +601,12 @@ class AgentDesktopDriver:
             stack: list[dict[str, Any]] = [tree_root]
             seen_refs: set[str] = set()
             interactive_roles = {
-                "button", "edit", "textbox", "searchbox", "combobox", "checkbox",
+                "button", "edit", "textbox", "textfield", "searchbox", "combobox", "checkbox",
                 "radiobutton", "tabitem", "tab", "menuitem", "listitem", "link",
                 "slider", "switch", "toggle", "document", "spinner",
             }
-            while stack and len(elements) < 160:
+            caption_names = {"minimize", "maximize", "restore", "close", "system"}
+            while stack and len(elements) < 300:
                 node = stack.pop(0)
                 if not isinstance(node, dict):
                     continue
@@ -400,7 +615,7 @@ class AgentDesktopDriver:
                     for ch in children:
                         if isinstance(ch, dict):
                             stack.append(ch)
-                ref_val = str(node.get("ref") or "").strip()
+                ref_val = str(node.get("ref_id") or node.get("ref") or "").strip()
                 if not ref_val:
                     continue
                 role = str(node.get("role") or node.get("control_type") or "Control")
@@ -415,17 +630,29 @@ class AgentDesktopDriver:
                 bbox: list[int] | None = None
                 center: list[int] | None = None
                 if isinstance(b, dict):
-                    x, y = int(b.get("x", 0)), int(b.get("y", 0))
-                    w, h = int(b.get("width", 0)), int(b.get("height", 0))
+                    x = int(round(float(b.get("x", 0) or 0)))
+                    y = int(round(float(b.get("y", 0) or 0)))
+                    w = int(round(float(b.get("width", 0) or 0)))
+                    h = int(round(float(b.get("height", 0) or 0)))
                     if w > 0 and h > 0:
                         bbox = [x, y, x + w, y + h]
                         center = [x + w // 2, y + h // 2]
                 elif isinstance(b, (list, tuple)) and len(b) == 4:
-                    bbox = [int(b[0]), int(b[1]), int(b[2]), int(b[3])]
-                    center = [int((b[0] + b[2]) / 2), int((b[1] + b[3]) / 2)]
-                pri = 2 if role.lower() in interactive_roles else 0
-                if name:
-                    pri += 1
+                    bbox = [int(round(float(b[0]))), int(round(float(b[1]))), int(round(float(b[2]))), int(round(float(b[3])))]
+                    center = [int((bbox[0] + bbox[2]) / 2), int((bbox[1] + bbox[3]) / 2)]
+                rl_l = role.lower()
+                nm_l = name.lower()
+                is_caption = any(nm_l == cw or nm_l.startswith(f"{cw} ") for cw in caption_names) and rl_l in ("button", "menuitem")
+                if rl_l in ("edit", "textbox", "textfield", "document", "searchbox"):
+                    pri = 6
+                elif rl_l in interactive_roles and bbox is not None and not is_caption:
+                    pri = 4 + (1 if name else 0)
+                elif rl_l in ("text", "static", "heading") and name:
+                    pri = 3
+                elif rl_l in interactive_roles:
+                    pri = 2 if bbox is not None else 1
+                else:
+                    pri = 1 if name else 0
                 elements.append({
                     "_pri": pri,
                     "id": short_ref,
@@ -433,6 +660,7 @@ class AgentDesktopDriver:
                     "agent_ref": _qualify(ref_val),
                     "control_type": role,
                     "name": name[:96],
+                    "value": str(node.get("value") or "")[:120],
                     "bbox": bbox,
                     "center": center,
                     "states": list(node.get("states") or []),
@@ -447,7 +675,7 @@ class AgentDesktopDriver:
         for idx, item in enumerate(raw_list[:max_items], 1):
             if not isinstance(item, dict):
                 continue
-            ref_raw = str(item.get("ref") or item.get("id") or f"e{idx}").lstrip("@")
+            ref_raw = str(item.get("ref_id") or item.get("ref") or item.get("id") or f"e{idx}").lstrip("@")
             short_ref = ref_raw.split(":")[-1]
             cid = short_ref if short_ref.startswith(("c", "e")) else f"c{idx}"
             bbox = item.get("bbox") or item.get("rect")

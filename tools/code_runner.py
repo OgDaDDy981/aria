@@ -62,21 +62,21 @@ def _run_tracked_subprocess(
 
 
 class CodeRunnerTool:
-    DESCRIPTION = "Write, compile (C/C++), and run sandboxed Python, C, C++, or PowerShell scripts/escape-hatch data tasks."
+    DESCRIPTION = "Write or compile/run Python, C, C++, or PowerShell source code (`code` + optional `script_name`, or compile an existing `script_name` file). Never pass shell gcc commands."
     CAPABILITIES = ["write_code", "compile_c_cpp", "execute_python", "execute_powershell", "run_test_cases", "data_processing"]
     SIDE_EFFECTS = "writes_code_and_runs_local_binary"
     VERIFICATION_CAPABILITIES = ["compiler_exit_code", "test_case_stdout_assertions", "created_files_on_disk"]
     SAFE_TO_RETRY = True
     ACTION_SPECS = {
-        "": {"summary": "Write, compile, and run code in sandbox workspace", "required_params": ["code"], "effect_category": SideEffectCategory.CODE_EXEC, "side_effects": "local_code_exec", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "": {"summary": "Write, compile, and run code in sandbox workspace", "any_of_params": [["code", "script_name"]], "effect_category": SideEffectCategory.CODE_EXEC, "side_effects": "local_code_exec", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
     }
     PARAMETERS_SCHEMA = {
         "type": "object",
-        "required": ["code"],
+        "required": [],
         "properties": {
             "language": {"type": "string", "enum": ["python", "c", "cpp", "powershell"]},
-            "code": {"type": "string", "description": "Source code or PowerShell script to run."},
-            "script_name": {"type": "string", "description": "Workspace filename (e.g. script.py, batch.ps1)."},
+            "code": {"type": "string", "description": "Raw Python/C/C++/PowerShell source code (omit only if compiling an existing `script_name` file). NEVER pass shell gcc commands."},
+            "script_name": {"type": "string", "description": "File path or workspace filename (e.g. e2e_fact.c, script.py, batch.ps1)."},
             "working_dir": {"type": "string", "description": "Optional sandbox working directory (Documents, Desktop, Downloads, workspace)."},
             "target_paths": {"type": "array", "items": {"type": "string"}, "description": "Optional files to snapshot for Undo before script execution."},
             "description": {"type": "string"},
@@ -102,19 +102,32 @@ class CodeRunnerTool:
 
     def execute(self, params: dict[str, Any]) -> ToolResult:
         code = str(params.get("code") or "")
-        if not code.strip():
-            return ToolResult(success=False, error="No source code provided.")
-
         lang = str(params.get("language") or "").lower().strip()
         script_name = str(params.get("script_name") or "").strip()
+        if not code.strip() and script_name:
+            cand_p = self.sandbox.resolve_safe_path(script_name, default_dir=WORKSPACE_DIR)
+            ok_r, _ = self.sandbox.validate_path(str(cand_p), "read")
+            if ok_r and cand_p.exists() and cand_p.is_file():
+                code = cand_p.read_text(encoding="utf-8", errors="replace")
+        if not code.strip():
+            return ToolResult(success=False, error="No source code provided (pass 'code' or existing 'script_name').")
         if not lang and script_name:
             ext = Path(script_name).suffix.lower()
-            lang = {".c": "c", ".cpp": "cpp", ".cc": "cpp", ".py": "python"}.get(ext, "python")
+            lang = {".c": "c", ".cpp": "cpp", ".cc": "cpp", ".py": "python", ".ps1": "powershell"}.get(ext, "python")
         lang = lang or "python"
 
         if not script_name:
             ext_map = {"python": ".py", "c": ".c", "cpp": ".cpp", "powershell": ".ps1"}
             script_name = f"aria_program{ext_map.get(lang, '.py')}"
+
+        if lang in ("c", "cpp", "c++") and re.match(r"^\s*(?:gcc|g\+\+|clang(?:\+\+)?|\./[\w.\-]+)\s+", code, re.I) and "#include" not in code:
+            return ToolResult(
+                success=False,
+                error=(
+                    "Invalid C/C++ source: 'code' looks like a shell compiler invocation rather than C/C++ source code. "
+                    "Pass the actual C/C++ source code in 'code' and target file in 'script_name'; code_runner compiles and executes it automatically."
+                ),
+            )
 
         # Security validation
         if lang == "powershell":

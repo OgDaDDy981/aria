@@ -217,14 +217,23 @@ class AriaBackend:
     def _execute_queued_job(self, job: dict[str, Any]) -> dict[str, Any]:
         # Wait briefly if user foreground execution is active so single-model VRAM stays respected
         while self.is_executing:
-            time.sleep(0.5)
+            if lifecycle_manager._shutting_down or self.task_queue._stop.is_set():
+                return {"success": False, "summary": "", "error": "Cancelled during shutdown."}
+            time.sleep(0.25)
         with self._exec_lock:
-            res = self.orchestrator.execute_command(
-                job.get("command", ""),
-                conversation_id=job.get("conversation_id", ""),
-                requested_mode=job.get("response_mode", "auto"),
-            )
-            return {"success": res.success, "summary": res.summary or res.final_output, "error": res.error}
+            if lifecycle_manager._shutting_down or self.task_queue._stop.is_set():
+                return {"success": False, "summary": "", "error": "Cancelled during shutdown."}
+            self.is_executing = True
+            try:
+                res = self.orchestrator.execute_command(
+                    job.get("command", ""),
+                    conversation_id=job.get("conversation_id", ""),
+                    requested_mode=job.get("response_mode", "auto"),
+                    browser_headless=True,
+                )
+                return {"success": res.success, "summary": res.summary or res.final_output, "error": res.error}
+            finally:
+                self.is_executing = False
 
     def _ensure_ollama_running(self) -> None:
         if self.inference.is_online(force_refresh=True):
@@ -294,7 +303,15 @@ class AriaBackend:
     def _ask_permission_web(self, title: str, message: str, risk_level: str = "high") -> bool:
         req_id = uuid.uuid4().hex[:8]
         ev = threading.Event()
-        task = task_manager.get_active_task() or task_manager.get_current_task()
+        task = task_manager.get_active_task()
+        now_ts = time.time()
+        has_remote_companion = bool(db.get_pref("remote_access_enabled", False)) and any(
+            (now_ts - float(d.get("last_seen_at") or d.get("created_at") or 0.0)) <= 300.0
+            for d in db.list_paired_devices(include_revoked=False)
+        )
+        if task is None and not self._companion_subs and not has_remote_companion:
+            logger.warning(f"Approval required ('{title}') without active UI/companion session; failing closed.", "SECURITY")
+            return False
         perm_payload = {
             "id": req_id,
             "title": title,
@@ -387,6 +404,7 @@ _PUBLIC_COMPANION_SHELL_PATHS = frozenset({
     "/index.html",
     "/pair",
     "/style.css",
+    "/atelier.css",
     "/app.js",
     "/atelier.js",
     "/manifest.webmanifest",
@@ -485,9 +503,15 @@ def enforce_access_policy():
     if p in _PUBLIC_COMPANION_SHELL_PATHS or p.startswith(("/icons/", "/vendor/", "/canvas/")):
         return None
 
-    # Pairing creation & device list/revocation remain strict local-laptop-only operations!
-    if p.startswith("/api/companion/pair/create") or p.startswith("/api/companion/devices"):
-        return jsonify({"error": "Pairing management requires direct local laptop access."}), 403
+    # Pairing management & privileged host administration remain strict local-laptop-only operations!
+    if (
+        p.startswith("/api/companion/pair/create")
+        or p.startswith("/api/companion/devices")
+        or p in ("/api/system/shutdown", "/api/code/run", "/api/storage/cleanup")
+        or p.startswith("/api/mcp/")
+        or (p == "/api/settings" and request.method != "GET")
+    ):
+        return jsonify({"error": "Privileged host control requires direct local laptop access."}), 403
 
     ok, info, status_code = companion_auth.authorize_remote_request(request, db)
     if not ok:
@@ -645,7 +669,7 @@ def api_diagnostics():
 def api_doctor():
     inf_diag = backend.inference.get_diagnostics()
     cdp_on = bool(db.get_pref("browser_cdp_enabled", False))
-    doc = hardware_monitor.get_accelerator_status(inference_diagnostics=inf_diag, cdp_enabled=cdp_on)
+    doc = hardware_monitor.get_accelerator_status(inference_diagnostics=inf_diag, cdp_enabled=cdp_on, force_refresh=True)
     doc["loaded_models"] = inf_diag.get("loaded_models", [])
     return jsonify(doc)
 
@@ -1682,7 +1706,7 @@ def api_message_render_ack():
                     t.verification["delivery_stage"] = "rendered_confirmed"
                     t.verification["frontend_render_error"] = ""
                     t.verification["failed_components"] = []
-                elif not all_ok and t.completed_at:
+                elif not all_ok and (t.completed_at or t.state in TERMINAL_TASK_STATES):
                     t.verification["verified"] = False
                     t.verification["overall_status"] = "partial" if has_partial else "failed"
                     t.verification["verified_basis"] = "unverified" if has_partial else "failed"
@@ -1702,7 +1726,7 @@ def api_message_render_ack():
                     if t.conversation_id:
                         db.update_conversation(t.conversation_id, status=t.state, bump_activity=False)
                 updated_ver = dict(t.verification)
-                if t.completed_at:
+                if t.completed_at or t.state in TERMINAL_TASK_STATES:
                     db.save_task_record(
                         task_id=t.task_id,
                         conversation_id=t.conversation_id,
@@ -2328,6 +2352,13 @@ def api_get_settings():
 @app.route("/api/settings", methods=["POST"])
 def api_update_settings():
     data = dict(request.json or {})
+    if "browser_cdp_url" in data and str(data.get("browser_cdp_url") or "").strip():
+        from tools.agent_browser_driver import sanitize_loopback_cdp_url
+
+        clean_cdp = sanitize_loopback_cdp_url(str(data.get("browser_cdp_url") or ""))
+        if not clean_cdp:
+            return jsonify({"success": False, "error": "browser_cdp_url must point strictly to localhost/127.0.0.1."}), 400
+        data["browser_cdp_url"] = clean_cdp
     for secret_key in ("remote_token", "pexels_api_key", "unsplash_api_key"):
         if secret_key in data:
             val = str(data.pop(secret_key) or "").strip()

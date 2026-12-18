@@ -62,6 +62,8 @@ class HardwareMonitor:
         self._static_info: dict[str, Any] | None = None
         self._last_gpu_snapshot: dict[str, Any] = {}
         self._last_gpu_ts: float = 0.0
+        self._last_es_snapshot: tuple[str, bool, str] | None = None
+        self._last_es_ts: float = 0.0
         self._last_storage_snapshot: dict[str, Any] = {}
         self._last_storage_ts: float = 0.0
         # Prime psutil cpu_percent non-blocking baseline
@@ -283,25 +285,93 @@ class HardwareMonitor:
                             pass
             except OSError:
                 pass
-        logs_bytes = _dir_size_bytes(LOGS_DIR) + _dir_size_bytes(PROJECT_DIR / "memory" / "logs")
-        cache_bytes = _dir_size_bytes(CACHE_DIR)
-        temp_bytes = _dir_size_bytes(TEMP_DIR)
-        screenshots_bytes = _dir_size_bytes(SCREENSHOT_TEMP_DIR)
-        artifacts_bytes = _dir_size_bytes(ARTIFACTS_DIR)
-        workspace_bytes = _dir_size_bytes(WORKSPACE_DIR)
-        rollback_bytes = _dir_size_bytes(ROLLBACK_DIR)
-        ollama_bytes = _dir_size_bytes(Path.home() / ".ollama")
+        browser_cache_roots = {
+            os.path.normcase(os.path.normpath(str(d)))
+            for d in (
+                BROWSER_PROFILE_DIR / "Default" / "Cache",
+                BROWSER_PROFILE_DIR / "Default" / "Code Cache",
+                BROWSER_PROFILE_DIR / "Default" / "GPUCache",
+                BROWSER_PROFILE_DIR / "GraphiteDawnCache",
+                BROWSER_PROFILE_DIR / "GrShaderCache",
+                BROWSER_PROFILE_DIR / "ShaderCache",
+            )
+        }
+        norm_targets = {
+            "logs": os.path.normcase(os.path.normpath(str(LOGS_DIR))),
+            "cache": os.path.normcase(os.path.normpath(str(CACHE_DIR))),
+            "temp": os.path.normcase(os.path.normpath(str(TEMP_DIR))),
+            "screenshots": os.path.normcase(os.path.normpath(str(SCREENSHOT_TEMP_DIR))),
+            "artifacts": os.path.normcase(os.path.normpath(str(ARTIFACTS_DIR))),
+            "workspace": os.path.normcase(os.path.normpath(str(WORKSPACE_DIR))),
+            "rollback": os.path.normcase(os.path.normpath(str(ROLLBACK_DIR))),
+            "browser": os.path.normcase(os.path.normpath(str(BROWSER_PROFILE_DIR))),
+        }
+        app_sub_bytes = {k: 0 for k in norm_targets}
+        browser_cache_bytes = 0
+        app_data_bytes = 0
+        app_data_root_norm = os.path.normcase(os.path.normpath(str(APP_DATA_DIR)))
 
-        browser_cache_dirs = (
-            BROWSER_PROFILE_DIR / "Default" / "Cache",
-            BROWSER_PROFILE_DIR / "Default" / "Code Cache",
-            BROWSER_PROFILE_DIR / "Default" / "GPUCache",
-            BROWSER_PROFILE_DIR / "GraphiteDawnCache",
-            BROWSER_PROFILE_DIR / "GrShaderCache",
-            BROWSER_PROFILE_DIR / "ShaderCache",
-        )
-        browser_cache_bytes = sum(_dir_size_bytes(d) for d in browser_cache_dirs)
-        browser_profile_bytes = _dir_size_bytes(BROWSER_PROFILE_DIR)
+        def _walk_app_tree(root_dir: Path, forced_bucket: str | None = None) -> int:
+            if not root_dir.exists():
+                return 0
+            root_total = 0
+            stack = [str(root_dir)]
+            while stack:
+                cur = stack.pop()
+                cur_norm = os.path.normcase(os.path.normpath(cur))
+                in_bcache = any(
+                    cur_norm == r or cur_norm.startswith(r + os.sep) for r in browser_cache_roots
+                )
+                bucket = forced_bucket
+                if bucket is None:
+                    for b_name, b_root in norm_targets.items():
+                        if cur_norm == b_root or cur_norm.startswith(b_root + os.sep):
+                            bucket = b_name
+                            break
+                try:
+                    with os.scandir(cur) as it:
+                        for entry in it:
+                            try:
+                                if entry.is_dir(follow_symlinks=False):
+                                    stack.append(entry.path)
+                                else:
+                                    sz = entry.stat(follow_symlinks=False).st_size
+                                    root_total += sz
+                                    if bucket:
+                                        app_sub_bytes[bucket] += sz
+                                    if in_bcache:
+                                        nonlocal browser_cache_bytes
+                                        browser_cache_bytes += sz
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+            return root_total
+
+        app_data_bytes = _walk_app_tree(APP_DATA_DIR)
+        for _bname, _bpath in (
+            ("logs", LOGS_DIR),
+            ("cache", CACHE_DIR),
+            ("temp", TEMP_DIR),
+            ("screenshots", SCREENSHOT_TEMP_DIR),
+            ("artifacts", ARTIFACTS_DIR),
+            ("workspace", WORKSPACE_DIR),
+            ("rollback", ROLLBACK_DIR),
+            ("browser", BROWSER_PROFILE_DIR),
+        ):
+            _bnorm = os.path.normcase(os.path.normpath(str(_bpath)))
+            if _bnorm != app_data_root_norm and not _bnorm.startswith(app_data_root_norm + os.sep):
+                app_sub_bytes[_bname] += _walk_app_tree(_bpath, forced_bucket=_bname)
+
+        logs_bytes = app_sub_bytes["logs"] + _dir_size_bytes(PROJECT_DIR / "memory" / "logs")
+        cache_bytes = app_sub_bytes["cache"]
+        temp_bytes = app_sub_bytes["temp"]
+        screenshots_bytes = app_sub_bytes["screenshots"]
+        artifacts_bytes = app_sub_bytes["artifacts"]
+        workspace_bytes = app_sub_bytes["workspace"]
+        rollback_bytes = app_sub_bytes["rollback"]
+        browser_profile_bytes = app_sub_bytes["browser"]
+        ollama_bytes = _dir_size_bytes(Path.home() / ".ollama")
 
         reclaimable_bytes = cache_bytes + temp_bytes + browser_cache_bytes + pycache_bytes
 
@@ -324,7 +394,7 @@ class HardwareMonitor:
             "rollback_mb": _mb(rollback_bytes),
             "ollama_models_gb": round(ollama_bytes / (1024**3), 3),
             "reclaimable_mb": _mb(reclaimable_bytes),
-            "total_app_mb": _mb(app_code_bytes + dist_build_bytes + venv_bytes + _dir_size_bytes(APP_DATA_DIR)),
+            "total_app_mb": _mb(app_code_bytes + dist_build_bytes + venv_bytes + app_data_bytes),
         }
 
         with self._lock:
@@ -337,6 +407,7 @@ class HardwareMonitor:
         *,
         inference_diagnostics: dict[str, Any] | None = None,
         cdp_enabled: bool = False,
+        force_refresh: bool = False,
     ) -> dict[str, Any]:
         """
         ARIA Doctor: Inspect live local-first runtime availability for all 5 peak-efficiency
@@ -351,12 +422,12 @@ class HardwareMonitor:
 
         # 1. Native Rust Browser (`agent-browser` -> Playwright fallback)
         ab_drv = AgentBrowserDriver(cdp_enabled=cdp_enabled)
-        ab_health = ab_drv.check_health(force_refresh=True)
+        ab_health = ab_drv.check_health(force_refresh=force_refresh)
         ab_active = bool(ab_health.get("installed") and ab_health.get("healthy"))
 
         # 2. Native Rust Desktop (`agent-desktop` -> pywinauto fallback)
         ad_drv = AgentDesktopDriver()
-        ad_health = ad_drv.check_health(force_refresh=True)
+        ad_health = ad_drv.check_health(force_refresh=force_refresh)
         ad_active = bool(ad_health.get("installed") and ad_health.get("healthy"))
 
         # 3. Fast Zero-Browser Web Reader (`trafilatura` -> BS4 fallback)
@@ -376,26 +447,32 @@ class HardwareMonitor:
         if not lifecycle_manager.everything_enabled:
             es_note = "Disabled by user setting (pure Python os.scandir active; zero extra RAM)"
         else:
-            es_note = "Not installed (Python os.scandir fallback active)"
-            if es_bin:
-                try:
-                    proc = subprocess.run(
-                        [es_bin, "-n", "1", "*.ini"],
-                        capture_output=True,
-                        text=True,
-                        timeout=2.0,
-                        shell=False,
-                        creationflags=(0x08000000 if os.name == "nt" else 0),
-                    )
-                    es_reachable = proc.returncode == 0
-                    if es_reachable:
-                        es_note = f"Ready ({es_bin})"
-                    elif lifecycle_manager.manage_everything_lifecycle and FileManagerTool._find_everything_gui_binary(es_bin):
-                        es_note = f"Idle / On-Demand ({es_bin}; starts lazily on search)"
-                    else:
-                        es_note = f"Installed at {es_bin}, Everything service not reachable (os.scandir fallback active)"
-                except Exception as exc:
-                    es_note = f"Installed at {es_bin}, IPC check error ({exc}); using os.scandir"
+            now_es = time.monotonic()
+            if (not force_refresh) and self._last_es_snapshot and (now_es - self._last_es_ts) < 15.0:
+                es_bin, es_reachable, es_note = self._last_es_snapshot
+            else:
+                es_note = "Not installed (Python os.scandir fallback active)"
+                if es_bin:
+                    try:
+                        proc = subprocess.run(
+                            [es_bin, "-n", "1", "*.ini"],
+                            capture_output=True,
+                            text=True,
+                            timeout=2.0,
+                            shell=False,
+                            creationflags=(0x08000000 if os.name == "nt" else 0),
+                        )
+                        es_reachable = proc.returncode == 0
+                        if es_reachable:
+                            es_note = f"Ready ({es_bin})"
+                        elif lifecycle_manager.manage_everything_lifecycle and FileManagerTool._find_everything_gui_binary(es_bin):
+                            es_note = f"Idle / On-Demand ({es_bin}; starts lazily on search)"
+                        else:
+                            es_note = f"Installed at {es_bin}, Everything service not reachable (os.scandir fallback active)"
+                    except Exception as exc:
+                        es_note = f"Installed at {es_bin}, IPC check error ({exc}); using os.scandir"
+                self._last_es_snapshot = (es_bin or "", es_reachable, es_note)
+                self._last_es_ts = now_es
 
         # 5. On-demand 2B Visual GUI Grounding (`MAI-UI-2B`, keep_alive=0 -> Set-of-Mark fallback)
         mai_info = (inference_diagnostics or {}).get("mai_ui_2b") if isinstance(inference_diagnostics, dict) else None

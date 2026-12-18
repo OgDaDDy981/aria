@@ -95,8 +95,8 @@ class RecoveryEngine:
     ) -> bool:
         """True when retrying blindly could duplicate a consequential side effect (send/submit/delete/move)."""
         fclass = classify_failure(error)
-        # Confirmed pre-commit failures (missing target before clicking, schema mismatch, offline service)
-        if fclass in ("locator_or_target_missing", "schema_error", "service_offline", "ambiguous_target", "permission", "authentication_required", "cancelled"):
+        # Confirmed pre-commit failures (missing target before clicking, schema mismatch, offline service, locked target file)
+        if fclass in ("locator_or_target_missing", "schema_error", "service_offline", "ambiguous_target", "permission", "authentication_required", "cancelled", "file_locked"):
             return False
 
         effect_cat = str(

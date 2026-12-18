@@ -26,6 +26,7 @@ from memory.logger import logger
 from safety.security import SideEffectCategory
 from tools.agent_desktop_driver import AgentDesktopDriver
 from tools.registry import ToolResult
+from tools import win_pointer
 from tools.window_patterns import APP_REGISTRY, TITLE_PATTERNS, find_window_by_pattern, force_activate_window
 
 APP_CACHE_FILE = CACHE_DIR / "app_paths.json"
@@ -51,6 +52,9 @@ class DesktopAutomationTool:
         "close_app": {"read_only": False, "effect_category": SideEffectCategory.PROCESS_CONTROL, "safe_to_retry": False, "idempotent": False, "required_params": ["app_name"]},
         "click_control": {"read_only": False, "effect_category": SideEffectCategory.AMBIGUOUS_INTERACTIVE, "safe_to_retry": False, "idempotent": False, "any_of_params": [["control_id", "control_name", "som_index"]]},
         "click_ref": {"read_only": False, "effect_category": SideEffectCategory.AMBIGUOUS_INTERACTIVE, "safe_to_retry": False, "idempotent": False, "any_of_params": [["control_id", "control_name", "som_index"]]},
+        "hover": {"read_only": True, "effect_category": SideEffectCategory.READ_ONLY, "safe_to_retry": True, "idempotent": True},
+        "drag": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "safe_to_retry": False, "idempotent": False},
+        "scroll": {"read_only": True, "effect_category": SideEffectCategory.READ_ONLY, "safe_to_retry": True, "idempotent": True},
         "som_click": {"read_only": False, "effect_category": SideEffectCategory.AMBIGUOUS_INTERACTIVE, "safe_to_retry": False, "idempotent": False, "required_params": ["som_index"]},
         "type_text": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "safe_to_retry": False, "idempotent": False, "required_params": ["content"]},
         "type_and_submit": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "safe_to_retry": False, "idempotent": False, "required_params": ["content"]},
@@ -67,17 +71,24 @@ class DesktopAutomationTool:
                 "enum": [
                     "open_app", "close_app", "list_windows", "focus_window",
                     "arrange_window", "inspect_controls", "click_ref", "click_control",
+                    "hover", "drag", "scroll",
                     "som_inspect", "som_click",
                     "type_text", "type_and_submit", "shortcut", "dismiss_dialog",
                     "capture_and_read", "whatsapp_message",
                 ],
                 "description": "Desktop action.",
             },
-            "app_name": {"type": "string", "description": "App name (notepad, calc, winword, chrome)."},
-            "ref": {"type": "string", "description": "Numbered UIA control ref ('c1', '@e1', etc.)."},
-            "control_id": {"type": "string", "description": "Numbered control ref from inspect_controls (e.g. 'c1')."},
-            "control_name": {"type": "string", "description": "UIA control name or ref."},
-            "som_index": {"type": "integer", "description": "Set-of-Mark target index (#N) from som_inspect."},
+            "app_name": {"type": "string", "description": "App name (notepad, calc, chrome)."},
+            "ref": {"type": "string", "description": "Control ref ('c1', '@e1')."},
+            "control_id": {"type": "string", "description": "Control ref ('c1')."},
+            "control_name": {"type": "string", "description": "Control name or ref."},
+            "target_ref": {"type": "string", "description": "Drag destination ref."},
+            "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+            "amount": {"type": "integer"},
+            "x": {"type": "integer"},
+            "y": {"type": "integer"},
+            "interaction_mode": {"type": "string", "enum": ["auto", "physical", "semantic"]},
+            "som_index": {"type": "integer", "description": "SoM target index."},
             "content": {"type": "string", "description": "Text to type/paste."},
             "shortcut": {"type": "string", "description": "Shortcut (e.g. 'ctrl+s')."},
             "arrangement": {"type": "string", "enum": ["maximize", "minimize", "restore", "left", "right"]},
@@ -131,6 +142,18 @@ class DesktopAutomationTool:
         except Exception:
             pass
 
+    @staticmethod
+    def _allow_physical_desktop(params: dict[str, Any]) -> bool:
+        tmeta = params.get("_trusted_meta") or {}
+        if str(tmeta.get("execution_mode") or "").lower().strip() == "background":
+            return False
+        if tmeta.get("allow_physical_input") is False:
+            return False
+        imode = str(params.get("interaction_mode") or "auto").lower().strip()
+        if imode in ("semantic", "semantic_uia", "uia_only"):
+            return False
+        return True
+
     def execute(self, params: dict[str, Any]) -> ToolResult:
         action = str(params.get("action") or "open_app").lower().strip()
         dispatch = {
@@ -142,6 +165,9 @@ class DesktopAutomationTool:
             "inspect_controls": self._inspect_controls,
             "click_ref": self._click_ref,
             "click_control": self._click_control,
+            "hover": self._hover,
+            "drag": self._drag,
+            "scroll": self._scroll,
             "som_inspect": self._som_inspect,
             "som_click": self._som_click,
             "type_text": self._type_text,
@@ -230,9 +256,12 @@ class DesktopAutomationTool:
         if not is_protocol and self._should_use_agent_desktop(params):
             drv = self._get_agent_desktop()
             assert drv is not None
-            ad_res = drv.launch(app_name)
+            ad_res = drv.launch(app_name, activate=True, headed=True)
             if ad_res.get("success"):
                 obs_state = self._capture_desktop_state_ad(drv, app_name)
+                if not obs_state.get("success"):
+                    time.sleep(0.55)
+                    obs_state = self._capture_desktop_state_ad(drv, app_name)
                 ctrl_block = obs_state["controls_text"]
                 return ToolResult(
                     success=True,
@@ -243,14 +272,16 @@ class DesktopAutomationTool:
                         "process_active": True,
                         "changed": True,
                         "state_changed": True,
+                        "window_id": obs_state.get("window_id", ""),
+                        "window_title": obs_state.get("window_title", ""),
                         "snapshot_id": obs_state["snapshot_id"],
                         "controls": obs_state["controls"],
                         "elements": obs_state["elements"],
                         "labeled_control_count": obs_state["labeled_count"],
                         "evidence_level": "app_state_achieved",
                     },
-                    context_updates={"last_app_name": app_name},
-                    verified=True,
+                    context_updates={"last_app_name": app_name, "last_app_window_title": obs_state.get("window_title", "")},
+                    verified=bool(obs_state.get("success") or find_window_by_pattern(app_name) is not None),
                     verification_summary=f"Launched '{app_name}' via agent-desktop.",
                 )
             if ad_res.get("policy_denied"):
@@ -333,12 +364,20 @@ class DesktopAutomationTool:
             return ToolResult(success=False, error="app_name is required.")
         exe = APP_REGISTRY.get(app_name.lower(), app_name)
         target_stem = Path(exe).stem.lower().rstrip(":")
+        ad_closed = False
+        if self._should_use_agent_desktop(params):
+            drv = self._get_agent_desktop()
+            if drv is not None:
+                res_c = drv.close_app(app_name, force=bool(params.get("force")))
+                ad_closed = bool(res_c.get("success"))
+                if ad_closed:
+                    time.sleep(0.25)
 
         terminated_procs = []
         for p in psutil.process_iter(["pid", "name"]):
             try:
                 pname = (p.info["name"] or "").lower()
-                if target_stem and target_stem in pname:
+                if (target_stem and target_stem in pname) or (len(app_name) >= 3 and app_name.lower() in pname):
                     p.terminate()
                     terminated_procs.append(p)
             except Exception:
@@ -349,6 +388,13 @@ class DesktopAutomationTool:
                 success=True,
                 output=f"Closed {len(terminated_procs)} process(es) for '{app_name}'.",
                 data={"terminated": len(terminated_procs), "evidence_level": "consequential_completed"},
+                verified=True,
+            )
+        if ad_closed:
+            return ToolResult(
+                success=True,
+                output=f"Closed '{app_name}' gracefully via agent-desktop.",
+                data={"terminated": 1, "backend": "agent-desktop", "evidence_level": "consequential_completed"},
                 verified=True,
             )
         return ToolResult(success=False, error=f"No running process found matching '{app_name}'.")
@@ -393,6 +439,19 @@ class DesktopAutomationTool:
         app_name = str(params.get("app_name") or "").strip()
         if not app_name:
             return ToolResult(success=False, error="app_name is required.")
+        if self._should_use_agent_desktop(params):
+            drv = self._get_agent_desktop()
+            if drv is not None:
+                fw = drv.focus_window(app_name=app_name, headed=True)
+                if fw.get("success"):
+                    resolved = drv.resolve_window(app_name) or {}
+                    title = str(resolved.get("title") or app_name)
+                    return ToolResult(
+                        success=True,
+                        output=f"Focused window: '{title}'",
+                        data={"window_title": title, "window_id": resolved.get("id", ""), "backend": "agent-desktop", "state_changed": True, "evidence_level": "app_state_achieved"},
+                        verified=True,
+                    )
         w = find_window_by_pattern(app_name)
         if not w:
             return ToolResult(success=False, error=f"Window for '{app_name}' not found.")
@@ -403,6 +462,141 @@ class DesktopAutomationTool:
             data={"window_title": w.title, "state_changed": bool(ok), "evidence_level": "app_state_achieved" if ok else "input_issued"},
             verified=bool(ok),
         )
+
+    def _hover(self, params: dict[str, Any]) -> ToolResult:
+        app_name = str(params.get("app_name") or "").strip()
+        raw_ref = str(params.get("control_id") or params.get("ref") or "").strip().strip("[]").lstrip("@")
+        ctrl_id = raw_ref.split(":")[-1] if ":" in raw_ref else raw_ref
+        cached = self._last_controls.get(ctrl_id) if ctrl_id else None
+        tx = params.get("x")
+        ty = params.get("y")
+        if (tx is None or ty is None) and cached and isinstance(cached.get("center"), (list, tuple)) and len(cached["center"]) >= 2:
+            tx, ty = int(cached["center"][0]), int(cached["center"][1])
+        allow_phys = self._allow_physical_desktop(params)
+        if app_name:
+            w = find_window_by_pattern(app_name)
+            if w and allow_phys and not self._verify_foreground_window(w):
+                return ToolResult(success=False, error=f"Could not focus '{app_name}' before hover.")
+        if allow_phys and tx is not None and ty is not None:
+            ok_mv, cur_meta = self._smooth_move_cursor(int(tx), int(ty), duration=0.22, steps=12)
+            if not ok_mv:
+                return ToolResult(success=False, error="Cancelled during desktop hover movement.", data={"cursor_action": cur_meta})
+            return ToolResult(
+                success=True,
+                output=f"Hovered cursor @({tx},{ty}) over '{(cached or {}).get('name') or app_name or 'target'}'.",
+                data={
+                    "control_id": ctrl_id,
+                    "interaction_mode": "physical_win32",
+                    "os_cursor_moved": bool(cur_meta.get("os_cursor_moved")),
+                    "os_cursor_verified": bool(cur_meta.get("os_cursor_verified")),
+                    "cursor_action": cur_meta,
+                },
+                verified=bool(cur_meta.get("os_cursor_verified") or cur_meta.get("moved")),
+            )
+        if self._should_use_agent_desktop(params) and ctrl_id:
+            drv = self._get_agent_desktop()
+            assert drv is not None
+            ad_ref = str((cached or {}).get("agent_ref") or f"@{ctrl_id}")
+            hv = drv.hover(ad_ref, headed=allow_phys)
+            return ToolResult(
+                success=bool(hv.get("success")),
+                output=f"Hovered [{ad_ref}] via agent-desktop." if hv.get("success") else "",
+                error=str(hv.get("error") or ""),
+                data={"control_id": ctrl_id, "os_cursor_moved": bool(allow_phys and hv.get("success")), "interaction_mode": "physical_win32" if allow_phys else "semantic_uia"},
+                verified=bool(hv.get("success")),
+            )
+        return ToolResult(success=False, error="Provide control_id or x,y coordinates for hover.")
+
+    def _drag(self, params: dict[str, Any]) -> ToolResult:
+        if self._cancel_event and self._cancel_event.is_set():
+            return ToolResult(success=False, error="Cancelled before drag.")
+        app_name = str(params.get("app_name") or "").strip()
+        src_id = str(params.get("control_id") or params.get("ref") or "").strip().strip("[]").lstrip("@").split(":")[-1]
+        dst_id = str(params.get("target_ref") or "").strip().strip("[]").lstrip("@").split(":")[-1]
+        src_meta = self._last_controls.get(src_id) if src_id else None
+        dst_meta = self._last_controls.get(dst_id) if dst_id else None
+        sx = params.get("from_x", (src_meta or {}).get("center", [None, None])[0] if isinstance((src_meta or {}).get("center"), (list, tuple)) else None)
+        sy = params.get("from_y", (src_meta or {}).get("center", [None, None])[1] if isinstance((src_meta or {}).get("center"), (list, tuple)) else None)
+        dx = params.get("x", (dst_meta or {}).get("center", [None, None])[0] if isinstance((dst_meta or {}).get("center"), (list, tuple)) else None)
+        dy = params.get("y", (dst_meta or {}).get("center", [None, None])[1] if isinstance((dst_meta or {}).get("center"), (list, tuple)) else None)
+        if app_name:
+            w = find_window_by_pattern(app_name)
+            if not w:
+                return ToolResult(success=False, error=f"Window '{app_name}' not found for drag.")
+            if not self._verify_foreground_window(w):
+                return ToolResult(success=False, error=f"Could not verify foreground focus on '{w.title}' before drag.")
+        if sx is not None and sy is not None and dx is not None and dy is not None:
+            ok_d, meta = win_pointer.drag_os_cursor(
+                int(sx), int(sy), int(dx), int(dy),
+                duration=0.35,
+                cancel_event=self._cancel_event,
+                pause_event=self._pause_event,
+            )
+            return ToolResult(
+                success=ok_d,
+                output=f"Dragged cursor from ({sx},{sy}) to ({dx},{dy})." if ok_d else "",
+                error="" if ok_d else str(meta.get("aborted") or "Drag failed."),
+                data={"interaction_mode": "physical_win32", "os_cursor_moved": ok_d, "cursor_action": meta, "state_changed": ok_d},
+                verified=ok_d,
+            )
+        if self._should_use_agent_desktop(params) and src_id and dst_id:
+            drv = self._get_agent_desktop()
+            assert drv is not None
+            dr = drv.drag(
+                from_ref=str((src_meta or {}).get("agent_ref") or f"@{src_id}"),
+                to_ref=str((dst_meta or {}).get("agent_ref") or f"@{dst_id}"),
+                headed=True,
+            )
+            return ToolResult(
+                success=bool(dr.get("success")),
+                output=f"Dragged [{src_id}] -> [{dst_id}] via agent-desktop." if dr.get("success") else "",
+                error=str(dr.get("error") or ""),
+                data={"backend": "agent-desktop", "state_changed": bool(dr.get("success")), "os_cursor_moved": bool(dr.get("success")), "interaction_mode": "physical_win32"},
+                verified=bool(dr.get("success")),
+            )
+        return ToolResult(success=False, error="Provide valid source and target controls/coordinates for drag.")
+
+    def _scroll(self, params: dict[str, Any]) -> ToolResult:
+        if self._cancel_event and self._cancel_event.is_set():
+            return ToolResult(success=False, error="Cancelled before scroll.")
+        app_name = str(params.get("app_name") or "").strip()
+        direction = str(params.get("direction") or "down").lower().strip()
+        amount = max(1, min(20, int(params.get("amount") or 5)))
+        tx = params.get("x")
+        ty = params.get("y")
+        if (tx is None or ty is None) and app_name:
+            w = find_window_by_pattern(app_name)
+            if not w:
+                return ToolResult(success=False, error=f"Window '{app_name}' not found for scroll.")
+            if not self._verify_foreground_window(w):
+                return ToolResult(success=False, error=f"Could not verify foreground focus on '{w.title}' before scroll.")
+            tx = int(getattr(w, "left", 0) + max(40, getattr(w, "width", 400) // 2))
+            ty = int(getattr(w, "top", 0) + max(40, getattr(w, "height", 400) // 2))
+        if tx is None or ty is None:
+            tx, ty = win_pointer.get_os_cursor_pos()
+        dy_val = amount if direction == "up" else (-amount if direction == "down" else 0)
+        dx_val = -amount if direction == "left" else (amount if direction == "right" else 0)
+        if self._should_use_agent_desktop(params):
+            drv = self._get_agent_desktop()
+            assert drv is not None
+            rs = drv.scroll(int(tx), int(ty), dy=dy_val, dx=dx_val, headed=True)
+            if rs.get("success"):
+                post = self._capture_desktop_state_ad(drv, app_name) if app_name else {"controls": [], "elements": [], "controls_text": "", "changed": True}
+                return ToolResult(
+                    success=True,
+                    output=f"Scrolled {direction} ({amount} lines) @({tx},{ty})." + (f"\n{post['controls_text']}" if post.get("controls_text") else ""),
+                    data={"direction": direction, "x": int(tx), "y": int(ty), "backend": "agent-desktop", "state_changed": True, "controls": post.get("controls", []), "elements": post.get("elements", [])},
+                    verified=True,
+                )
+        try:
+            import pyautogui
+            ok_mv, cur_meta = self._smooth_move_cursor(int(tx), int(ty), duration=0.18, steps=10)
+            if not ok_mv:
+                return ToolResult(success=False, error="Cancelled during scroll cursor positioning.")
+            pyautogui.scroll(dy_val * 120 if dy_val else 0)
+            return ToolResult(success=True, output=f"Scrolled {direction} ({amount} ticks) @({tx},{ty}).", data={"direction": direction, "cursor_action": cur_meta, "state_changed": True}, verified=True)
+        except Exception as e:
+            return ToolResult(success=False, error=f"Desktop scroll failed: {e}")
 
     def _arrange_window(self, params: dict[str, Any]) -> ToolResult:
         app_name = str(params.get("app_name") or "").strip()
@@ -531,52 +725,17 @@ class DesktopAutomationTool:
         steps: int = 16,
     ) -> tuple[bool, dict[str, Any]]:
         """
-        Smoothly glide the OS cursor along an interpolated trajectory (duration ~0.25-0.4s)
+        Smoothly glide the OS cursor along an interpolated trajectory (duration ~0.22-0.42s)
         while honoring Emergency Stop (_cancel_event) and Pause (_pause_event) at every step.
         """
-        if self._cancel_event and self._cancel_event.is_set():
-            return False, {"moved": False, "aborted": "cancelled"}
-
-        import pyautogui
-
-        dur = max(0.22, min(0.42, float(duration or 0.28)))
-        n_steps = max(10, min(24, int(steps or 16)))
-        try:
-            pos = pyautogui.position()
-            sx, sy = int(pos[0]), int(pos[1])
-        except Exception:
-            sx, sy = int(tx), int(ty)
-
-        prev_pause = getattr(pyautogui, "PAUSE", 0.1)
-        try:
-            pyautogui.PAUSE = 0.0
-            dt = dur / float(n_steps)
-            for idx in range(1, n_steps + 1):
-                if self._cancel_event and self._cancel_event.is_set():
-                    return False, {"moved": False, "aborted": "cancelled", "step": idx}
-                while self._pause_event and self._pause_event.is_set():
-                    if self._cancel_event and self._cancel_event.is_set():
-                        return False, {"moved": False, "aborted": "cancelled", "step": idx}
-                    time.sleep(0.04)
-                t = idx / float(n_steps)
-                ease = 1.0 - (1.0 - t) * (1.0 - t)
-                ix = int(round(sx + (tx - sx) * ease))
-                iy = int(round(sy + (ty - sy) * ease))
-                pyautogui.moveTo(ix, iy)
-                time.sleep(dt)
-        finally:
-            try:
-                pyautogui.PAUSE = prev_pause
-            except Exception:
-                pass
-
-        return True, {
-            "moved": True,
-            "steps": n_steps,
-            "duration_ms": int(dur * 1000),
-            "from": [sx, sy],
-            "to": [int(tx), int(ty)],
-        }
+        return win_pointer.move_os_cursor_smooth(
+            int(tx),
+            int(ty),
+            duration=duration,
+            steps=steps,
+            cancel_event=self._cancel_event,
+            pause_event=self._pause_event,
+        )
 
     @staticmethod
     def _detect_visual_candidate_boxes(img: Any, *, max_boxes: int = 18) -> list[dict[str, Any]]:
@@ -655,7 +814,7 @@ class DesktopAutomationTool:
         self._last_controls = {}
         controls: list[str] = []
         sig_items: list[tuple[str, str, str]] = []
-        for el in elems[:36]:
+        for el in elems[:48]:
             cid = str(el.get("id") or "")
             ctype = str(el.get("control_type") or "Control")
             label = str(el.get("name") or "")
@@ -679,7 +838,10 @@ class DesktopAutomationTool:
             "fallback_needed": False,
             "error": "",
             "snapshot_id": str(snap.get("snapshot_id") or ""),
-            "elements": elems[:36],
+            "window_id": str(snap.get("window_id") or ""),
+            "resolved_app_name": str(snap.get("resolved_app_name") or app_name),
+            "window_title": str(snap.get("window_title") or ""),
+            "elements": elems[:48],
             "controls": controls,
             "labeled_count": labeled_cnt,
             "changed": changed,
@@ -863,6 +1025,8 @@ class DesktopAutomationTool:
                 ctrl_id = maybe_id
 
         cached_meta = self._last_controls.get(ctrl_id) if ctrl_id else None
+        allow_phys = self._allow_physical_desktop(params)
+        imode_req = str(params.get("interaction_mode") or "auto").lower().strip()
         if self._should_use_agent_desktop(params) and (
             (cached_meta and cached_meta.get("backend") == "agent-desktop")
             or (cached_meta is None and ctrl_id and re.fullmatch(r"(?:e|c)\d+", ctrl_id))
@@ -870,25 +1034,32 @@ class DesktopAutomationTool:
             drv = self._get_agent_desktop()
             assert drv is not None
             ad_ref = str((cached_meta or {}).get("agent_ref") or (f"@{raw_ref}" if ":" in raw_ref else f"@{ctrl_id}"))
+            cname = str((cached_meta or {}).get("name") or ctrl or ctrl_id)
+            eff_app = app_name or str((cached_meta or {}).get("app_name") or "")
+            center = (cached_meta or {}).get("center")
+            has_center = isinstance(center, (list, tuple)) and len(center) >= 2
             prev_sig = tuple(
                 (k, str(v.get("control_type") or ""), str(v.get("name") or ""))
                 for k, v in list(self._last_controls.items())[:36]
             ) if self._last_controls else None
-            ad_click = drv.click(ad_ref, headed=True)
-            if ad_click.get("policy_denied"):
-                return ToolResult(
-                    success=False,
-                    error=str(ad_click.get("error") or "UIPI access denied clicking elevated window."),
-                    data={"policy_denied": True, "backend": "agent-desktop", "evidence_level": "none"},
-                )
-            if ad_click.get("success"):
-                cname = str((cached_meta or {}).get("name") or ctrl or ctrl_id)
-                eff_app = app_name or str((cached_meta or {}).get("app_name") or "")
+
+            gw_fg = find_window_by_pattern(eff_app) if eff_app else None
+            fg_ready = bool(gw_fg and self._verify_foreground_window(gw_fg, timeout=0.9))
+            if allow_phys and has_center and fg_ready and imode_req not in ("semantic", "semantic_uia", "uia_only"):
+                drv.focus_window(app_name=eff_app, headed=True)
+                ok_mv, cur_meta = self._smooth_move_cursor(int(center[0]), int(center[1]), duration=0.24, steps=14)
+                if not ok_mv:
+                    return ToolResult(success=False, error="Cancelled during desktop cursor movement.", data={"cursor_action": cur_meta, "os_cursor_moved": False})
+                ok_clk = win_pointer.click_os_cursor()
+                if not ok_clk:
+                    return ToolResult(success=False, error="Physical OS click failed.", data={"cursor_action": cur_meta})
+                time.sleep(0.18)
                 post = self._capture_desktop_state_ad(drv, eff_app, prev_sig=prev_sig) if eff_app else {
-                    "changed": True, "snapshot_id": "", "controls": [], "elements": [], "controls_text": ""
+                    "success": False, "changed": False, "snapshot_id": "", "controls": [], "elements": [], "controls_text": ""
                 }
-                changed = bool(post.get("changed", True))
-                out_msg = f"Clicked [{ad_ref}] '{cname}' via agent-desktop (changed={changed})."
+                changed = bool(post.get("changed", False))
+                ev = "app_state_achieved" if changed else "input_issued"
+                out_msg = f"Physically clicked [{ad_ref}] '{cname}' @({center[0]},{center[1]}) (os_cursor_verified={cur_meta.get('os_cursor_verified')}, changed={changed})."
                 if post.get("controls_text"):
                     out_msg += f"\n{post['controls_text']}"
                 return ToolResult(
@@ -899,6 +1070,54 @@ class DesktopAutomationTool:
                         "target_ref": ad_ref,
                         "control_name": cname,
                         "backend": "agent-desktop",
+                        "interaction_mode": "physical_win32",
+                        "os_cursor_moved": bool(cur_meta.get("os_cursor_moved")),
+                        "os_cursor_verified": bool(cur_meta.get("os_cursor_verified")),
+                        "cursor_action": cur_meta,
+                        "changed": changed,
+                        "state_changed": changed,
+                        "snapshot_id": post.get("snapshot_id", ""),
+                        "controls": post.get("controls", []),
+                        "elements": post.get("elements", []),
+                        "evidence_level": ev,
+                    },
+                    verified=bool(changed) if post.get("success") else bool(cur_meta.get("os_cursor_verified")),
+                )
+
+            ad_click = drv.click(ad_ref, headed=allow_phys)
+            if ad_click.get("policy_denied"):
+                return ToolResult(
+                    success=False,
+                    error=str(ad_click.get("error") or "UIPI access denied clicking elevated window."),
+                    data={"policy_denied": True, "backend": "agent-desktop", "evidence_level": "none", "os_cursor_moved": False},
+                )
+            if ad_click.get("success"):
+                post = self._capture_desktop_state_ad(drv, eff_app, prev_sig=prev_sig) if eff_app else {
+                    "success": False, "changed": False, "snapshot_id": "", "controls": [], "elements": [], "controls_text": ""
+                }
+                changed = bool(post.get("changed", False))
+                cur_meta = {
+                    "moved": False,
+                    "os_cursor_moved": False,
+                    "os_cursor_verified": False,
+                    "interaction_mode": "semantic_uia",
+                    "method": "agent-desktop-uia",
+                }
+                out_msg = f"Clicked [{ad_ref}] '{cname}' via semantic UIA (changed={changed})."
+                if post.get("controls_text"):
+                    out_msg += f"\n{post['controls_text']}"
+                return ToolResult(
+                    success=True,
+                    output=out_msg,
+                    data={
+                        "control_id": ctrl_id,
+                        "target_ref": ad_ref,
+                        "control_name": cname,
+                        "backend": "agent-desktop",
+                        "interaction_mode": "semantic_uia",
+                        "os_cursor_moved": False,
+                        "os_cursor_verified": False,
+                        "cursor_action": cur_meta,
                         "changed": changed,
                         "state_changed": changed,
                         "snapshot_id": post.get("snapshot_id", ""),
@@ -906,13 +1125,13 @@ class DesktopAutomationTool:
                         "elements": post.get("elements", []),
                         "evidence_level": "app_state_achieved" if changed else "input_issued",
                     },
-                    verified=True,
+                    verified=bool(changed) if post.get("success") else bool(ad_click.get("success")),
                 )
             if not ad_click.get("fallback_needed"):
                 return ToolResult(
                     success=False,
                     error=str(ad_click.get("error") or f"agent-desktop click failed for {ad_ref}"),
-                    data={"backend": "agent-desktop", "evidence_level": "none"},
+                    data={"backend": "agent-desktop", "evidence_level": "none", "os_cursor_moved": False},
                 )
 
         if ctrl_id and ctrl_id in self._last_controls:
@@ -1073,6 +1292,9 @@ class DesktopAutomationTool:
                     "window_title": after_title,
                     "state_changed": state_changed,
                     "added_controls": added_names[:10],
+                    "interaction_mode": "semantic_uia" if used_invoke else "physical_win32",
+                    "os_cursor_moved": False if used_invoke else bool(cursor_meta.get("os_cursor_moved")),
+                    "os_cursor_verified": False if used_invoke else bool(cursor_meta.get("os_cursor_verified")),
                     "cursor_action": cursor_meta,
                     "evidence_level": "app_state_achieved" if (state_changed or used_invoke or cursor_meta.get("moved")) else "input_issued",
                 },
@@ -1345,10 +1567,24 @@ class DesktopAutomationTool:
             return ToolResult(success=False, error="No content provided to type.")
 
         cached_meta = self._last_controls.get(ctrl_id) if ctrl_id else None
+        if not ctrl_id and self._should_use_agent_desktop(params) and self._last_controls:
+            ad_edits = [
+                (k, v) for k, v in self._last_controls.items()
+                if v.get("backend") == "agent-desktop"
+                and str(v.get("control_type") or "").lower() in ("edit", "textfield", "textbox", "document", "searchbox")
+            ]
+            if control_name:
+                matched_edits = [(k, v) for k, v in ad_edits if control_name.lower() in str(v.get("name") or "").lower()]
+                if len(matched_edits) == 1:
+                    ctrl_id, cached_meta = matched_edits[0]
+            elif len(ad_edits) == 1:
+                ctrl_id, cached_meta = ad_edits[0]
+
         if self._should_use_agent_desktop(params) and ctrl_id:
             drv = self._get_agent_desktop()
             assert drv is not None
             ad_ref = str((cached_meta or {}).get("agent_ref") or (f"@{raw_ref}" if ":" in raw_ref else f"@{ctrl_id}"))
+            allow_phys = self._allow_physical_desktop(params)
             ad_set = drv.set_value(ad_ref, text)
             if ad_set.get("policy_denied"):
                 return ToolResult(
@@ -1356,12 +1592,29 @@ class DesktopAutomationTool:
                     error=str(ad_set.get("error") or "UIPI access denied setting value on elevated window."),
                     data={"policy_denied": True, "backend": "agent-desktop", "evidence_level": "none"},
                 )
+            if not ad_set.get("success"):
+                ad_set = drv.type_text(ad_ref, text, headed=allow_phys)
             if ad_set.get("success"):
                 eff_app = app_name or str((cached_meta or {}).get("app_name") or "")
+                read_ok, read_val = drv.get_prop(ad_ref, prop="value")
+                if not read_ok or not read_val:
+                    read_ok2, read_val2 = drv.get_prop(ad_ref, prop="text")
+                    if read_ok2 and read_val2:
+                        read_ok, read_val = True, read_val2
+                readback_matched = bool(read_ok and (text == read_val or (text.strip() and text.strip() in read_val)))
+                if read_ok and not readback_matched and allow_phys:
+                    drv.type_text(ad_ref, text, headed=allow_phys)
+                    r_ok3, r_val3 = drv.get_prop(ad_ref, prop="value")
+                    if not r_ok3 or not r_val3:
+                        r_ok3, r_val3 = drv.get_prop(ad_ref, prop="text")
+                    if r_ok3:
+                        read_val = r_val3
+                        readback_matched = bool(text == read_val or (text.strip() and text.strip() in read_val))
                 post = self._capture_desktop_state_ad(drv, eff_app) if eff_app else {
                     "snapshot_id": "", "controls": [], "elements": [], "controls_text": ""
                 }
-                out_msg = f"Set value ({len(text)} chars) on [{ad_ref}] via agent-desktop (changed=True)."
+                ev = "input_accepted" if readback_matched else "input_issued"
+                out_msg = f"Set value ({len(text)} chars) on [{ad_ref}] via agent-desktop (readback_matched={readback_matched})."
                 if post.get("controls_text"):
                     out_msg += f"\n{post['controls_text']}"
                 return ToolResult(
@@ -1370,15 +1623,16 @@ class DesktopAutomationTool:
                     data={
                         "backend": "agent-desktop",
                         "target_ref": ad_ref,
-                        "changed": True,
-                        "state_changed": True,
+                        "changed": bool(readback_matched),
+                        "state_changed": bool(readback_matched),
                         "snapshot_id": post.get("snapshot_id", ""),
                         "controls": post.get("controls", []),
                         "elements": post.get("elements", []),
-                        "evidence_level": "input_accepted",
-                        "readback_matched": True,
+                        "evidence_level": ev,
+                        "readback_matched": readback_matched,
+                        "readback_value": read_val if read_ok else "",
                     },
-                    verified=True,
+                    verified=bool(readback_matched),
                 )
 
         # Prefer UIA Edit/Document control when available (never blind found_index=0 across ambiguous edits)

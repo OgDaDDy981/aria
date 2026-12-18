@@ -213,7 +213,7 @@ BLOCKED_PATH_PATTERNS = [
 # Applications permitted for direct desktop launching without elevation
 ALLOWED_COMMANDS = [
     "notepad.exe", "notepad", "mspaint.exe", "mspaint",
-    "calc.exe", "calc", "explorer.exe", "explorer",
+    "calc.exe", "calc", "calculator", "calculator.exe", "calculatorapp.exe", "explorer.exe", "explorer",
     "python", "python3", "code", "code.exe",
     "taskmgr.exe", "taskmgr", "wt.exe", "wt",
     "chrome.exe", "chrome", "msedge.exe", "msedge",

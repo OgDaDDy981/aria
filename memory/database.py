@@ -255,7 +255,22 @@ class AriaDatabase:
                 conn.close()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
+        class _AutoCloseConn(sqlite3.Connection):
+            def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+                try:
+                    return bool(super().__exit__(exc_type, exc_val, exc_tb))
+                finally:
+                    try:
+                        self.close()
+                    except Exception:
+                        pass
+
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=15.0,
+            check_same_thread=False,
+            factory=_AutoCloseConn,
+        )
         conn.row_factory = sqlite3.Row
         if not self._wal_initialized:
             conn.execute("PRAGMA journal_mode=WAL;")

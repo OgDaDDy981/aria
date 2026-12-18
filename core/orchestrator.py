@@ -105,8 +105,9 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
 
 
     def cancel(self, task_id: str | None = None) -> None:
-        self._legacy_cancel.set()
-        self._legacy_pause.clear()
+        if not task_id:
+            self._legacy_cancel.set()
+            self._legacy_pause.clear()
         with self._ctx_lock:
             for tid, ctx in self._contexts.items():
                 if not task_id or tid == task_id:
@@ -115,7 +116,8 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
 
 
     def pause(self, task_id: str | None = None) -> None:
-        self._legacy_pause.set()
+        if not task_id:
+            self._legacy_pause.set()
         with self._ctx_lock:
             for tid, ctx in self._contexts.items():
                 if not task_id or tid == task_id:
@@ -123,8 +125,9 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
 
 
     def resume(self, task_id: str | None = None) -> None:
-        self._legacy_pause.clear()
-        self._takeover_mode = False
+        if not task_id:
+            self._legacy_pause.clear()
+            self._takeover_mode = False
         with self._ctx_lock:
             for tid, ctx in self._contexts.items():
                 if not task_id or tid == task_id:
@@ -133,8 +136,9 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
 
 
     def enable_takeover(self, task_id: str | None = None) -> None:
-        self._takeover_mode = True
-        self._legacy_pause.set()
+        if not task_id:
+            self._takeover_mode = True
+            self._legacy_pause.set()
         with self._ctx_lock:
             for tid, ctx in self._contexts.items():
                 if not task_id or tid == task_id:
@@ -233,16 +237,17 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
         requested_mode: str = "auto",
         extra_context: str = "",
     ) -> ExecutionResult:
-        # Clear legacy standalone flags when launching standalone (no external task_id)
-        if not task_id:
-            self._legacy_cancel.clear()
-            self._legacy_pause.clear()
-            self._takeover_mode = False
+        # Isolate each task with fresh cancel/pause events so prior cancelled tasks never poison new tasks
+        with self._ctx_lock:
+            if not self._contexts:
+                self._legacy_cancel.clear()
+                self._legacy_pause.clear()
+                self._takeover_mode = False
 
         t0 = time.perf_counter()
         attachments = attachments or []
-        effective_cancel = cancel_event or self._legacy_cancel
-        effective_pause = pause_event or self._legacy_pause
+        effective_cancel = cancel_event if cancel_event is not None else threading.Event()
+        effective_pause = pause_event if pause_event is not None else threading.Event()
 
         effective_task_id = task_id or f"anon-{int(t0 * 1000)}"
         ctx = _ExecutionContext(
@@ -294,6 +299,33 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                         pass
 
             emit({"type": "task_stage", "stage": "understanding", "message": "Understanding your request..."})
+            # Zero-latency shortcut for standalone offline math/time commands (avoids heavy DB context scans)
+            if not attachments and not extra_context and not pending_clarification:
+                fast_pre = classify_intent(effective_command, has_attachments=False)
+                if fast_pre.kind in ("deterministic_time", "deterministic_math"):
+                    fast_ctr = build_task_contract(
+                        effective_command,
+                        context_text="",
+                        context_bundle=None,
+                        attachments=[],
+                        inference_manager=self.inference,
+                        requested_mode=requested_mode,
+                    )
+                    if fast_ctr.fast_path.get("kind") in ("deterministic_time", "deterministic_math"):
+                        ans = fast_ctr.fast_path["answer"]
+                        dur = int((time.perf_counter() - t0) * 1000)
+                        emit({"type": "final_answer", "content": ans})
+                        return ExecutionResult(
+                            command=effective_command,
+                            success=True,
+                            summary=ans,
+                            final_output=ans,
+                            total_duration_ms=dur,
+                            timings={"total_ms": dur, "inference_calls": 0},
+                            contract=fast_ctr.to_dict(),
+                            response_mode=fast_ctr.response_mode,
+                        )
+
             context_bundle = db.get_context_bundle(
                 effective_command,
                 conversation_id=conversation_id,
@@ -394,7 +426,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             is_heavy_ctx = (
                 len(effective_attachments) >= 2
                 or len(att_ctx) >= 2800
-                or contract.intent in (IntentCategory.COMBINED_WORKFLOW, IntentCategory.DOCUMENT_CREATION)
+                or contract.intent in (IntentCategory.COMBINED_WORKFLOW, IntentCategory.DOCUMENT_CREATION, IntentCategory.CODE_GENERATION)
                 or len(effective_command.split()) >= 28
             )
             ctx.task_demand = (
@@ -896,6 +928,37 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                 self._contexts.pop(ctx.task_id, None)
 
 
+    @staticmethod
+    def _build_trusted_meta(ctx: _ExecutionContext) -> dict[str, Any]:
+        """Construct immutable trusted runtime policy metadata solely from orchestrator state."""
+        contract = ctx.contract
+        default_hl: Optional[bool] = ctx.browser_headless
+        if default_hl is None and contract is not None:
+            if contract.intent in (
+                IntentCategory.COMMUNICATION,
+                IntentCategory.BROWSER_OPERATION,
+                IntentCategory.MEDIA_PLAYBACK,
+                IntentCategory.COMBINED_WORKFLOW,
+            ):
+                default_hl = False
+        exec_mode = "background" if (default_hl is True) else ("interactive" if default_hl is False else "auto")
+        app_req = ""
+        if contract is not None:
+            fp = getattr(contract, "fast_path", None) or {}
+            app_req = str(fp.get("app") or getattr(contract, "application", "") or "").lower()
+        browser_ch = "chrome" if "chrome" in app_req else ("msedge" if "edge" in app_req else "")
+        return {
+            "task_id": ctx.task_id,
+            "origin": ctx.op_context.get("origin", ""),
+            "url": ctx.op_context.get("url", ""),
+            "default_headless": default_hl,
+            "execution_mode": exec_mode,
+            "browser_visible": bool(exec_mode == "interactive"),
+            "allow_physical_input": bool(exec_mode != "background"),
+            "enforce_visibility_policy": True,
+            "browser_channel": browser_ch,
+        }
+
     def _execute_validated_tool(
         self,
         *,
@@ -1013,7 +1076,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     if tool_name == "browser_control":
                         bc_inst = self.tools.get_tool("browser_control")
                         if bc_inst and hasattr(bc_inst, "has_active_page") and bc_inst.has_active_page():
-                            t_obs = {"task_id": ctx.task_id, "origin": ctx.op_context.get("origin", ""), "url": ctx.op_context.get("url", "")}
+                            t_obs = self._build_trusted_meta(ctx)
                             obs_res = self.tools.execute("browser_control", {"action": "get_state"}, trusted_meta=t_obs)
                             self._update_op_context(ctx, "browser_control", {"action": "get_state"}, obs_res)
                             obs_note = f"\n{obs_res.output or obs_res.error}"
@@ -1058,21 +1121,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             return tool_name, ToolResult(success=False, error="Cancelled"), "cancelled", validated_args, 0
 
         # Build trusted runtime metadata ONLY from orchestrator/context (never model params)
-        default_hl: Optional[bool] = ctx.browser_headless
-        if default_hl is None and contract is not None:
-            if contract.intent in (
-                IntentCategory.COMMUNICATION,
-                IntentCategory.BROWSER_OPERATION,
-                IntentCategory.MEDIA_PLAYBACK,
-                IntentCategory.COMBINED_WORKFLOW,
-            ):
-                default_hl = False
-        trusted_meta = {
-            "task_id": ctx.task_id,
-            "origin": ctx.op_context.get("origin", ""),
-            "url": ctx.op_context.get("url", ""),
-            "default_headless": default_hl,
-        }
+        trusted_meta = self._build_trusted_meta(ctx)
 
         st = time.perf_counter()
         t_res = self.tools.execute(tool_name, validated_args, trusted_meta=trusted_meta)
@@ -1409,7 +1458,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                 is_op_contract = bool(
                     contract is not None
                     and scoped_names
-                    and getattr(contract, "action_mode", "executable") in ("executable", "preparation")
+                    and getattr(contract, "action_mode", "executable") in ("executable", "preparation", "creative")
                 )
                 premature_refusal = bool(
                     cand_txt
@@ -1627,7 +1676,12 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     "get_state", "snapshot_interactive", "inspect_controls",
                     "list_windows", "som_inspect", "screenshot", "capture_and_read",
                 }
-                if tool_name in ("browser_control", "desktop_automation") and act_lower_pre in _readonly_obs_actions:
+                _readonly_fm_ops = {"read", "list", "info", "search", "read_pdf", "exists"}
+                fm_op_pre = str(raw_args.get("operation") or "").lower().strip() if tool_name == "file_manager" else ""
+                if (
+                    (tool_name in ("browser_control", "desktop_automation") and act_lower_pre in _readonly_obs_actions)
+                    or (tool_name == "file_manager" and fm_op_pre in _readonly_fm_ops)
+                ):
                     if act_lower_pre == "som_inspect" and not raw_args.get("force_som"):
                         labeled_key = "last_labeled_browser_refs" if tool_name == "browser_control" else "last_labeled_desktop_refs"
                         labeled_cnt = int(ctx.op_context.get(labeled_key) or 0)
@@ -1640,16 +1694,24 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                             messages.append({"role": "tool", "content": f"ERROR: {som_blk}"})
                             continue
 
-                    state_key = (
-                        str(ctx.op_context.get("url") or "")
-                        if tool_name == "browser_control"
-                        else f"{raw_args.get('app_name') or ctx.op_context.get('app_name') or ''}|{ctx.op_context.get('window_title') or ''}"
-                    )
-                    obs_sig = (tool_name, act_lower_pre, state_key)
+                    if tool_name == "file_manager":
+                        state_key = f"{raw_args.get('filename') or raw_args.get('path') or raw_args.get('directory') or ''}"
+                        obs_sig = (tool_name, fm_op_pre, state_key)
+                    else:
+                        state_key = (
+                            str(ctx.op_context.get("url") or "")
+                            if tool_name == "browser_control"
+                            else f"{raw_args.get('app_name') or ctx.op_context.get('app_name') or ''}|{ctx.op_context.get('window_title') or ''}"
+                        )
+                        obs_sig = (tool_name, act_lower_pre, state_key)
                     if last_readonly_obs_sig == obs_sig:
                         loop_msg = (
-                            f"LOOP CIRCUIT BREAKER: Blocked consecutive read-only '{act_lower_pre}' call on unchanged state ({state_key or 'current'}). "
-                            "Every interactive action already returns the updated screen — execute a concrete action next (`click`, `fill`, `press`, `scroll`, or `navigate`) or conclude."
+                            f"LOOP CIRCUIT BREAKER: File/directory '{state_key or 'target'}' was already read and is unchanged; execute code_runner or another mutating step now."
+                            if tool_name == "file_manager"
+                            else (
+                                f"LOOP CIRCUIT BREAKER: Blocked consecutive read-only '{act_lower_pre}' call on unchanged state ({state_key or 'current'}). "
+                                "Every interactive action already returns the updated screen — execute a concrete action next (`click`, `fill`, `press`, `scroll`, or `navigate`) or conclude."
+                            )
                         )
                         emit({"type": "step_progress", "step": len(step_records) + 1, "tool": tool_name, "message": loop_msg, "iteration": iteration})
                         messages.append({"role": "tool", "content": f"ERROR: {loop_msg}"})
@@ -1970,7 +2032,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                         som_attempted = True
                         aspec_som = self.tools.get_action_spec(actual_tool, {"action": "som_inspect"})
                         if aspec_som:
-                            som_res = self.tools.execute(actual_tool, {"action": "som_inspect", "objective": command[:160]}, trusted_meta={"task_id": ctx.task_id})
+                            som_res = self.tools.execute(actual_tool, {"action": "som_inspect", "objective": command[:160]}, trusted_meta=self._build_trusted_meta(ctx))
                             if som_res.success and som_res.output:
                                 stall_hint = f"\nON-DEMAND SET-OF-MARK VISUAL GROUNDING (<3 accessible refs):\n{som_res.output[:1200]}"
                     obs += (

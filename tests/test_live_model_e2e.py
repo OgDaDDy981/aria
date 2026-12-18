@@ -50,7 +50,7 @@ class TestLiveLocalModelE2E(unittest.TestCase):
             # Ensure local Flask UI server is reachable on ephemeral port for Playwright screenshots
             from werkzeug.serving import make_server
 
-            cls._httpd = make_server("127.0.0.1", 0, server.app)
+            cls._httpd = make_server("127.0.0.1", 0, server.app, threaded=True)
             cls.base_url = f"http://127.0.0.1:{cls._httpd.server_port}"
             cls._srv_thread = threading.Thread(target=cls._httpd.serve_forever, daemon=True)
             cls._srv_thread.start()

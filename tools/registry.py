@@ -228,8 +228,8 @@ class ToolRegistry:
                 _prune_actions(
                     "action",
                     keep={
-                        "extract_page", "search_extract", "navigate", "click", "fill",
-                        "press", "select_option", "scroll", "back", "media_action",
+                        "extract_page", "search_extract", "navigate", "click", "hover", "drag", "fill",
+                        "press", "select_option", "scroll", "back", "forward", "media_action",
                         "download_file", "screenshot", "som_inspect", "som_click", "close",
                     },
                 )
@@ -246,10 +246,10 @@ class ToolRegistry:
         if spec.name == "browser_control":
             if intent == "web_research":
                 _prune_actions("action", keep={"extract_page", "search_extract"})
-                _prune_props("ref", "element_id", "som_index", "objective", "locator_type", "role", "name", "selector", "site", "target_kind", "media_action", "expected_channel", "browser_channel", "value", "key", "direction", "wait_ms", "tab_index", "press_enter", "submit", "headless", "context_hint", "play_media")
+                _prune_props("ref", "target_ref", "element_id", "som_index", "objective", "locator_type", "role", "name", "selector", "site", "target_kind", "media_action", "expected_channel", "browser_channel", "value", "key", "direction", "wait_ms", "tab_index", "press_enter", "submit", "headless", "interaction_mode", "context_hint", "play_media")
             elif intent == "media_playback":
-                _prune_actions("action", keep={"navigate", "click", "fill", "press", "scroll", "back", "media_action", "som_inspect", "som_click", "close"})
-                _prune_props("site", "target_kind", "browser_channel", "headless", "max_results", "tab_index", "submit", "context_hint", "play_media")
+                _prune_actions("action", keep={"navigate", "click", "hover", "fill", "press", "scroll", "back", "forward", "media_action", "som_inspect", "som_click", "close"})
+                _prune_props("site", "target_kind", "target_ref", "browser_channel", "headless", "interaction_mode", "max_results", "tab_index", "submit", "context_hint", "play_media")
             elif intent in ("browser_operation", "communication", "combined_workflow"):
                 drop_acts = {"open_url", "search_site", "search_and_select", "open", "click_ref", "fill_ref", "type_and_submit", "press_key", "get_state", "snapshot_interactive", "wait_and_observe", "eval_fast", "search_on_page", "open_result_and_verify"}
                 if not any(w in obj_low for w in ("video", "youtube", "spotify", "audio", "music", "play", "pause", "media", "stream", "song", "track")):
@@ -259,7 +259,7 @@ class ToolRegistry:
                     drop_acts.update({"search_extract", "extract_page"})
                     _prune_props("max_results")
                 _prune_actions("action", drop=drop_acts)
-                _prune_props("site", "target_kind", "browser_channel", "headless", "play_media")
+                _prune_props("site", "target_kind", "browser_channel", "headless", "interaction_mode", "play_media")
 
         elif spec.name == "desktop_automation":
             if intent != "communication":
@@ -476,6 +476,7 @@ class ToolRegistry:
         params: dict[str, Any],
         *,
         trusted_meta: dict[str, Any] | None = None,
+        internal_runtime: dict[str, Any] | None = None,
     ) -> ToolResult:
         spec = self._tools.get(tool_name)
         if not spec:
@@ -484,16 +485,20 @@ class ToolRegistry:
                 error=f"Unknown tool: '{tool_name}'. Available: {list(self._tools.keys())}",
             )
 
-        has_trusted_keys = any(str(k) in _TRUSTED_INTERNAL_KEYS for k in (params or {}))
+        # Never trust privileged/internal keys inside model/caller `params`; only explicit `trusted_meta` / `internal_runtime` kwargs are accepted
         ok, reason, cleaned = self.validate_params(
             tool_name,
             params,
-            allow_internal_runtime=has_trusted_keys,
+            allow_internal_runtime=False,
         )
         if not ok:
             logger.warning(f"Tool validation rejected {tool_name}: {reason}", "TOOLS")
             return ToolResult(success=False, error=reason)
 
+        if internal_runtime:
+            for k, v in dict(internal_runtime).items():
+                if k in _TRUSTED_INTERNAL_KEYS and v is not None:
+                    cleaned[k] = v
         if trusted_meta:
             cleaned["_trusted_meta"] = dict(trusted_meta)
 

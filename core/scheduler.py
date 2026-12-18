@@ -138,7 +138,18 @@ class RoutineScheduler:
                         ok_all = False
                         last_note = f"approval_denied: {tname}"
                         break
-                res = self._tools.execute(tname, params)
+                res = self._tools.execute(
+                    tname,
+                    params,
+                    trusted_meta={
+                        "execution_mode": "background",
+                        "default_headless": True,
+                        "browser_visible": False,
+                        "allow_physical_input": False,
+                        "enforce_visibility_policy": True,
+                        "source": "scheduler",
+                    },
+                )
                 if not res.success:
                     ok_all = False
                     last_note = f"step_failed: {res.error}"

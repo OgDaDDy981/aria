@@ -308,7 +308,7 @@
     syncMobileDrawers();
   }
 
-  function switchView(view) {
+  function switchView(view, settingsSec = null) {
     closeMobileDrawers();
     state.view = view;
     $$(".nav-tab").forEach((b) => {
@@ -330,6 +330,11 @@
         loadMemories();
       }
     } else if (view === "settings") {
+      if (settingsSec) {
+        state.settingsSec = settingsSec;
+        $$(".subnav-btn").forEach((b) => b.classList.toggle("active", b.dataset.sec === settingsSec));
+        $$(".setting-section").forEach((s) => s.classList.toggle("active", s.id === settingsSec));
+      }
       refreshCurrentSettingsTab();
     }
   }
@@ -2504,7 +2509,7 @@
       { label: "Open Settings & Hardware Diagnostics", hint: "Alt+4", run: () => switchView("settings") },
       { label: "Toggle Theme (Obsidian Ink / Warm Porcelain)", hint: "Theme", run: () => saveSettingsPatch({ theme: state.theme === "obsidian" ? "ivory" : "obsidian" }) },
       { label: "Unload AI Model from GPU VRAM", hint: "VRAM", run: () => api("/api/models/unload", { method: "POST" }).then(() => { toast("GPU VRAM released."); refreshMiniTelemetry(); }).catch((e) => toast(e.message, "err")) },
-      { label: "Clean Temporary Files & Cache", hint: "Storage", run: () => { switchView("settings"); switchSettingsSection("sec-storage"); } },
+      { label: "Clean Temporary Files & Cache", hint: "Storage", run: () => { switchView("settings", "sec-storage"); } },
       ...state.workflows.map((w) => ({ label: `Run Workflow: ${w.name}`, hint: "Workflow", run: () => executeCommand(w.command_template) })),
       ...state.conversations.slice(0, 12).map((c) => ({ label: `Open Chat: ${c.title}`, hint: c.is_running ? "Running" : "Chat", run: () => selectConversation(c.id, true) })),
       ...extraActions,
@@ -2753,7 +2758,7 @@
     $("#btn-mobile-theme")?.addEventListener("click", () => { closeMobileDrawers(); $("#btn-theme")?.click(); });
     $("#btn-mobile-palette")?.addEventListener("click", () => { closeMobileDrawers(); $("#btn-palette")?.click(); });
     $("#btn-mobile-logout")?.addEventListener("click", () => { closeMobileDrawers(); $("#btn-companion-logout")?.click(); });
-    $("#btn-quick-storage").onclick = () => { switchView("settings"); switchSettingsSection("sec-storage"); };
+    $("#btn-quick-storage").onclick = () => { switchView("settings", "sec-storage"); };
     $("#btn-palette").onclick = openPalette;
 
     $("#btn-theme").onclick = () => {
@@ -2980,6 +2985,7 @@
         });
         $("#form-workflow").reset();
         $("#modal-workflow").classList.add("hidden");
+        $("#workflows-sec")?.classList.remove("collapsed");
         loadWorkflows();
         toast("Workflow saved.");
       } catch (err) { toast(err.message, "err"); }

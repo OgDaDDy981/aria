@@ -12,6 +12,10 @@ from typing import Any, Callable, Optional
 
 from config import DOCUMENTS_DIR, REACT_MAX_CONSECUTIVE_ERRORS, REACT_MAX_ITERATIONS, SCREENSHOT_TEMP_DIR
 from core.canvas_schema import (
+    _RESERVED_MATH_IDENTIFIERS,
+    _SAFE_CONSTS,
+    _SAFE_FUNCS,
+    _SCI_NOT_RE,
     COMPONENT_REGISTRY,
     coerce_diagram_nodes_and_edges,
     get_component_capabilities,
@@ -22,6 +26,35 @@ from core.canvas_schema import (
     validate_response_blocks,
     validate_visual_component,
 )
+
+
+def _extract_undeclared_math_symbols(exprs: list[str], known: set[str], max_syms: int = 8) -> list[str]:
+    """Extract undeclared scalar constant/parameter identifiers from math expressions."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for raw in exprs:
+        s = _SCI_NOT_RE.sub(" ", str(raw or ""))
+        s = re.sub(
+            r"^\s*(?:[a-zA-Z_][a-zA-Z0-9_]{0,15}(?:\s*\(\s*[a-zA-Z_][a-zA-Z0-9_]{0,15}\s*\))?)\s*=\s*",
+            "",
+            s,
+        )
+        for m in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*\()", s):
+            sym = m.group(1)
+            if (
+                sym in seen
+                or sym in known
+                or sym in _SAFE_FUNCS
+                or sym in _SAFE_CONSTS
+                or sym.lower() in _RESERVED_MATH_IDENTIFIERS
+                or len(sym) > 12
+            ):
+                continue
+            seen.add(sym)
+            found.append(sym)
+            if len(found) >= max_syms:
+                return found
+    return found
 from core.content_validator import ContentValidator, sanitize_model_output
 from core.contracts import (
     DeliverableType,
@@ -426,6 +459,12 @@ class OrchestratorVisualsMixin:
             raw_candidates.append(cand)
             st = time.perf_counter()
             t_res = self.tools.execute("visualizer", {"action": "validate_component", "component": cand})
+            if not t_res.success:
+                norm_cand = self._normalize_visual_candidate(cand)
+                if norm_cand != cand:
+                    t_res_norm = self.tools.execute("visualizer", {"action": "validate_component", "component": norm_cand})
+                    if t_res_norm.success:
+                        t_res = t_res_norm
             dur_ms = int((time.perf_counter() - st) * 1000)
             emitted_here = False
             step_ok = t_res.success
@@ -635,7 +674,6 @@ class OrchestratorVisualsMixin:
                 d["widget_type"] = tpl
                 d["template"] = tpl
             if tpl == "function_explorer":
-                from core.canvas_schema import _SCI_NOT_RE, _SAFE_CONSTS, _SAFE_FUNCS
 
                 var_sym = str(d.get("variable") or "x").strip() or "x"
                 d.setdefault("domain", {"min": -10.0, "max": 10.0})
@@ -709,8 +747,6 @@ class OrchestratorVisualsMixin:
                         ]
                         d["params"] = {p["id"]: p["default"] for p in d["parameters"]}
         elif cand_type == "math_graph":
-            from core.canvas_schema import _SAFE_CONSTS
-
             if not d.get("expressions") and d.get("expression"):
                 d["expressions"] = [{"expr": str(d["expression"]), "label": str(d.get("y_label") or cand.get("title") or "Curve")}]
             if isinstance(d.get("domain"), dict):
@@ -719,8 +755,22 @@ class OrchestratorVisualsMixin:
                     d["x_min"] = dom["min"]
                 if "max" in dom and "x_max" not in d:
                     d["x_max"] = dom["max"]
+            cleaned_consts: dict[str, Any] = {}
             if isinstance(d.get("constants"), dict):
-                cleaned_consts = {k: v for k, v in d["constants"].items() if str(k).strip().lower() not in _SAFE_CONSTS}
+                cleaned_consts = {
+                    k: v
+                    for k, v in d["constants"].items()
+                    if str(k).strip().lower() not in _SAFE_CONSTS
+                }
+            var_name = str(d.get("variable") or "x").strip() or "x"
+            expr_strs = [
+                str(item.get("expr") if isinstance(item, dict) else item or "")
+                for item in (d.get("expressions") if isinstance(d.get("expressions"), list) else [])
+            ]
+            known_syms = {var_name} | {str(k).strip() for k in cleaned_consts}
+            for sym in _extract_undeclared_math_symbols(expr_strs, known_syms):
+                cleaned_consts[sym] = 1.0
+            if cleaned_consts or isinstance(d.get("constants"), dict):
                 d["constants"] = cleaned_consts
         elif cand_type in ("bar_chart", "line_chart", "pie_chart", "donut_chart", "histogram"):
             if not d.get("labels") and isinstance(d.get("categories"), list):
@@ -1305,6 +1355,10 @@ class OrchestratorVisualsMixin:
         if not ans:
             return ans
 
+        # Never trigger visual validation/recovery repair steps on pure conversational / short greetings
+        if getattr(contract, "intent", "") == IntentCategory.GENERAL_CONVERSATION or getattr(contract, "response_mode", "") == ResponseMode.SHORT_ANSWER:
+            return re.sub(r"```(?:aria-canvas)\b[\s\S]*?(?:```|$)", "", ans, flags=re.IGNORECASE).strip()
+
         def _parse_fenced_json(txt: str) -> Any:
             res_j = parse_llm_json_response(LLMResponse(text=txt, model="embedded", provider="local", success=True))
             return res_j.parsed if res_j.success else None
@@ -1586,14 +1640,14 @@ class OrchestratorVisualsMixin:
         chat_max_tokens = (
             420 if quick_mode
             else (
-                2200 if contract.response_mode == ResponseMode.PROGRAMMING
-                else (1600 if contract.response_mode in (ResponseMode.DETAILED_EXPLANATION, ResponseMode.TUTORIAL, ResponseMode.COMPARISON, ResponseMode.MATH_SOLUTION) else 1024)
+                2800 if contract.response_mode == ResponseMode.PROGRAMMING
+                else (1800 if contract.response_mode in (ResponseMode.DETAILED_EXPLANATION, ResponseMode.TUTORIAL, ResponseMode.COMPARISON, ResponseMode.MATH_SOLUTION) else 1024)
             )
         )
         _c_cfg = self._inference_profile_dict(ctx.task_demand, ctx.locked_num_ctx)
         _eff_ctx = max(2048, int(_c_cfg.get("num_ctx") or 4096))
         _sys_toks = max(80, (len(sys_prompt or "") + 3) // 4)
-        _min_chat_in = 520 if _eff_ctx <= 2500 else 900
+        _min_chat_in = 520 if _eff_ctx <= 2500 else 720
         chat_max_tokens = min(
             chat_max_tokens,
             max(400 if quick_mode else 520, _eff_ctx - _sys_toks - _min_chat_in - 96),

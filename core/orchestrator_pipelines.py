@@ -92,7 +92,7 @@ class OrchestratorPipelinesMixin:
         if bc is not None and (not allowed or "browser_control" in allowed):
             has_pg = bool(hasattr(bc, "has_active_page") and bc.has_active_page())
             if has_pg:
-                t_meta = {"task_id": ctx.task_id, "origin": ctx.op_context.get("origin", ""), "url": ctx.op_context.get("url", "")}
+                t_meta = self._build_trusted_meta(ctx)
                 res = self.tools.execute("browser_control", {"action": "get_state"}, trusted_meta=t_meta)
                 self._update_op_context(ctx, "browser_control", {"action": "get_state"}, res)
                 if res.output or res.error:
@@ -101,7 +101,7 @@ class OrchestratorPipelinesMixin:
         if da is not None and (not obs_parts) and (not allowed or "desktop_automation" in allowed):
             app_target = str((contract.application if contract else "") or ctx.op_context.get("app_name") or "").strip()
             params_d = {"action": "inspect_controls", "app_name": app_target} if app_target else {"action": "list_windows"}
-            res_d = self.tools.execute("desktop_automation", params_d, trusted_meta={"task_id": ctx.task_id})
+            res_d = self.tools.execute("desktop_automation", params_d, trusted_meta=self._build_trusted_meta(ctx))
             self._update_op_context(ctx, "desktop_automation", params_d, res_d)
             if res_d.output or res_d.error:
                 obs_parts.append(f"[DESKTOP LIVE STATE]\n{res_d.output or res_d.error}")
@@ -642,10 +642,11 @@ class OrchestratorPipelinesMixin:
         channel = fp.get("channel", "")
         query = fp.get("query", "") or channel or svc
 
-        # Map requested application to Playwright channel safely
+        # Map requested application to browser channel safely; visibility comes ONLY from trusted runtime metadata
         browser_ch = "chrome" if "chrome" in app_req.lower() else ("msedge" if "edge" in app_req.lower() else "chrome")
-        # Default visible Chromium when user explicitly launches a browser for media playback
         use_headless = False if browser_headless is None else bool(browser_headless)
+        if ctx.browser_headless is None:
+            ctx.browser_headless = use_headless
 
         plan_steps = [p.to_dict() for p in contract.plan_steps]
         if plan_steps:
@@ -701,7 +702,7 @@ class OrchestratorPipelinesMixin:
             r1 = _exec_browser_step(
                 1,
                 f"Opened {app_req or 'browser'} on {svc or target_url}",
-                {"action": "navigate", "url": target_url, "headless": use_headless, "browser_channel": browser_ch},
+                {"action": "navigate", "url": target_url, "browser_channel": browser_ch},
             )
             if not r1.success or ctx.cancel_event.is_set():
                 return self._finalize_media_outcome(command, ctx, contract, step_records, emit)
@@ -718,7 +719,6 @@ class OrchestratorPipelinesMixin:
                     "action": "search_and_select",
                     "query": query,
                     "target_kind": "channel_video" if channel else "video",
-                    "headless": use_headless,
                     "browser_channel": browser_ch,
                 },
             )
@@ -921,6 +921,8 @@ class OrchestratorPipelinesMixin:
             "style": spec.style,
             "length": eff_length,
             **({"extra_instructions": " ".join(extra_instr_parts)} if extra_instr_parts else {}),
+        }
+        cg_runtime: dict[str, Any] = {
             "_cancel_event": ctx.cancel_event,
             "_pause_event": ctx.pause_event,
             "_context_note": context_note[:1200],
@@ -928,7 +930,12 @@ class OrchestratorPipelinesMixin:
         }
         emit({"type": "tool_call", "step": 1, "tool": "content_generator", "params": {"topic": clean_subj, "style": spec.style, "length": eff_length}})
         st1 = time.perf_counter()
-        cg_res: ToolResult = self.tools.execute("content_generator", cg_params)
+        cg_res: ToolResult = self.tools.execute(
+            "content_generator",
+            cg_params,
+            trusted_meta=self._build_trusted_meta(ctx),
+            internal_runtime=cg_runtime,
+        )
         dur1 = int((time.perf_counter() - st1) * 1000)
 
         cg_timings = (cg_res.data or {}).get("timings") or {}
@@ -1283,8 +1290,9 @@ class OrchestratorPipelinesMixin:
                 "topic": f"Slide {slide_num} revision for {Path(pptx_path).stem}: {command}",
                 "style": "summary",
                 "length": "short",
-                "_cancel_event": ctx.cancel_event,
             },
+            trusted_meta=self._build_trusted_meta(ctx),
+            internal_runtime={"_cancel_event": ctx.cancel_event},
         )
         cg_t = (cg_res.data or {}).get("timings") or {}
         ctx.inference_calls += int(cg_t.get("inference_calls", 1) if cg_res.success else 1)

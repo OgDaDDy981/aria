@@ -160,6 +160,8 @@ class TestLifecycleZeroLeftover(unittest.TestCase):
         with _LifecycleStateGuard():
             lifecycle_manager._shutting_down = False
             lifecycle_manager._shutdown_count = 0
+            lifecycle_manager._hooks = {}
+            lifecycle_manager._threads = {}
             drv = AgentBrowserDriver(session="test_ab", binary=r"C:\Tools\agent-browser.exe")
             captured_runs: list[tuple[list[str], dict[str, str]]] = []
 

@@ -781,7 +781,11 @@ class SecurityEngine:
             return vr
 
         if tool_name == "code_runner":
-            lang = str(params.get("language", "python")).lower().strip()
+            lang = str(params.get("language") or "").lower().strip()
+            if not lang and params.get("script_name"):
+                ext = Path(str(params.get("script_name") or "")).suffix.lower()
+                lang = {".c": "c", ".cpp": "cpp", ".cc": "cpp", ".py": "python", ".ps1": "powershell"}.get(ext, "python")
+            lang = lang or "python"
             code = str(params.get("code", ""))
             packages = params.get("packages") or []
             if packages:

@@ -565,6 +565,8 @@ class TestAriaV7OfflineAdaptive21(unittest.TestCase):
 
             # 1280x720 Storage Clean responsive screenshot
             page.set_viewport_size({"width": 1280, "height": 720})
+            if not page.locator("#btn-quick-storage").is_visible():
+                page.locator("#pill-status").click()
             page.locator("#btn-quick-storage").click()
             page.wait_for_selector("#storage-breakdown-grid .metric-box", timeout=4000)
             page.screenshot(path=str(SCRATCH_SHOT_DIR / "v7_06_responsive_storage_720p.png"))

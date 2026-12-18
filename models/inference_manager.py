@@ -34,6 +34,12 @@ MAI_UI_MODELS: tuple[str, ...] = (
     "mai-ui:2b",
 )
 
+# Process-global active inference tracker so secondary InferenceManager instances
+# (or tests) never reap/evict models mid-generation or right after another instance's turn.
+_GLOBAL_INFER_LOCK = threading.Lock()
+_GLOBAL_ACTIVE_INFER_COUNT: int = 0
+_GLOBAL_LAST_INFER_TS: float = 0.0
+
 
 class InferenceManager:
     """Single-model, resource-aware local AI inference orchestrator."""
@@ -85,26 +91,27 @@ class InferenceManager:
         self._reaper_thread.start()
         try:
             self_ref = weakref.ref(self)
+            self._hook_prefix = f"inference_{id(self)}"
             lifecycle_manager.register_thread(
-                "vram-reaper",
+                f"vram-reaper:{id(self)}",
                 self._reaper_thread,
                 stop_fn=self._stop_reaper.set,
                 join_timeout=0.8,
             )
             lifecycle_manager.register_shutdown_hook(
-                "inference_vram_reclaim",
+                f"inference_vram_reclaim:{id(self)}",
                 lambda r=self_ref: (r().unload_idle_models() if (r() is not None and not lifecycle_manager._shutting_down) else []),
                 priority=29,
                 idle_reclaim=True,
             )
             lifecycle_manager.register_shutdown_hook(
-                "inference_shutdown",
+                f"inference_shutdown:{id(self)}",
                 lambda r=self_ref: (r().shutdown() if r() is not None else None),
                 priority=30,
                 idle_reclaim=False,
             )
             lifecycle_manager.register_shutdown_hook(
-                "ollama_daemon_exit",
+                f"ollama_daemon_exit:{id(self)}",
                 lambda r=self_ref: (r()._stop_owned_or_configured_ollama() if r() is not None else False),
                 priority=88,
                 idle_reclaim=False,
@@ -187,12 +194,12 @@ class InferenceManager:
             return configured, cfg, f"{reason} (compact 4K quick tier)"
 
         if demand == "heavy" and configured != "eco":
-            if not (gpu.get("available") and not already_loaded and free_vram < 2400):
+            if not (gpu.get("available") and not already_loaded and free_vram < 1400):
                 target_heavy = 16384 if (total_vram >= 5500 and free_ram >= 3.2 and (free_vram >= 4200 or (already_loaded and already_resident_pct >= 92.0 and free_vram >= 1800))) else (
                     12288 if (total_vram >= 5500 and free_ram >= 2.8 and (free_vram >= 3500 or (already_loaded and already_resident_pct >= 90.0 and free_vram >= 1300))) else 8192
                 )
                 if ollama_env.get("kv_cache_optimized") and free_ram >= float(cfg.get("min_free_ram_gb", 2.5)):
-                    if not gpu.get("available") or (total_vram >= 5500 and (free_vram >= 2800 or (already_loaded and already_resident_pct >= 90.0 and free_vram >= 1000))):
+                    if not gpu.get("available") or (total_vram >= 5500 and (free_vram >= 1500 or (already_loaded and already_resident_pct >= 90.0 and free_vram >= 1000))):
                         cfg["num_ctx"] = max(int(cfg.get("num_ctx", 4096)), target_heavy)
                         cfg["ctx_tier"] = f"heavy_{cfg['num_ctx']}"
                         kv_t = ollama_env["effective"]["OLLAMA_KV_CACHE_TYPE"]
@@ -201,7 +208,8 @@ class InferenceManager:
         if self._auto_adapt:
             if not self._active_model_in_session and self._session_ctx is None:
                 max_auto_ctx = int(cfg.get("max_auto_ctx", cfg["num_ctx"]) or cfg["num_ctx"])
-                if gpu.get("available") and free_vram < 2500 and int(cfg.get("num_ctx", 4096)) > 2048 and not already_loaded:
+                vram_clamp_mb = 1100 if demand == "heavy" else 2500
+                if gpu.get("available") and free_vram < vram_clamp_mb and int(cfg.get("num_ctx", 4096)) > 2048 and not already_loaded:
                     self._session_ctx = 2048
                     reason = f"{reason} (num_ctx=2048 for {int(free_vram)} MB free VRAM)"
                 elif (
@@ -252,6 +260,8 @@ class InferenceManager:
         """Select single active model based on installed models and profile."""
         installed_names = self.get_installed_model_names()
         if not installed_names:
+            if profile_cfg.get("prefer_fallback_model") and self._fallback_model:
+                return self._fallback_model
             return self._primary_model
 
         if profile_cfg.get("prefer_fallback_model") and self._fallback_model in installed_names:
@@ -309,7 +319,7 @@ class InferenceManager:
         return unloaded
 
     def check_gpu_pressure_yield(self, metrics: Optional[dict[str, Any]] = None) -> list[str]:
-        """Unload idle Ollama model immediately when another GPU app exerts heavy VRAM/GPU pressure."""
+        """Unload idle Ollama model when external GPU apps exert real VRAM pressure, with global active-inference grace."""
         if self._is_inferring or not bool(db.get_pref("auto_gpu_yield", True)):
             return []
         snap = metrics or hardware_monitor.get_live_metrics(gpu_poll_interval_s=8.0)
@@ -319,6 +329,12 @@ class InferenceManager:
         util = int(gpu.get("gpu_util_pct", 0) or 0)
         free_mb = int(gpu.get("vram_free_mb", 9999) or 9999)
         if util < 75 and free_mb >= 450:
+            return []
+        with _GLOBAL_INFER_LOCK:
+            other_active = _GLOBAL_ACTIVE_INFER_COUNT > 0
+            recent_infer = (_GLOBAL_LAST_INFER_TS > 0.0) and ((time.time() - _GLOBAL_LAST_INFER_TS) < 45.0)
+        # Never evict mid-generation or within 45s cooldown of active Ollama turns unless critically low VRAM (<350 MB)
+        if (other_active or recent_infer) and free_mb >= 350:
             return []
         loaded = self.get_loaded_models()
         if not loaded:
@@ -348,7 +364,10 @@ class InferenceManager:
                     continue
                 _, cfg, _ = self.get_profile_config()
                 idle_limit = self._effective_idle_limit(cfg)
-                if (time.time() - self._last_inference_ts) >= idle_limit:
+                with _GLOBAL_INFER_LOCK:
+                    other_active = _GLOBAL_ACTIVE_INFER_COUNT > 0
+                    recent_global = (_GLOBAL_LAST_INFER_TS > 0.0) and ((time.time() - _GLOBAL_LAST_INFER_TS) < idle_limit)
+                if not other_active and not recent_global and (time.time() - self._last_inference_ts) >= idle_limit:
                     loaded = self.get_loaded_models()
                     if loaded:
                         self.unload_idle_models()
@@ -374,6 +393,15 @@ class InferenceManager:
 
     def shutdown(self) -> None:
         self._stop_reaper.set()
+        for h_name in (
+            f"inference_vram_reclaim:{id(self)}",
+            f"inference_shutdown:{id(self)}",
+            f"ollama_daemon_exit:{id(self)}",
+        ):
+            try:
+                lifecycle_manager.unregister_shutdown_hook(h_name)
+            except Exception:
+                pass
         try:
             self.unload_idle_models()
         except Exception:
@@ -428,15 +456,23 @@ class InferenceManager:
                 self._last_prefix_hash = ""
 
             client = self._get_client(target_model)
+            global _GLOBAL_ACTIVE_INFER_COUNT, _GLOBAL_LAST_INFER_TS
             self._is_inferring = True
+            with _GLOBAL_INFER_LOCK:
+                _GLOBAL_ACTIVE_INFER_COUNT += 1
             try:
                 resp = fn(client, cfg)
-                self._last_inference_ts = time.time()
+                now_ts = time.time()
+                self._last_inference_ts = now_ts
+                with _GLOBAL_INFER_LOCK:
+                    _GLOBAL_LAST_INFER_TS = now_ts
                 self._active_model_in_session = target_model
                 self._record_metrics(resp, prefix_hash=prefix_hash)
                 return resp
             finally:
                 self._is_inferring = False
+                with _GLOBAL_INFER_LOCK:
+                    _GLOBAL_ACTIVE_INFER_COUNT = max(0, _GLOBAL_ACTIVE_INFER_COUNT - 1)
 
     def _record_metrics(self, resp: LLMResponse, prefix_hash: str = "") -> None:
         with self._state_lock:
@@ -736,7 +772,10 @@ class InferenceManager:
                 self._last_prefix_hash = ""
 
             client = self._get_client(mai_model)
+            global _GLOBAL_ACTIVE_INFER_COUNT, _GLOBAL_LAST_INFER_TS
             self._is_inferring = True
+            with _GLOBAL_INFER_LOCK:
+                _GLOBAL_ACTIVE_INFER_COUNT += 1
             try:
                 resp = client.generate_vision(
                     prompt=prompt,
@@ -749,13 +788,18 @@ class InferenceManager:
                     response_format="json",
                     temperature=0.0,
                 )
-                self._last_inference_ts = time.time()
+                now_ts = time.time()
+                self._last_inference_ts = now_ts
+                with _GLOBAL_INFER_LOCK:
+                    _GLOBAL_LAST_INFER_TS = now_ts
                 # Immediate eviction policy: do not mark MAI-UI-2B as session resident
                 self._active_model_in_session = ""
                 self._record_metrics(resp, prefix_hash="")
                 return resp
             finally:
                 self._is_inferring = False
+                with _GLOBAL_INFER_LOCK:
+                    _GLOBAL_ACTIVE_INFER_COUNT = max(0, _GLOBAL_ACTIVE_INFER_COUNT - 1)
 
     def get_diagnostics(self) -> dict[str, Any]:
         eff_name, cfg, reason = self.get_profile_config()

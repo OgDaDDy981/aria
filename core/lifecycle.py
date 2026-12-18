@@ -406,6 +406,12 @@ class LifecycleManager:
                 idle_reclaim=bool(idle_reclaim),
             )
 
+    def unregister_shutdown_hook(self, name: str) -> None:
+        if not name:
+            return
+        with self._lock:
+            self._hooks.pop(name, None)
+
     # ── Status & Manual Idle Reclamation (ARIA Doctor) ────────────────────────
 
     def _prune_dead_processes(self) -> list[ManagedProcessRecord]:
