@@ -152,37 +152,22 @@ class TestLifecycleZeroLeftover(unittest.TestCase):
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
-    # ── Scenario 2: agent-browser Idle Timeout & close --all Cleanup ─────────
+    # ── Scenario 2: Persistent Playwright Clean Shutdown Hook ────────────────
 
     def test_02_agent_browser_idle_timeout_and_close_all(self) -> None:
-        from tools.agent_browser_driver import AgentBrowserDriver
+        from tools.browser_control import BrowserControlTool
 
         with _LifecycleStateGuard():
             lifecycle_manager._shutting_down = False
             lifecycle_manager._shutdown_count = 0
             lifecycle_manager._hooks = {}
             lifecycle_manager._threads = {}
-            drv = AgentBrowserDriver(session="test_ab", binary=r"C:\Tools\agent-browser.exe")
-            captured_runs: list[tuple[list[str], dict[str, str]]] = []
-
-            def fake_ab_run(cmd, **kwargs):
-                captured_runs.append((list(cmd), dict(kwargs.get("env") or {})))
-                return SimpleNamespace(returncode=0, stdout='{"url":"https://example.local","title":"Ok"}', stderr="")
-
-            with patch("tools.agent_browser_driver.subprocess.run", side_effect=fake_ab_run):
-                env = drv._build_env()
-                self.assertEqual(env.get("AGENT_BROWSER_IDLE_TIMEOUT_MS"), "300000")
-                self.assertEqual(env.get("AGENT_BROWSER_NO_VERSION_CHECK"), "1")
-                self.assertEqual(env.get("OLLAMA_NO_CLOUD"), "1")
-
-                res = drv.open("https://example.local", headed=True)
-                self.assertTrue(res["success"])
-                self.assertEqual(captured_runs[0][1].get("AGENT_BROWSER_IDLE_TIMEOUT_MS"), "300000")
-
-                lifecycle_manager.shutdown_all(reason="test_ab_close", force=True)
-
-            close_cmds = [cmd for cmd, _ in captured_runs if "close" in cmd and "--all" in cmd]
-            self.assertTrue(close_cmds, f"Expected `agent-browser close --all`, got {[c for c, _ in captured_runs]}")
+            bc = BrowserControlTool()
+            stopped = {"closed": False}
+            bc._playwright = SimpleNamespace(stop=lambda: stopped.__setitem__("closed", True))
+            lifecycle_manager.shutdown_all(reason="test_pw_close", force=True)
+            self.assertTrue(stopped["closed"], "Expected Playwright to stop cleanly during shutdown_all")
+            self.assertIsNone(bc._playwright)
 
     # ── Scenario 3: Ollama VRAM Eviction (keep_alive: 0) on Shutdown ─────────
 
@@ -399,21 +384,27 @@ class TestLifecycleZeroLeftover(unittest.TestCase):
                      patch.object(OllamaClient, "unload_model", return_value=True) as unload_mock:
                     client = aria_srv.app.test_client()
 
-                    # 1. Settings defaults & persistence
+                    # 1. Settings defaults & persistence (ARIA-owned Ollama defaults to stopping cleanly on exit)
                     r_set = client.get("/api/settings")
                     self.assertEqual(r_set.status_code, 200)
                     s_data = r_set.get_json()
                     self.assertTrue(s_data["manage_everything_lifecycle"])
                     self.assertTrue(s_data["everything_enabled"])
                     self.assertFalse(s_data["start_everything_with_aria"])
-                    self.assertFalse(s_data["stop_ollama_on_exit"])
+                    self.assertTrue(s_data["stop_ollama_on_exit"])
+                    self.assertFalse(s_data["keep_ollama_running"])
+                    self.assertTrue(s_data["auto_start_dependencies"])
+                    self.assertTrue(s_data["stop_owned_dependencies_on_exit"])
+                    self.assertTrue(s_data["manage_optional_services"])
+                    self.assertTrue(s_data["auto_reclaim_idle_resources"])
 
                     r_post = client.post(
                         "/api/settings",
-                        json={"stop_ollama_on_exit": True, "everything_enabled": False},
+                        json={"keep_ollama_running": True, "everything_enabled": False},
                     )
                     self.assertEqual(r_post.status_code, 200)
-                    self.assertTrue(lifecycle_manager.stop_ollama_on_exit)
+                    self.assertTrue(lifecycle_manager.keep_ollama_running)
+                    self.assertFalse(lifecycle_manager.stop_ollama_on_exit)
                     self.assertFalse(lifecycle_manager.everything_enabled)
 
                     # 2. ARIA Doctor + Diagnostics report live managed lifecycle status

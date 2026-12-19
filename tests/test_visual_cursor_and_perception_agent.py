@@ -454,11 +454,15 @@ class TestVisualCursorAndPerceptionAgent(unittest.TestCase):
             else:
                 dom_probe = bc._run_pw(
                     lambda: bc._page.evaluate(
-                        """() => ({
-                            moves: (window.__mouseMoves || []).length,
-                            hasCursor: !!document.getElementById('aria-visual-cursor'),
-                            hasHighlight: !!document.getElementById('aria-target-highlight'),
-                        })"""
+                        """() => {
+                            const host = document.getElementById('aria-overlay-host');
+                            const sr = host && host.shadowRoot;
+                            return {
+                                moves: (window.__mouseMoves || []).length,
+                                hasCursor: !!(sr ? sr.querySelector('.aria-vcursor') : document.getElementById('aria-visual-cursor')),
+                                hasHighlight: !!(sr ? sr.querySelector('.aria-reticle') : document.getElementById('aria-target-highlight')),
+                            };
+                        }"""
                     ),
                     timeout=4.0,
                 )

@@ -98,6 +98,14 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
         self._contexts: dict[str, _ExecutionContext] = {}
         self._ctx_lock = threading.Lock()
         self._ask_permission_cb: Optional[Callable[[str, str, str], bool]] = None
+        import inspect as _inspect
+        try:
+            _cwt_sig = _inspect.signature(self.inference.chat_with_tools)
+            self._cwt_has_kw = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in _cwt_sig.parameters.values())
+            self._cwt_param_names = set(_cwt_sig.parameters.keys())
+        except Exception:
+            self._cwt_has_kw = False
+            self._cwt_param_names = set()
 
 
     def set_permission_callback(self, cb: Callable[[str, str, str], bool]) -> None:
@@ -433,8 +441,13 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                 "quick" if (req_m_l == "quick" and not effective_attachments and not contract.allowed_tools)
                 else ("heavy" if is_heavy_ctx else "normal")
             )
+            # Reuse warm session num_ctx if the model is already loaded to avoid mid-session VRAM reload (~15s)
+            _warm_ctx = getattr(self.inference, "_session_ctx", None)
+            _warm_model = getattr(self.inference, "_active_model_in_session", "")
             p_cfg = self._inference_profile_dict(ctx.task_demand)
-            if p_cfg.get("num_ctx"):
+            if _warm_model and isinstance(_warm_ctx, int) and _warm_ctx >= 4096 and ctx.task_demand in ("normal", "heavy"):
+                ctx.locked_num_ctx = max(_warm_ctx, int(p_cfg.get("num_ctx") or 4096)) if ctx.task_demand == "heavy" else _warm_ctx
+            elif p_cfg.get("num_ctx"):
                 ctx.locked_num_ctx = int(p_cfg["num_ctx"])
             logger.info(f"Contract [{contract.intent}/{contract.route_confidence}] for: {effective_command[:70]}", "ORCHESTRATOR")
             self._write_diagnostic_trace(
@@ -742,6 +755,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                 IntentCategory.COMBINED_WORKFLOW,
                 IntentCategory.DOCUMENT_CREATION,
                 IntentCategory.DOCUMENT_MODIFICATION,
+                IntentCategory.BROWSER_OPERATION,
             ) and (
                 contract.intent in (IntentCategory.VISUALIZATION, IntentCategory.INTERACTIVE_EXPLANATION)
                 or (bool(contract.required_visual_deliverables()) and "visualizer" in (contract.allowed_tools or []))
@@ -933,6 +947,9 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
         """Construct immutable trusted runtime policy metadata solely from orchestrator state."""
         contract = ctx.contract
         default_hl: Optional[bool] = ctx.browser_headless
+        ctrl_mode = str(db.get_pref("control_mode", "isolated") or "isolated").lower().strip()
+        if ctrl_mode not in ("isolated", "physical", "background"):
+            ctrl_mode = "isolated"
         if default_hl is None and contract is not None:
             if contract.intent in (
                 IntentCategory.COMMUNICATION,
@@ -940,8 +957,20 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                 IntentCategory.MEDIA_PLAYBACK,
                 IntentCategory.COMBINED_WORKFLOW,
             ):
-                default_hl = False
-        exec_mode = "background" if (default_hl is True) else ("interactive" if default_hl is False else "auto")
+                default_hl = (ctrl_mode == "background")
+        if default_hl is True:
+            exec_mode = "background"
+            allow_phys = False
+        elif ctrl_mode == "physical" and default_hl is False:
+            exec_mode = "interactive"
+            allow_phys = True
+        elif default_hl is False:
+            # Isolated mode: visible managed browser with ARIA's own virtual SVG cursor + UIA semantic desktop (NO OS mouse hijack!)
+            exec_mode = "isolated"
+            allow_phys = False
+        else:
+            exec_mode = "auto"
+            allow_phys = (ctrl_mode == "physical")
         app_req = ""
         if contract is not None:
             fp = getattr(contract, "fast_path", None) or {}
@@ -953,8 +982,9 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             "url": ctx.op_context.get("url", ""),
             "default_headless": default_hl,
             "execution_mode": exec_mode,
-            "browser_visible": bool(exec_mode == "interactive"),
-            "allow_physical_input": bool(exec_mode != "background"),
+            "control_mode": ctrl_mode,
+            "browser_visible": bool(exec_mode in ("interactive", "isolated")),
+            "allow_physical_input": allow_phys,
             "enforce_visibility_policy": True,
             "browser_channel": browser_ch,
         }
@@ -1020,6 +1050,23 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     sec_ctx["target_label"] = str(s_mark["name"])
                 elif s_mark.get("role"):
                     sec_ctx["ambiguous_effect"] = True
+
+        # Pre-check stale browser element refs live before popping an HITL approval dialog for a missing ref
+        pre_action_l = str(validated_args.get("action") or "").strip().lower()
+        pre_ref_id = str(validated_args.get("element_id") or validated_args.get("ref") or "").strip().strip("[]").lstrip("@")
+        if (
+            tool_name == "browser_control"
+            and pre_action_l in ("click", "click_ref")
+            and pre_ref_id
+            and tool_inst is not None
+            and isinstance(sec_ctx.get("interactive_elements"), dict)
+            and sec_ctx["interactive_elements"]
+            and pre_ref_id not in sec_ctx["interactive_elements"]
+            and hasattr(tool_inst, "has_live_element_ref")
+            and tool_inst.has_live_element_ref(pre_ref_id) is False
+        ):
+            stale_err = f"Unknown ref: {pre_ref_id} (stale ref no longer present in live DOM; inspect latest elements and pick a visible ref)."
+            return tool_name, ToolResult(success=False, error=stale_err, data={"stale_ref": True, "state_changed": False, "changed": False}), "locator_or_target_missing", validated_args, 0
 
         # Security / effect-boundary validation before emission of approval or execution
         sec = self.security.validate_tool_call(
@@ -1289,6 +1336,8 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
         final_answer = ""
         last_call_sig = ""
         repeat_count = 0
+        recent_call_sigs: list[str] = []
+        explicit_error = ""
         tool_fail_counts: dict[str, int] = {}
         tool_last_error_class: dict[str, str] = {}
         blocked_tools: set[str] = set()
@@ -1388,14 +1437,18 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             emit({"type": "task_stage", "stage": "executing", "message": f"Planning next action (step {iteration})..." if iteration > 1 else "Analyzing task and selecting tools..."})
             _loop_cfg = self._inference_profile_dict(ctx.task_demand, ctx.locked_num_ctx)
             _loop_budget = max(1024, int(_loop_cfg.get("num_ctx") or 4096) - min(2048, int(_loop_cfg.get("num_predict") or _loop_cfg.get("max_tokens") or 1200)) - 250)
-            # Item 11 + Item 3: Preserve byte-identical append-only KV-cache prefix on crisp turns;
-            # fold older bulky observations (>650 chars) or when multi-step turns exceed 5 or approach budget.
+            # Item 11 + Item 3: Preserve byte-identical KV-cache prefix across turns;
+            # compact permanently in `messages` ONLY at epoch thresholds near `_loop_budget`
+            # instead of rewriting `tool_msgs[:-1]` on every turn after Step 2.
             tool_msgs = [m for m in messages if m.get("role") == "tool"]
             tool_msg_cnt = len(tool_msgs)
-            older_bulky = any(len(str(m.get("content") or "")) > 650 for m in tool_msgs[:-1])
             raw_est_toks = sum(max(8, (len(str(m.get("content") or "")) + len(str(m.get("tool_calls") or "")) + 3) // 4) for m in messages)
-            needs_fold = tool_msg_cnt > 1 and (older_bulky or tool_msg_cnt >= 5 or raw_est_toks > int(_loop_budget * 0.78))
-            folded_msgs = self._compact_tool_history(messages, keep_last=1) if needs_fold else list(messages)
+            needs_fold = tool_msg_cnt >= 6 or (tool_msg_cnt > 2 and raw_est_toks > int(_loop_budget * 0.78))
+            if needs_fold:
+                messages = self._compact_tool_history(messages, keep_last=2)
+                folded_msgs = list(messages)
+            else:
+                folded_msgs = list(messages)
             est_toks = sum(max(8, (len(str(m.get("content") or "")) + len(str(m.get("tool_calls") or "")) + 3) // 4) for m in folded_msgs)
             if est_toks <= _loop_budget:
                 if iteration > 1 and not needs_fold:
@@ -1408,9 +1461,6 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                 trimmed_messages = self._trim_messages(folded_msgs, token_budget=_loop_budget)
 
             ctx.inference_calls += 1
-            import inspect
-            cwt_sig = inspect.signature(self.inference.chat_with_tools)
-            cwt_has_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in cwt_sig.parameters.values())
             cwt_extra: dict[str, Any] = {}
             for ek, ev in (
                 ("task_demand", ctx.task_demand),
@@ -1418,7 +1468,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                 ("requested_mode", str((contract.constraints or {}).get("requested_mode") or "auto") if contract else "auto"),
                 ("temperature", 0.0),
             ):
-                if ev is not None and (cwt_has_kw or ek in cwt_sig.parameters):
+                if ev is not None and (self._cwt_has_kw or ek in self._cwt_param_names):
                     cwt_extra[ek] = ev
             resp = self.inference.chat_with_tools(
                 messages=trimmed_messages,
@@ -1431,6 +1481,9 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             ctx.prompt_tokens += int(getattr(resp, "prompt_tokens", 0) or 0)
             ctx.completion_tokens += int(getattr(resp, "completion_tokens", 0) or 0)
             ctx.prompt_eval_ms += int(getattr(resp, "prompt_eval_ms", 0) or 0)
+            ctx.load_ms += int(getattr(resp, "load_ms", 0) or 0)
+            ctx.eval_ms += int(getattr(resp, "eval_ms", 0) or 0)
+            ctx.ttft_ms_sum += int(getattr(resp, "ttft_ms", 0) or 0)
             if getattr(resp, "tokens_per_sec", 0):
                 ctx.last_tps = float(resp.tokens_per_sec)
 
@@ -1651,6 +1704,21 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                 else:
                     last_call_sig = sig
                     repeat_count = 0
+                recent_call_sigs.append(sig)
+                if len(recent_call_sigs) > 8:
+                    recent_call_sigs.pop(0)
+                if (
+                    len(recent_call_sigs) >= 4
+                    and recent_call_sigs[-1] == recent_call_sigs[-3]
+                    and recent_call_sigs[-2] == recent_call_sigs[-4]
+                    and recent_call_sigs[-1] != recent_call_sigs[-2]
+                ):
+                    messages.append({
+                        "role": "tool",
+                        "content": "CYCLE DETECTED: Alternating two-step loop blocked. Choose a concrete click/fill/select_option action using visible refs or conclude truthfully.",
+                    })
+                    halted_by_circuit_breaker = True
+                    continue
 
                 # Anti-stall dead-click guard: prevent repeating a known zero-navigation element ref on the same URL
                 act_lower_pre = str(raw_args.get("action") or "").lower().strip()
@@ -1669,11 +1737,22 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                         messages.append({"role": "tool", "content": f"ERROR: {blk_msg}"})
                         continue
 
+                if tool_name == "browser_control" and act_lower_pre == "search_extract":
+                    cur_u_se = str(ctx.op_context.get("url") or "").lower()
+                    if "127.0.0.1" in cur_u_se or "localhost" in cur_u_se:
+                        se_msg = (
+                            f"LOCAL SESSION GUARD: Do NOT call DuckDuckGo 'search_extract' while interacting with local app {cur_u_se}. "
+                            "Use click / fill / select_option / batch / scroll on the visible [eN] refs instead."
+                        )
+                        emit({"type": "step_progress", "step": len(step_records) + 1, "tool": tool_name, "message": se_msg, "iteration": iteration})
+                        messages.append({"role": "tool", "content": f"ERROR: {se_msg}"})
+                        continue
+
                 # Anti-loop circuit breaker:
                 # 1) Never allow two consecutive read-only observations on an unchanged URL/window state.
                 # 2) Never run Set-of-Mark / MAI-UI visual grounding when >= 3 labeled interactive refs exist.
                 _readonly_obs_actions = {
-                    "get_state", "snapshot_interactive", "inspect_controls",
+                    "get_state", "snapshot_interactive", "extract_page", "inspect_controls",
                     "list_windows", "som_inspect", "screenshot", "capture_and_read",
                 }
                 _readonly_fm_ops = {"read", "list", "info", "search", "read_pdf", "exists"}
@@ -2058,7 +2137,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             "tokens_per_sec": ctx.last_tps,
             "prefix_reused_turns": ctx.prefix_reused_turns,
         }
-        return self._finalize_result(command, ctx, step_records, final_answer, emit=emit, timings=timings)
+        return self._finalize_result(command, ctx, step_records, final_answer, emit=emit, timings=timings, explicit_error=explicit_error)
 
 
     def _finalize_result(
@@ -2149,8 +2228,9 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             overall_ok = False
             partial_success = any_step_ok
             out_text = final_answer or ctx.auth_block_reason
-        elif explicit_error and not any_step_ok:
+        elif explicit_error:
             overall_ok = False
+            partial_success = any_step_ok
             out_text = final_answer or _friendly_error_summary(explicit_error)
         elif not step_records and not final_answer:
             overall_ok = False
@@ -2169,6 +2249,11 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
         elif not step_records and final_answer:
             overall_ok = True
             out_text = final_answer
+        elif step_records and not final_answer and (not step_records[-1].get("success") or (step_records[-1].get("data") or {}).get("dead_click")):
+            overall_ok = False
+            partial_success = any_step_ok
+            last_sr = step_records[-1]
+            out_text = str(last_sr.get("error") or last_sr.get("output") or "Task ended without completing the final action.")
         else:
             overall_ok = all_steps_ok or (any_step_ok and vrep.verified)
             partial_success = any_step_ok and not all_steps_ok
@@ -2179,9 +2264,17 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                 out_text = final_answer
 
         out_text = sanitize_model_output(out_text)
+        try:
+            from tools.desktop_hud import desktop_hud
+            desktop_hud.hide_status()
+        except Exception:
+            pass
         final_timings.setdefault("prompt_tokens", ctx.prompt_tokens)
         final_timings.setdefault("completion_tokens", ctx.completion_tokens)
         final_timings.setdefault("prompt_eval_ms", ctx.prompt_eval_ms)
+        final_timings.setdefault("load_ms", ctx.load_ms)
+        final_timings.setdefault("eval_ms", ctx.eval_ms)
+        final_timings.setdefault("ttft_ms_sum", ctx.ttft_ms_sum)
         final_timings.setdefault("tokens_per_sec", ctx.last_tps)
         final_timings.setdefault("prefix_reused_turns", ctx.prefix_reused_turns)
         if ctx.had_takeover:
@@ -2389,6 +2482,12 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             sg.duration_ms = int((time.perf_counter() - st_sg) * 1000)
             ctx.inference_calls += sub_ctx.inference_calls
             ctx.total_tokens += sub_ctx.total_tokens
+            ctx.prompt_tokens += sub_ctx.prompt_tokens
+            ctx.completion_tokens += sub_ctx.completion_tokens
+            ctx.prompt_eval_ms += sub_ctx.prompt_eval_ms
+            ctx.prefix_reused_turns += sub_ctx.prefix_reused_turns
+            if sub_ctx.last_tps > 0:
+                ctx.last_tps = sub_ctx.last_tps
             ctx.components.extend(sub_res.components or [])
             for sr in (sub_res.steps or []):
                 sr_copy = dict(sr)
@@ -2424,7 +2523,16 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
         final_graph_out = "\n\n".join(collected_outputs).strip() or "All sub-goals completed and verified."
         return self._finalize_result(
             command, ctx, all_steps, final_graph_out, emit=emit,
-            timings={"total_ms": int((time.perf_counter() - t0) * 1000), "inference_calls": ctx.inference_calls, "tokens_used": ctx.total_tokens},
+            timings={
+                "total_ms": int((time.perf_counter() - t0) * 1000),
+                "inference_calls": ctx.inference_calls,
+                "tokens_used": ctx.total_tokens,
+                "prompt_tokens": ctx.prompt_tokens,
+                "completion_tokens": ctx.completion_tokens,
+                "prompt_eval_ms": ctx.prompt_eval_ms,
+                "prefix_reused_turns": ctx.prefix_reused_turns,
+                "tokens_per_sec": ctx.last_tps,
+            },
         )
 
     def retry_task_step(

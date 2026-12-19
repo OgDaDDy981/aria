@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AetherGrid Console — Multi-Region Cloud, FinOps &amp; Release Command</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="aurora-bg" aria-hidden="true">
+    <div class="aurora-blob blob-1"></div>
+    <div class="aurora-blob blob-2"></div>
+    <div class="aurora-blob blob-3"></div>
+  </div>
+
+  <div class="app-shell">
+    <!-- Top Glassmorphic Command Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <a href="/" data-route="/" class="brand-link" aria-label="AetherGrid Home">
+          <span class="brand-emblem" aria-hidden="true">
+            <svg viewBox="0 0 28 28" width="22" height="22" fill="none">
+              <path d="M14 2L25 8.5V19.5L14 26L3 19.5V8.5L14 2Z" stroke="currentColor" stroke-width="2" />
+              <circle cx="14" cy="14" r="4" fill="currentColor" />
+            </svg>
+          </span>
+          <span>
+            <strong>AetherGrid</strong>
+            <small>Enterprise Control Plane</small>
+          </span>
+        </a>
+        <span class="env-chip"><span class="beacon"></span> Production Live</span>
+      </div>
+
+      <div class="topbar-center">
+        <button id="cmd-palette-trigger" class="cmd-trigger" type="button" aria-label="Open Command Palette">
+          <span class="cmd-icon">⌘</span>
+          <span>Quick jump, search clusters, deploys, incidents...</span>
+          <kbd>Ctrl+K</kbd>
+        </button>
+      </div>
+
+      <div class="topbar-right">
+        <button id="theme-toggle-btn" class="btn-ghost" type="button" aria-label="Toggle color theme">Theme: Dark</button>
+        <div class="alerts-anchor">
+          <button id="alerts-btn" class="btn-ghost" type="button" aria-expanded="false">
+            Alerts <span id="alerts-badge" class="badge-pill badge-warn">3</span>
+          </button>
+          <div id="alerts-popover" class="popover-panel hidden" role="dialog" aria-label="Live Alerts">
+            <div class="popover-head">
+              <strong>Operational Alerts</strong>
+              <button id="mark-alerts-read" class="btn-link" type="button">Mark all read</button>
+            </div>
+            <div id="alerts-list" class="popover-list"></div>
+          </div>
+        </div>
+        <button id="topbar-provision-btn" class="btn-primary" type="button">+ Provision Cluster</button>
+      </div>
+    </header>
+
+    <div class="workspace-frame">
+      <!-- Left Navigation Rail -->
+      <aside class="nav-rail" aria-label="Workspace Sections">
+        <nav class="nav-menu">
+          <a href="/" data-route="/" class="nav-item active" data-nav="overview">
+            <span class="nav-dot"></span> Overview
+          </a>
+          <a href="/clusters" data-route="/clusters" class="nav-item" data-nav="clusters">
+            <span class="nav-dot"></span> Clusters &amp; Scaling
+          </a>
+          <a href="/deployments" data-route="/deployments" class="nav-item" data-nav="deployments">
+            <span class="nav-dot"></span> Deployments
+          </a>
+          <a href="/finops" data-route="/finops" class="nav-item" data-nav="finops">
+            <span class="nav-dot"></span> FinOps &amp; Billing
+          </a>
+          <a href="/incidents" data-route="/incidents" class="nav-item" data-nav="incidents">
+            <span class="nav-dot"></span> Incidents &amp; Briefings
+          </a>
+          <a href="/access" data-route="/access" class="nav-item" data-nav="access">
+            <span class="nav-dot"></span> Access &amp; Audit
+          </a>
+        </nav>
+
+        <div class="rail-status-card">
+          <div class="rail-card-head">
+            <span>Mesh Quorum</span>
+            <span class="status-pill pill-ok">3 Regions Active</span>
+          </div>
+          <p class="rail-meta">Control plane latency under 45ms across us-east-1, eu-central-1, ap-south-1.</p>
+          <button id="rail-reset-btn" class="btn-subtle btn-full" type="button">Reset Sandbox Data</button>
+        </div>
+      </aside>
+
+      <!-- Main Route View Canvas -->
+      <main id="main-view" class="main-canvas" tabindex="-1"></main>
+    </div>
+  </div>
+
+  <!-- Slide-Over Detail / Scaling / War-Room Drawer -->
+  <div id="drawer-backdrop" class="backdrop hidden"></div>
+  <aside id="side-drawer" class="side-drawer hidden" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+    <div class="drawer-head">
+      <div>
+        <span id="drawer-eyebrow" class="eyebrow">Inspector</span>
+        <h2 id="drawer-title">Panel</h2>
+      </div>
+      <button id="drawer-close" class="btn-icon" type="button" aria-label="Close drawer">✕</button>
+    </div>
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+
+  <!-- Centered Glass Modal Root -->
+  <div id="modal-backdrop" class="backdrop hidden"></div>
+  <section id="modal-dialog" class="modal-dialog hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-head">
+      <div>
+        <span id="modal-eyebrow" class="eyebrow">Workflow</span>
+        <h2 id="modal-title">Dialog</h2>
+      </div>
+      <button id="modal-close" class="btn-icon" type="button" aria-label="Close modal">✕</button>
+    </div>
+    <div id="modal-body" class="modal-body"></div>
+  </section>
+
+  <!-- Command Palette (Ctrl+K) -->
+  <div id="cmd-backdrop" class="backdrop hidden"></div>
+  <section id="cmd-palette" class="cmd-palette hidden" role="dialog" aria-modal="true" aria-label="Command Palette">
+    <div class="cmd-input-row">
+      <input id="cmd-search-input" type="search" placeholder="Type a command or destination (clusters, promote, finops, audit)..." autocomplete="off" />
+      <button id="cmd-close" class="btn-icon" type="button" aria-label="Close command palette">✕</button>
+    </div>
+    <div id="cmd-results" class="cmd-results"></div>
+  </section>
+
+  <!-- Telemetry Preferences Banner (Realistic Overlay Notice) -->
+  <div id="telemetry-banner" class="telemetry-banner" role="region" aria-label="Session Telemetry Preferences">
+    <div class="telemetry-copy">
+      <strong>Workspace Telemetry &amp; Audit Cookies</strong>
+      <p>AetherGrid keeps essential session tokens and real-time latency diagnostics enabled locally.</p>
+    </div>
+    <div class="telemetry-actions">
+      <button id="telemetry-essential-btn" class="btn-subtle" type="button">Essential Only</button>
+      <button id="telemetry-accept-btn" class="btn-primary" type="button">Accept All</button>
+    </div>
+  </div>
+
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+  <script src="/static/charts.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

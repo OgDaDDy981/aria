@@ -72,6 +72,7 @@ class AgentDesktopDriver:
         self._binary_cache: str | None = binary
         self._health_cache: dict[str, Any] | None = None
         self._session = re.sub(r"[^A-Za-z0-9_-]", "", session or "aria_dt") or "aria_dt"
+        self._session_used = False
         self._snapshot_id: str = ""
         self._ref_map: dict[str, str] = {}
         try:
@@ -81,12 +82,19 @@ class AgentDesktopDriver:
                 lambda r=self_ref: (r().shutdown() if r() is not None else None),
                 priority=25,
                 idle_reclaim=True,
+                lease_key="desktop",
             )
         except Exception:
             pass
 
     def shutdown(self) -> None:
-        """Clear cached desktop session/snapshot refs and release state."""
+        """End any active ARIA-owned agent-desktop session/overlay and clear cached refs."""
+        if self._session_used and self.binary and self._session:
+            try:
+                self._run_cli(["session", "end", "--session", self._session], include_session=False, timeout=2.5, allow_during_shutdown=True)
+            except Exception:
+                pass
+        self._session_used = False
         self._snapshot_id = ""
         self._ref_map.clear()
 
@@ -122,7 +130,17 @@ class AgentDesktopDriver:
         headed: bool = False,
         include_session: bool = False,
         timeout: float = 8.0,
+        allow_during_shutdown: bool = False,
     ) -> dict[str, Any]:
+        if lifecycle_manager.is_shutting_down and not allow_during_shutdown:
+            return {
+                "success": False,
+                "fallback_needed": False,
+                "policy_denied": False,
+                "error": "ARIA is shutting down.",
+                "output": "",
+                "data": None,
+            }
         exe = self.binary
         if not exe:
             return {
@@ -138,8 +156,10 @@ class AgentDesktopDriver:
             cmd.append("--headed")
         if include_session and self._session:
             cmd.extend(["--session", self._session])
+            self._session_used = True
         cmd.extend(str(a) for a in args)
 
+        before_pids = lifecycle_manager.snapshot_child_pids()
         try:
             proc = subprocess.run(
                 cmd,
@@ -224,6 +244,17 @@ class AgentDesktopDriver:
                 "output": "",
                 "data": None,
             }
+        finally:
+            after_pids = lifecycle_manager.snapshot_child_pids() - before_pids
+            for cpid in after_pids:
+                if lifecycle_manager.is_shutting_down:
+                    lifecycle_manager.register_process(
+                        cpid,
+                        "agent-desktop-cli",
+                        category="desktop",
+                        owned=True,
+                        dependency_key="desktop",
+                    )
 
     def check_health(self, force_refresh: bool = False) -> dict[str, Any]:
         if self._health_cache is not None and not force_refresh:

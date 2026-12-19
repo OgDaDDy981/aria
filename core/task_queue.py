@@ -31,13 +31,16 @@ def send_windows_desktop_notification(title: str, message: str) -> bool:
         f"$n.ShowBalloonTip(4000, '{safe_title}', '{safe_msg}', [System.Windows.Forms.ToolTipIcon]::Info);"
         "Start-Sleep -Milliseconds 300; $n.Dispose()"
     )
+    if lifecycle_manager.is_shutting_down:
+        return False
     try:
-        subprocess.Popen(
+        proc = subprocess.Popen(
             ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
             creationflags=subprocess.CREATE_NO_WINDOW,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        lifecycle_manager.register_process(proc, "win-notify", category="subprocess", owned=True)
         return True
     except Exception:
         return False
@@ -99,7 +102,7 @@ class BackgroundTaskQueue:
             lifecycle_manager.register_shutdown_hook(
                 f"task_queue:{id(self)}",
                 lambda r=self_ref: (r().stop() if r() is not None else None),
-                priority=42,
+                priority=14,
                 idle_reclaim=False,
             )
         except Exception:
@@ -130,12 +133,15 @@ class BackgroundTaskQueue:
         self._wake.set()
 
     def process_one(self, db_obj: Any = db) -> dict[str, Any] | None:
+        if self._stop.is_set() or lifecycle_manager.is_shutting_down:
+            return None
         job = db_obj.pop_next_queued_task()
         if not job:
             return None
         qid = job["id"]
         try:
-            res = self._runner_fn(job)
+            with lifecycle_manager.dependency_lease("task_queue", owner=f"queue:{qid}"):
+                res = self._runner_fn(job)
             ok = bool(res.get("success", True))
             summary = str(res.get("summary") or res.get("final_output") or ("Completed cleanly" if ok else "Failed"))[:900]
             err = str(res.get("error") or "")

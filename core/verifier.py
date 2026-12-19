@@ -1165,9 +1165,30 @@ class VerificationEngine:
                     return False
 
                 play_ok = any(_step_proves_playing(s) for s in browser_steps)
+                # Also accept verified time progression across consecutive live DOM observations (e.g., video played/seeked & advanced)
+                if not play_ok:
+                    obs_times = [
+                        float((s.get("data") or {}).get("media_state", {}).get("current_time") or 0.0)
+                        for s in browser_steps
+                        if s.get("success")
+                        and isinstance((s.get("data") or {}).get("media_state"), dict)
+                        and (s.get("data") or {}).get("media_state", {}).get("has_media")
+                        and not (s.get("data") or {}).get("media_state", {}).get("ad_showing")
+                    ]
+                    obs_unpaused = any(
+                        s.get("success")
+                        and isinstance((s.get("data") or {}).get("media_state"), dict)
+                        and (s.get("data") or {}).get("media_state", {}).get("has_media")
+                        and not (s.get("data") or {}).get("media_state", {}).get("paused", True)
+                        for s in browser_steps
+                    )
+                    if obs_unpaused and len(obs_times) >= 2 and max(obs_times) > min(obs_times) + 0.25:
+                        play_ok = True
                 live_probe: dict[str, Any] = {}
                 has_hard_fail = any(
-                    not s.get("success") and any(k in str(s.get("error") or "").lower() for k in ("not found", "blocked", "timeout"))
+                    not s.get("success")
+                    and not any(rec_k in str(s.get("error") or "").lower() for rec_k in ("unknown ref", "stale ref", "option_not_found"))
+                    and any(k in str(s.get("error") or "").lower() for k in ("not found", "blocked", "timeout"))
                     for s in browser_steps
                 )
                 if not play_ok and not has_hard_fail and self.tools is not None and any(s.get("success") for s in browser_steps):
@@ -1658,10 +1679,17 @@ class VerificationEngine:
 
             elif key == "browser_action_verified":
                 blocked_auth = any(bool((s.get("data") or {}).get("auth_required")) for s in step_records[-2:])
+                cmd_low_v = str(getattr(contract, "raw_command", "") or "").lower()
+                needs_mut_act = bool(re.search(
+                    r"\b(?:create|submit|place\s+order|checkout|promote|provision|launch\s+cluster|invite|dispute|apply\s+savings|apply\s+credit|bookmark|mark\s+all\s+read|update\s+incident|save|activate|revoke|generate\s+api\s+token)\b",
+                    cmd_low_v,
+                ))
+                _mut_actions = {"click", "click_ref", "som_click", "fill", "fill_ref", "type_text", "select_option", "batch", "press", "press_key", "submit_form", "click_submit"}
                 b_ok = (not blocked_auth) and any(
                     s.get("success")
                     and (s.get("data") or {}).get("evidence_level") in ("observed", "input_accepted", "app_state_achieved", "consequential_completed")
                     and (s.get("data") or {}).get("state_changed") is not False
+                    and (not needs_mut_act or str((s.get("params") or {}).get("action") or "").lower() in _mut_actions)
                     for s in browser_steps
                 )
                 status = OutcomeStatus.VERIFIED if b_ok else (OutcomeStatus.UNVERIFIED if any(s.get("success") for s in browser_steps) else OutcomeStatus.FAILED)

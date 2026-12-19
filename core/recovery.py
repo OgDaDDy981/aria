@@ -47,7 +47,15 @@ def classify_failure(error: str) -> str:
         return "validation_failure"
     if "missing required parameter" in err or "must be one of" in err or "must be " in err or "unknown parameter" in err or "requires non-empty" in err or "requires at least one" in err:
         return "schema_error"
-    if "no matching" in err or "not found" in err or "waiting for selector" in err or "strict mode violation" in err:
+    if (
+        "no matching" in err
+        or "not found" in err
+        or "unknown ref" in err
+        or "stale ref" in err
+        or "option_not_found" in err
+        or "waiting for selector" in err
+        or "strict mode violation" in err
+    ):
         return "locator_or_target_missing"
     return "application_error"
 
@@ -207,17 +215,17 @@ class RecoveryEngine:
         if self._is_potentially_committed_non_idempotent(tool_name, params, error, action_spec=action_spec):
             return False, tool_name, params, "REOBSERVE_REQUIRED: Potentially committed consequential action; re-observe environment instead of blind retry."
 
-        # 1. Deterministic: Ollama connection lost -> start local ollama serve once
+        # 1. Deterministic: Ollama connection lost -> coordinate restart through InferenceManager/LifecycleManager
         if fclass == "service_offline":
             try:
-                exe = os.path.expandvars(r"%LOCALAPPDATA%\Programs\Ollama\ollama.exe")
-                if os.path.exists(exe):
-                    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-                    env = os.environ.copy()
-                    env["OLLAMA_NO_CLOUD"] = "1"
-                    subprocess.Popen([exe, "serve"], env=env, creationflags=flags)
-                    time.sleep(2.5)
-                    return True, tool_name, params, "Restarted local Ollama service."
+                from core.lifecycle import lifecycle_manager
+                if lifecycle_manager.is_shutting_down:
+                    return False, tool_name, params, "ARIA is shutting down; skipped Ollama restart."
+                if hasattr(self.inference, "ensure_ollama_running"):
+                    res = self.inference.ensure_ollama_running()
+                    if isinstance(res, dict) and res.get("ready"):
+                        return True, tool_name, params, "Ensured local Ollama service via LifecycleManager."
+                    return False, tool_name, params, str((res or {}).get("error") or "Ollama service offline and could not be restarted.")
             except Exception:
                 pass
             return False, tool_name, params, "Ollama service offline and could not be restarted."

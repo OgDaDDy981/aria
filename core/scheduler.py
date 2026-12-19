@@ -59,7 +59,7 @@ class RoutineScheduler:
             lifecycle_manager.register_shutdown_hook(
                 f"scheduler:{id(self)}",
                 lambda r=self_ref: (r().stop() if r() is not None else None),
-                priority=40,
+                priority=12,
                 idle_reclaim=False,
             )
         except Exception:
@@ -96,6 +96,8 @@ class RoutineScheduler:
         outcomes: list[dict[str, Any]] = []
 
         for sch in self._db.list_schedules():
+            if self._stop.is_set() or lifecycle_manager.is_shutting_down:
+                break
             if not sch.get("enabled") or float(sch.get("next_run_at") or 0) > ts_now:
                 continue
             sid = sch["id"]
@@ -120,40 +122,45 @@ class RoutineScheduler:
             steps = list(wf.get("steps") or [])
             ok_all = True
             last_note = "completed"
-            for st in steps:
-                tname = str(st.get("tool_name") or "")
-                params = dict(st.get("params") or {})
-                sec = self._security.validate_tool_call(tname, params)
-                if not sec.allowed:
-                    ok_all = False
-                    last_note = f"blocked: {sec.reason}"
-                    self._db.log_audit("SCHEDULER", tname, sec.risk_level, "BLOCKED", sec.reason)
-                    break
-                if sec.permission == PermissionLevel.ASK:
-                    approved = False
-                    if self._approval_cb:
-                        approved = bool(self._approval_cb(f"Scheduled: {sch['name']}", f"Approve scheduled '{tname}': {sec.reason}", sec.risk_level))
-                    self._db.log_audit("SCHEDULER", tname, sec.risk_level, "APPROVED" if approved else "DENIED", sec.reason)
-                    if not approved:
+            with lifecycle_manager.dependency_lease("scheduler", owner=f"schedule:{sid}"):
+                for st in steps:
+                    if self._stop.is_set() or lifecycle_manager.is_shutting_down:
                         ok_all = False
-                        last_note = f"approval_denied: {tname}"
+                        last_note = "cancelled_on_shutdown"
                         break
-                res = self._tools.execute(
-                    tname,
-                    params,
-                    trusted_meta={
-                        "execution_mode": "background",
-                        "default_headless": True,
-                        "browser_visible": False,
-                        "allow_physical_input": False,
-                        "enforce_visibility_policy": True,
-                        "source": "scheduler",
-                    },
-                )
-                if not res.success:
-                    ok_all = False
-                    last_note = f"step_failed: {res.error}"
-                    break
+                    tname = str(st.get("tool_name") or "")
+                    params = dict(st.get("params") or {})
+                    sec = self._security.validate_tool_call(tname, params)
+                    if not sec.allowed:
+                        ok_all = False
+                        last_note = f"blocked: {sec.reason}"
+                        self._db.log_audit("SCHEDULER", tname, sec.risk_level, "BLOCKED", sec.reason)
+                        break
+                    if sec.permission == PermissionLevel.ASK:
+                        approved = False
+                        if self._approval_cb:
+                            approved = bool(self._approval_cb(f"Scheduled: {sch['name']}", f"Approve scheduled '{tname}': {sec.reason}", sec.risk_level))
+                        self._db.log_audit("SCHEDULER", tname, sec.risk_level, "APPROVED" if approved else "DENIED", sec.reason)
+                        if not approved:
+                            ok_all = False
+                            last_note = f"approval_denied: {tname}"
+                            break
+                    res = self._tools.execute(
+                        tname,
+                        params,
+                        trusted_meta={
+                            "execution_mode": "background",
+                            "default_headless": True,
+                            "browser_visible": False,
+                            "allow_physical_input": False,
+                            "enforce_visibility_policy": True,
+                            "source": "scheduler",
+                        },
+                    )
+                    if not res.success:
+                        ok_all = False
+                        last_note = f"step_failed: {res.error}"
+                        break
 
             self._db.update_schedule_state(sid, last_status=last_note, next_run_at=next_due)
             outcomes.append({"schedule_id": sid, "status": last_note, "success": ok_all})

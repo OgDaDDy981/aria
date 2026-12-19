@@ -283,6 +283,15 @@
                 </div>
 
                 <div id="attachments-tray" class="attachments-tray hidden"></div>
+                <div id="control-status-bar" class="control-status-bar hidden" role="status" aria-live="polite">
+                  <span id="control-status-dot" class="control-dot"></span>
+                  <span id="control-mode-tag" class="control-mode-tag">Isolated Cursor</span>
+                  <span id="control-status-text" class="control-status-text">Ready</span>
+                  <div class="control-status-actions">
+                    <button type="button" id="btn-ctl-bar-takeover" class="control-ghost-btn" title="Pause and take control">Take Over</button>
+                    <button type="button" id="btn-ctl-bar-stop" class="control-ghost-btn stop" title="Stop agent action">Stop</button>
+                  </div>
+                </div>
                 <div id="voice-live-banner" class="voice-live-banner hidden">
                   <span class="rec-dot"></span>
                   <span id="voice-live-label">Listening locally on CPU INT8...</span>
@@ -608,12 +617,62 @@
                   </div>
                   <div class="setting-row">
                     <div>
-                      <strong>Also Stop Ollama Background Process on ARIA Exit</strong>
-                      <p>ARIA always unloads all GPU VRAM weights on exit. Turn ON to also terminate external Ollama background processes when ARIA closes.</p>
+                      <strong>Automatically Start Required Dependencies</strong>
+                      <p>Start needed local services (Ollama, isolated browsers, search) on demand when a feature requires them, and reuse existing services when available.</p>
                     </div>
                     <label class="toggle">
-                      <input id="set-stop-ollama-on-exit" type="checkbox" />
-                      <span>Stop on Exit</span>
+                      <input id="set-auto-start-deps" type="checkbox" checked />
+                      <span>Auto-Start</span>
+                    </label>
+                  </div>
+                  <div class="setting-row">
+                    <div>
+                      <strong>Stop ARIA-Owned Dependencies When ARIA Exits</strong>
+                      <p>Cleanly stop browsers, desktop drivers, workers, and services started by ARIA when closing. Never affects external user apps.</p>
+                    </div>
+                    <label class="toggle">
+                      <input id="set-stop-owned-on-exit" type="checkbox" checked />
+                      <span>Clean Exit</span>
+                    </label>
+                  </div>
+                  <div class="setting-row">
+                    <div>
+                      <strong>Manage Optional Background Services</strong>
+                      <p>Allow ARIA to manage optional background services (Everything search, local MCP servers, voice synthesis) cleanly on demand and on exit.</p>
+                    </div>
+                    <label class="toggle">
+                      <input id="set-manage-optional-services" type="checkbox" checked />
+                      <span>Managed</span>
+                    </label>
+                  </div>
+                  <div class="setting-row">
+                    <div>
+                      <strong>Auto-Reclaim Unused Resources While Running</strong>
+                      <p>Safely unload idle models and close unused background tools when no task requires them.</p>
+                    </div>
+                    <label class="toggle">
+                      <input id="set-auto-reclaim-idle" type="checkbox" checked />
+                      <span>Auto-Reclaim</span>
+                    </label>
+                  </div>
+                  <div class="setting-row">
+                    <div>
+                      <strong>Stop ARIA-Owned Ollama Server on Exit</strong>
+                      <p>ARIA always unloads model weights on exit. Turn OFF to keep an ARIA-started Ollama server running after ARIA closes (externally started Ollama is never stopped).</p>
+                    </div>
+                    <label class="toggle">
+                      <input id="set-stop-ollama-on-exit" type="checkbox" checked />
+                      <span>Stop Owned on Exit</span>
+                    </label>
+                  </div>
+                  <div class="setting-row">
+                    <div>
+                      <strong>Keep Ollama Running After Exit</strong>
+                      <p>Explicit override to keep an ARIA-started Ollama server running in the background after ARIA exits.</p>
+                    </div>
+                    <label class="toggle">
+                      <input id="set-keep-ollama-running" type="checkbox" />
+                      <span>Keep Running</span>
                     </label>
                   </div>
                   <div id="profile-adaptation-banner" class="notice-banner">Status loading...</div>
@@ -644,6 +703,27 @@
                       <option value="medium">Medium — Balanced (Recommended)</option>
                       <option value="high">High — Auto-approve safe workspace writes</option>
                     </select>
+                  </div>
+                  <div class="setting-row">
+                    <div>
+                      <strong>Agent Control Mode &amp; Cursor</strong>
+                      <p>Isolated mode gives ARIA its own minimal virtual cursor inside managed browsers and uses semantic UIA on desktop apps — leaving your real mouse free.</p>
+                    </div>
+                    <select id="set-control-mode" class="input-field">
+                      <option value="isolated">Isolated Virtual Cursor (Recommended)</option>
+                      <option value="physical">Shared Physical Mouse</option>
+                      <option value="background">Background (Headless Browser)</option>
+                    </select>
+                  </div>
+                  <div class="setting-row">
+                    <div>
+                      <strong>In-App Control Visuals &amp; Approval Popups</strong>
+                      <p>Show minimal frosted confirmation cards and status pills directly inside the app ARIA is working on, silently without stealing focus.</p>
+                    </div>
+                    <div class="row-actions">
+                      <label class="toggle"><input id="set-in-app-hud" type="checkbox" checked /><span>In-App Popups</span></label>
+                      <label class="toggle"><input id="set-desktop-hud" type="checkbox" checked /><span>Desktop Pill</span></label>
+                    </div>
                   </div>
                   <div class="setting-row">
                     <div>

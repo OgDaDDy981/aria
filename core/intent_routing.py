@@ -251,14 +251,53 @@ def _apply_typo_replacements(masked_text: str) -> str:
 
 
 _COMM_ACTION_RE = re.compile(
-    r"\b(?:message|dm|direct\s+message|text|reply|respond|email|chat\s+with|"
+    r"\b(?:message|dm|direct\s+message|text|reply|respond|chat\s+with|"
+    r"send\s+(?:a\s+|an\s+|the\s+)?(?:message|text|dm|email|reply)|"
+    r"email\s+(?!address\b|field\b|input\b|box\b|id\b|['\"][^'\"]*@)(?:to\s+)?[a-z0-9_.\-]{2,}|"
+    r"type\s+(?:the\s+|a\s+)?(?:message|text|reply))\b",
+    re.IGNORECASE,
+)
+_COMM_ACTION_NON_EMAIL_RE = re.compile(
+    r"\b(?:message|dm|direct\s+message|text|reply|respond|chat\s+with|"
     r"send\s+(?:a\s+|an\s+|the\s+)?(?:message|text|dm|email|reply)|"
     r"type\s+(?:the\s+|a\s+)?(?:message|text|reply))\b",
     re.IGNORECASE,
 )
+_FORM_EMAIL_PREFIX_RE = re.compile(
+    r"(?:,\s*|:\s*|\b(?:fill|enter|type|set|with|input|put|field|labeled)\s+(?:[a-z]+\s+){0,2})$",
+    re.IGNORECASE,
+)
+_EMAIL_BODY_CUE_RE = re.compile(
+    r"^\s+(?:about|saying|that|with\s+(?:the\s+)?(?:subject|body|message)|asking|telling|regarding|to\s+(?:confirm|ask|tell|inform|let))\b",
+    re.IGNORECASE,
+)
+
+
+def _has_comm_action(scan_aff: str, spans: list[dict[str, Any]]) -> bool:
+    if not scan_aff:
+        return False
+    if _COMM_ACTION_NON_EMAIL_RE.search(scan_aff):
+        return True
+    span_by_tok = {str(sp.get("token") or ""): sp for sp in (spans or []) if sp.get("token")}
+    for m in re.finditer(r"\bemail\s+(?:to\s+)?([a-z0-9_.\-]{2,})", scan_aff, re.IGNORECASE):
+        target = m.group(1)
+        if target.lower() in {"address", "field", "input", "box", "id"}:
+            continue
+        sp = span_by_tok.get(target)
+        after = scan_aff[m.end():m.end() + 40]
+        before = scan_aff[max(0, m.start() - 32):m.start()]
+        # Quoted email literal used as a form field value (e.g. "fill Full Name 'X', Email 'a@b.c'")
+        if sp and sp.get("kind") == "quoted_text" and "@" in str(sp.get("inner") or ""):
+            if _FORM_EMAIL_PREFIX_RE.search(before) and not _EMAIL_BODY_CUE_RE.search(after):
+                continue
+        if after.startswith(":"):
+            continue
+        return True
+    return False
 _UI_OPERATE_RE = re.compile(
     r"\b(?:click|tap|press|fill|type|enter|select|choose|toggle|submit|post|publish|upload|download|"
-    r"scroll|login|sign\s+in|log\s+in|navigate|browse|visit|go\s+to)\b",
+    r"scroll|login|sign\s+in|log\s+in|navigate|browse|visit|go\s+to|invite|activate|deactivate|"
+    r"revoke|promote|apply|update|dismiss|bookmark|filter|check|uncheck|edit|change|switch)\b",
     re.IGNORECASE,
 )
 _REVERSAL_ACTION_RE = re.compile(
@@ -453,7 +492,7 @@ def _assess_routing_signals(
     has_exec = (not is_edu_code_only) and ("execute_code" not in exclusions) and bool(
         _EXPLICIT_CODE_EXEC_STRICT_RE.search(scan_aff) or _EXPLICIT_CODE_EXEC_RE.search(scan_aff)
     )
-    has_comm = bool(scan_aff) and bool(_COMM_ACTION_RE.search(scan_aff))
+    has_comm = _has_comm_action(scan_aff, spans)
     has_ui_op = bool(scan_aff) and bool(_UI_OPERATE_RE.search(scan_aff)) and not bool(_CONCEPTUAL_IDIOM_RE.search(scan_low))
     has_file_op = bool(scan_aff) and (
         bool(_CONSEQUENTIAL_FILE_OR_SYSTEM_RE.search(scan_aff))
@@ -472,17 +511,27 @@ def _assess_routing_signals(
             scan_low,
         ))
     )
+    _explicit_os_app_re = re.compile(
+        r"\b(?:notepad|calculator|calc|explorer|file\s+explorer|windows\s+settings|ms-settings|task\s+manager|"
+        r"powershell|cmd|terminal|command\s+prompt|paint|vscode|vs\s+code|slack|teams|discord|spotify|"
+        r"whatsapp\s+desktop|outlook|word|excel|powerpoint|control\s+panel|registry|regedit)\b",
+        re.IGNORECASE,
+    )
+    _is_pure_web_url_flow = bool(domain_or_url_spans) and not bool(_explicit_os_app_re.search(scan_low))
     has_app_control = bool(scan_aff) and not is_edu_code_only and ("open_app" not in exclusions) and (
         not _CONCEPTUAL_IDIOM_RE.search(scan_low)
         and bool(re.search(
             r"\b(?:open|launch|start|close|kill|minimize|maximize|focus|arrange)\s+(?:the\s+|my\s+)?"
             r"(?!https?://|localhost\b|\d+\.\d+\.|[a-z0-9\-]+\.(?:com|org|net|io|ai|co|dev|app|in|edu|gov|local|test|example)\b)"
             r"(?!website\b|site\b|webpage\b|url\b|page\b|chat\b|conversation\b|message\b|panel\b|controls\b|display\b|"
-            r"settings\b|preferences\b|menu\b|modal\b|dialog\b|popup\b|dropdown\b|section\b|tab\b)[A-Za-z0-9_.\-]+",
+            r"settings\b|preferences\b|menu\b|modal\b|dialog\b|popup\b|dropdown\b|section\b|tab\b|"
+            r"drawer\b|alerts?\b|notifications?\b|cart\b|quick\s+view\b|war\s+room\b|header\b|wizard\b|"
+            r"command\s+palette\b|audit\s+log\b|edit\b|['\"])[A-Za-z0-9_.\-]+",
             scan_low,
         ))
+        and (not _is_pure_web_url_flow or bool(re.search(r"\b(?:close|kill|minimize|maximize|focus|arrange)\s+(?:the\s+)?window\b", scan_low)))
     )
-    has_setting_op = bool(scan_aff) and bool(
+    has_setting_op = bool(scan_aff) and (not _is_pure_web_url_flow) and bool(
         re.search(r"\b(?:turn\s+(?:on|off)|enable|disable|switch\s+\w+\s+(?:on|off)|change\s+(?:the\s+)?(?:setting|theme|mode|preference|volume|brightness))\b", scan_low)
     )
     has_visual = False
@@ -511,7 +560,7 @@ def _assess_routing_signals(
         bool(has_file_op),
         bool(has_office),
         bool(has_visual),
-        bool(has_setting_op or (has_app_control and not has_domain_nav and not has_office)),
+        bool(has_setting_op or (has_app_control and (bool(_explicit_os_app_re.search(scan_low)) or (not has_domain_nav and not has_office)))),
     ])
     is_compound = op_categories >= 2 or (has_attachments and (has_office or has_visual or has_exec or has_comm or has_domain_nav))
 

@@ -1072,36 +1072,48 @@ def render_display_equations_katex(
 </body>
 </html>"""
     try:
+        from core.lifecycle import lifecycle_manager
         from playwright.sync_api import sync_playwright
 
+        if lifecycle_manager.is_shutting_down or not lifecycle_manager.auto_start_dependencies:
+            return [None for _ in cleaned]
+
         html_file.write_text(html_src, encoding="utf-8")
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            try:
-                page = browser.new_page(viewport={"width": 1400, "height": 900}, device_scale_factor=2)
-                page.goto(html_file.as_uri(), wait_until="load")
-                page.wait_for_function("() => window.__ARIA_EQ_READY__ === true", timeout=4000)
-                for idx, expr in enumerate(cleaned):
-                    if not expr:
-                        continue
-                    loc = page.locator(f"#eq-{idx}")
-                    if loc.count() <= 0:
-                        continue
-                    png_p = dst_dir / f"eq_{uuid.uuid4().hex[:10]}.png"
-                    loc.screenshot(path=str(png_p), omit_background=True)
-                    if png_p.is_file() and png_p.stat().st_size > 0:
-                        with Image.open(png_p) as im:
-                            pw, ph = im.size
-                        results[idx] = {
-                            "path": str(png_p),
-                            "width": pw,
-                            "height": ph,
-                            "aspect": float(pw) / float(max(1, ph)),
-                            "expr": expr,
-                            "_temp_eq_path": str(png_p),
-                        }
-            finally:
-                browser.close()
+        before_pids = lifecycle_manager.snapshot_child_pids()
+        try:
+            with lifecycle_manager.dependency_lease("browser", owner="katex_render"):
+                with sync_playwright() as p:
+                    browser = p.chromium.launch(headless=True)
+                    for npid in lifecycle_manager.snapshot_child_pids() - before_pids:
+                        lifecycle_manager.register_process(npid, "playwright-katex", category="browser", owned=True, dependency_key="browser")
+                    try:
+                        page = browser.new_page(viewport={"width": 1400, "height": 900}, device_scale_factor=2)
+                        page.goto(html_file.as_uri(), wait_until="load")
+                        page.wait_for_function("() => window.__ARIA_EQ_READY__ === true", timeout=4000)
+                        for idx, expr in enumerate(cleaned):
+                            if not expr or lifecycle_manager.is_shutting_down:
+                                continue
+                            loc = page.locator(f"#eq-{idx}")
+                            if loc.count() <= 0:
+                                continue
+                            png_p = dst_dir / f"eq_{uuid.uuid4().hex[:10]}.png"
+                            loc.screenshot(path=str(png_p), omit_background=True)
+                            if png_p.is_file() and png_p.stat().st_size > 0:
+                                with Image.open(png_p) as im:
+                                    pw, ph = im.size
+                                results[idx] = {
+                                    "path": str(png_p),
+                                    "width": pw,
+                                    "height": ph,
+                                    "aspect": float(pw) / float(max(1, ph)),
+                                    "expr": expr,
+                                    "_temp_eq_path": str(png_p),
+                                }
+                    finally:
+                        browser.close()
+        finally:
+            for leftover in lifecycle_manager.snapshot_child_pids() - before_pids:
+                lifecycle_manager.stop_process(leftover, wait_s=1.0, respect_lease=False)
     except Exception as e:
         logger.debug(f"Offline KaTeX Chromium render skipped (using Unicode equation card fallback): {e}", "OFFICE")
         return [None for _ in cleaned]

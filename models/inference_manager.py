@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import subprocess
 import threading
 import time
 import weakref
@@ -19,9 +21,10 @@ from config import (
     OLLAMA_BASE_URL,
     PERFORMANCE_PROFILES,
     get_ollama_runtime_status,
+    validate_ollama_runtime_env,
 )
 from core.hardware import hardware_monitor
-from core.lifecycle import _terminate_pid_best_effort, lifecycle_manager
+from core.lifecycle import CREATE_NO_WINDOW, lifecycle_manager
 from memory.database import db
 from memory.logger import logger
 from models.base_client import LLMResponse
@@ -100,20 +103,25 @@ class InferenceManager:
             )
             lifecycle_manager.register_shutdown_hook(
                 f"inference_vram_reclaim:{id(self)}",
-                lambda r=self_ref: (r().unload_idle_models() if (r() is not None and not lifecycle_manager._shutting_down) else []),
+                lambda r=self_ref: (
+                    r().unload_idle_models()
+                    if (r() is not None and not lifecycle_manager.is_shutting_down and not lifecycle_manager.has_active_lease("ollama"))
+                    else []
+                ),
                 priority=29,
                 idle_reclaim=True,
+                lease_key="ollama",
             )
             lifecycle_manager.register_shutdown_hook(
                 f"inference_shutdown:{id(self)}",
                 lambda r=self_ref: (r().shutdown() if r() is not None else None),
-                priority=30,
+                priority=45,
                 idle_reclaim=False,
             )
             lifecycle_manager.register_shutdown_hook(
                 f"ollama_daemon_exit:{id(self)}",
                 lambda r=self_ref: (r()._stop_owned_or_configured_ollama() if r() is not None else False),
-                priority=88,
+                priority=60,
                 idle_reclaim=False,
             )
         except Exception:
@@ -136,6 +144,12 @@ class InferenceManager:
         demand = str(task_demand or "normal").strip().lower()
         if demand not in ("quick", "normal", "heavy"):
             demand = "normal"
+
+        cfg = dict(PERFORMANCE_PROFILES[configured])
+        if ctx_override is not None and int(ctx_override) >= 1024:
+            cfg["num_ctx"] = int(ctx_override)
+            cfg["ctx_tier"] = demand
+            return configured, cfg, f"{reason} (locked task num_ctx={int(ctx_override)})"
 
         already_loaded = False
         already_resident_pct = 0.0
@@ -174,10 +188,6 @@ class InferenceManager:
                 reason = f"Auto-stepped down to Balanced (free RAM {free_ram:.1f} GB)"
 
         cfg = dict(PERFORMANCE_PROFILES[configured])
-        if ctx_override is not None and int(ctx_override) >= 1024:
-            cfg["num_ctx"] = int(ctx_override)
-            cfg["ctx_tier"] = demand
-            return configured, cfg, f"{reason} (locked task num_ctx={int(ctx_override)})"
 
         # Tier num_ctx by task demand while honoring 6 GB VRAM spill safety
         if metrics is None:
@@ -308,8 +318,124 @@ class InferenceManager:
             return []
         return OllamaClient.get_loaded_models(self._base_url)
 
+    def _detect_ollama_status(self) -> dict[str, Any]:
+        """Detect an already-running compatible Ollama instance and record external ownership if not owned by ARIA."""
+        if OllamaClient.is_service_online(self._base_url):
+            self._cached_online = True
+            self._cached_online_ts = time.time()
+            owned = lifecycle_manager.is_owned_ollama_alive()
+            pid = lifecycle_manager.ollama_pid if owned else OllamaClient.find_running_ollama_pid(self._base_url)
+            if not owned:
+                lifecycle_manager.register_external_service(
+                    "ollama",
+                    "external-ollama",
+                    pid=pid,
+                    detail=self._base_url,
+                )
+            return {
+                "ready": True,
+                "owned": owned,
+                "reused": not owned,
+                "pid": pid,
+                "url": self._base_url,
+            }
+        return {"ready": False}
+
+    def ensure_ollama_running(self, *, force_start: bool = False) -> dict[str, Any]:
+        """
+        Feature-aware, concurrency-safe Ollama dependency coordinator:
+        - Reuses an existing compatible Ollama server first (marking it external).
+        - Starts an isolated ARIA-owned `ollama serve` on demand when permitted.
+        - Handles occupied ports, immediate startup crashes, and shutdown mid-start.
+        """
+        if (
+            not force_start
+            and self._cached_online
+            and (time.time() - self._cached_online_ts) < 4.0
+            and not lifecycle_manager.is_shutting_down
+        ):
+            owned_fast = lifecycle_manager.is_owned_ollama_alive()
+            lifecycle_manager.touch_dependency("ollama")
+            return {"ready": True, "owned": owned_fast, "reused": not owned_fast, "cached": True, "url": self._base_url}
+
+        def _start_owned_ollama() -> dict[str, Any]:
+            host, port = OllamaClient.parse_host_port(self._base_url)
+            if host not in ("127.0.0.1", "localhost", "::1"):
+                return {"ready": False, "error": f"Cannot auto-start non-local Ollama URL: {self._base_url}"}
+            if OllamaClient.is_port_in_use(host, port) and not OllamaClient.is_service_online(self._base_url):
+                return {"ready": False, "error": f"Ollama port {port} is already occupied by another process."}
+
+            exe = OllamaClient.find_ollama_executable()
+            if not exe:
+                return {"ready": False, "error": "Ollama executable not found."}
+
+            env = os.environ.copy()
+            env["OLLAMA_HOST"] = f"{host}:{port}"
+            validate_ollama_runtime_env(env=env, apply=True)
+            flags = lifecycle_manager.create_breakaway_flags(CREATE_NO_WINDOW)
+            proc: subprocess.Popen[Any] | None = None
+            try:
+                proc = subprocess.Popen(
+                    [exe, "serve"],
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=flags,
+                    shell=False,
+                )
+            except OSError:
+                # Outer IDE/CI job objects may disallow breakaway; fall back cleanly
+                proc = subprocess.Popen(
+                    [exe, "serve"],
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=CREATE_NO_WINDOW,
+                    shell=False,
+                )
+
+            lifecycle_manager.record_owned_ollama(proc.pid, exe_path=exe, proc_obj=proc)
+            deadline = time.monotonic() + 25.0
+            while time.monotonic() < deadline:
+                if lifecycle_manager.is_shutting_down:
+                    lifecycle_manager.stop_owned_ollama(timeout_s=1.5)
+                    return {"ready": False, "aborted_on_shutdown": True, "error": "Aborted during shutdown."}
+                if proc.poll() is not None:
+                    # Another Ollama instance might have won the race right before bind
+                    if OllamaClient.is_service_online(self._base_url):
+                        lifecycle_manager.unregister_process(proc.pid, shutdown_status="exited_race_lost", cleanup_succeeded=True)
+                        lifecycle_manager.ollama_started_by_aria = False
+                        lifecycle_manager.ollama_pid = 0
+                        return self._detect_ollama_status()
+                    lifecycle_manager.unregister_process(proc.pid, shutdown_status="crashed_on_start", cleanup_succeeded=True)
+                    lifecycle_manager.ollama_started_by_aria = False
+                    lifecycle_manager.ollama_pid = 0
+                    return {"ready": False, "error": f"Ollama exited immediately (code {proc.returncode})."}
+                if OllamaClient.is_port_in_use(host, port, timeout=0.15) and OllamaClient.is_service_online(self._base_url):
+                    self._cached_online = True
+                    self._cached_online_ts = time.time()
+                    self.get_installed_models_detailed(force_refresh=True)
+                    logger.info(f"Started ARIA-owned Ollama serve (PID {proc.pid})", "LIFECYCLE")
+                    return {"ready": True, "owned": True, "reused": False, "pid": proc.pid}
+                time.sleep(0.2)
+
+            lifecycle_manager.stop_owned_ollama(timeout_s=1.5)
+            return {"ready": False, "error": "Timed out waiting for Ollama HTTP readiness."}
+
+        return lifecycle_manager.ensure_dependency(
+            "ollama",
+            self._detect_ollama_status,
+            _start_owned_ollama,
+            optional=False,
+            force_start=force_start,
+            retries=0,
+            on_abort=lambda: lifecycle_manager.stop_owned_ollama(timeout_s=1.5),
+        )
+
     def unload_idle_models(self) -> list[str]:
-        """Unload any loaded Ollama models immediately to free GPU VRAM and RAM."""
+        """Unload idle Ollama models to free VRAM/RAM unless an active inference lease is held."""
+        if not self._is_inferring and lifecycle_manager.has_active_lease("ollama") and not lifecycle_manager.is_shutting_down:
+            return []
         unloaded = OllamaClient.unload_all_models(self._base_url)
         for name in unloaded:
             logger.info(f"Unloaded model '{name}' from VRAM/RAM", "INFERENCE")
@@ -320,7 +446,12 @@ class InferenceManager:
 
     def check_gpu_pressure_yield(self, metrics: Optional[dict[str, Any]] = None) -> list[str]:
         """Unload idle Ollama model when external GPU apps exert real VRAM pressure, with global active-inference grace."""
-        if self._is_inferring or not bool(db.get_pref("auto_gpu_yield", True)):
+        if (
+            self._is_inferring
+            or lifecycle_manager.has_active_lease("ollama")
+            or not lifecycle_manager.auto_reclaim_idle_resources
+            or not bool(db.get_pref("auto_gpu_yield", True))
+        ):
             return []
         snap = metrics or hardware_monitor.get_live_metrics(gpu_poll_interval_s=8.0)
         gpu = snap.get("gpu") or {}
@@ -357,7 +488,12 @@ class InferenceManager:
         """Low-overhead idle watchdog; unloads models on configurable idle timeout or heavy external GPU pressure."""
         while not self._stop_reaper.wait(timeout=30.0):
             try:
-                if self._is_inferring:
+                if (
+                    self._is_inferring
+                    or lifecycle_manager.is_shutting_down
+                    or lifecycle_manager.has_active_lease("ollama")
+                    or not lifecycle_manager.auto_reclaim_idle_resources
+                ):
                     continue
                 self.check_gpu_pressure_yield()
                 if not self._last_inference_ts:
@@ -376,34 +512,28 @@ class InferenceManager:
                 pass
 
     def _stop_owned_or_configured_ollama(self) -> dict[str, Any]:
-        """Terminate ARIA-spawned Ollama serve (or any Ollama background process if opted in)."""
-        stopped = False
-        reason = "kept external ollama running"
-        if lifecycle_manager.stop_ollama_on_exit:
-            stopped = OllamaClient.stop_ollama_daemon(pid=lifecycle_manager.ollama_pid)
-            lifecycle_manager.ollama_started_by_aria = False
-            lifecycle_manager.ollama_pid = 0
-            reason = "stop_ollama_on_exit enabled"
-        elif lifecycle_manager.ollama_started_by_aria and lifecycle_manager.ollama_pid:
-            stopped = _terminate_pid_best_effort(lifecycle_manager.ollama_pid, wait_s=1.5)
-            lifecycle_manager.ollama_started_by_aria = False
-            lifecycle_manager.ollama_pid = 0
-            reason = "ollama_started_by_aria owned process"
-        return {"stopped": stopped, "reason": reason}
+        """Stop ONLY ARIA-owned Ollama serve according to exit preference (never kills external Ollama)."""
+        return lifecycle_manager.stop_owned_ollama(timeout_s=3.0)
 
     def shutdown(self) -> None:
         self._stop_reaper.set()
+        # Wait briefly for in-flight inference to acknowledge cancellation before evicting weights
+        wait_end = time.monotonic() + 1.5
+        while self._is_inferring and time.monotonic() < wait_end:
+            time.sleep(0.05)
         for h_name in (
             f"inference_vram_reclaim:{id(self)}",
             f"inference_shutdown:{id(self)}",
-            f"ollama_daemon_exit:{id(self)}",
         ):
             try:
                 lifecycle_manager.unregister_shutdown_hook(h_name)
             except Exception:
                 pass
         try:
-            self.unload_idle_models()
+            OllamaClient.unload_all_models(self._base_url)
+            with self._state_lock:
+                self._active_model_in_session = ""
+                self._session_ctx = None
         except Exception:
             pass
         if self._reaper_thread.is_alive() and self._reaper_thread is not threading.current_thread():
@@ -445,34 +575,44 @@ class InferenceManager:
         prefix_hash: str = "",
         ctx_override: Optional[int] = None,
     ) -> LLMResponse:
-        with self._inference_lock:
-            eff_name, cfg, reason = self.get_profile_config(task_demand=task_complexity, ctx_override=ctx_override)
-            target_model = self.select_runtime_model(cfg)
+        if lifecycle_manager.is_shutting_down:
+            return LLMResponse(
+                text="",
+                model=self._primary_model,
+                provider="ollama",
+                success=False,
+                error="ARIA is shutting down.",
+            )
+        self.ensure_ollama_running()
+        with lifecycle_manager.dependency_lease("ollama", owner="inference"):
+            with self._inference_lock:
+                eff_name, cfg, reason = self.get_profile_config(task_demand=task_complexity, ctx_override=ctx_override)
+                target_model = self.select_runtime_model(cfg)
 
-            # Enforce single-model VRAM discipline: unload different model before loading new one
-            if self._active_model_in_session and self._active_model_in_session != target_model:
-                OllamaClient.unload_model(self._active_model_in_session, self._base_url)
-                self._session_ctx = None
-                self._last_prefix_hash = ""
+                # Enforce single-model VRAM discipline: unload different model before loading new one
+                if self._active_model_in_session and self._active_model_in_session != target_model:
+                    OllamaClient.unload_model(self._active_model_in_session, self._base_url)
+                    self._session_ctx = None
+                    self._last_prefix_hash = ""
 
-            client = self._get_client(target_model)
-            global _GLOBAL_ACTIVE_INFER_COUNT, _GLOBAL_LAST_INFER_TS
-            self._is_inferring = True
-            with _GLOBAL_INFER_LOCK:
-                _GLOBAL_ACTIVE_INFER_COUNT += 1
-            try:
-                resp = fn(client, cfg)
-                now_ts = time.time()
-                self._last_inference_ts = now_ts
+                client = self._get_client(target_model)
+                global _GLOBAL_ACTIVE_INFER_COUNT, _GLOBAL_LAST_INFER_TS
+                self._is_inferring = True
                 with _GLOBAL_INFER_LOCK:
-                    _GLOBAL_LAST_INFER_TS = now_ts
-                self._active_model_in_session = target_model
-                self._record_metrics(resp, prefix_hash=prefix_hash)
-                return resp
-            finally:
-                self._is_inferring = False
-                with _GLOBAL_INFER_LOCK:
-                    _GLOBAL_ACTIVE_INFER_COUNT = max(0, _GLOBAL_ACTIVE_INFER_COUNT - 1)
+                    _GLOBAL_ACTIVE_INFER_COUNT += 1
+                try:
+                    resp = fn(client, cfg)
+                    now_ts = time.time()
+                    self._last_inference_ts = now_ts
+                    with _GLOBAL_INFER_LOCK:
+                        _GLOBAL_LAST_INFER_TS = now_ts
+                    self._active_model_in_session = target_model
+                    self._record_metrics(resp, prefix_hash=prefix_hash)
+                    return resp
+                finally:
+                    self._is_inferring = False
+                    with _GLOBAL_INFER_LOCK:
+                        _GLOBAL_ACTIVE_INFER_COUNT = max(0, _GLOBAL_ACTIVE_INFER_COUNT - 1)
 
     def _record_metrics(self, resp: LLMResponse, prefix_hash: str = "") -> None:
         with self._state_lock:
@@ -737,11 +877,17 @@ class InferenceManager:
         Yields loaded models if needed and enforces keep_alive=0 + format='json' + temperature=0.0
         so MAI-UI-2B immediately unloads right after emitting the target bounding box.
         """
+        if lifecycle_manager.is_shutting_down:
+            return LLMResponse(
+                text="", model="mai-ui:2b", provider="ollama",
+                success=False, error="ARIA is shutting down.",
+            )
         if cancel_event and cancel_event.is_set():
             return LLMResponse(
                 text="", model="mai-ui:2b", provider="ollama",
                 success=False, error="Cancelled by user", user_cancelled=True,
             )
+        self.ensure_ollama_running()
         mai_model = self.resolve_mai_ui_model()
         if not mai_model:
             return LLMResponse(
@@ -758,48 +904,53 @@ class InferenceManager:
             'Return strictly JSON {"bbox": [x1, y1, x2, y2], "reason": "..."} for the single best control.'
         )
 
-        with self._inference_lock:
-            # Strict single-model 6 GB VRAM guard: unload active primary model before transient 2B call
-            loaded = self.get_loaded_models()
-            for m in loaded:
-                m_name = str(m.get("name") or "")
-                if m_name and m_name != mai_model:
-                    OllamaClient.unload_model(m_name, self._base_url)
-            if self._active_model_in_session and self._active_model_in_session != mai_model:
-                OllamaClient.unload_model(self._active_model_in_session, self._base_url)
-                self._active_model_in_session = ""
-                self._session_ctx = None
-                self._last_prefix_hash = ""
+        with lifecycle_manager.dependency_lease("ollama", owner="mai_ui_grounding"):
+            with self._inference_lock:
+                # Strict single-model 6 GB VRAM guard: unload active primary model before transient 2B call
+                loaded = self.get_loaded_models()
+                for m in loaded:
+                    m_name = str(m.get("name") or "")
+                    if m_name and m_name != mai_model:
+                        OllamaClient.unload_model(m_name, self._base_url)
+                if self._active_model_in_session and self._active_model_in_session != mai_model:
+                    OllamaClient.unload_model(self._active_model_in_session, self._base_url)
+                    self._active_model_in_session = ""
+                    self._session_ctx = None
+                    self._last_prefix_hash = ""
 
-            client = self._get_client(mai_model)
-            global _GLOBAL_ACTIVE_INFER_COUNT, _GLOBAL_LAST_INFER_TS
-            self._is_inferring = True
-            with _GLOBAL_INFER_LOCK:
-                _GLOBAL_ACTIVE_INFER_COUNT += 1
-            try:
-                resp = client.generate_vision(
-                    prompt=prompt,
-                    image_bytes=image_bytes,
-                    system_prompt=system_prompt,
-                    max_tokens=220,
-                    num_ctx=2048,
-                    keep_alive=0,
-                    cancel_event=cancel_event,
-                    response_format="json",
-                    temperature=0.0,
-                )
-                now_ts = time.time()
-                self._last_inference_ts = now_ts
+                client = self._get_client(mai_model)
+                global _GLOBAL_ACTIVE_INFER_COUNT, _GLOBAL_LAST_INFER_TS
+                self._is_inferring = True
                 with _GLOBAL_INFER_LOCK:
-                    _GLOBAL_LAST_INFER_TS = now_ts
-                # Immediate eviction policy: do not mark MAI-UI-2B as session resident
-                self._active_model_in_session = ""
-                self._record_metrics(resp, prefix_hash="")
-                return resp
-            finally:
-                self._is_inferring = False
-                with _GLOBAL_INFER_LOCK:
-                    _GLOBAL_ACTIVE_INFER_COUNT = max(0, _GLOBAL_ACTIVE_INFER_COUNT - 1)
+                    _GLOBAL_ACTIVE_INFER_COUNT += 1
+                try:
+                    resp = client.generate_vision(
+                        prompt=prompt,
+                        image_bytes=image_bytes,
+                        system_prompt=system_prompt,
+                        max_tokens=220,
+                        num_ctx=2048,
+                        keep_alive=0,
+                        cancel_event=cancel_event,
+                        response_format="json",
+                        temperature=0.0,
+                    )
+                    now_ts = time.time()
+                    self._last_inference_ts = now_ts
+                    with _GLOBAL_INFER_LOCK:
+                        _GLOBAL_LAST_INFER_TS = now_ts
+                    # Immediate eviction policy: do not mark MAI-UI-2B as session resident
+                    self._active_model_in_session = ""
+                    self._record_metrics(resp, prefix_hash="")
+                    return resp
+                finally:
+                    self._is_inferring = False
+                    with _GLOBAL_INFER_LOCK:
+                        _GLOBAL_ACTIVE_INFER_COUNT = max(0, _GLOBAL_ACTIVE_INFER_COUNT - 1)
+                    try:
+                        OllamaClient.unload_model(mai_model, self._base_url)
+                    except Exception:
+                        pass
 
     def get_diagnostics(self) -> dict[str, Any]:
         eff_name, cfg, reason = self.get_profile_config()

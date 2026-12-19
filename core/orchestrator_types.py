@@ -124,6 +124,9 @@ class _ExecutionContext:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     prompt_eval_ms: int = 0
+    load_ms: int = 0
+    eval_ms: int = 0
+    ttft_ms_sum: int = 0
     last_tps: float = 0.0
     prefix_reused_turns: int = 0
     routine_replayed_id: str = ""

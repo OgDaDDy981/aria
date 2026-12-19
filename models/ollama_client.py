@@ -15,10 +15,14 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shutil
+import socket
 import subprocess
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable, Optional
+from urllib.parse import urlparse
 
 import httpx
 
@@ -65,6 +69,10 @@ class OllamaClient(BaseLLMClient):
     @staticmethod
     def is_service_online(base_url: str = OLLAMA_BASE_URL) -> bool:
         try:
+            host, port = OllamaClient.parse_host_port(base_url)
+            if host in ("127.0.0.1", "localhost", "::1"):
+                if not OllamaClient.is_port_in_use(host, port, timeout=0.25):
+                    return False
             with httpx.Client(timeout=1.5) as client:
                 r = client.get(f"{base_url.rstrip('/')}/api/tags")
                 return r.status_code == 200
@@ -162,39 +170,85 @@ class OllamaClient(BaseLLMClient):
         return unloaded
 
     @staticmethod
-    def stop_ollama_daemon(pid: int = 0) -> bool:
-        """Stop background Ollama daemon processes (used when ARIA owns Ollama or user enabled exit stop)."""
-        stopped = False
+    def find_ollama_executable() -> str:
+        """Locate the local Ollama executable cleanly."""
+        candidates = [
+            os.path.expandvars(r"%LOCALAPPDATA%\Programs\Ollama\ollama.exe"),
+            shutil.which("ollama") or "",
+        ]
+        for cand in candidates:
+            if cand and Path(cand).exists():
+                return str(cand)
+        return ""
+
+    @staticmethod
+    def parse_host_port(base_url: str = OLLAMA_BASE_URL) -> tuple[str, int]:
+        parsed = urlparse(base_url or OLLAMA_BASE_URL)
+        host = parsed.hostname or "127.0.0.1"
+        port = int(parsed.port or (443 if parsed.scheme == "https" else 11434))
+        return host, port
+
+    @staticmethod
+    def is_port_in_use(host: str, port: int, timeout: float = 0.35) -> bool:
+        try:
+            with socket.create_connection((host, int(port)), timeout=timeout):
+                return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def find_running_ollama_pid(base_url: str = OLLAMA_BASE_URL) -> int:
+        """Best-effort detection of listening Ollama PID (for external ownership bookkeeping only)."""
+        try:
+            import psutil  # type: ignore
+        except Exception:
+            return 0
+        _, port = OllamaClient.parse_host_port(base_url)
+        try:
+            for conn in psutil.net_connections(kind="inet"):
+                if getattr(conn, "laddr", None) and getattr(conn.laddr, "port", 0) == port and conn.pid:
+                    try:
+                        name = (psutil.Process(conn.pid).name() or "").lower()
+                        if "ollama" in name:
+                            return int(conn.pid)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        # Fallback: inspect process table for `ollama serve`
+        try:
+            for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+                name = (proc.info.get("name") or "").lower()
+                if "ollama" not in name:
+                    continue
+                cmd = " ".join(proc.info.get("cmdline") or []).lower()
+                if "serve" in cmd or name in ("ollama.exe", "ollama"):
+                    return int(proc.info["pid"])
+        except Exception:
+            pass
+        return 0
+
+    @staticmethod
+    def stop_ollama_daemon(pid: int = 0, *, owned_only: bool = True) -> bool:
+        """
+        Stop ARIA-owned Ollama daemon ONLY by verified PID (NEVER kills external processes by image name).
+        """
+        try:
+            from core.lifecycle import _terminate_pid_best_effort, lifecycle_manager
+        except Exception:
+            return False
+
+        if owned_only:
+            res = lifecycle_manager.stop_owned_ollama(timeout_s=2.5)
+            if res.get("stopped"):
+                return True
+            if pid and pid > 0 and lifecycle_manager.is_owned_pid(int(pid)):
+                return _terminate_pid_best_effort(int(pid), wait_s=1.8)
+            return False
+
         if pid and pid > 0:
-            try:
-                from core.lifecycle import _terminate_pid_best_effort
-                if _terminate_pid_best_effort(int(pid), wait_s=1.5):
-                    stopped = True
-            except Exception:
-                pass
-        if os.name == "nt":
-            try:
-                for img in ("ollama.exe", "ollama_app.exe"):
-                    res = subprocess.run(
-                        ["taskkill", "/F", "/IM", img],
-                        capture_output=True,
-                        text=True,
-                        timeout=2.0,
-                        creationflags=CREATE_NO_WINDOW,
-                        shell=False,
-                    )
-                    if res.returncode == 0:
-                        stopped = True
-            except Exception:
-                pass
-        else:
-            try:
-                res = subprocess.run(["pkill", "-f", "ollama serve"], capture_output=True, text=True, timeout=2.0, shell=False)
-                if res.returncode == 0:
-                    stopped = True
-            except Exception:
-                pass
-        return stopped
+            return _terminate_pid_best_effort(int(pid), wait_s=1.8)
+        return False
 
     @staticmethod
     def pull_model(
@@ -299,29 +353,29 @@ class OllamaClient(BaseLLMClient):
         req_client: Optional[httpx.Client] = None
         owns_client = False
 
-        if cancel_event is not None:
-            req_client = httpx.Client(
-                base_url=self._base_url,
-                timeout=self._http.timeout if self._http else httpx.Timeout(connect=3.0, read=180.0, write=30.0, pool=5.0),
-                headers={"User-Agent": "ARIA-Desktop/3.0"},
-            )
-            owns_client = True
+        req_client = self._http
+        if req_client is None or getattr(req_client, "is_closed", False):
+            self.initialize()
+            req_client = self._http
+        active_resp: list[Any] = [None]
 
+        if cancel_event is not None:
             def _watch_cancel() -> None:
                 while not stop_watch.is_set():
-                    if cancel_event.wait(0.04):
-                        try:
-                            req_client.close()
-                        except Exception:
-                            pass
+                    if cancel_event.wait(0.05):
+                        r0 = active_resp[0]
+                        if r0 is not None:
+                            try:
+                                r0.close()
+                            except Exception:
+                                pass
                         break
 
             threading.Thread(target=_watch_cancel, daemon=True).start()
-        else:
-            req_client = self._http
 
         try:
             with req_client.stream("POST", "/api/chat", json=payload) as resp:
+                active_resp[0] = resp
                 if resp.status_code == 404:
                     err_body = resp.read().decode(errors="ignore")
                     return LLMResponse(
@@ -456,11 +510,7 @@ class OllamaClient(BaseLLMClient):
             )
         finally:
             stop_watch.set()
-            if owns_client and req_client is not None:
-                try:
-                    req_client.close()
-                except Exception:
-                    pass
+            active_resp[0] = None
 
     # ── Compatibility Convenience Methods ─────────────────────────────────────
 

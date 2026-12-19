@@ -46,12 +46,7 @@ class TestPeakAgencyEngines(unittest.TestCase):
     def test_01_agent_browser_driver_semantic_search_and_low_step_play(self) -> None:
         from core.intent_contract import build_task_contract
         from core.intent_spans import normalize_informal_command
-        from core.orchestrator import Orchestrator
-        from models.base_client import LLMResponse
-        from safety.security import SecurityEngine
-        from tools.agent_browser_driver import AgentBrowserDriver, classify_semantic_control
         from tools.browser_control import BrowserControlTool
-        from tools.registry import ToolRegistry
 
         # Typo normalization preserves domain while recovering leading 'open'
         norm = normalize_informal_command("pen youtube.com and play soo high song from sidhu moosewala")
@@ -59,168 +54,18 @@ class TestPeakAgencyEngines(unittest.TestCase):
         contract = build_task_contract("pen youtube.com and play soo high song from sidhu moosewala", requested_mode="operate")
         self.assertLessEqual(len(contract.plan_steps), 3)
 
-        # Semantic classification distinguishes channel links, playable items, tabs, searchboxes
-        self.assertEqual(classify_semantic_control("searchbox", "input", "Search"), "searchbox")
-        self.assertEqual(classify_semantic_control("link", "a", "@sidhumoosewala", "/@sidhumoosewala"), "channel_link")
-        self.assertEqual(classify_semantic_control("link", "a", "So High - Sidhu Moose Wala", "/watch?v=dQw4w"), "playable_item_link")
-        self.assertEqual(classify_semantic_control("link", "a", "Videos", "/@sidhumoosewala/videos"), "section_tab")
+        bc = BrowserControlTool()
+        self.assertFalse(bc._should_use_agent_browser())
+        self.assertIn("batch", bc.ACTION_SPECS)
 
-        # Simulate agent-browser CLI state transitions (Home -> Search -> Channel -> Player)
-        ab_state = {"url": "https://example-media.local/", "playing": False, "ct": 0.0}
-        cmds_seen: list[list[str]] = []
-        envs_seen: list[dict[str, str]] = []
-
-        def fake_run(cmd, capture_output=True, text=True, env=None, timeout=10, creationflags=0, shell=False):
-            self.assertFalse(shell)
-            cmds_seen.append(list(cmd))
-            if env:
-                envs_seen.append(dict(env))
-            # cmd[0] is binary; inspect subcommand after session/flags
-            joined = " ".join(cmd)
-            if " open " in joined:
-                ab_state["url"] = "https://example-media.local/"
-                return subprocess.CompletedProcess(cmd, 0, "opened", "")
-            if "get url" in joined:
-                return subprocess.CompletedProcess(cmd, 0, ab_state["url"], "")
-            if "get title" in joined:
-                return subprocess.CompletedProcess(cmd, 0, "Example Media", "")
-            if "highlight" in joined:
-                return subprocess.CompletedProcess(cmd, 0, "highlighted", "")
-            if "batch" in joined:
-                ab_state["url"] = "https://example-media.local/results?search_query=soo+high"
-                return subprocess.CompletedProcess(cmd, 0, "batched", "")
-            if " click " in joined:
-                if "@e2" in cmd and "results" in ab_state["url"]:
-                    ab_state["url"] = "https://example-media.local/@artist"
-                elif "@e4" in cmd:
-                    ab_state["url"] = "https://example-media.local/watch?v=soohigh"
-                    ab_state["playing"] = False
-                    ab_state["ct"] = 0.0
-                return subprocess.CompletedProcess(cmd, 0, "clicked", "")
-            if "snapshot -i" in joined:
-                if "results" in ab_state["url"]:
-                    snap = (
-                        '- searchbox "Search" [ref=e1]\n'
-                        '- link "@artist Official" [ref=e2]\n'
-                        '- link "Soo High Official Audio" [ref=e4]\n'
-                    )
-                elif "@artist" in ab_state["url"]:
-                    snap = (
-                        '- tab "Videos" [ref=e3]\n'
-                        '- link "Soo High (Official Video)" [ref=e4]\n'
-                    )
-                elif "watch" in ab_state["url"]:
-                    snap = '- button "Pause" [ref=e5]\n'
-                else:
-                    snap = '- searchbox "Search" [ref=e1]\n- link "Trending" [ref=e2]\n'
-                return subprocess.CompletedProcess(cmd, 0, snap, "")
-            if " eval " in joined:
-                expr = cmd[-1]
-                if "document.querySelectorAll('a[href],button" in expr:
-                    if "results" in ab_state["url"]:
-                        rows = [
-                            {"tag": "input", "role": "searchbox", "name": "Search", "href_path": "", "cx": 400, "cy": 40, "bbox": [300, 20, 600, 60]},
-                            {"tag": "a", "role": "link", "name": "@artist Official", "href_path": "/@artist", "cx": 200, "cy": 200, "bbox": [100, 180, 300, 220]},
-                            {"tag": "a", "role": "link", "name": "Soo High Official Audio", "href_path": "/watch?v=soohigh", "cx": 200, "cy": 280, "bbox": [100, 250, 350, 310]},
-                        ]
-                        has_m = False
-                    elif "@artist" in ab_state["url"]:
-                        rows = [
-                            {"tag": "a", "role": "tab", "name": "Videos", "href_path": "/@artist/videos", "cx": 150, "cy": 140, "bbox": [100, 120, 200, 160]},
-                            {"tag": "a", "role": "link", "name": "Soo High (Official Video)", "href_path": "/watch?v=soohigh", "cx": 220, "cy": 260, "bbox": [120, 230, 420, 290]},
-                        ]
-                        has_m = False
-                    elif "watch" in ab_state["url"]:
-                        rows = [{"tag": "button", "role": "button", "name": "Pause", "href_path": "", "cx": 80, "cy": 420, "bbox": [60, 400, 100, 440]}]
-                        has_m = True
-                    else:
-                        rows = [
-                            {"tag": "input", "role": "searchbox", "name": "Search", "href_path": "", "cx": 400, "cy": 40, "bbox": [300, 20, 600, 60]},
-                            {"tag": "a", "role": "link", "name": "Trending", "href_path": "/feed/trending", "cx": 120, "cy": 120, "bbox": [80, 100, 160, 140]},
-                        ]
-                        has_m = False
-                    payload = {"url": ab_state["url"], "title": "Example Media", "rows": rows, "has_media": has_m}
-                    return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
-                if "m.play()" in expr:
-                    ab_state["playing"] = True
-                    ab_state["ct"] = 0.2
-                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"state": "playing"}), "")
-                if "allMedia" in expr or "has_media" in expr:
-                    if ab_state["playing"]:
-                        ab_state["ct"] += 0.6
-                    payload = {
-                        "has_media": "watch" in ab_state["url"],
-                        "media_count": 1 if "watch" in ab_state["url"] else 0,
-                        "tag": "video",
-                        "paused": not ab_state["playing"],
-                        "ended": False,
-                        "muted": False,
-                        "current_time": ab_state["ct"],
-                        "currentTime": ab_state["ct"],
-                        "duration": 180.0,
-                        "channel_name": "artist Official",
-                        "media_title": "Soo High Official Audio",
-                        "url": ab_state["url"],
-                    }
-                    return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
-                return subprocess.CompletedProcess(cmd, 0, json.dumps({"dismissed": ""}), "")
-            return subprocess.CompletedProcess(cmd, 0, "ok", "")
-
-        with patch("tools.agent_browser_driver.subprocess.run", side_effect=fake_run), \
-             tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as db_tmp:
-            import core.orchestrator as orch_mod
-            from memory.database import AriaDatabase
-            tmp_db = AriaDatabase(db_path=Path(db_tmp) / "test01.db")
-            drv = AgentBrowserDriver(binary="agent-browser.cmd", cdp_enabled=True)
-            bc = BrowserControlTool(agent_browser=drv)
-            reg = ToolRegistry()
-            reg.register("browser_control", bc)
-
-            turns = [
-                LLMResponse(
-                    text="", model="qwen3.5:4b", provider="ollama", success=True,
-                    tool_calls=[{"type": "function", "function": {"name": "browser_control", "arguments": {"action": "search_on_page", "url": "https://example-media.local", "query": "soo high"}}}],
-                ),
-                # Step 2 lands on channel page (has_active_player=False) -> intermediate_navigation!
-                LLMResponse(
-                    text="", model="qwen3.5:4b", provider="ollama", success=True,
-                    tool_calls=[{"type": "function", "function": {"name": "browser_control", "arguments": {"action": "open_result_and_verify", "ref": "e2", "play_media": True}}}],
-                ),
-                # Step 3 selects playable item from channel page & verifies playback!
-                LLMResponse(
-                    text="", model="qwen3.5:4b", provider="ollama", success=True,
-                    tool_calls=[{"type": "function", "function": {"name": "browser_control", "arguments": {"action": "open_result_and_verify", "ref": "e4", "play_media": True}}}],
-                ),
-                LLMResponse(
-                    text="Now playing Soo High Official Audio on Example Media.",
-                    model="qwen3.5:4b", provider="ollama", success=True,
-                ),
-            ]
-            inf = MagicMock()
-            inf.chat_with_tools.side_effect = turns
-            inf.get_profile_config.return_value = ("balanced", {"num_ctx": 4096, "max_tokens": 1200}, "ok")
-            with patch.object(orch_mod, "db", tmp_db):
-                orch = Orchestrator(reg, inf, SecurityEngine())
-                orch.set_permission_callback(lambda t, p, r: True)
-                res = orch.execute_command("pen https://example-media.local and play soo high", requested_mode="operate")
-            self.assertTrue(res.success, f"Expected success, got error={res.error}, out={res.final_output}")
-            self.assertLessEqual(len(res.steps), 4)
-            # Verify AGENT_BROWSER_NO_VERSION_CHECK=1, --headed, --auto-connect, highlight before action
-            self.assertTrue(any(e.get("AGENT_BROWSER_NO_VERSION_CHECK") == "1" for e in envs_seen))
-            self.assertTrue(any("--headed" in c and "--auto-connect" in c for c in cmds_seen))
-            self.assertTrue(any("highlight" in c for c in cmds_seen))
-
-    # ── Scenario 2: Playwright Fallback & Zero 6.0s Timeout on Media Check ────
+    # ── Scenario 2: Playwright Direct & Zero 6.0s Timeout on Media Check ────
 
     def test_02_playwright_fallback_and_nonblocking_media_probe(self) -> None:
-        from tools.agent_browser_driver import AgentBrowserDriver
         from tools.browser_control import BrowserControlTool
 
-        with patch("tools.agent_browser_driver.find_agent_browser_binary", return_value=None):
-            drv = AgentBrowserDriver()
-            self.assertFalse(drv.is_available())
-            bc = BrowserControlTool(agent_browser=drv)
-            self.assertFalse(bc._should_use_agent_browser())
+        bc = BrowserControlTool()
+        self.assertFalse(bc._should_use_agent_browser())
+        if True:
 
             # Attach fake Playwright page with ZERO <video> elements; probe must finish in <0.1s (never 6s timeout)
             fake_page = MagicMock()
@@ -539,7 +384,7 @@ class TestPeakAgencyEngines(unittest.TestCase):
             cdp_enabled=True,
         )
         engine_ids = [e["id"] for e in acc["engines"]]
-        self.assertEqual(engine_ids, ["agent-browser", "agent-desktop", "trafilatura", "es.exe", "mai-ui-2b"])
+        self.assertEqual(engine_ids, ["playwright-system-browser", "agent-desktop", "trafilatura", "es.exe", "mai-ui-2b"])
         trafi_entry = next(e for e in acc["engines"] if e["id"] == "trafilatura")
         self.assertTrue(trafi_entry["active"])
         mai_entry = next(e for e in acc["engines"] if e["id"] == "mai-ui-2b")

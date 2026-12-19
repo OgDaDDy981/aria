@@ -1,0 +1,436 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NovaCloud Suite — Operations &amp; Hardware Portal</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">N</div>
+      <span>NovaCloud Suite</span>
+    </div>
+
+    <nav class="nav-links" aria-label="Main Navigation">
+      <button type="button" class="nav-btn active" data-route="/">Storefront</button>
+      <button type="button" class="nav-btn" data-route="/orders">Orders</button>
+      <button type="button" class="nav-btn" data-route="/support">Support Desk</button>
+      <button type="button" class="nav-btn" data-route="/media">Media Hub</button>
+      <button type="button" class="nav-btn" data-route="/team">Team Admin</button>
+    </nav>
+
+    <div class="top-actions">
+      <button id="btn-notifs" type="button" class="icon-btn" aria-label="Notifications">
+        <span>Alerts</span>
+        <span id="notif-badge" class="badge-count badge-warn">3</span>
+      </button>
+      <button id="btn-cart" type="button" class="icon-btn" aria-label="Shopping Cart">
+        <span>Cart</span>
+        <span id="cart-badge" class="badge-count">0</span>
+      </button>
+
+      <div id="notif-menu" class="notif-menu hidden" role="region" aria-label="Notifications Panel">
+        <div class="modal-head">
+          <strong>Workspace Alerts</strong>
+          <button id="btn-read-all-notifs" type="button" class="btn btn-ghost" style="padding:4px 9px;font-size:0.8rem;">Mark all read</button>
+        </div>
+        <div id="notif-items"></div>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- 1. Storefront View -->
+    <section id="view-catalog" class="page-view">
+      <div class="hero-banner">
+        <div>
+          <h1>Enterprise Edge Hardware &amp; Studio Gear</h1>
+          <p>Provision tested local AI workstations, NVMe arrays, hubs, and audio gear with live stock tracking.</p>
+        </div>
+        <div class="promo-pill">Promo Code: <strong>NOVA15</strong> (15% Off Order)</div>
+      </div>
+
+      <div class="catalog-layout">
+        <aside class="filter-panel" aria-label="Catalog Filters">
+          <div class="filter-group">
+            <label for="catalog-search">Search SKUs</label>
+            <input id="catalog-search" type="search" class="input" placeholder="Search dock, SSD, monitor..." />
+          </div>
+          <div class="filter-group">
+            <label>Category</label>
+            <div id="category-chips" class="chip-list"></div>
+          </div>
+          <div class="filter-group">
+            <label for="price-slider">Max Price: <strong id="price-slider-val">$600</strong></label>
+            <input id="price-slider" type="range" min="50" max="600" step="10" value="600" style="width:100%;" />
+          </div>
+          <div class="filter-group">
+            <label style="display:flex;align-items:center;gap:8px;text-transform:none;cursor:pointer;">
+              <input id="chk-in-stock" type="checkbox" />
+              <span>In stock only</span>
+            </label>
+          </div>
+          <button id="btn-reset-filters" type="button" class="btn btn-ghost" style="width:100%;">Reset Filters</button>
+        </aside>
+
+        <div>
+          <div class="toolbar">
+            <span id="catalog-count" style="color:var(--text-muted);font-size:0.9rem;">Loading catalog...</span>
+            <select id="catalog-sort" class="select" style="width:auto;min-width:190px;" aria-label="Sort products">
+              <option value="featured">Sort: Featured</option>
+              <option value="price_asc">Price: Low to High</option>
+              <option value="price_desc">Price: High to Low</option>
+              <option value="rating">Customer Rating</option>
+            </select>
+          </div>
+
+          <div id="product-grid" class="product-grid"></div>
+          <div id="catalog-pagination" class="pagination"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. Orders View -->
+    <section id="view-orders" class="page-view hidden">
+      <div class="panel-card">
+        <div class="modal-head">
+          <h1 style="margin:0;font-size:1.3rem;">Order History &amp; Dispatch</h1>
+          <button id="btn-refresh-orders" type="button" class="btn btn-ghost">Refresh</button>
+        </div>
+        <div style="overflow-x:auto;">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Order ID</th>
+                <th>Date</th>
+                <th>Items</th>
+                <th>Method</th>
+                <th>Total</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="orders-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. Support Desk View -->
+    <section id="view-support" class="page-view hidden">
+      <div class="toolbar">
+        <div>
+          <h1 style="margin:0;font-size:1.35rem;">Technical Support Desk</h1>
+          <p style="margin:4px 0 0;color:var(--text-muted);font-size:0.9rem;">Filter active hardware/software incidents or create a ticket linked to an order.</p>
+        </div>
+        <button id="btn-open-new-ticket" type="button" class="btn btn-primary">+ New Support Ticket</button>
+      </div>
+
+      <div class="panel-card" style="margin-bottom:18px;">
+        <div class="toolbar" style="margin-bottom:12px;">
+          <input id="ticket-search" type="search" class="input" style="max-width:280px;" placeholder="Search ticket ID or subject..." />
+          <div style="display:flex;gap:10px;flex-wrap:wrap;">
+            <select id="ticket-status-filter" class="select" style="width:auto;" aria-label="Filter by status">
+              <option value="All">Status: All</option>
+              <option value="Open">Open</option>
+              <option value="In Progress">In Progress</option>
+              <option value="Resolved">Resolved</option>
+            </select>
+            <select id="ticket-priority-filter" class="select" style="width:auto;" aria-label="Filter by priority">
+              <option value="All">Priority: All</option>
+              <option value="High">High</option>
+              <option value="Medium">Medium</option>
+              <option value="Low">Low</option>
+            </select>
+          </div>
+        </div>
+        <div style="overflow-x:auto;">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Ticket ID</th>
+                <th>Subject</th>
+                <th>Category</th>
+                <th>Priority</th>
+                <th>Status</th>
+                <th>Order</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="tickets-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel-card">
+        <h2 style="margin:0 0 10px;font-size:1.05rem;">Quick Troubleshooting FAQ</h2>
+        <div style="display:grid;gap:8px;">
+          <details>
+            <summary style="cursor:pointer;font-weight:600;">How do promo codes apply at checkout?</summary>
+            <p style="color:var(--text-muted);margin:6px 0 0;">Open the Cart drawer, enter <code>NOVA15</code>, and click Apply before opening Checkout.</p>
+          </details>
+          <details>
+            <summary style="cursor:pointer;font-weight:600;">Why is Add to Cart disabled in Product Quick View?</summary>
+            <p style="color:var(--text-muted);margin:6px 0 0;">You must select an available hardware variant pill before adding units to the cart.</p>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. Media & Learning Hub View -->
+    <section id="view-media" class="page-view hidden">
+      <div class="toolbar">
+        <div>
+          <h1 style="margin:0;font-size:1.35rem;">Media &amp; Engineering Training Hub</h1>
+          <p style="margin:4px 0 0;color:var(--text-muted);font-size:0.9rem;">Watch H.264 walkthrough tutorials with live chapter seeking and synced transcripts.</p>
+        </div>
+        <input id="media-search" type="search" class="input" style="max-width:280px;" placeholder="Filter tutorials..." />
+      </div>
+
+      <div class="media-grid">
+        <div class="panel-card">
+          <video id="hub-video" class="video-frame" controls playsinline preload="metadata"></video>
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-top:12px;">
+            <div>
+              <h2 id="media-active-title" style="margin:0;font-size:1.12rem;">Select a tutorial</h2>
+              <small id="media-active-meta" style="color:var(--text-muted);"></small>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <button id="btn-video-toggle" type="button" class="btn btn-primary">Play Video</button>
+              <select id="video-speed" class="select" style="width:auto;" aria-label="Playback speed">
+                <option value="1">1.0x</option>
+                <option value="1.5">1.5x</option>
+                <option value="2">2.0x</option>
+              </select>
+              <button id="btn-video-like" type="button" class="btn btn-ghost">Upvote (<span id="media-like-count">0</span>)</button>
+              <button id="btn-transcript-toggle" type="button" class="btn btn-ghost">Transcript</button>
+            </div>
+          </div>
+          <div id="media-chapters" class="chapter-bar"></div>
+          <div id="media-transcript-box" class="panel-card hidden" style="margin-top:12px;background:var(--bg-input);font-size:0.88rem;line-height:1.5;color:var(--text-muted);"></div>
+        </div>
+
+        <div class="panel-card">
+          <h2 style="margin:0 0 12px;font-size:1.05rem;">Available Videos</h2>
+          <div id="media-playlist" style="display:grid;gap:10px;"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. Team Admin View -->
+    <section id="view-team" class="page-view hidden">
+      <div class="panel-card">
+        <div class="modal-head">
+          <div>
+            <h1 style="margin:0;font-size:1.3rem;">Workspace Team &amp; RBAC</h1>
+            <p style="margin:4px 0 0;color:var(--text-muted);font-size:0.88rem;">Manage roles and account activation states.</p>
+          </div>
+          <button id="btn-open-invite" type="button" class="btn btn-primary">+ Invite Member</button>
+        </div>
+        <div style="overflow-x:auto;">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Email</th>
+                <th>Department</th>
+                <th>Role</th>
+                <th>Status</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="team-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Slide-Over Cart Drawer -->
+  <div id="cart-drawer-wrap" class="drawer-backdrop hidden">
+    <aside class="drawer" role="dialog" aria-modal="true" aria-label="Shopping Cart">
+      <div>
+        <div class="modal-head">
+          <h2 style="margin:0;font-size:1.18rem;">Shopping Cart</h2>
+          <button id="btn-close-cart" type="button" class="btn btn-ghost">Close</button>
+        </div>
+        <div id="cart-items" style="display:grid;gap:10px;margin-bottom:14px;"></div>
+      </div>
+      <div style="border-top:1px solid var(--border);padding-top:14px;">
+        <div style="display:flex;gap:8px;margin-bottom:8px;">
+          <input id="promo-input" type="text" class="input" placeholder="Promo code (e.g. NOVA15)" />
+          <button id="btn-apply-promo" type="button" class="btn btn-ghost">Apply</button>
+        </div>
+        <div id="promo-error" class="error-box hidden"></div>
+        <div style="display:grid;gap:5px;font-size:0.92rem;margin:10px 0;">
+          <div style="display:flex;justify-content:space-between;"><span>Subtotal</span><strong id="cart-subtotal">$0.00</strong></div>
+          <div style="display:flex;justify-content:space-between;color:#6ee7b7;"><span>Discount</span><strong id="cart-discount">-$0.00</strong></div>
+          <div style="display:flex;justify-content:space-between;font-size:1.08rem;"><span>Total</span><strong id="cart-total">$0.00</strong></div>
+        </div>
+        <button id="btn-open-checkout" type="button" class="btn btn-primary" style="width:100%;" disabled>Proceed to Checkout</button>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Quick-View Modal -->
+  <div id="modal-product-wrap" class="backdrop hidden">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="Product Quick View">
+      <div class="modal-head">
+        <h2 id="qv-title" style="margin:0;font-size:1.2rem;">Product</h2>
+        <button id="btn-close-qv" type="button" class="btn btn-ghost">Close</button>
+      </div>
+      <p id="qv-summary" style="color:var(--text-muted);margin-top:0;"></p>
+      <div id="qv-specs" style="display:grid;gap:6px;margin-bottom:12px;font-size:0.86rem;"></div>
+      <label style="font-size:0.84rem;color:var(--text-muted);font-weight:600;">Choose Variant (Required):</label>
+      <div id="qv-variants" class="variant-row"></div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:14px;">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <button id="qv-qty-minus" type="button" class="btn btn-ghost">-</button>
+          <span id="qv-qty-val" style="min-width:24px;text-align:center;font-weight:700;">1</span>
+          <button id="qv-qty-plus" type="button" class="btn btn-ghost">+</button>
+        </div>
+        <strong id="qv-price" style="font-size:1.2rem;">$0.00</strong>
+      </div>
+      <div id="qv-error" class="error-box hidden"></div>
+      <button id="btn-qv-add" type="button" class="btn btn-primary" style="width:100%;margin-top:14px;" disabled>Select a variant first</button>
+    </div>
+  </div>
+
+  <!-- 2-Step Checkout Modal -->
+  <div id="modal-checkout-wrap" class="backdrop hidden">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="Checkout">
+      <div class="modal-head">
+        <h2 id="chk-title" style="margin:0;font-size:1.2rem;">Checkout — Step 1: Shipping</h2>
+        <button id="btn-close-checkout" type="button" class="btn btn-ghost">Cancel</button>
+      </div>
+      <div id="chk-step-1" style="display:grid;gap:10px;">
+        <div>
+          <label for="chk-name" style="font-size:0.84rem;color:var(--text-muted);">Full Name</label>
+          <input id="chk-name" type="text" class="input" placeholder="e.g. Ananya Rao" />
+        </div>
+        <div>
+          <label for="chk-email" style="font-size:0.84rem;color:var(--text-muted);">Email Address</label>
+          <input id="chk-email" type="email" class="input" placeholder="ananya@company.com" />
+        </div>
+        <div>
+          <label for="chk-addr" style="font-size:0.84rem;color:var(--text-muted);">Shipping Address</label>
+          <input id="chk-addr" type="text" class="input" placeholder="Street, City, Postal Code" />
+        </div>
+        <div>
+          <label for="chk-method" style="font-size:0.84rem;color:var(--text-muted);">Delivery Method</label>
+          <select id="chk-method" class="select">
+            <option value="standard">Standard Ground (Free)</option>
+            <option value="express">Priority Air Express (+$18.00)</option>
+          </select>
+        </div>
+        <div id="chk-err-1" class="error-box hidden"></div>
+        <button id="btn-chk-next" type="button" class="btn btn-primary">Review Order</button>
+      </div>
+      <div id="chk-step-2" class="hidden" style="display:grid;gap:12px;">
+        <div id="chk-review-box" class="panel-card" style="background:var(--bg-input);font-size:0.9rem;"></div>
+        <div id="chk-err-2" class="error-box hidden"></div>
+        <div style="display:flex;gap:10px;justify-content:flex-end;">
+          <button id="btn-chk-back" type="button" class="btn btn-ghost">Back</button>
+          <button id="btn-chk-place" type="button" class="btn btn-primary">Place Order</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Generic Action Modals: New Ticket / Ticket Detail / Invite Member / Confirm -->
+  <div id="modal-ticket-wrap" class="backdrop hidden">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="Create Support Ticket">
+      <div class="modal-head">
+        <h2 style="margin:0;font-size:1.18rem;">Create Support Ticket</h2>
+        <button id="btn-close-ticket-modal" type="button" class="btn btn-ghost">Close</button>
+      </div>
+      <div style="display:grid;gap:10px;">
+        <input id="tkt-subject" type="text" class="input" placeholder="Issue summary (min 5 chars)" />
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+          <select id="tkt-cat" class="select" aria-label="Ticket category">
+            <option value="Hardware">Hardware</option>
+            <option value="Software">Software</option>
+            <option value="Billing">Billing</option>
+          </select>
+          <select id="tkt-prio" class="select" aria-label="Ticket priority">
+            <option value="Medium">Medium</option>
+            <option value="High">High</option>
+            <option value="Low">Low</option>
+          </select>
+        </div>
+        <select id="tkt-order" class="select" aria-label="Related order"></select>
+        <textarea id="tkt-desc" class="textarea" rows="3" placeholder="Detailed steps & symptoms (min 10 chars)"></textarea>
+        <div id="tkt-err" class="error-box hidden"></div>
+        <button id="btn-submit-ticket" type="button" class="btn btn-primary">Submit Ticket</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="modal-ticket-detail-wrap" class="backdrop hidden">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="Ticket Details">
+      <div class="modal-head">
+        <h2 id="td-title" style="margin:0;font-size:1.15rem;">Ticket</h2>
+        <button id="btn-close-td" type="button" class="btn btn-ghost">Close</button>
+      </div>
+      <p id="td-desc" style="color:var(--text-muted);"></p>
+      <div id="td-replies" style="display:grid;gap:8px;margin:10px 0;"></div>
+      <div style="display:flex;gap:8px;margin-top:10px;">
+        <input id="td-reply-input" type="text" class="input" placeholder="Write a response..." />
+        <button id="btn-td-send" type="button" class="btn btn-primary">Reply</button>
+      </div>
+      <div style="margin-top:12px;display:flex;justify-content:flex-end;">
+        <button id="btn-td-resolve" type="button" class="btn btn-ghost">Mark Resolved</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="modal-invite-wrap" class="backdrop hidden">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="Invite Member">
+      <div class="modal-head">
+        <h2 style="margin:0;font-size:1.15rem;">Invite Team Member</h2>
+        <button id="btn-close-invite" type="button" class="btn btn-ghost">Close</button>
+      </div>
+      <div style="display:grid;gap:10px;">
+        <input id="inv-name" type="text" class="input" placeholder="Full Name" />
+        <input id="inv-email" type="email" class="input" placeholder="Email Address" />
+        <input id="inv-dept" type="text" class="input" placeholder="Department (e.g. Security)" value="Engineering" />
+        <select id="inv-role" class="select" aria-label="Member role">
+          <option value="Viewer">Viewer</option>
+          <option value="Editor">Editor</option>
+          <option value="Admin">Admin</option>
+        </select>
+        <div id="inv-err" class="error-box hidden"></div>
+        <button id="btn-submit-invite" type="button" class="btn btn-primary">Send Invite</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="modal-confirm-wrap" class="backdrop hidden">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="Confirm Action" style="max-width:420px;">
+      <div class="modal-head">
+        <h2 id="conf-title" style="margin:0;font-size:1.1rem;">Confirm Change</h2>
+      </div>
+      <p id="conf-msg" style="color:var(--text-muted);"></p>
+      <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:16px;">
+        <button id="btn-conf-cancel" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-conf-ok" type="button" class="btn btn-primary">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Cookie Consent Banner -->
+  <div id="cookie-banner" class="cookie-banner" role="dialog" aria-label="Workspace Cookie Preferences">
+    <strong style="font-size:0.92rem;">Session Preferences Notice</strong>
+    <p style="margin:6px 0 10px;font-size:0.83rem;color:var(--text-muted);">We use strictly local session state for cart items and video progress tracking.</p>
+    <div style="display:flex;gap:8px;justify-content:flex-end;">
+      <button id="btn-cookie-dismiss" type="button" class="btn btn-ghost" style="padding:6px 10px;font-size:0.82rem;">Essential Only</button>
+      <button id="btn-cookie-accept" type="button" class="btn btn-primary" style="padding:6px 10px;font-size:0.82rem;">Accept All</button>
+    </div>
+  </div>
+
+  <div id="toast-stack" class="toast-stack"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

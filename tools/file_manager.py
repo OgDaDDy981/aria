@@ -354,48 +354,90 @@ class FileManagerTool:
             return False
 
     def ensure_everything_ready(self, *, es_bin: str | None = None, wait_timeout_s: float = 2.5) -> bool:
-        """Lazily start user-mode Everything on demand without touching external pre-existing instances."""
-        if not lifecycle_manager.everything_enabled:
+        """Lazily start user-mode Everything on demand with lock/ownership tracking without harming external instances."""
+        if not lifecycle_manager.everything_enabled or lifecycle_manager.is_shutting_down:
             return False
         es_exe = es_bin or self._find_everything_es_binary()
         if not es_exe:
             return False
-        if self._is_es_ipc_ready(es_exe):
-            return True
-        if not lifecycle_manager.manage_everything_lifecycle:
-            return False
-        gui_exe = self._find_everything_gui_binary(es_exe)
-        if not gui_exe:
-            return False
-        try:
-            proc = subprocess.Popen(
-                [gui_exe, "-startup", "-first-instance"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=(0x08000000 if os.name == "nt" else 0),
-                shell=False,
-            )
-        except Exception:
-            return False
 
-        lifecycle_manager.everything_started_by_aria = True
-        lifecycle_manager.everything_pid = int(getattr(proc, "pid", 0) or 0)
-        lifecycle_manager.everything_exe = str(gui_exe)
-        lifecycle_manager.register_process(
-            proc,
-            "Everything.exe",
-            category="everything",
-            owned=True,
-            stop_fn=lambda: lifecycle_manager.stop_owned_everything(timeout_s=1.8),
-        )
-
-        deadline = time.monotonic() + min(2.5, max(0.3, float(wait_timeout_s or 2.5)))
-        while time.monotonic() < deadline:
+        def _detect() -> dict[str, Any]:
             if self._is_es_ipc_ready(es_exe):
-                return True
-            time.sleep(0.15)
-        return self._is_es_ipc_ready(es_exe)
+                owned = lifecycle_manager.is_owned_everything_alive()
+                ext_pid = 0
+                if not owned:
+                    try:
+                        import psutil  # type: ignore
+                        for p in psutil.process_iter(["pid", "name", "exe"]):
+                            pname = (p.info.get("name") or "").lower()
+                            if pname == "everything.exe":
+                                ext_pid = int(p.info["pid"])
+                                break
+                    except Exception:
+                        pass
+                    lifecycle_manager.register_external_service(
+                        "everything",
+                        "external-everything-ipc",
+                        pid=ext_pid,
+                        detail=es_exe,
+                    )
+                return {"ready": True, "owned": owned, "reused": not owned}
+            return {"ready": False}
+
+        def _start() -> dict[str, Any]:
+            if not lifecycle_manager.manage_everything_lifecycle:
+                return {"ready": False, "error": "manage_everything_lifecycle disabled"}
+            gui_exe = self._find_everything_gui_binary(es_exe)
+            if not gui_exe:
+                return {"ready": False, "error": "Everything.exe binary not found"}
+            try:
+                proc = subprocess.Popen(
+                    [gui_exe, "-startup", "-first-instance"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=(0x08000000 if os.name == "nt" else 0),
+                    shell=False,
+                )
+            except Exception as exc:
+                return {"ready": False, "error": str(exc)}
+
+            lifecycle_manager.record_owned_everything(
+                int(getattr(proc, "pid", 0) or 0),
+                exe_path=str(gui_exe),
+                proc_obj=proc,
+            )
+            deadline = time.monotonic() + min(2.5, max(0.3, float(wait_timeout_s or 2.5)))
+            while time.monotonic() < deadline:
+                if lifecycle_manager.is_shutting_down:
+                    lifecycle_manager.stop_owned_everything(timeout_s=1.2)
+                    return {"ready": False, "aborted_on_shutdown": True}
+                if self._is_es_ipc_ready(es_exe):
+                    if proc.poll() is not None:
+                        # Existing/service Everything answered first; we do not own that external IPC
+                        lifecycle_manager.unregister_process(proc.pid, shutdown_status="exited_race_lost", cleanup_succeeded=True)
+                        lifecycle_manager.everything_started_by_aria = False
+                        lifecycle_manager.everything_pid = 0
+                        return _detect()
+                    return {"ready": True, "owned": True, "reused": False, "pid": proc.pid}
+                if proc.poll() is not None:
+                    lifecycle_manager.unregister_process(proc.pid, shutdown_status="exited_early", cleanup_succeeded=True)
+                    lifecycle_manager.everything_started_by_aria = False
+                    lifecycle_manager.everything_pid = 0
+                    return {"ready": False, "error": f"Everything exited early (code {proc.returncode})"}
+                time.sleep(0.15)
+            ready_now = self._is_es_ipc_ready(es_exe)
+            return {"ready": ready_now, "owned": lifecycle_manager.is_owned_everything_alive()}
+
+        res = lifecycle_manager.ensure_dependency(
+            "everything",
+            _detect,
+            _start,
+            optional=True,
+            retries=0,
+            on_abort=lambda: lifecycle_manager.stop_owned_everything(timeout_s=1.2),
+        )
+        return bool(res.get("ready"))
 
     @staticmethod
     def _sanitize_es_query(raw: str) -> str:
@@ -463,10 +505,11 @@ class FileManagerTool:
                     out_paths.extend(ln.strip() for ln in raw_out.splitlines() if ln.strip())
             return ok_any, out_paths
 
-        any_es_ok, raw_paths = _query_all_roots()
-        if not any_es_ok and lifecycle_manager.manage_everything_lifecycle:
-            if self.ensure_everything_ready(es_bin=es_bin, wait_timeout_s=2.5):
-                any_es_ok, raw_paths = _query_all_roots()
+        with lifecycle_manager.dependency_lease("everything", owner="es_search"):
+            any_es_ok, raw_paths = _query_all_roots()
+            if not any_es_ok and lifecycle_manager.manage_everything_lifecycle:
+                if self.ensure_everything_ready(es_bin=es_bin, wait_timeout_s=2.5):
+                    any_es_ok, raw_paths = _query_all_roots()
 
         if not any_es_ok:
             return False, []

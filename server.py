@@ -124,7 +124,30 @@ class AriaBackend:
         self.tools.register("office_suite", OfficeSuiteTool(self.security.sandbox))
         self.tools.register("content_generator", ContentGeneratorTool(self.inference))
         self.tools.register("code_runner", CodeRunnerTool(self.security.sandbox))
-        self.tools.register("browser_control", BrowserControlTool(self.security.sandbox, inference_manager=self.inference))
+        bc_tool = BrowserControlTool(self.security.sandbox, inference_manager=self.inference)
+        def _on_browser_overlay_push(payload: dict[str, Any]) -> None:
+            etype = str(payload.get("type") or "")
+            if etype == "permission":
+                rid = str(payload.get("id") or "")
+                p = self._pending_permissions.get(rid)
+                if p is not None and not p["event"].is_set():
+                    p["approved"] = bool(payload.get("approved", False))
+                    p["event"].set()
+            elif etype == "control":
+                act = str(payload.get("action") or "").lower().strip()
+                if act == "stop":
+                    threading.Thread(target=self.emergency_stop, kwargs={"wait_timeout": 0.5}, daemon=True).start()
+                elif act == "pause":
+                    try:
+                        t_act = task_manager.get_active_task()
+                        if t_act and hasattr(self.orchestrator, "pause"):
+                            self.orchestrator.pause(t_act.task_id)
+                        elif hasattr(self.orchestrator, "request_takeover"):
+                            self.orchestrator.request_takeover()
+                    except Exception:
+                        pass
+        bc_tool.set_overlay_callback(_on_browser_overlay_push)
+        self.tools.register("browser_control", bc_tool)
         self.tools.register("desktop_automation", DesktopAutomationTool(self.inference))
         self.tools.register("system_info", SystemInfoTool())
         self.tools.register("visualizer", VisualizationTool())
@@ -235,38 +258,33 @@ class AriaBackend:
             finally:
                 self.is_executing = False
 
-    def _ensure_ollama_running(self) -> None:
-        if self.inference.is_online(force_refresh=True):
-            logger.info("Local Ollama engine verified online.", "SYSTEM")
-            return
-        try:
-            exe = hardware_monitor.get_static_capabilities().get("ollama_exe")
-            if exe and os.path.exists(exe):
-                flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-                env = os.environ.copy()
-                from config import validate_ollama_runtime_env
-                validate_ollama_runtime_env(env=env, apply=True)
-                proc = subprocess.Popen(
-                    [exe, "serve"],
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=flags,
-                    shell=False,
+    def _ensure_ollama_running(self, *, start_if_needed: bool = False) -> None:
+        """
+        Feature-aware Ollama bootstrap:
+        - At ARIA launch (`start_if_needed=False`): detect & register an already-running external
+          Ollama server without eagerly spawning heavyweight model runtime Processes.
+        - On first inference/model request (`start_if_needed=True`): coordinate demand startup.
+        """
+        if start_if_needed:
+            res = self.inference.ensure_ollama_running()
+            if res.get("ready"):
+                logger.info(
+                    "Local Ollama service ready ("
+                    + ("ARIA-managed" if res.get("owned") else "reused existing external instance")
+                    + ").",
+                    "SYSTEM",
                 )
-                lifecycle_manager.ollama_started_by_aria = True
-                lifecycle_manager.ollama_pid = int(getattr(proc, "pid", 0) or 0)
-                lifecycle_manager.register_process(proc, "ollama_serve", category="llm", owned=True)
-                for _ in range(10):
-                    time.sleep(0.4)
-                    if self.inference.is_online(force_refresh=True):
-                        logger.info("Started local Ollama service (ARIA-managed).", "SYSTEM")
-                        return
-        except Exception as e:
-            logger.warning(f"Could not start Ollama automatically: {e}", "SYSTEM")
+            elif res.get("error"):
+                logger.warning(f"Could not start Ollama automatically: {res['error']}", "SYSTEM")
+            return
+
+        det = self.inference._detect_ollama_status()
+        if det.get("ready"):
+            logger.info("Detected and attached to already-running Ollama service (external).", "SYSTEM")
 
     def _reconcile_model_selection(self) -> None:
+        if not self.inference.is_online(force_refresh=False):
+            return
         installed = self.inference.get_installed_model_names(force_refresh=True)
         _, current = self.inference.get_preferred_info()
         if installed and current not in installed:
@@ -325,11 +343,58 @@ class AriaBackend:
             "event": ev,
             "approved": False,
         }
-        self.publish_companion_event("permission_request", perm_payload)
+        in_app_hud = bool(db.get_pref("in_app_control_hud", True))
+        desktop_hud_on = bool(db.get_pref("desktop_hud_enabled", True))
+        bc_tool = self.tools.get_tool("browser_control") if hasattr(self.tools, "get_tool") else None
+        da_tool = self.tools.get_tool("desktop_automation") if hasattr(self.tools, "get_tool") else None
+        browser_hud_shown = False
+        desktop_hud_shown = False
+        is_browser_req = "browser_control" in str(title or "").lower() or bool(
+            bc_tool is not None and hasattr(bc_tool, "has_active_page") and bc_tool.has_active_page()
+            and "desktop_automation" not in str(title or "").lower()
+        )
+        if in_app_hud and is_browser_req and bc_tool is not None and hasattr(bc_tool, "show_in_page_permission"):
+            try:
+                browser_hud_shown = bool(bc_tool.show_in_page_permission(req_id, title, message, risk_level))
+            except Exception:
+                browser_hud_shown = False
+        if in_app_hud and desktop_hud_on and not browser_hud_shown:
+            try:
+                from tools.desktop_hud import desktop_hud
+                def _on_hud_resolve(ok_flag: bool) -> None:
+                    p = self._pending_permissions.get(req_id)
+                    if p is not None and not p["event"].is_set():
+                        p["approved"] = bool(ok_flag)
+                        p["event"].set()
+                t_rect = getattr(da_tool, "_last_window_rect", None) if da_tool is not None else None
+                desktop_hud_shown = bool(desktop_hud.show_permission(req_id, title, message, risk_level, _on_hud_resolve, target_rect=t_rect))
+            except Exception:
+                desktop_hud_shown = False
+
+        if browser_hud_shown and bc_tool is not None and hasattr(bc_tool, "poll_in_page_permission"):
+            def _watch_browser_perm() -> None:
+                while not ev.is_set():
+                    try:
+                        res_p = bc_tool.poll_in_page_permission(req_id)
+                        if isinstance(res_p, dict) and res_p.get("resolved"):
+                            if res_p.get("control") == "stop":
+                                self.emergency_stop(wait_timeout=0.5)
+                                return
+                            p = self._pending_permissions.get(req_id)
+                            if p is not None and not p["event"].is_set():
+                                p["approved"] = bool(res_p.get("approved", False))
+                                p["event"].set()
+                            return
+                    except Exception:
+                        return
+                    ev.wait(timeout=0.22)
+            threading.Thread(target=_watch_browser_perm, name=f"aria-perm-{req_id}", daemon=True).start()
+
+        self.publish_companion_event("permission_request", {**perm_payload, "in_app_popup": browser_hud_shown or desktop_hud_shown})
         if task:
             task.emit_event(
                 "permission_request",
-                {"id": req_id, "title": title, "message": message, "risk_level": risk_level},
+                {"id": req_id, "title": title, "message": message, "risk_level": risk_level, "in_app_popup": browser_hud_shown or desktop_hud_shown},
                 new_state=TaskState.AWAITING_APPROVAL,
                 current_operation=f"Waiting for approval: {title}",
             )
@@ -341,6 +406,17 @@ class AriaBackend:
                 conversation_id=task.conversation_id,
             )
         ev.wait(timeout=120)
+        if browser_hud_shown and bc_tool is not None and hasattr(bc_tool, "dismiss_in_page_permission"):
+            try:
+                bc_tool.dismiss_in_page_permission(req_id)
+            except Exception:
+                pass
+        if desktop_hud_shown:
+            try:
+                from tools.desktop_hud import desktop_hud
+                desktop_hud.dismiss_permission(req_id)
+            except Exception:
+                pass
         perm = self._pending_permissions.pop(req_id, {})
         approved = bool(perm.get("approved", False))
         self.publish_companion_event("permission_resolved", {"id": req_id, "approved": approved})
@@ -382,16 +458,21 @@ class AriaBackend:
             self.is_executing = False
         try:
             browser = self.tools.get_tool("browser_control")
-            if browser and getattr(browser, "_using_agent_browser", False) and getattr(browser, "_ab_driver", None):
-                browser._ab_driver.close()
-                browser._using_agent_browser = False
+            if browser and getattr(browser, "has_active_page", None) and browser.has_active_page():
+                browser.execute({"action": "close"})
         except Exception:
             pass
         return cancelled
 
     def shutdown(self, reason: str = "backend_shutdown") -> dict[str, Any]:
-        self.emergency_stop(wait_timeout=1.0)
-        return lifecycle_manager.shutdown_all(reason=reason, timeout_s=4.5)
+        lifecycle_manager.begin_shutdown(reason)
+        self.emergency_stop(wait_timeout=1.5)
+        try:
+            from tools.desktop_hud import desktop_hud
+            desktop_hud.shutdown()
+        except Exception:
+            pass
+        return lifecycle_manager.shutdown_all(reason=reason, timeout_s=8.0)
 
 
 backend = AriaBackend()
@@ -676,7 +757,7 @@ def api_doctor():
 
 @app.route("/api/system/reclaim", methods=["POST"])
 def api_system_reclaim():
-    res = lifecycle_manager.reclaim_idle_resources(timeout_s=4.0)
+    res = lifecycle_manager.reclaim_idle_resources(timeout_s=4.0, force=True)
     res["lifecycle"] = lifecycle_manager.get_managed_status()
     res["inference"] = backend.inference.get_diagnostics()
     return jsonify(res)
@@ -684,6 +765,7 @@ def api_system_reclaim():
 
 @app.route("/api/system/shutdown", methods=["POST"])
 def api_system_shutdown():
+    lifecycle_manager.begin_shutdown("api_system_shutdown")
     srv_stop = _SERVER_CTRL.get("shutdown")
 
     def _do_shutdown() -> None:
@@ -852,6 +934,8 @@ def api_conversation_detail(conv_id: str):
 
 @app.route("/api/chat", methods=["POST"])
 def api_chat():
+    if not lifecycle_manager.is_accepting_tasks or lifecycle_manager.is_shutting_down:
+        return jsonify({"success": False, "error": "ARIA is shutting down and cannot accept new tasks."}), 503
     data = request.json or {}
     command = str(data.get("command") or "").strip()
     attachments = data.get("attachments") or []
@@ -1902,7 +1986,11 @@ def api_artifact_reveal():
     if not path.exists():
         return jsonify({"success": False, "error": "File not found."}), 404
     try:
-        subprocess.Popen(["explorer", "/select,", str(path)], close_fds=True)
+        flags = lifecycle_manager.create_breakaway_flags(0)
+        try:
+            subprocess.Popen(["explorer", "/select,", str(path)], close_fds=True, creationflags=flags)
+        except OSError:
+            subprocess.Popen(["explorer", "/select,", str(path)], close_fds=True)
         return jsonify({"success": True})
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
@@ -2338,22 +2426,34 @@ def api_get_settings():
     prefs["unsplash_api_key_configured"] = bool(db.get_secret("unsplash_api_key", ""))
     prefs["models_detailed"] = backend.inference.get_installed_models_detailed()
     prefs["profiles"] = PERFORMANCE_PROFILES
-    prefs.setdefault("idle_unload_seconds", 0)
+    prefs.setdefault("idle_unload_seconds", 180)
     prefs.setdefault("auto_gpu_yield", True)
     prefs.setdefault("browser_cdp_enabled", False)
     prefs.setdefault("browser_cdp_url", "http://127.0.0.1:9222")
+    prefs.setdefault("auto_start_dependencies", True)
+    prefs.setdefault("stop_owned_dependencies_on_exit", True)
+    prefs.setdefault("keep_ollama_running", False)
+    prefs.setdefault("stop_ollama_on_exit", True)
     prefs.setdefault("manage_everything_lifecycle", True)
     prefs.setdefault("everything_enabled", True)
     prefs.setdefault("start_everything_with_aria", False)
-    prefs.setdefault("stop_ollama_on_exit", False)
+    prefs.setdefault("manage_optional_services", True)
+    prefs.setdefault("auto_reclaim_idle_resources", True)
+    prefs.setdefault("control_mode", "isolated")
+    prefs.setdefault("in_app_control_hud", True)
+    prefs.setdefault("desktop_hud_enabled", True)
     return jsonify(prefs)
 
 
 @app.route("/api/settings", methods=["POST"])
 def api_update_settings():
     data = dict(request.json or {})
+    if "keep_ollama_running" in data and "stop_ollama_on_exit" not in data:
+        data["stop_ollama_on_exit"] = not bool(data["keep_ollama_running"])
+    elif "stop_ollama_on_exit" in data and "keep_ollama_running" not in data:
+        data["keep_ollama_running"] = not bool(data["stop_ollama_on_exit"])
     if "browser_cdp_url" in data and str(data.get("browser_cdp_url") or "").strip():
-        from tools.agent_browser_driver import sanitize_loopback_cdp_url
+        from tools.browser_control import sanitize_loopback_cdp_url
 
         clean_cdp = sanitize_loopback_cdp_url(str(data.get("browser_cdp_url") or ""))
         if not clean_cdp:
@@ -2688,11 +2788,23 @@ def api_pack_install():
             del m
             return jsonify({"success": True, "message": "Whisper Base INT8 downloaded and ready."})
         if pack_id == "voice-tts-piper":
-            subprocess.run(
+            if lifecycle_manager.is_shutting_down:
+                return jsonify({"success": False, "error": "ARIA is shutting down."}), 503
+            flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            proc = subprocess.Popen(
                 [sys.executable, "-m", "piper.download_voices", "en_US-lessac-medium", "--data-dir", str(VOICE_MODELS_DIR)],
-                check=True,
-                timeout=180,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                creationflags=flags,
             )
+            lifecycle_manager.register_process(proc, "piper-pack-install", category="voice", dependency_key="voice")
+            try:
+                stdout, stderr = proc.communicate(timeout=180)
+                if proc.returncode != 0:
+                    raise RuntimeError(stderr or stdout or f"Piper install exited with {proc.returncode}")
+            finally:
+                lifecycle_manager.unregister_process(proc)
             return jsonify({"success": True, "message": "Piper voice pack installed."})
         return jsonify({"success": False, "error": f"Unknown pack '{pack_id}'"}), 400
     except Exception as e:
@@ -3351,14 +3463,20 @@ def find_available_port(preferred: int = SERVER_PORT) -> int:
 
 
 def start_server(port: int | None = None) -> None:
-    chosen = port or SERVER_PORT
+    chosen = port or find_available_port(SERVER_PORT)
     host = resolve_desired_bind_host()
     from werkzeug.serving import make_server
     srv = make_server(host, chosen, app, threaded=True)
     srv.allow_reuse_address = True
     register_server_controller(lambda: host, None, chosen, shutdown_fn=srv.shutdown)
+    lifecycle_manager.register_shutdown_hook(
+        f"http_server:{id(srv)}",
+        srv.shutdown,
+        priority=89,
+        idle_reclaim=False,
+    )
     lifecycle_manager.install_exit_handlers(
-        on_exit_cb=lambda reason: (srv.shutdown(), backend.shutdown(reason=reason))
+        on_exit_cb=lambda reason: (backend.shutdown(reason=reason), srv.shutdown())
     )
     logger.info(f"ARIA server listening on http://{host}:{chosen}", "SERVER")
     try:

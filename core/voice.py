@@ -33,6 +33,7 @@ class VoiceManager:
         self._whisper_model_name = ""
         self._last_stt_use: float = 0.0
         self._tts_proc: Optional[subprocess.Popen] = None
+        self._speak_thread: Optional[threading.Thread] = None
         self._is_speaking = False
         self._recording = False
         self._rec_frames: list[bytes] = []
@@ -46,14 +47,19 @@ class VoiceManager:
             lifecycle_manager.register_thread("voice-reaper", self._reaper, stop_fn=self._stop_reaper.set, join_timeout=0.8)
             lifecycle_manager.register_shutdown_hook(
                 f"voice_idle:{id(self)}",
-                lambda r=self_ref: (r().release_resources() if (r() is not None and not lifecycle_manager._shutting_down) else None),
-                priority=35,
+                lambda r=self_ref: (
+                    r().release_resources()
+                    if (r() is not None and not lifecycle_manager.is_shutting_down and not lifecycle_manager.has_active_lease("voice"))
+                    else None
+                ),
+                priority=31,
                 idle_reclaim=True,
+                lease_key="voice",
             )
             lifecycle_manager.register_shutdown_hook(
                 f"voice_shutdown:{id(self)}",
                 lambda r=self_ref: (r().shutdown() if r() is not None else None),
-                priority=36,
+                priority=32,
                 idle_reclaim=False,
             )
         except Exception:
@@ -62,6 +68,10 @@ class VoiceManager:
     def _idle_unload_loop(self) -> None:
         """Unload Whisper model from RAM after 120s of inactivity."""
         while not self._stop_reaper.wait(timeout=30.0):
+            if lifecycle_manager.is_shutting_down or lifecycle_manager.has_active_lease("voice"):
+                continue
+            if not lifecycle_manager.auto_reclaim_idle_resources:
+                continue
             with self._lock:
                 if self._whisper_model is not None and (time.time() - self._last_stt_use > 120.0):
                     self._whisper_model = None
@@ -176,6 +186,8 @@ class VoiceManager:
         """Transcribe uploaded or recorded audio via CPU INT8 faster-whisper (never retains raw audio)."""
         if not audio_bytes:
             return False, "Empty audio payload."
+        if lifecycle_manager.is_shutting_down:
+            return False, "ARIA is shutting down."
 
         prefs = db.get_all_prefs()
         model_size = str(prefs.get("voice_whisper_model", "base"))
@@ -184,41 +196,42 @@ class VoiceManager:
 
         tmp_path = None
         try:
-            with tempfile.NamedTemporaryFile(dir=TEMP_DIR, suffix=suffix, delete=False) as tf:
-                tf.write(audio_bytes)
-                tmp_path = Path(tf.name)
+            with lifecycle_manager.dependency_lease("voice", owner="stt"):
+                with tempfile.NamedTemporaryFile(dir=TEMP_DIR, suffix=suffix, delete=False) as tf:
+                    tf.write(audio_bytes)
+                    tmp_path = Path(tf.name)
 
-            with self._lock:
-                if self._whisper_model is None or self._whisper_model_name != model_size:
-                    from faster_whisper import WhisperModel
-                    if not any(VOICE_MODELS_DIR.glob("models--*")):
-                        return (
-                            False,
-                            "Local Whisper speech pack is not installed yet. Install 'Local Speech Recognition' in Settings -> Voice & Audio Packs.",
+                with self._lock:
+                    if self._whisper_model is None or self._whisper_model_name != model_size:
+                        from faster_whisper import WhisperModel
+                        if not any(VOICE_MODELS_DIR.glob("models--*")):
+                            return (
+                                False,
+                                "Local Whisper speech pack is not installed yet. Install 'Local Speech Recognition' in Settings -> Voice & Audio Packs.",
+                            )
+                        logger.info(f"Loading faster-whisper '{model_size}' (CPU int8)", "VOICE")
+                        self._whisper_model = WhisperModel(
+                            model_size,
+                            device="cpu",
+                            compute_type="int8",
+                            download_root=str(VOICE_MODELS_DIR),
+                            local_files_only=True,
                         )
-                    logger.info(f"Loading faster-whisper '{model_size}' (CPU int8)", "VOICE")
-                    self._whisper_model = WhisperModel(
-                        model_size,
-                        device="cpu",
-                        compute_type="int8",
-                        download_root=str(VOICE_MODELS_DIR),
-                        local_files_only=True,
-                    )
-                    self._whisper_model_name = model_size
-                self._last_stt_use = time.time()
-                model = self._whisper_model
+                        self._whisper_model_name = model_size
+                    self._last_stt_use = time.time()
+                    model = self._whisper_model
 
-            segments, info = model.transcribe(
-                str(tmp_path),
-                beam_size=3,
-                language=lang_arg,
-                vad_filter=True,
-            )
-            text = " ".join(seg.text.strip() for seg in segments).strip()
-            self._last_stt_use = time.time()
-            if not text:
-                return False, "No speech detected in audio."
-            return True, text
+                segments, info = model.transcribe(
+                    str(tmp_path),
+                    beam_size=3,
+                    language=lang_arg,
+                    vad_filter=True,
+                )
+                text = " ".join(seg.text.strip() for seg in segments).strip()
+                self._last_stt_use = time.time()
+                if not text:
+                    return False, "No speech detected in audio."
+                return True, text
         except Exception as e:
             return False, f"Transcription failed: {e}"
         finally:
@@ -228,6 +241,8 @@ class VoiceManager:
     # ── Interruptible Local Text-to-Speech (Piper + Windows SAPI Fallback) ────
 
     def speak(self, text: str, rate: float | None = None) -> None:
+        if lifecycle_manager.is_shutting_down:
+            return
         clean = self._clean_for_speech(text)
         if not clean:
             return
@@ -238,35 +253,53 @@ class VoiceManager:
         def _worker() -> None:
             self._is_speaking = True
             try:
-                piper_models = list(VOICE_MODELS_DIR.glob("*.onnx"))
-                if piper_models:
-                    self._speak_piper(clean, piper_models[0], eff_rate)
-                else:
-                    self._speak_sapi(clean, eff_rate)
+                with lifecycle_manager.dependency_lease("voice", owner="tts"):
+                    piper_models = list(VOICE_MODELS_DIR.glob("*.onnx"))
+                    if piper_models:
+                        self._speak_piper(clean, piper_models[0], eff_rate)
+                    else:
+                        self._speak_sapi(clean, eff_rate)
             except Exception as e:
                 logger.warning(f"Speech synthesis error: {e}", "VOICE")
             finally:
                 self._is_speaking = False
 
-        threading.Thread(target=_worker, daemon=True).start()
+        th = threading.Thread(target=_worker, daemon=True, name="ARIA-Voice-TTS")
+        self._speak_thread = th
+        lifecycle_manager.register_thread(
+            f"voice-tts:{id(self)}",
+            th,
+            stop_fn=self.stop_speaking,
+            join_timeout=0.8,
+        )
+        th.start()
 
     def stop_speaking(self) -> None:
         self._is_speaking = False
         proc = self._tts_proc
         if proc is not None:
             try:
-                proc.terminate()
-                proc.wait(timeout=0.6)
+                lifecycle_manager.stop_process(proc.pid, wait_s=1.0, respect_lease=False)
             except Exception:
                 try:
-                    proc.kill()
+                    proc.terminate()
+                    proc.wait(timeout=0.6)
                 except Exception:
-                    pass
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
             try:
                 lifecycle_manager.unregister_process(proc)
             except Exception:
                 pass
             self._tts_proc = None
+        th = self._speak_thread
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            try:
+                th.join(timeout=0.6)
+            except Exception:
+                pass
 
     def _speak_piper(self, text: str, onnx_path: Path, rate: float) -> None:
         import sys
@@ -283,9 +316,17 @@ class VoiceManager:
                 "--length_scale", str(length_scale),
                 "--output_file", str(wav_path),
             ]
-            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                creationflags=flags,
+            )
             self._tts_proc = proc
-            lifecycle_manager.register_process(proc, "piper-tts", category="voice")
+            lifecycle_manager.register_process(proc, "piper-tts", category="voice", dependency_key="voice")
             try:
                 proc.communicate(input=text, timeout=30)
             finally:

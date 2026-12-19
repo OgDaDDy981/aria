@@ -411,19 +411,28 @@ class HardwareMonitor:
     ) -> dict[str, Any]:
         """
         ARIA Doctor: Inspect live local-first runtime availability for all 5 peak-efficiency
-        accelerators (`agent-browser`, `agent-desktop`, `trafilatura`, `es.exe`, `MAI-UI-2B`)
+        accelerators (Persistent Playwright + System Chrome, `agent-desktop`, `trafilatura`, `es.exe`, `MAI-UI-2B`)
         and report active vs graceful fallback modes with one-line install commands.
         """
         import importlib.util
+        import shutil
         import subprocess
-        from tools.agent_browser_driver import AgentBrowserDriver
         from tools.agent_desktop_driver import AgentDesktopDriver
         from tools.file_manager import FileManagerTool
 
-        # 1. Native Rust Browser (`agent-browser` -> Playwright fallback)
-        ab_drv = AgentBrowserDriver(cdp_enabled=cdp_enabled)
-        ab_health = ab_drv.check_health(force_refresh=force_refresh)
-        ab_active = bool(ab_health.get("installed") and ab_health.get("healthy"))
+        # 1. Persistent Playwright Browser (reusing System Chrome / Edge — zero duplicate Chromium download)
+        pw_spec = importlib.util.find_spec("playwright")
+        chrome_sys = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe").is_file() or bool(shutil.which("chrome"))
+        edge_sys = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe").is_file() or bool(shutil.which("msedge"))
+        pw_active = pw_spec is not None and (chrome_sys or edge_sys)
+        pw_ch = "System Chrome" if chrome_sys else ("System Edge" if edge_sys else "No system browser")
+        pw_ver = ""
+        if pw_spec is not None:
+            try:
+                import importlib.metadata as _md
+                pw_ver = _md.version("playwright")
+            except Exception:
+                pw_ver = "installed"
 
         # 2. Native Rust Desktop (`agent-desktop` -> pywinauto fallback)
         ad_drv = AgentDesktopDriver()
@@ -482,15 +491,15 @@ class HardwareMonitor:
 
         engines = [
             {
-                "id": "agent-browser",
+                "id": "playwright-system-browser",
                 "name": "Browser Engine",
-                "installed": bool(ab_health.get("installed")),
-                "active": ab_active,
-                "status_label": "Active: agent-browser" if ab_active else "Fallback: Playwright",
-                "detail": str(ab_health.get("doctor_summary") or "Ready"),
-                "version": str(ab_health.get("version") or ""),
+                "installed": pw_spec is not None,
+                "active": pw_active,
+                "status_label": f"Active: Playwright ({pw_ch})" if pw_active else "Unavailable: install Playwright + Chrome/Edge",
+                "detail": f"Persistent worker reusing {pw_ch} (isolated profile, zero CLI spawns, push-based overlay)" if pw_active else "Missing Playwright or system Chrome/Edge",
+                "version": pw_ver,
                 "auto_connect": bool(cdp_enabled),
-                "install_cmd": "npm install -g agent-browser && agent-browser install",
+                "install_cmd": "pip install playwright",
             },
             {
                 "id": "agent-desktop",
@@ -517,6 +526,11 @@ class HardwareMonitor:
                 "name": "Instant NTFS Search",
                 "installed": bool(es_bin),
                 "active": bool(lifecycle_manager.everything_enabled and es_bin and es_reachable),
+                "ownership_status": (
+                    "aria_owned"
+                    if lifecycle_manager.is_owned_everything_alive()
+                    else ("external_reused" if (es_bin and es_reachable) else "idle")
+                ),
                 "status_label": (
                     "Disabled (os.scandir mode)"
                     if not lifecycle_manager.everything_enabled

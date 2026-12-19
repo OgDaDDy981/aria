@@ -21,17 +21,38 @@ from config import BROWSER_PROFILE_DIR, DOWNLOADS_DIR, SCREENSHOT_TEMP_DIR
 from core.lifecycle import lifecycle_manager
 from memory.logger import logger
 from safety.security import Sandbox, SideEffectCategory, wrap_untrusted_content
-from tools.agent_browser_driver import AgentBrowserDriver, sanitize_loopback_cdp_url
 from tools.search_patterns import get_search_url
 from tools.registry import ToolResult
 from tools import win_pointer
 
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+
+
+def sanitize_loopback_cdp_url(raw: str) -> str:
+    """Return validated loopback-only CDP URL/port or '' if unsafe/invalid."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if s.isdigit():
+        p = int(s)
+        return f"http://127.0.0.1:{p}" if 1024 <= p <= 65535 else ""
+    try:
+        pu = urllib.parse.urlparse(s if "://" in s else f"http://{s}")
+    except Exception:
+        return ""
+    if pu.scheme.lower() not in ("http", "https", "ws", "wss"):
+        return ""
+    host = (pu.hostname or "").strip().lower()
+    if host not in _LOOPBACK_HOSTS:
+        return ""
+    port = pu.port
+    if port is not None and not (1024 <= port <= 65535):
+        return ""
+    return s
+
 
 class BrowserControlTool:
-    DESCRIPTION = (
-        "Web reader & browser control: use 'extract_page'/'search_extract' (trafilatura, zero browser) for read-only web info; "
-        "'navigate' then 'click'/'fill'/'press'/'scroll'/'media_action' (agent-browser) for interactive pages."
-    )
+    DESCRIPTION = "Web reader/browser: extract_page, navigate, click, fill, select_option, batch, press, scroll, media_action."
     CAPABILITIES = [
         "web_search", "page_extract", "navigate", "dom_inspect", "click", "click_ref",
         "fill", "type_and_submit", "press", "press_key", "select_option", "scroll",
@@ -58,6 +79,7 @@ class BrowserControlTool:
         "press": {"summary": "Press keyboard key in active page/element", "required_params": ["key"], "preconditions": ["active_page"], "effect_category": SideEffectCategory.UI_INPUT, "side_effects": "ui_key_or_submit", "risk_level": "medium", "permission_level": "context", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
         "press_key": {"summary": "Press keyboard key in active page/element", "required_params": ["key"], "preconditions": ["active_page"], "effect_category": SideEffectCategory.UI_INPUT, "side_effects": "ui_key_or_submit", "risk_level": "medium", "permission_level": "context", "safe_to_retry": False, "idempotency": "non_idempotent_observe_first"},
         "select_option": {"summary": "Select dropdown option and verify value", "any_of_params": [["element_id", "ref", "name", "selector"]], "required_params": ["value"], "preconditions": ["active_page"], "effect_category": SideEffectCategory.UI_INPUT, "side_effects": "ui_input", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
+        "batch": {"summary": "Batch safe form actions (fill, select_option, check, uncheck)", "required_params": ["steps"], "preconditions": ["active_page"], "effect_category": SideEffectCategory.UI_INPUT, "side_effects": "ui_input", "risk_level": "low", "permission_level": "auto", "safe_to_retry": False, "idempotency": "pre_commit_only"},
         "scroll": {"summary": "Scroll active page and re-observe viewport", "required_params": [], "preconditions": ["active_page"], "effect_category": SideEffectCategory.NAVIGATION, "side_effects": "none", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
         "back": {"summary": "Navigate back in browser history and re-observe", "required_params": [], "preconditions": ["active_page"], "effect_category": SideEffectCategory.NAVIGATION, "side_effects": "browser_navigation", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
         "forward": {"summary": "Navigate forward in browser history and re-observe", "required_params": [], "preconditions": ["active_page"], "effect_category": SideEffectCategory.NAVIGATION, "side_effects": "browser_navigation", "risk_level": "low", "permission_level": "auto", "safe_to_retry": True, "idempotency": "safe_idempotent"},
@@ -88,7 +110,7 @@ class BrowserControlTool:
                 "enum": [
                     "navigate", "open", "get_state", "snapshot_interactive",
                     "click_ref", "click", "hover", "drag", "type_and_submit",
-                    "fill", "fill_ref", "press_key", "press", "select_option", "scroll", "back", "forward", "eval_fast",
+                    "fill", "fill_ref", "press_key", "press", "select_option", "batch", "scroll", "back", "forward", "eval_fast",
                     "wait_and_observe", "wait_for", "switch_tab",
                     "search_on_page", "open_result_and_verify", "search_and_select",
                     "media_action", "media_control", "download_file",
@@ -123,6 +145,11 @@ class BrowserControlTool:
             "press_enter": {"type": "boolean"},
             "submit": {"type": "boolean"},
             "interaction_mode": {"type": "string", "enum": ["auto", "physical", "semantic"]},
+            "steps": {
+                "type": "array",
+                "description": "Batch: [{action:'fill'|'select_option'|'check'|'uncheck',ref:'e1',value:''}].",
+                "items": {"type": "object"},
+            },
             "max_results": {"type": "integer"},
         },
     }
@@ -132,14 +159,17 @@ class BrowserControlTool:
         sandbox: Sandbox | None = None,
         inference_manager: Any = None,
         profile_dir: Path | str | None = None,
-        agent_browser: AgentBrowserDriver | None = None,
+        agent_browser: Any = None,
     ) -> None:
         self.sandbox = sandbox or Sandbox()
         self.inference = inference_manager
         self._profile_dir = Path(profile_dir) if profile_dir else BROWSER_PROFILE_DIR
-        self._ab_driver: AgentBrowserDriver | None = agent_browser
+        self._ab_driver: Any = agent_browser
         self._injected_ab_driver: bool = agent_browser is not None
         self._using_agent_browser: bool = False
+        self._overlay_cb: Callable[[dict[str, Any]], None] | None = None
+        self._perm_push_responses: dict[str, dict[str, Any]] = {}
+        self._control_push_action: str = ""
         self._lock = threading.Lock()
         self._playwright = None
         self._cdp_browser = None
@@ -154,53 +184,55 @@ class BrowserControlTool:
         self._last_som_marks: list[dict[str, Any]] = []
         self._cursor_pos: tuple[float, float] = (24.0, 24.0)
         self._dead_targets_by_url: dict[str, set[str]] = {}
+        self._owned_pids: set[int] = set()
+        self._pw_driver_pid: int = 0
         self_ref = weakref.ref(self)
         self._lifecycle_hook_id = f"browser_control:{id(self)}"
         lifecycle_manager.register_shutdown_hook(
             self._lifecycle_hook_id,
             lambda: self_ref() is not None and self_ref().shutdown_all_browsers(),
-            priority=20,
+            priority=22,
             idle_reclaim=True,
+            lease_key="browser",
         )
 
     def has_active_page(self) -> bool:
         return bool(self._page is not None or self._using_agent_browser)
 
-    def _get_agent_browser(self, *, browser_channel: str = "") -> AgentBrowserDriver | None:
-        try:
-            from memory.database import db
-            cdp_on = bool(db.get_pref("browser_cdp_enabled", False))
-            raw_cdp_url = str(db.get_pref("browser_cdp_url", "http://127.0.0.1:9222") or "").strip()
-        except Exception:
-            cdp_on = False
-            raw_cdp_url = ""
-        safe_cdp = sanitize_loopback_cdp_url(raw_cdp_url) if cdp_on else ""
-        ch = self._normalize_channel(browser_channel)
-        if self._ab_driver is None:
-            self._ab_driver = AgentBrowserDriver(
-                profile_dir=self._profile_dir,
-                cdp_enabled=cdp_on,
-                cdp_url=safe_cdp,
-                browser_channel=ch,
-            )
-        else:
-            needs_restart = self._ab_driver.configure_session(
-                browser_channel=ch or None,
-                cdp_enabled=(None if self._injected_ab_driver else cdp_on),
-                cdp_url=(None if self._injected_ab_driver else safe_cdp),
-            )
-            if needs_restart and getattr(self._ab_driver, "_session_active", False):
-                self._ab_driver.close()
-        return self._ab_driver
+    def set_overlay_callback(self, cb: Callable[[dict[str, Any]], None] | None) -> None:
+        self._overlay_cb = cb
+
+    def _handle_overlay_push(self, payload: Any) -> None:
+        if not isinstance(payload, dict):
+            return
+        etype = str(payload.get("type") or "")
+        if etype == "permission":
+            rid = str(payload.get("id") or "")
+            if rid:
+                self._perm_push_responses[rid] = {"resolved": True, "approved": bool(payload.get("approved", False))}
+        elif etype == "control":
+            act = str(payload.get("action") or "").lower().strip()
+            if act in ("pause", "stop"):
+                self._control_push_action = act
+        cb = self._overlay_cb
+        if cb is not None:
+            try:
+                cb(payload)
+            except Exception:
+                pass
+
+    def _get_agent_browser(self, *, browser_channel: str = "") -> Any:
+        # Persistent Playwright (System Chrome) is the sole browser backend.
+        return self._ab_driver if self._injected_ab_driver else None
 
     def _should_use_agent_browser(self, params: dict[str, Any] | None = None) -> bool:
+        if not self._injected_ab_driver or self._ab_driver is None:
+            return False
         if self._page is not None and not self._using_agent_browser:
             return False
         if params and str(params.get("backend") or "").lower() == "playwright":
             return False
-        ch = str((params or {}).get("browser_channel") or "")
-        drv = self._get_agent_browser(browser_channel=ch)
-        return bool(drv is not None and drv.is_available())
+        return bool(hasattr(self._ab_driver, "is_available") and self._ab_driver.is_available())
 
     @staticmethod
     def _build_obs_from_ab(ab_snap: dict[str, Any], *, url_fallback: str = "") -> dict[str, Any]:
@@ -259,8 +291,20 @@ class BrowserControlTool:
                     finally:
                         res_ev.set()
 
+            def _stop_pw_thread() -> None:
+                try:
+                    q.put(None)
+                except Exception:
+                    pass
+
             self._pw_thread = threading.Thread(target=_worker_loop, args=(q,), daemon=True, name="ARIA-Playwright-Worker")
             self._pw_thread.start()
+            lifecycle_manager.register_thread(
+                f"playwright-worker:{id(self)}",
+                self._pw_thread,
+                stop_fn=_stop_pw_thread,
+                join_timeout=1.5,
+            )
 
     def _reset_stuck_worker(self) -> None:
         """Detach a timed-out/wedged Playwright worker thread so subsequent commands never block behind it."""
@@ -337,6 +381,8 @@ class BrowserControlTool:
         if params.get("ref") and not params.get("element_id"):
             params = {**params, "element_id": params["ref"]}
         action = str(params.get("action") or "search_extract").lower().strip()
+        if action != "close" and lifecycle_manager.is_shutting_down:
+            return ToolResult(success=False, error="ARIA is shutting down.")
         dispatch = {
             "search_extract": self._search_extract,
             "extract_page": self._extract_page,
@@ -357,6 +403,7 @@ class BrowserControlTool:
             "press": self._press,
             "press_key": self._press,
             "select_option": self._select_option,
+            "batch": self._batch_form,
             "scroll": self._scroll,
             "back": self._back,
             "forward": self._forward,
@@ -378,7 +425,10 @@ class BrowserControlTool:
         handler = dispatch.get(action)
         if not handler:
             return ToolResult(success=False, error=f"Unsupported browser action: '{action}'")
-        return handler(params)
+        if action == "close":
+            return handler(params)
+        with lifecycle_manager.dependency_lease("browser", owner=f"browser:{action}"):
+            return handler(params)
 
     # ── Fast Search & Static Extraction ───────────────────────────────────────
 
@@ -422,6 +472,22 @@ class BrowserControlTool:
             return ToolResult(success=False, error="URL is required for extract_page.")
         if not url.startswith(("http://", "https://")):
             url = "https://" + url
+        # On interactive SPAs already open in agent-browser/Playwright, static requests.get misses JS-rendered UI.
+        try:
+            if self.has_active_page():
+                active_url = ""
+                if self._using_agent_browser and self._ab_driver is not None:
+                    active_url = str(self._ab_driver.get_url() or "")
+                elif self._page is not None:
+                    active_url = str(getattr(self._page, "url", "") or "")
+                if active_url and active_url.split("#")[0].rstrip("/") == url.split("#")[0].rstrip("/"):
+                    live_res = self._get_state({"action": "get_state"})
+                    if live_res.success:
+                        hint = "NOTE: Active JS browser session already open on this URL — returned live DOM/controls instead of static HTTP scrape.\n"
+                        live_res.output = hint + (live_res.output or "")
+                        return live_res
+        except Exception:
+            pass
         try:
             import requests
             from bs4 import BeautifulSoup
@@ -548,9 +614,39 @@ class BrowserControlTool:
                 return self._page
             self._close_browser_on_worker()
 
+        if lifecycle_manager.is_shutting_down:
+            raise RuntimeError("ARIA is shutting down; cannot start browser session.")
+        if not lifecycle_manager.auto_start_dependencies:
+            raise RuntimeError("Automatic dependency startup is disabled by user preference.")
+
         from playwright.sync_api import sync_playwright
 
+        before_pw_pids = lifecycle_manager.snapshot_child_pids()
         self._playwright = sync_playwright().start()
+        try:
+            proc_drv = getattr(getattr(getattr(getattr(self._playwright, "_impl_obj", None), "_connection", None), "_transport", None), "_proc", None)
+            dpid = int(getattr(proc_drv, "pid", 0) or 0)
+            if dpid > 0:
+                self._pw_driver_pid = dpid
+                self._owned_pids.add(dpid)
+                lifecycle_manager.register_process(
+                    proc_drv,
+                    "playwright-driver",
+                    category="browser",
+                    owned=True,
+                    dependency_key="browser",
+                )
+        except Exception:
+            pass
+        for npid in lifecycle_manager.snapshot_child_pids() - before_pw_pids:
+            self._owned_pids.add(npid)
+            lifecycle_manager.register_process(
+                npid,
+                "playwright-node",
+                category="browser",
+                owned=True,
+                dependency_key="browser",
+            )
 
         # Opt-in live browser session handoff over Chrome DevTools Protocol (CDP)
         if cdp_on:
@@ -563,6 +659,11 @@ class BrowserControlTool:
                 self._page.set_default_timeout(7000)
                 self._current_headless = False
                 self._current_channel = "cdp"
+                lifecycle_manager.register_external_service(
+                    "browser",
+                    "external-chrome-cdp",
+                    detail=resolved_cdp_url,
+                )
                 logger.info(f"Playwright connected via CDP handoff to {resolved_cdp_url}", "BROWSER")
                 return self._page
             except Exception as cdp_err:
@@ -581,6 +682,7 @@ class BrowserControlTool:
             try:
                 profile_sub = base_profile_dir / (ch or "default")
                 profile_sub.mkdir(parents=True, exist_ok=True)
+                before_launch_pids = lifecycle_manager.snapshot_child_pids()
                 kwargs: dict[str, Any] = {
                     "user_data_dir": str(profile_sub),
                     "headless": headless,
@@ -595,6 +697,22 @@ class BrowserControlTool:
                 if ch:
                     kwargs["channel"] = ch
                 self._context = self._playwright.chromium.launch_persistent_context(**kwargs)
+                if not headless:
+                    try:
+                        from tools.aria_overlay import build_init_overlay_js
+                        self._context.expose_function("ariaOverlayPush", self._handle_overlay_push)
+                        self._context.add_init_script(build_init_overlay_js())
+                    except Exception:
+                        pass
+                for bpid in lifecycle_manager.snapshot_child_pids() - before_launch_pids:
+                    self._owned_pids.add(bpid)
+                    lifecycle_manager.register_process(
+                        bpid,
+                        f"aria-browser-{ch or 'chromium'}",
+                        category="browser",
+                        owned=True,
+                        dependency_key="browser",
+                    )
 
                 def _on_new_page(new_p) -> None:
                     try:
@@ -687,8 +805,13 @@ class BrowserControlTool:
                 const vh = window.innerHeight || document.documentElement.clientHeight || 800;
                 const isVis = (el) => {
                     if (!el || !el.getBoundingClientRect) return false;
-                    const st = window.getComputedStyle(el);
-                    if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) <= 0.02) return false;
+                    if (el.id === 'aria-overlay-host' || (el.closest && el.closest('#aria-overlay-host'))) return false;
+                    if (typeof el.checkVisibility === 'function') {
+                        if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+                    } else {
+                        const st = window.getComputedStyle(el);
+                        if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) <= 0.02) return false;
+                    }
                     const r = el.getBoundingClientRect();
                     return r.width > 2 && r.height > 2;
                 };
@@ -740,14 +863,16 @@ class BrowserControlTool:
                     return clean(el.getAttribute('placeholder') || el.getAttribute('title') || el.innerText || el.value || imgAlt || '', 100);
                 };
 
-                // Clear previous aria ref attributes so fresh viewport refs are always 1:1 unique
-                const clearRefs = (root, budget) => {
-                    if (!root || budget.left <= 0) return;
+                // Preserve stable monotonic data-aria-id refs across SPA re-renders so earlier eN IDs never silently shift to unrelated controls.
+                if (typeof window.__ariaNextRef !== 'number' || window.__ariaNextRef < 1) {
+                    window.__ariaNextRef = 1;
                     try {
-                        root.querySelectorAll('[data-aria-id]').forEach(n => n.removeAttribute('data-aria-id'));
+                        document.querySelectorAll('[data-aria-id]').forEach(n => {
+                            const m = /^e(\\d+)$/.exec(n.getAttribute('data-aria-id') || '');
+                            if (m) window.__ariaNextRef = Math.max(window.__ariaNextRef, Number(m[1]) + 1);
+                        });
                     } catch (e) {}
-                };
-                clearRefs(document, { left: 1 });
+                }
 
                 // Walk document + open shadowRoots up to bounded node cap, filtering out non-navigating outer containers
                 const interactiveSelector = 'button, a[href], input:not([type="hidden"]), textarea, select, [contenteditable="true"], [role="button"], [role="link"], [role="textbox"], [role="searchbox"], [role="combobox"], [role="option"], [role="menuitem"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"], [onclick], [tabindex]:not([tabindex="-1"]), video, audio, summary';
@@ -881,6 +1006,7 @@ class BrowserControlTool:
                             for (const n of all) {
                                 visitedNodes++;
                                 if (visitedNodes >= 1800) break;
+                                if (n.id === 'aria-overlay-host') continue;
                                 if (n.shadowRoot && !seenRoots.has(n.shadowRoot)) {
                                     seenRoots.add(n.shadowRoot);
                                     roots.push(n.shadowRoot);
@@ -928,10 +1054,15 @@ class BrowserControlTool:
                 });
 
                 const interactive = [];
+                const usedIds = new Set();
                 for (let idx = 0; idx < deduped.length && interactive.length < 40; idx++) {
                     const { el, r, visInVp, inDlg, hp, lbl } = deduped[idx];
-                    const aid = 'e' + (interactive.length + 1);
-                    el.setAttribute('data-aria-id', aid);
+                    let aid = el.getAttribute('data-aria-id') || '';
+                    if (!aid || usedIds.has(aid) || !/^e\\d+$/.test(aid)) {
+                        aid = 'e' + (window.__ariaNextRef++);
+                        el.setAttribute('data-aria-id', aid);
+                    }
+                    usedIds.add(aid);
                     const tag = el.tagName.toLowerCase();
                     const typeAttr = (el.getAttribute('type') || '').toLowerCase();
                     const isPass = typeAttr === 'password';
@@ -958,6 +1089,10 @@ class BrowserControlTool:
                     const by2 = Math.round(r.bottom);
                     const cx = Math.round((r.left + r.right) / 2);
                     const cy = Math.round((r.top + r.bottom) / 2);
+                    const options = (tag === 'select')
+                        ? Array.from(el.options || []).slice(0, 12).map(o => clean(o.text || o.value || '', 64)).filter(Boolean)
+                        : [];
+                    const checked = (tag === 'input' && (typeAttr === 'checkbox' || typeAttr === 'radio')) ? Boolean(el.checked) : null;
                     interactive.push({
                         id: aid,
                         ref: aid,
@@ -968,6 +1103,8 @@ class BrowserControlTool:
                         href_path: hp || '',
                         type: typeAttr,
                         value: val,
+                        checked,
+                        options,
                         enabled: !el.disabled && el.getAttribute('aria-disabled') !== 'true',
                         editable,
                         focused: document.activeElement === el,
@@ -1299,6 +1436,7 @@ class BrowserControlTool:
                 el.get("role", ""),
                 el.get("name", ""),
                 el.get("value", ""),
+                el.get("checked", None),
                 bool(el.get("enabled", True)),
                 bool(el.get("in_dialog", False)),
                 el.get("aria_state", ""),
@@ -1361,12 +1499,15 @@ class BrowserControlTool:
         opts = el.get("options") or []
         opts_s = f" options={opts[:8]} (use select_option)" if opts else ""
         dis_s = " [DISABLED]" if not el.get("enabled", True) else ""
+        chk_val = el.get("checked")
+        chk_s = " [CHECKED]" if chk_val is True else (" [UNCHECKED]" if chk_val is False else "")
+        aria_s = f" [{el['aria_state']}]" if el.get("aria_state") and not chk_s else ""
         foc_s = " [FOCUSED]" if el.get("focused") else ""
         dlg_s = " [DIALOG]" if el.get("in_dialog") else ""
         dead_s = " [DEAD - DO NOT CLICK]" if el.get("dead") else ""
         ctr = el.get("center")
         coord_s = f" @({int(ctr[0])},{int(ctr[1])})" if isinstance(ctr, (list, tuple)) and len(ctr) >= 2 else ""
-        return f"{prefix}[{eid}] {kind} {name!r}{href_s}{coord_s}{val_s}{opts_s}{dis_s}{foc_s}{dlg_s}{dead_s}"
+        return f"{prefix}[{eid}] {kind} {name!r}{href_s}{coord_s}{val_s}{opts_s}{chk_s}{aria_s}{dis_s}{foc_s}{dlg_s}{dead_s}"
 
     @classmethod
     def _format_observation_text(
@@ -1771,6 +1912,7 @@ class BrowserControlTool:
                     "status": status,
                     "browser_channel": self._current_channel,
                     "headless": self._current_headless,
+                    "session_owner": "external_cdp" if self._using_cdp else "aria_managed",
                     "auth_required": bool(auth.get("auth_required")),
                     "auth_state": auth,
                     "interactive_elements": elems,
@@ -1866,103 +2008,50 @@ class BrowserControlTool:
         ty: float = 0.0,
         label: str = "",
     ) -> bool:
-        """Inject lightweight non-blocking pointer + target highlight overlay so browser actions are visible."""
+        """Render ARIA's minimal frosted matte-obsidian virtual SVG cursor & hairline target reticle (zero cheap neon borders)."""
         try:
-            sx, sy = self._cursor_pos
+            from tools.aria_overlay import build_move_and_pulse_js
             bx = float(box["x"]) if box else (tx - 14.0)
             by = float(box["y"]) if box else (ty - 14.0)
             bw = float(box["width"]) if box else 28.0
             bh = float(box["height"]) if box else 28.0
-            return bool(
-                page.evaluate(
-                    """(cfg) => {
-                        if (!document || !document.documentElement) return false;
-                        const root = document.body || document.documentElement;
-                        if (!window.__ariaCursorHooked) {
-                            window.__ariaCursorHooked = true;
-                            document.addEventListener('mousemove', (ev) => {
-                                const c = document.getElementById('aria-visual-cursor');
-                                if (c) {
-                                    c.style.left = ev.clientX + 'px';
-                                    c.style.top = ev.clientY + 'px';
-                                }
-                            }, { passive: true, capture: true });
-                            document.addEventListener('mousedown', (ev) => {
-                                const c = document.getElementById('aria-visual-cursor');
-                                if (c) {
-                                    c.style.transform = 'translate(-4px, -4px) scale(0.82)';
-                                    setTimeout(() => {
-                                        if (c) c.style.transform = 'translate(-4px, -4px) scale(1)';
-                                    }, 160);
-                                }
-                            }, { passive: true, capture: true });
-                        }
-                        let cur = document.getElementById('aria-visual-cursor');
-                        if (!cur) {
-                            cur = document.createElement('div');
-                            cur.id = 'aria-visual-cursor';
-                            cur.style.cssText = [
-                                'position:fixed',
-                                'width:18px',
-                                'height:18px',
-                                'border-radius:999px',
-                                'border:2.5px solid #C8AA76',
-                                'background:rgba(20,22,20,0.86)',
-                                'box-shadow:0 0 0 3px rgba(200,170,118,0.28), 0 4px 12px rgba(0,0,0,0.45)',
-                                'pointer-events:none',
-                                'z-index:2147483647',
-                                'transform:translate(-4px,-4px)',
-                                'transition:transform 0.12s ease',
-                            ].join(';');
-                            root.appendChild(cur);
-                        }
-                        cur.style.left = cfg.sx + 'px';
-                        cur.style.top = cfg.sy + 'px';
-
-                        let hl = document.getElementById('aria-target-highlight');
-                        if (!hl) {
-                            hl = document.createElement('div');
-                            hl.id = 'aria-target-highlight';
-                            hl.style.cssText = [
-                                'position:fixed',
-                                'border:2px solid #C8AA76',
-                                'background:rgba(200,170,118,0.12)',
-                                'border-radius:6px',
-                                'box-shadow:0 0 0 2px rgba(20,22,20,0.65)',
-                                'pointer-events:none',
-                                'z-index:2147483646',
-                                'transition:opacity 0.2s ease',
-                            ].join(';');
-                            root.appendChild(hl);
-                        }
-                        hl.style.left = Math.max(0, cfg.bx - 2) + 'px';
-                        hl.style.top = Math.max(0, cfg.by - 2) + 'px';
-                        hl.style.width = Math.max(8, cfg.bw + 4) + 'px';
-                        hl.style.height = Math.max(8, cfg.bh + 4) + 'px';
-                        hl.style.opacity = '1';
-                        hl.setAttribute('data-aria-label', cfg.label || '');
-                        return true;
-                    }""",
-                    {"sx": sx, "sy": sy, "bx": bx, "by": by, "bw": bw, "bh": bh, "label": str(label or "")[:64]},
-                )
+            js = build_move_and_pulse_js(
+                float(tx),
+                float(ty),
+                label=str(label or "")[:44],
+                bbox=[bx, by, bx + bw, by + bh],
+                pulse=True,
             )
+            return bool(page.evaluate(js))
         except Exception:
             return False
 
     def _clear_target_highlight(self, page) -> None:
+        # Reticle fades out automatically inside aria_overlay.js after 520ms (zero extra RPC!)
+        return None
+
+    def _wait_dom_settle(self, page, max_ms: int = 240) -> None:
+        """Fast bounded DOM settle poll (exits in ~30-60ms on local SPAs instead of fixed 250-350ms sleeps)."""
         try:
             page.evaluate(
-                """() => {
-                    const hl = document.getElementById('aria-target-highlight');
-                    if (hl) hl.style.opacity = '0';
-                }"""
+                """(maxMs) => new Promise((resolve) => {
+                    let done = false;
+                    let timer = null;
+                    let cap = null;
+                    const finish = () => { if (!done) { done = true; try { obs.disconnect(); } catch (_) {} clearTimeout(timer); clearTimeout(cap); resolve(true); } };
+                    const obs = new MutationObserver(() => { clearTimeout(timer); timer = setTimeout(finish, 45); });
+                    try { obs.observe(document.documentElement || document.body, { childList: true, subtree: true, attributes: true, characterData: true }); } catch (_) { finish(); return; }
+                    timer = setTimeout(finish, 55);
+                    cap = setTimeout(finish, Math.max(80, maxMs || 240));
+                })""",
+                int(max_ms),
             )
         except Exception:
-            pass
+            time.sleep(0.08)
 
     def _move_physical_pointer_to_ab_coords(
         self,
-        drv: AgentBrowserDriver,
+        drv: Any,
         css_x: float,
         css_y: float,
         *,
@@ -2032,6 +2121,10 @@ class BrowserControlTool:
         use_physical = bool(allow_physical_os) if allow_physical_os is not None else (self._current_headless is False)
         if use_physical:
             try:
+                try:
+                    page.bring_to_front()
+                except Exception:
+                    pass
                 geom = page.evaluate(
                     "() => ({screenX:window.screenX,screenY:window.screenY,outerWidth:window.outerWidth,outerHeight:window.outerHeight,innerWidth:window.innerWidth,innerHeight:window.innerHeight,devicePixelRatio:window.devicePixelRatio||1,title:document.title||''})"
                 )
@@ -3219,23 +3312,30 @@ class BrowserControlTool:
                     "method": "agent-browser-dom" if mv_ok else "agent-browser-semantic",
                 }
         elif imode_req in ("semantic", "semantic_dom", "dom_only") or not has_coords:
-            ck = drv.click(raw_eid, headed=(not headless), highlight_first=True, human=False)
+            if not headless and has_coords:
+                self._animate_virtual_cursor_ab(drv, float(tgt_center[0]), float(tgt_center[1]), label=f"Click '{str((pre_el or {}).get('name') or raw_eid)[:26]}'", bbox=(pre_el or {}).get("bbox"), pulse=True)
+            ck = drv.click(raw_eid, headed=(not headless), highlight_first=False, human=False)
             cursor_meta = {
-                "moved": False,
+                "moved": bool(not headless and has_coords),
                 "os_cursor_moved": False,
                 "os_cursor_verified": False,
-                "dom_pointer_moved": False,
+                "dom_pointer_moved": bool(not headless and has_coords),
                 "steps": 0,
                 "from": prev_pos,
                 "to": tgt_center if has_coords else None,
-                "highlighted": bool(ck.get("highlighted")),
-                "interaction_mode": "semantic_dom",
-                "method": "agent-browser-semantic",
+                "highlighted": bool(not headless and has_coords),
+                "interaction_mode": "browser_dom_pointer" if (not headless and has_coords) else "semantic_dom",
+                "method": "aria-virtual-cursor" if (not headless and has_coords) else "agent-browser-semantic",
             }
         else:
-            # Headless / non-physical mode with known DOM coordinates: move Chromium DOM pointer ONLY (zero OS cursor move)
-            mv = drv.mouse_move(tgt_center[0], tgt_center[1], steps=8, human=False, headed=False)
-            ck = drv.click(raw_eid, headed=False, highlight_first=True, human=False)
+            # Isolated virtual cursor / non-physical mode: move Chromium DOM pointer + animate ARIA's own in-page SVG cursor (ZERO OS cursor hijack!)
+            if not headless:
+                lbl_vc = f"Click '{str((pre_el or {}).get('name') or raw_eid)[:26]}'"
+                hl_ok = self._animate_virtual_cursor_ab(drv, float(tgt_center[0]), float(tgt_center[1]), label=lbl_vc, bbox=(pre_el or {}).get("bbox"), pulse=True)
+            else:
+                hl_ok = bool(drv.highlight(raw_eid, headed=False))
+            mv = drv.mouse_move(tgt_center[0], tgt_center[1], steps=8, human=False, headed=(not headless))
+            ck = drv.click(raw_eid, headed=(not headless), highlight_first=False, human=False)
             mv_ok = bool(mv.get("success"))
             if mv_ok:
                 self._cursor_pos = (float(tgt_center[0]), float(tgt_center[1]))
@@ -3247,9 +3347,9 @@ class BrowserControlTool:
                 "steps": 8 if mv_ok else 0,
                 "from": prev_pos,
                 "to": tgt_center if mv_ok else None,
-                "highlighted": bool(ck.get("highlighted")),
+                "highlighted": hl_ok,
                 "interaction_mode": "browser_dom_pointer" if mv_ok else "semantic_dom",
-                "method": "agent-browser-dom" if mv_ok else "agent-browser-semantic",
+                "method": "aria-virtual-cursor" if (not headless) else ("agent-browser-dom" if mv_ok else "agent-browser-semantic"),
             }
 
         if not ck.get("success"):
@@ -3258,7 +3358,7 @@ class BrowserControlTool:
                 error=str(ck.get("error") or f"Click failed on @{raw_eid}"),
                 data={"state_changed": False, "changed": False, "url": url_before, "cursor_action": cursor_meta},
             )
-        time.sleep(0.32)
+        time.sleep(0.22)
         after_snap = drv.snapshot_interactive(max_items=36)
         url_post_1 = str(after_snap.get("url") or "")
         # Allow one brief settle when click triggered SPA navigation and page content/player is still hydrating
@@ -3416,10 +3516,10 @@ class BrowserControlTool:
                 allow_physical_os=self._allow_physical_pointer(params),
             )
             try:
-                page.wait_for_load_state("domcontentloaded", timeout=2500)
+                page.wait_for_load_state("domcontentloaded", timeout=2000)
             except Exception:
                 pass
-            time.sleep(0.25)
+            self._wait_dom_settle(self._page or page, max_ms=260)
             cur_page = self._page or page
             after_obs = self._collect_structured_observation(cur_page)
             url_after = str(after_obs.get("url") or "")
@@ -3491,11 +3591,9 @@ class BrowserControlTool:
                 ][:4]
                 alt_hint = f" Valid targets visible: {', '.join(alt_playable)}." if alt_playable else ""
                 dead_notice = (
-                    f"DEAD CLICK NOTICE: Clicking [{raw_eid or target_lbl}] ({target_kind}) produced ZERO navigation "
-                    f"(url unchanged: {url_after}), NO new modal/controls, and NO media player. "
-                    f"[{raw_eid or target_lbl}] is now marked DEAD on this URL — do NOT repeat it.{alt_hint}"
+                    f"DEAD CLICK NOTICE [{raw_eid or target_lbl}]: no change on {url_after}. Pick another ref.{alt_hint}"
                 )
-                status_line = f"{dead_notice}\nPost-Click Delta: {url_before} -> {url_after} (navigated=False, has_active_player=False, new_controls_appeared=False)"
+                status_line = dead_notice
             elif navigated and not has_active_player:
                 status_line = (
                     f"Clicked [{raw_eid or target_lbl}] ({target_kind}) -> navigated to intermediate {page_kind} "
@@ -3504,8 +3602,7 @@ class BrowserControlTool:
                 )
             else:
                 status_line = (
-                    f"Clicked target [{raw_eid or target_lbl}] ({target_kind}) via cursor {cursor_meta.get('to')}; state={ev_level}\n"
-                    f"Post-Click Delta: {url_before} -> {url_after} (navigated={navigated}, has_active_player={has_active_player}, new_controls_appeared={new_controls_appeared})"
+                    f"Clicked [{raw_eid or target_lbl}] ({ev_level}; nav={navigated}, player={has_active_player}, new={new_controls_appeared})"
                 )
 
             elems = after_obs.get("interactive_elements") or []
@@ -3698,10 +3795,8 @@ class BrowserControlTool:
             )
             el_tag = loc.evaluate("el => el.tagName.toLowerCase()")
             if el_tag == "select":
-                loc.select_option(value, timeout=3500)
-                sel_info = loc.evaluate("el => ({v: el.value || '', t: (el.options && el.selectedIndex >= 0) ? (el.options[el.selectedIndex].text || '') : ''})")
-                actual = str(sel_info.get("v") or sel_info.get("t") or "")
-                matched = value in (str(sel_info.get("v") or ""), str(sel_info.get("t") or ""))
+                sel_info, matched = self._smart_select_option(loc, value)
+                actual = str(sel_info.get("t") or sel_info.get("v") or "")
             elif el_tag in ("input", "textarea"):
                 loc.fill(value, timeout=3500)
                 actual = loc.input_value(timeout=1500)
@@ -3732,10 +3827,10 @@ class BrowserControlTool:
                     page.keyboard.press("Enter")
                 submitted = True
                 try:
-                    page.wait_for_load_state("domcontentloaded", timeout=2500)
+                    page.wait_for_load_state("domcontentloaded", timeout=2000)
                 except Exception:
                     pass
-                time.sleep(0.35)
+                self._wait_dom_settle(self._page or page, max_ms=300)
             obs = self._collect_structured_observation(self._page or page)
             self._last_obs = obs
             diff = self._compute_observation_diff(before_obs, obs)
@@ -3931,9 +4026,7 @@ class BrowserControlTool:
                 click=False,
                 allow_physical_os=self._allow_physical_pointer(params),
             )
-            loc.select_option(value)
-            sel_info = loc.evaluate("el => ({v: el.value || '', t: (el.options && el.selectedIndex >= 0) ? (el.options[el.selectedIndex].text || '') : ''})")
-            matched = value in (str(sel_info.get("v") or ""), str(sel_info.get("t") or ""))
+            sel_info, matched = self._smart_select_option(loc, value)
             obs = self._collect_structured_observation(self._page)
             self._last_obs = obs
             diff = self._compute_observation_diff(before_obs, obs)
@@ -4868,12 +4961,19 @@ class BrowserControlTool:
             self._context = None
             self._cdp_browser = None
             self._using_cdp = False
+            lifecycle_manager.unregister_external_service("browser")
             if self._playwright is not None:
                 try:
                     self._playwright.stop()
                 except Exception:
                     pass
                 self._playwright = None
+            # Only stop the Playwright node driver PID itself if ARIA launched it; NEVER stop browser PIDs in CDP mode
+            if self._pw_driver_pid:
+                lifecycle_manager.stop_process(self._pw_driver_pid, wait_s=1.0, respect_lease=False)
+                self._owned_pids.discard(self._pw_driver_pid)
+                self._pw_driver_pid = 0
+            self._owned_pids.clear()
         else:
             for obj_name in ("_page", "_context", "_playwright"):
                 obj = getattr(self, obj_name, None)
@@ -4886,6 +4986,13 @@ class BrowserControlTool:
                     except Exception:
                         pass
                     setattr(self, obj_name, None)
+            for pid in list(self._owned_pids):
+                try:
+                    lifecycle_manager.stop_process(pid, wait_s=1.2, respect_lease=False)
+                except Exception:
+                    pass
+            self._owned_pids.clear()
+            self._pw_driver_pid = 0
         self._current_headless = None
         self._current_channel = ""
         self._last_obs = None
@@ -4916,12 +5023,12 @@ class BrowserControlTool:
         return ToolResult(success=True, output="Browser context closed cleanly.", verified=True)
 
     def shutdown_all_browsers(self) -> dict[str, Any]:
-        """Close all agent-browser daemons (--all) and terminate Playwright worker cleanly."""
+        """Close ARIA-owned agent-browser & Playwright sessions cleanly without touching external browsers."""
         ab_closed = False
         try:
-            drv = self._ab_driver or AgentBrowserDriver(profile_dir=self._profile_dir)
-            if drv.is_available() and (self._using_agent_browser or getattr(drv, "_session_active", False)):
-                ab_closed = bool(drv.close_all())
+            drv = self._ab_driver
+            if drv is not None and drv.is_available() and (self._using_agent_browser or getattr(drv, "_session_active", False)):
+                ab_closed = bool(drv.close() if drv.session_owner == "external_cdp" else drv.close_all())
         except Exception:
             pass
         self._using_agent_browser = False
@@ -4954,6 +5061,262 @@ class BrowserControlTool:
                 pass
             self._pw_thread = None
         return {"agent_browser_closed": ab_closed, "playwright_stopped": True}
+
+    def _animate_virtual_cursor_ab(
+        self,
+        drv: Any,
+        x: float,
+        y: float,
+        *,
+        label: str = "",
+        bbox: list[int] | list[float] | None = None,
+        pulse: bool = True,
+    ) -> bool:
+        """Render ARIA's own minimal frosted virtual SVG cursor & ripple inside managed browser (zero OS mouse move)."""
+        try:
+            from tools.aria_overlay import build_move_and_pulse_js
+            res = drv.eval_fast(build_move_and_pulse_js(x, y, label=label, bbox=bbox, pulse=pulse), timeout=1.6)
+            return bool(res.get("success"))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _smart_select_option(loc: Any, value: str) -> tuple[dict[str, str], bool]:
+        """Select <select> option by value, label, or case-insensitive substring fallback."""
+        val = str(value or "").strip()
+        try:
+            loc.select_option(value=val, timeout=2500)
+        except Exception:
+            try:
+                loc.select_option(label=val, timeout=2500)
+            except Exception:
+                # Case-insensitive value/label match inside the select element
+                resolved_val = loc.evaluate(
+                    """(el, q) => {
+                        if (!el || el.tagName.toLowerCase() !== 'select') return null;
+                        const ql = String(q || '').trim().toLowerCase();
+                        for (const o of Array.from(el.options || [])) {
+                            if ((o.value || '').trim().toLowerCase() === ql || (o.text || '').trim().toLowerCase() === ql) return o.value;
+                        }
+                        for (const o of Array.from(el.options || [])) {
+                            if ((o.text || '').trim().toLowerCase().includes(ql) || (o.value || '').trim().toLowerCase().includes(ql)) return o.value;
+                        }
+                        return null;
+                    }""",
+                    val,
+                )
+                if resolved_val is None:
+                    return {"v": "", "t": ""}, False
+                loc.select_option(value=str(resolved_val), timeout=2500)
+        sel_info = loc.evaluate("el => ({v: el.value || '', t: (el.options && el.selectedIndex >= 0) ? (el.options[el.selectedIndex].text || '') : ''})")
+        sv = str((sel_info or {}).get("v") or "")
+        st = str((sel_info or {}).get("t") or "")
+        ql = val.lower()
+        matched = (ql == sv.lower() or ql == st.lower() or ql in sv.lower() or ql in st.lower())
+        return {"v": sv, "t": st}, matched
+
+    def _batch_form(self, params: dict[str, Any]) -> ToolResult:
+        """Execute multiple safe non-navigating form operations (fill/select_option/check/uncheck) in ONE turn."""
+        raw_steps = params.get("steps")
+        if not isinstance(raw_steps, list) or not raw_steps:
+            return ToolResult(success=False, error="Parameter 'steps' must be a non-empty list of safe form actions.")
+        if self._page is None:
+            return ToolResult(success=False, error="No active Playwright page. Call 'navigate' first.")
+        allowed_batch_actions = {"fill", "fill_ref", "select_option", "check", "uncheck"}
+        capped_steps = raw_steps[:8]
+
+        def _do() -> ToolResult:
+            page = self._page
+            if page is None or page.is_closed():
+                return ToolResult(success=False, error="No active Playwright page. Call 'navigate' first.")
+            before_obs = self._last_obs or self._collect_structured_observation(page)
+            results: list[dict[str, Any]] = []
+            stopped_err = ""
+            for idx, item in enumerate(capped_steps, 1):
+                if not isinstance(item, dict):
+                    stopped_err = f"Step {idx} is not an object."
+                    break
+                act = str(item.get("action") or "").lower().strip()
+                if act not in allowed_batch_actions:
+                    stopped_err = f"Batch rejected unsafe action '{act}' at step {idx}. Allowed: fill, select_option, check, uncheck."
+                    break
+                step_p = dict(item)
+                if not step_p.get("element_id") and step_p.get("ref"):
+                    step_p["element_id"] = step_p["ref"]
+                if step_p.get("press_enter") or step_p.get("submit"):
+                    stopped_err = f"Batch forbids press_enter/submit at step {idx}; click submit in its own step."
+                    break
+                loc, err, _ = self._resolve_locator_safe(page, step_p, consequential=False)
+                if loc is None:
+                    stopped_err = f"Batch step {idx} ({act}) target missing: {err}"
+                    break
+                val = str(step_p.get("value") if step_p.get("value") is not None else "")
+                if act in ("fill", "fill_ref"):
+                    tag_nm = str(loc.evaluate("el => el.tagName.toLowerCase()") or "")
+                    if tag_nm == "select":
+                        sel_i, ok_s = self._smart_select_option(loc, val)
+                        if not ok_s:
+                            stopped_err = f"Batch step {idx} select '{val}' did not match options on {step_p.get('element_id')}."
+                            break
+                        results.append({"step": idx, "action": "select_option", "ref": step_p.get("element_id", ""), "value": sel_i.get("t") or sel_i.get("v"), "ok": True})
+                    else:
+                        try:
+                            loc.scroll_into_view_if_needed(timeout=1200)
+                        except Exception:
+                            pass
+                        loc.fill(val, timeout=3000)
+                        actual = loc.input_value(timeout=1200) if tag_nm in ("input", "textarea") else (loc.inner_text(timeout=1200) or "").strip()
+                        ok_f = (actual == val)
+                        results.append({"step": idx, "action": "fill", "ref": step_p.get("element_id", ""), "ok": ok_f})
+                        if not ok_f:
+                            stopped_err = f"Batch step {idx} fill readback mismatch: expected {val!r}, got {actual!r}"
+                            break
+                elif act == "select_option":
+                    sel_i, ok_s = self._smart_select_option(loc, val)
+                    results.append({"step": idx, "action": "select_option", "ref": step_p.get("element_id", ""), "value": sel_i.get("t") or sel_i.get("v"), "ok": ok_s})
+                    if not ok_s:
+                        stopped_err = f"Batch step {idx} select_option '{val}' did not match any option."
+                        break
+                elif act == "check":
+                    loc.check(timeout=2500)
+                    results.append({"step": idx, "action": "check", "ref": step_p.get("element_id", ""), "ok": True})
+                elif act == "uncheck":
+                    loc.uncheck(timeout=2500)
+                    results.append({"step": idx, "action": "uncheck", "ref": step_p.get("element_id", ""), "ok": True})
+
+            self._wait_dom_settle(self._page or page, max_ms=160)
+            after_obs = self._collect_structured_observation(self._page or page)
+            self._last_obs = after_obs
+            diff = self._compute_observation_diff(before_obs, after_obs)
+            wrapped, _ = self._format_observation_text(after_obs, prev_obs=before_obs, diff_only=True)
+            all_ok = (not stopped_err) and len(results) == len(capped_steps)
+            summary = f"Batch completed {len(results)}/{len(capped_steps)} form actions." if all_ok else f"Batch stopped after {len(results)}/{len(capped_steps)}: {stopped_err}"
+            return ToolResult(
+                success=all_ok,
+                output=f"{summary}\n\n{wrapped}",
+                error="" if all_ok else stopped_err,
+                data={
+                    "url": after_obs["url"],
+                    "origin": after_obs["origin"],
+                    "title": after_obs["title"],
+                    "batch_results": results,
+                    "state_changed": bool(diff.get("state_changed") or results),
+                    "interactive_elements": after_obs["interactive_elements"],
+                    "evidence_level": "input_accepted" if results else "no_op",
+                },
+                verified=all_ok,
+            )
+
+        try:
+            return self._run_pw(_do, timeout=14.0)
+        except Exception as e:
+            return ToolResult(success=False, error=f"Browser batch failed: {e}")
+
+    def show_in_page_permission(self, req_id: str, title: str, message: str, risk_level: str = "medium") -> bool:
+        """Show minimal frosted approval card right inside the active managed browser window (Playwright direct, 0 CLI spawns)."""
+        if self._using_agent_browser and self._ab_driver is not None:
+            if self._current_headless is True:
+                return False
+            try:
+                from tools.aria_overlay import build_show_permission_js
+                res = self._ab_driver.eval_fast(build_show_permission_js(req_id, title, message, risk_level), timeout=2.0)
+                return bool(res.get("success"))
+            except Exception:
+                return False
+        if self._page is None or self._current_headless is True:
+            return False
+        try:
+            from tools.aria_overlay import build_show_permission_js
+            js = build_show_permission_js(req_id, title, message, risk_level)
+            return bool(self._run_pw(lambda: self._page.evaluate(js) if self._page and not self._page.is_closed() else False, timeout=2.5))
+        except Exception:
+            return False
+
+    def poll_in_page_permission(self, req_id: str) -> dict[str, Any]:
+        # Fast instant push result (set by context.expose_function 'ariaOverlayPush')
+        pushed = self._perm_push_responses.pop(str(req_id), None)
+        if pushed is not None:
+            return pushed
+        if self._control_push_action == "stop":
+            self._control_push_action = ""
+            return {"resolved": True, "approved": False, "control": "stop"}
+        if self._using_agent_browser and self._ab_driver is not None:
+            try:
+                from tools.aria_overlay import build_poll_permission_js
+                res = self._ab_driver.eval_fast(build_poll_permission_js(req_id), timeout=1.5)
+                data = res.get("data")
+                return data if isinstance(data, dict) else {"resolved": False}
+            except Exception:
+                return {"resolved": False}
+        if self._page is None:
+            return {"resolved": False}
+        try:
+            import json as _json
+            from tools.aria_overlay import build_poll_permission_js
+            js = build_poll_permission_js(req_id)
+
+            def _pump_and_check() -> dict[str, Any]:
+                if self._page is None or self._page.is_closed():
+                    return {"resolved": False}
+                # Brief pump delivers pending expose_function push events cleanly inside sync_playwright
+                self._page.wait_for_timeout(120)
+                pushed_inner = self._perm_push_responses.pop(str(req_id), None)
+                if pushed_inner is not None:
+                    return pushed_inner
+                if self._control_push_action == "stop":
+                    self._control_push_action = ""
+                    return {"resolved": True, "approved": False, "control": "stop"}
+                raw = self._page.evaluate(js)
+                if isinstance(raw, str):
+                    return _json.loads(raw)
+                return raw if isinstance(raw, dict) else {"resolved": False}
+
+            return self._run_pw(_pump_and_check, timeout=1.8)
+        except Exception:
+            return {"resolved": False}
+
+    def dismiss_in_page_permission(self, req_id: str = "") -> None:
+        self._perm_push_responses.pop(str(req_id), None)
+        if self._using_agent_browser and self._ab_driver is not None:
+            try:
+                from tools.aria_overlay import build_dismiss_permission_js
+                self._ab_driver.eval_fast(build_dismiss_permission_js(req_id), timeout=1.5)
+            except Exception:
+                pass
+            return
+        if self._page is None:
+            return
+        try:
+            from tools.aria_overlay import build_dismiss_permission_js
+            js = build_dismiss_permission_js(req_id)
+            self._run_pw(lambda: self._page.evaluate(js) if self._page and not self._page.is_closed() else None, timeout=1.8)
+        except Exception:
+            pass
+
+    def has_live_element_ref(self, ref: str) -> bool | None:
+        """Return True if ref exists live in page DOM, False if definitely stale, None if unknown."""
+        norm = str(ref or "").strip().strip("[]").lstrip("@")
+        if not norm:
+            return False
+        if self._using_agent_browser and self._ab_driver is not None:
+            try:
+                ok, out, _, _ = self._ab_driver._run_cli(["snapshot", "-i", "-u"], timeout=3.5)
+                if not ok or not out:
+                    return None
+                return bool(re.search(rf"(?:\[ref={re.escape(norm)}\]|@{re.escape(norm)}\b|\[{re.escape(norm)}\])", out))
+            except Exception:
+                return None
+        if self._page is None:
+            return None
+        try:
+            return bool(
+                self._run_pw(
+                    lambda: self._page.locator(f'[data-aria-id="{norm}"]').count() > 0 if self._page and not self._page.is_closed() else False,
+                    timeout=1.5,
+                )
+            )
+        except Exception:
+            return None
 
     def __del__(self) -> None:
         try:

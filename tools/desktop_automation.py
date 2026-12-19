@@ -15,6 +15,7 @@ import re
 import subprocess
 import threading
 import time
+import weakref
 import winreg
 from pathlib import Path
 from typing import Any, Optional
@@ -22,6 +23,7 @@ from typing import Any, Optional
 import psutil
 
 from config import CACHE_DIR, SCREENSHOT_TEMP_DIR
+from core.lifecycle import lifecycle_manager
 from memory.logger import logger
 from safety.security import SideEffectCategory
 from tools.agent_desktop_driver import AgentDesktopDriver
@@ -114,6 +116,29 @@ class DesktopAutomationTool:
         self._last_uia_snapshots: dict[str, dict[str, Any]] = {}
         self._last_controls: dict[str, dict[str, Any]] = {}
         self._last_som_marks: list[dict[str, Any]] = []
+        try:
+            self_ref = weakref.ref(self)
+            lifecycle_manager.register_shutdown_hook(
+                f"desktop_automation:{id(self)}",
+                lambda r=self_ref: (r().shutdown() if r() is not None else None),
+                priority=24,
+                idle_reclaim=True,
+                lease_key="desktop",
+            )
+        except Exception:
+            pass
+
+    def shutdown(self) -> dict[str, Any]:
+        """Release cached UIA/driver desktop automation state cleanly on shutdown or idle reclaim."""
+        self._last_uia_snapshots.clear()
+        self._last_controls.clear()
+        self._last_som_marks.clear()
+        if self._ad_driver is not None:
+            try:
+                self._ad_driver.shutdown()
+            except Exception:
+                pass
+        return {"desktop_released": True}
 
     def _get_agent_desktop(self) -> AgentDesktopDriver | None:
         if self._ad_driver is None:
@@ -155,6 +180,8 @@ class DesktopAutomationTool:
         return True
 
     def execute(self, params: dict[str, Any]) -> ToolResult:
+        if lifecycle_manager.is_shutting_down:
+            return ToolResult(success=False, error="ARIA is shutting down.")
         action = str(params.get("action") or "open_app").lower().strip()
         dispatch = {
             "open_app": self._open_app,
@@ -180,7 +207,8 @@ class DesktopAutomationTool:
         handler = dispatch.get(action)
         if not handler:
             return ToolResult(success=False, error=f"Unsupported desktop action: '{action}'")
-        return handler(params)
+        with lifecycle_manager.dependency_lease("desktop", owner=f"desktop:{action}"):
+            return handler(params)
 
     # ── App Discovery (Safe Registry + Win32 COM Shortcuts, NO PowerShell) ────
 
@@ -297,15 +325,26 @@ class DesktopAutomationTool:
             if is_protocol:
                 return ToolResult(success=False, error=f"Could not open Windows protocol '{app_name}': {start_err}")
             try:
-                flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
-                proc = subprocess.Popen(
-                    [exe],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    stdin=subprocess.DEVNULL,
-                    close_fds=True,
-                    creationflags=flags,
-                )
+                base_flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
+                flags = lifecycle_manager.create_breakaway_flags(base_flags)
+                try:
+                    proc = subprocess.Popen(
+                        [exe],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        stdin=subprocess.DEVNULL,
+                        close_fds=True,
+                        creationflags=flags,
+                    )
+                except OSError:
+                    proc = subprocess.Popen(
+                        [exe],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        stdin=subprocess.DEVNULL,
+                        close_fds=True,
+                        creationflags=base_flags,
+                    )
                 pid = proc.pid
             except Exception as e:
                 return ToolResult(success=False, error=f"Could not launch '{app_name}' ({exe}): {e} ({start_err})")
@@ -1084,6 +1123,13 @@ class DesktopAutomationTool:
                     verified=bool(changed) if post.get("success") else bool(cur_meta.get("os_cursor_verified")),
                 )
 
+            try:
+                from memory.database import db as _adb
+                if bool(_adb.get_pref("desktop_hud_enabled", True)) and bool(_adb.get_pref("in_app_control_hud", True)):
+                    from tools.desktop_hud import desktop_hud
+                    desktop_hud.show_status(f"Click '{cname[:24]}'", mode_label="UIA" if not allow_phys else "Mouse")
+            except Exception:
+                pass
             ad_click = drv.click(ad_ref, headed=allow_phys)
             if ad_click.get("policy_denied"):
                 return ToolResult(

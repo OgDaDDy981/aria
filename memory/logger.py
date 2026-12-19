@@ -69,6 +69,17 @@ class AriaLogger:
             )
             self._file_logger.addHandler(handler)
 
+        try:
+            from core.lifecycle import lifecycle_manager
+            lifecycle_manager.register_shutdown_hook(
+                f"logger_flush:{id(self)}",
+                self.close,
+                priority=98,
+                idle_reclaim=False,
+            )
+        except Exception:
+            pass
+
     def _prune_old_logs(self) -> None:
         """Keep total diagnostic log directory below LOG_TOTAL_MAX_MB."""
         try:
@@ -182,6 +193,20 @@ class AriaLogger:
 
         self.add_callback(callback)
         return q, lambda: self.remove_callback(callback)
+
+    def close(self) -> dict[str, Any]:
+        """Flush and close rotating file handlers cleanly during application shutdown."""
+        closed = 0
+        with self._lock:
+            for h in list(self._file_logger.handlers):
+                try:
+                    h.flush()
+                    h.close()
+                    self._file_logger.removeHandler(h)
+                    closed += 1
+                except Exception:
+                    pass
+        return {"handlers_closed": closed}
 
 
 logger = AriaLogger()

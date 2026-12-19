@@ -201,7 +201,7 @@ class TestPolicySecurityAndTelemetry(unittest.TestCase):
 
     def test_02_loopback_cdp_ssrf_and_companion_remote_hardening(self) -> None:
         import server
-        from tools.agent_browser_driver import sanitize_loopback_cdp_url
+        from tools.browser_control import sanitize_loopback_cdp_url
 
         self.assertEqual(sanitize_loopback_cdp_url("http://127.0.0.1:9222"), "http://127.0.0.1:9222")
         self.assertEqual(sanitize_loopback_cdp_url("http://localhost:9222/json"), "http://localhost:9222/json")
@@ -232,43 +232,27 @@ class TestPolicySecurityAndTelemetry(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 1.5)
 
     def test_03_browser_telemetry_honesty_headless_vs_semantic(self) -> None:
-        from tools.agent_browser_driver import AgentBrowserDriver
         from tools.browser_control import BrowserControlTool
 
-        mock_drv = MagicMock(spec=AgentBrowserDriver)
-        mock_drv.session_owner = "aria_managed"
-        mock_drv.is_available.return_value = True
-        mock_drv.snapshot_interactive.return_value = {
-            "success": True,
-            "url": "http://127.0.0.1:9999/",
-            "title": "Mock",
-            "elements": [
-                {"id": "e1", "ref": "e1", "agent_ref": "@e1", "role": "button", "control_kind": "button", "name": "Ok", "href_path": "", "center": None, "bbox": None, "in_viewport": True},
-            ],
-            "visible_lines": ["Ready"],
-            "dialogs": [],
-            "auth_required": False,
-            "chat_state": {"header": "", "active_header": "", "messages": []},
-            "media_state": {"has_media": False, "paused": True, "current_time": 0.0, "ad_showing": False},
-        }
-        mock_drv.click.return_value = {"success": True, "ref": "e1", "highlighted": False}
-
-        bc = BrowserControlTool(agent_browser=mock_drv)
-        bc._using_agent_browser = True
-        bc._last_obs = bc._build_obs_from_ab(mock_drv.snapshot_interactive())
-
+        bc = BrowserControlTool()
+        mock_page = MagicMock()
+        mock_page.is_closed.return_value = False
+        mock_page.url = "http://127.0.0.1:9999/"
+        bc._page = mock_page
+        bc._current_headless = True
         with patch("tools.win_pointer.move_os_cursor_smooth") as mock_os_move:
-            res = bc.execute({
-                "action": "click",
-                "element_id": "e1",
-                "_trusted_meta": {"execution_mode": "background", "enforce_visibility_policy": True},
-            })
-        self.assertTrue(res.success)
+            meta = bc._smooth_move_and_click(
+                mock_page,
+                loc=None,
+                target_xy=None,
+                label="Ok",
+                click=False,
+                allow_physical_os=bc._allow_physical_pointer({"_trusted_meta": {"execution_mode": "background", "enforce_visibility_policy": True}}),
+            )
         mock_os_move.assert_not_called()
-        self.assertFalse(res.data.get("os_cursor_moved"))
-        self.assertEqual(res.data.get("interaction_mode"), "semantic_dom")
-        self.assertFalse((res.data.get("cursor_action") or {}).get("moved"))
-        self.assertEqual(res.data.get("session_owner"), "aria_managed")
+        self.assertFalse(meta.get("os_cursor_moved"))
+        self.assertEqual(meta.get("interaction_mode"), "semantic_dom")
+        self.assertFalse(meta.get("moved"))
 
     def test_04_media_verifier_rejects_ad_and_stationary_playback(self) -> None:
         from core.intent_contract import OutcomeRequirement, TaskContract, IntentCategory
@@ -409,8 +393,6 @@ class TestLiveWin11BrowserSection8(unittest.TestCase):
         from tools.browser_control import BrowserControlTool
 
         bc = BrowserControlTool()
-        if not bc._should_use_agent_browser({}):
-            self.skipTest("agent-browser not installed")
 
         t_interactive = {
             "execution_mode": "interactive",

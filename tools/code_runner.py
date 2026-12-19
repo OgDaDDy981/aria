@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +32,9 @@ def _run_tracked_subprocess(
     input_text: str | None = None,
     name: str = "sandbox_exec",
 ) -> subprocess.CompletedProcess[str]:
-    """Run a child command via Popen registered in LifecycleManager so shutdown kills it."""
+    """Run a child command via Popen registered in LifecycleManager with subtree cleanup & shutdown guard."""
+    if lifecycle_manager.is_shutting_down:
+        raise RuntimeError("ARIA is shutting down.")
     merged_env = dict(env if env is not None else os.environ)
     merged_env.setdefault("OLLAMA_NO_CLOUD", "1")
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -46,16 +49,29 @@ def _run_tracked_subprocess(
         creationflags=flags,
         shell=False,
     )
-    lifecycle_manager.register_process(proc, name, category="sandbox")
+    lifecycle_manager.register_process(proc, name, category="sandbox", dependency_key="code_runner")
     try:
-        stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
+        if input_text is None:
+            deadline = time.monotonic() + max(0.2, float(timeout or 10.0))
+            while proc.poll() is None:
+                if lifecycle_manager.is_shutting_down:
+                    lifecycle_manager.stop_process(proc.pid, wait_s=1.2, respect_lease=False)
+                    raise RuntimeError("Cancelled due to ARIA shutdown.")
+                if time.monotonic() >= deadline:
+                    lifecycle_manager.stop_process(proc.pid, wait_s=1.2, respect_lease=False)
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                time.sleep(0.05)
+        stdout, stderr = proc.communicate(input=input_text, timeout=max(0.5, float(timeout or 10.0)))
         return subprocess.CompletedProcess(cmd, proc.returncode, stdout or "", stderr or "")
     except subprocess.TimeoutExpired:
         try:
-            proc.kill()
-            proc.wait(timeout=2)
+            lifecycle_manager.stop_process(proc.pid, wait_s=1.5, respect_lease=False)
         except Exception:
-            pass
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
         raise
     finally:
         lifecycle_manager.unregister_process(proc)
@@ -101,6 +117,12 @@ class CodeRunnerTool:
         self.security = SecurityEngine(sandbox)
 
     def execute(self, params: dict[str, Any]) -> ToolResult:
+        if lifecycle_manager.is_shutting_down:
+            return ToolResult(success=False, error="ARIA is shutting down.")
+        with lifecycle_manager.dependency_lease("code_runner", owner="sandbox_exec"):
+            return self._execute_locked(params)
+
+    def _execute_locked(self, params: dict[str, Any]) -> ToolResult:
         code = str(params.get("code") or "")
         lang = str(params.get("language") or "").lower().strip()
         script_name = str(params.get("script_name") or "").strip()

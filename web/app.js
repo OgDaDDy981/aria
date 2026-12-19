@@ -1003,6 +1003,7 @@
       state.timerHandle = setInterval(tick, 250);
     } else {
       clearInterval(state.timerHandle);
+      $("#control-status-bar")?.classList.add("hidden");
     }
   }
 
@@ -1261,6 +1262,20 @@
       } else if (evt.type === "tool_call" && isViewingThisConv) {
         addStepCard(evt.step, evt.tool, "active", JSON.stringify(evt.params || {}).slice(0, 180));
         if (evt.tool && evt.tool !== "visualizer") syncInspectorVisibility("open_action");
+        if (evt.tool === "browser_control" || evt.tool === "desktop_automation") {
+          const actLbl = String((evt.params || {}).action || "acting").replace(/_/g, " ");
+          const tgtLbl = String((evt.params || {}).element_id || (evt.params || {}).ref || (evt.params || {}).control_id || (evt.params || {}).app_name || (evt.params || {}).url || "").slice(0, 42);
+          const bar = $("#control-status-bar");
+          if (bar) {
+            bar.classList.remove("hidden");
+            const dot = $("#control-status-dot");
+            if (dot) dot.className = "control-dot";
+            const mtag = $("#control-mode-tag");
+            if (mtag) mtag.textContent = evt.tool === "browser_control" ? "Isolated Cursor" : "Desktop UIA";
+            const stxt = $("#control-status-text");
+            if (stxt) stxt.textContent = tgtLbl ? `${actLbl} · ${tgtLbl}` : actLbl;
+          }
+        }
       } else if (evt.type === "step_progress" && isViewingThisConv) {
         const last = $("#insp-steps-list").lastElementChild;
         if (last && last.querySelector(".step-out")) last.querySelector(".step-out").textContent = evt.message || "";
@@ -1274,6 +1289,19 @@
           evt.success ? "ok" : "err",
           evt.success ? `${evt.output || "OK"} (${evt.duration_ms || 0} ms)` : `ERROR: ${evt.error}`
         );
+        const ca = evt.cursor_action || {};
+        if (ca.interaction_mode && $("#control-mode-tag")) {
+          const modeMap = {
+            browser_dom_pointer: "Isolated Cursor",
+            semantic_dom: "Isolated DOM",
+            semantic_uia: "UIA Semantic",
+            physical_win32: "Shared Mouse",
+          };
+          $("#control-mode-tag").textContent = modeMap[ca.interaction_mode] || ca.interaction_mode;
+        }
+        if (evt.perception_summary && $("#control-status-text") && !$("#control-status-bar")?.classList.contains("hidden")) {
+          $("#control-status-text").textContent = evt.dead_click ? `No state change on ${evt.target_ref || "control"}` : String(evt.perception_summary).slice(0, 72);
+        }
       } else if (evt.type === "visual_component" && evt.component) {
         st.components.push(evt.component);
         if (isViewingThisConv) {
@@ -1337,10 +1365,16 @@
         state.activePermId = evt.id;
         $("#perm-risk-badge").textContent = `${String(evt.risk_level || "high").toUpperCase()} RISK`;
         $("#perm-title").textContent = evt.title || "Approval Required";
-        $("#perm-message").textContent = evt.message || "";
+        $("#perm-message").textContent = (evt.message || "") + (evt.in_app_popup ? "\n\n(Also displayed directly inside the active app window.)" : "");
         $("#perm-peek-wrap")?.classList.add("hidden");
         $("#btn-perm-peek")?.classList.remove("hidden");
         $("#modal-permission").classList.remove("hidden");
+        const bar = $("#control-status-bar");
+        if (bar) {
+          bar.classList.remove("hidden");
+          if ($("#control-status-dot")) $("#control-status-dot").className = "control-dot awaiting";
+          if ($("#control-status-text")) $("#control-status-text").textContent = evt.in_app_popup ? "Waiting for approval in active app window…" : `Waiting for approval: ${evt.title || ""}`;
+        }
         if (isViewingThisConv) {
           setExecutionUI(true, "AWAITING_APPROVAL", "awaiting_approval");
           const streamKey = buildStreamKey(convId, taskId);
@@ -1351,9 +1385,13 @@
       } else if (evt.type === "permission_resolved") {
         $("#modal-permission").classList.add("hidden");
         state.activePermId = null;
+        if ($("#control-status-dot")) $("#control-status-dot").className = "control-dot";
+        if ($("#control-status-text")) $("#control-status-text").textContent = evt.approved ? "Approved — continuing" : "Denied";
         if (isViewingThisConv) setExecutionUI(true, "EXECUTING", "executing");
       } else if (evt.type === "execution_paused") {
         state.isPaused = true;
+        if ($("#control-status-dot")) $("#control-status-dot").className = "control-dot paused";
+        if ($("#control-status-text")) $("#control-status-text").textContent = evt.takeover ? "You have control — click Resume when ready" : "Paused";
         if (isViewingThisConv) {
           setExecutionUI(true, evt.takeover ? "TAKEOVER" : "PAUSED", "paused");
           const streamKey = buildStreamKey(convId, taskId);
@@ -2234,9 +2272,17 @@
       $("#set-auto-adapt").checked = Boolean(s.auto_adapt_profile);
       if ($("#set-idle-unload-seconds")) $("#set-idle-unload-seconds").value = String(s.idle_unload_seconds ?? 180);
       if ($("#set-auto-gpu-yield")) $("#set-auto-gpu-yield").checked = s.auto_gpu_yield !== false;
-      if ($("#set-stop-ollama-on-exit")) $("#set-stop-ollama-on-exit").checked = Boolean(s.stop_ollama_on_exit);
+      if ($("#set-auto-start-deps")) $("#set-auto-start-deps").checked = s.auto_start_dependencies !== false;
+      if ($("#set-stop-owned-on-exit")) $("#set-stop-owned-on-exit").checked = s.stop_owned_dependencies_on_exit !== false;
+      if ($("#set-manage-optional-services")) $("#set-manage-optional-services").checked = s.manage_optional_services !== false;
+      if ($("#set-auto-reclaim-idle")) $("#set-auto-reclaim-idle").checked = s.auto_reclaim_idle_resources !== false;
+      if ($("#set-stop-ollama-on-exit")) $("#set-stop-ollama-on-exit").checked = s.stop_ollama_on_exit !== false;
+      if ($("#set-keep-ollama-running")) $("#set-keep-ollama-running").checked = Boolean(s.keep_ollama_running);
       $("#set-sandbox").checked = Boolean(s.sandbox_enabled);
       $("#set-autonomy").value = s.autonomy_level || "medium";
+      if ($("#set-control-mode")) $("#set-control-mode").value = s.control_mode || "isolated";
+      if ($("#set-in-app-hud")) $("#set-in-app-hud").checked = s.in_app_control_hud !== false;
+      if ($("#set-desktop-hud")) $("#set-desktop-hud").checked = s.desktop_hud_enabled !== false;
       $("#set-remote").checked = Boolean(s.remote_access_enabled);
       if ($("#set-companion-same-network")) $("#set-companion-same-network").checked = s.companion_same_network !== false;
       if ($("#set-screen-peek")) $("#set-screen-peek").checked = Boolean(s.remote_screen_peek_enabled);
@@ -2434,16 +2480,28 @@
           ? "Disabled (os.scandir mode)"
           : (lc.everything_started_by_aria ? `ARIA-Managed Active (PID ${lc.everything_pid || "?"})` : "Idle / Not Running (On-Demand)");
         const managedProcs = Array.isArray(lc.managed_processes) ? lc.managed_processes : [];
+        const extProcs = Array.isArray(lc.external_services) ? lc.external_services : [];
         const browserProcs = managedProcs.filter((p) => p.category === "browser");
+        const fmtProc = (p) => {
+          const ram = p.ram_mb != null ? ` • ${p.ram_mb} MB` : "";
+          const cpu = p.cpu_percent != null ? ` • ${p.cpu_percent}% CPU` : "";
+          const vram = p.gpu_vram_mb != null ? ` • ${p.gpu_vram_mb} MiB VRAM` : "";
+          const up = p.uptime_s != null ? ` • ${Math.round(p.uptime_s)}s` : "";
+          return `${p.name} (PID ${p.pid || "?"} • ${p.ownership_status || (p.owned ? "aria_owned" : "external_reused")}${cpu}${ram}${vram}${up})`;
+        };
         const procSummary = managedProcs.length
-          ? managedProcs.map((p) => `${p.name} (PID ${p.pid}, ${p.category})`).join(", ")
-          : "None (0 active child PIDs)";
+          ? managedProcs.map(fmtProc).join(", ")
+          : "None (0 active owned PIDs)";
+        const extSummary = extProcs.length
+          ? extProcs.map(fmtProc).join(", ")
+          : "None";
         const rows = [
           ["Windows Job Object", lc.job_object_active ? (lc.job_self_assigned ? "Active & Bound (Kill-on-Close)" : "Active") : "Inactive"],
           ["Everything Indexer", evState],
-          ["agent-browser / Browsers", browserProcs.length ? `${browserProcs.length} active` : "Idle"],
-          ["Ollama VRAM & Server", `${vramTxt} • Models: ${loadedNames} • Server: ${lc.ollama_started_by_aria ? `ARIA-Managed (PID ${lc.ollama_pid || "?"})` : "External / Idle"}`],
-          ["Managed Child Processes", procSummary],
+          ["agent-browser / Browsers", browserProcs.length ? `${browserProcs.length} active (ARIA-owned)` : "Idle"],
+          ["Ollama VRAM & Server", `${vramTxt} • Models: ${loadedNames} • Server: ${lc.ollama_started_by_aria ? `ARIA-Owned (PID ${lc.ollama_pid || "?"})` : "External / On-Demand Idle"}`],
+          ["ARIA-Owned Processes", procSummary],
+          ["External Reused Services", extSummary],
           ["Managed Background Threads", `${(lc.managed_threads || []).filter((t) => t.alive).length} active`],
         ];
         lcBox.innerHTML = rows
@@ -3041,9 +3099,27 @@
     $("#set-auto-adapt").onchange = (e) => saveSettingsPatch({ auto_adapt_profile: e.target.checked });
     $("#set-idle-unload-seconds")?.addEventListener("change", (e) => saveSettingsPatch({ idle_unload_seconds: Number(e.target.value) }));
     $("#set-auto-gpu-yield")?.addEventListener("change", (e) => saveSettingsPatch({ auto_gpu_yield: e.target.checked }));
-    $("#set-stop-ollama-on-exit")?.addEventListener("change", (e) => saveSettingsPatch({ stop_ollama_on_exit: e.target.checked }));
+    $("#set-auto-start-deps")?.addEventListener("change", (e) => saveSettingsPatch({ auto_start_dependencies: e.target.checked }));
+    $("#set-stop-owned-on-exit")?.addEventListener("change", (e) => saveSettingsPatch({ stop_owned_dependencies_on_exit: e.target.checked }));
+    $("#set-manage-optional-services")?.addEventListener("change", (e) => saveSettingsPatch({ manage_optional_services: e.target.checked }));
+    $("#set-auto-reclaim-idle")?.addEventListener("change", (e) => saveSettingsPatch({ auto_reclaim_idle_resources: e.target.checked }));
+    $("#set-stop-ollama-on-exit")?.addEventListener("change", (e) => {
+      const stop = Boolean(e.target.checked);
+      if ($("#set-keep-ollama-running")) $("#set-keep-ollama-running").checked = !stop;
+      saveSettingsPatch({ stop_ollama_on_exit: stop, keep_ollama_running: !stop });
+    });
+    $("#set-keep-ollama-running")?.addEventListener("change", (e) => {
+      const keep = Boolean(e.target.checked);
+      if ($("#set-stop-ollama-on-exit")) $("#set-stop-ollama-on-exit").checked = !keep;
+      saveSettingsPatch({ keep_ollama_running: keep, stop_ollama_on_exit: !keep });
+    });
     $("#set-sandbox").onchange = (e) => saveSettingsPatch({ sandbox_enabled: e.target.checked });
     $("#set-autonomy").onchange = (e) => saveSettingsPatch({ autonomy_level: e.target.value });
+    $("#set-control-mode")?.addEventListener("change", (e) => saveSettingsPatch({ control_mode: e.target.value }));
+    $("#set-in-app-hud")?.addEventListener("change", (e) => saveSettingsPatch({ in_app_control_hud: e.target.checked }));
+    $("#set-desktop-hud")?.addEventListener("change", (e) => saveSettingsPatch({ desktop_hud_enabled: e.target.checked }));
+    $("#btn-ctl-bar-takeover")?.addEventListener("click", handleTakeover);
+    $("#btn-ctl-bar-stop")?.addEventListener("click", () => $("#btn-stop")?.click());
     $("#set-remote").onchange = (e) => saveSettingsPatch({ remote_access_enabled: e.target.checked }).then(() => loadCompanionInfo(true));
     $("#set-companion-same-network")?.addEventListener("change", (e) =>
       saveSettingsPatch({ companion_same_network: e.target.checked }).then(() => loadCompanionInfo(true))

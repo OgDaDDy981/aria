@@ -354,7 +354,11 @@ def render_studio_pdf(
     raw_pdf = TEMP_DIR / f"studio_overlay_{uuid.uuid4().hex[:10]}.pdf" if stationery_pdf else out
 
     try:
+        from core.lifecycle import lifecycle_manager
         from playwright.sync_api import sync_playwright
+
+        if lifecycle_manager.is_shutting_down or not lifecycle_manager.auto_start_dependencies:
+            return False, "Browser rendering skipped (shutdown or auto-start disabled)."
 
         html_doc = build_studio_pdf_html(
             sdoc,
@@ -367,20 +371,28 @@ def render_studio_pdf(
         )
         html_file.write_text(html_doc, encoding="utf-8")
 
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            try:
-                page = browser.new_page(viewport={"width": 960, "height": 1240})
-                page.goto(html_file.as_uri(), wait_until="load")
-                page.wait_for_function("() => window.__ARIA_PDF_READY__ === true", timeout=5000)
-                page.pdf(
-                    path=str(raw_pdf),
-                    format="Letter",
-                    print_background=not bool(stationery_pdf),
-                    prefer_css_page_size=True,
-                )
-            finally:
-                browser.close()
+        before_pids = lifecycle_manager.snapshot_child_pids()
+        try:
+            with lifecycle_manager.dependency_lease("browser", owner="studio_pdf"):
+                with sync_playwright() as p:
+                    browser = p.chromium.launch(headless=True)
+                    for npid in lifecycle_manager.snapshot_child_pids() - before_pids:
+                        lifecycle_manager.register_process(npid, "playwright-pdf", category="browser", owned=True, dependency_key="browser")
+                    try:
+                        page = browser.new_page(viewport={"width": 960, "height": 1240})
+                        page.goto(html_file.as_uri(), wait_until="load")
+                        page.wait_for_function("() => window.__ARIA_PDF_READY__ === true", timeout=5000)
+                        page.pdf(
+                            path=str(raw_pdf),
+                            format="Letter",
+                            print_background=not bool(stationery_pdf),
+                            prefer_css_page_size=True,
+                        )
+                    finally:
+                        browser.close()
+        finally:
+            for leftover in lifecycle_manager.snapshot_child_pids() - before_pids:
+                lifecycle_manager.stop_process(leftover, wait_s=1.0, respect_lease=False)
 
         if stationery_pdf and Path(stationery_pdf).is_file():
             import pypdf

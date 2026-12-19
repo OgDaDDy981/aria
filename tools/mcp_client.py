@@ -33,6 +33,8 @@ class StdioMCPClient:
         self._lock = threading.Lock()
 
     def connect(self) -> list[dict[str, Any]]:
+        if lifecycle_manager.is_shutting_down:
+            raise RuntimeError("ARIA is shutting down.")
         if not self.command:
             raise ValueError("MCP server command is required.")
         run_env = os.environ.copy()
@@ -48,7 +50,13 @@ class StdioMCPClient:
             env=run_env,
             creationflags=flags,
         )
-        lifecycle_manager.register_process(self._proc, f"mcp:{self.name}", category="mcp", stop_fn=self.close)
+        lifecycle_manager.register_process(
+            self._proc,
+            f"mcp:{self.name}",
+            category="mcp",
+            dependency_key="mcp",
+            stop_fn=self.close,
+        )
         self._rpc("initialize", {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
@@ -59,9 +67,12 @@ class StdioMCPClient:
         return list((tools_resp or {}).get("tools") or [])
 
     def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        if self._proc is None or self._proc.poll() is not None:
-            self.connect()
-        return self._rpc("tools/call", {"name": tool_name, "arguments": dict(arguments or {})}) or {}
+        if lifecycle_manager.is_shutting_down:
+            raise RuntimeError("ARIA is shutting down.")
+        with lifecycle_manager.dependency_lease("mcp", owner=f"mcp:{self.name}"):
+            if self._proc is None or self._proc.poll() is not None:
+                self.connect()
+            return self._rpc("tools/call", {"name": tool_name, "arguments": dict(arguments or {})}) or {}
 
     def _notify(self, method: str, params: dict[str, Any]) -> None:
         if not self._proc or not self._proc.stdin:
@@ -106,13 +117,16 @@ class StdioMCPClient:
                     except Exception:
                         pass
             try:
-                proc_ref.terminate()
-                proc_ref.wait(timeout=1.5)
+                lifecycle_manager.stop_process(proc_ref.pid, wait_s=1.5, respect_lease=False)
             except Exception:
                 try:
-                    proc_ref.kill()
+                    proc_ref.terminate()
+                    proc_ref.wait(timeout=1.5)
                 except Exception:
-                    pass
+                    try:
+                        proc_ref.kill()
+                    except Exception:
+                        pass
             lifecycle_manager.unregister_process(proc_ref)
             self._proc = None
 
@@ -182,8 +196,9 @@ class MCPAdapterManager:
             lifecycle_manager.register_shutdown_hook(
                 f"mcp_adapter_manager:{id(self)}",
                 lambda r=self_ref: (r().shutdown() if r() is not None else None),
-                priority=55,
+                priority=35,
                 idle_reclaim=True,
+                lease_key="mcp",
             )
         except Exception:
             pass

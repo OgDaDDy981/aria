@@ -529,17 +529,23 @@ def classify_deliverables(
     inline_formula = _extract_inline_math_expr(cmd) if _has_explicit_math_formula(cmd) else ""
     req_labels_units = _extract_required_labels_and_units(cmd, inline_dataset)
 
-    explicit_widget_cues = bool(
-        re.search(
-            r"\b(?:interactive(?:ly)?|sliders?|adjust\w*|explorer|simulator|stepper|live\s+demo|manipulate|dynamic\s+(?:plot|graph|chart|widget|explorer|visuali[sz]ation))\b",
-            low,
-        )
-    ) or (not _has_explicit_new_subject(cmd) and bool(
-        re.search(
-            r"\b(?:interactive(?:ly)?|sliders?|explorer|simulator|stepper|live\s+demo|manipulate)\b",
-            eff_low,
-        )
-    ))
+    _is_web_ui_slider = bool(
+        re.search(r"https?://|\b(?:127\.0\.0\.1|localhost)\b", low)
+        and re.search(r"\b(?:set|drag|move|slide|filter)\b.{0,28}\bsliders?\b", low)
+    )
+    explicit_widget_cues = (not _is_web_ui_slider) and (
+        bool(
+            re.search(
+                r"\b(?:interactive(?:ly)?|sliders?|adjust\w*|explorer|simulator|stepper|live\s+demo|manipulate|dynamic\s+(?:plot|graph|chart|widget|explorer|visuali[sz]ation))\b",
+                low,
+            )
+        ) or (not _has_explicit_new_subject(cmd) and bool(
+            re.search(
+                r"\b(?:interactive(?:ly)?|sliders?|explorer|simulator|stepper|live\s+demo|manipulate)\b",
+                eff_low,
+            )
+        ))
+    )
     is_interactive = bool(
         (
             explicit_widget_cues

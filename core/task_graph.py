@@ -118,7 +118,10 @@ class SubGoal:
 
 def _infer_clause_domain(clause: str, has_attachments: bool = False) -> str:
     low = clause.lower()
-    if re.search(r"\b(?:read|extract|parse|from\s+(?:the\s+)?(?:attached|pdf|file|document))\b", low) and not re.search(r"\b(?:create|save|put\s+in(?:to)?|word|pptx|pdf|template)\b", low):
+    if re.search(r"\b(?:search|browse|website|url|http|chrome|edge|youtube|whatsapp|gmail|click|dropdown|modal|drawer|tab|popover|alerts?|war\s+room|wizard|briefing|button|checkbox|mark\s+all\s+read)\b", low):
+        if not re.search(r"\b(?:word|docx|pptx?|powerpoint|excel|xlsx|pdf|desktop\s+app|notepad)\b", low):
+            return "browser_web"
+    if re.search(r"\b(?:read(?!\s*:|\s+all\b)|extract|parse|from\s+(?:the\s+)?(?:attached|pdf|file|document))\b", low) and not re.search(r"\b(?:create|save|put\s+in(?:to)?|word|pptx|pdf|template|mark\s+all)\b", low):
         return "document_extract"
     if re.search(r"\b(?:plot|graph|chart|diagram|visuali[sz]e|draw|histogram)\b", low):
         return "visualize"
@@ -128,8 +131,6 @@ def _infer_clause_domain(clause: str, has_attachments: bool = False) -> str:
         return "math_solve"
     if re.search(r"\b(?:python|c\+\+|c\s+program|powershell|script|csv|batch\s+rename|process\s+files|compile|run)\b", low):
         return "code_exec"
-    if re.search(r"\b(?:search|browse|website|url|http|chrome|edge|youtube|whatsapp|gmail)\b", low):
-        return "browser_web"
     if re.search(r"\b(?:organize|move|copy|rename|delete|list\s+files|folder|directory|zip|archive)\b", low):
         return "file_manage"
     if re.search(r"\b(?:open|close|launch|window|focus|screenshot|settings|ms-settings)\b", low):
@@ -171,6 +172,16 @@ def decompose_compound_command(
         )
         parts = [c.strip(" ,.") for c in chunks if len(c.strip(" ,.")) >= 4]
 
+    # Keep single-origin web UI workflows unified without burning 13-24s on LLM task-graph JSON decomposition
+    single_web_session = bool(
+        not has_attachments
+        and re.search(r"https?://|\b(?:127\.0\.0\.1|localhost)\b", raw, re.I)
+        and not re.search(r"\b(?:word|docx|pptx?|powerpoint|excel|xlsx|pdf|python|c\+\+|powershell|script|organize|rename\s+files|zip|archive|save\s+to\s+(?:desktop|documents|downloads))\b", raw, re.I)
+    )
+    if single_web_session:
+        dom = "browser_web"
+        return [SubGoal(id="sg_1", index=1, title=raw[:64], objective=raw, domain=dom, tools=list(_DOMAIN_TOOL_SLICES[dom][:8]))]
+
     # Optional structured-output JSON-Schema planning on dense multi-stage commands when inference is available
     if len(parts) < 2 and inference is not None and hasattr(inference, "generate_json") and len(raw.split()) >= 18 and raw.count(" and ") >= 2:
         try:
@@ -187,7 +198,8 @@ def decompose_compound_command(
                     out: list[SubGoal] = []
                     prev_id = ""
                     for idx, item in enumerate(sgs[:6], 1):
-                        sid = str(item.get("id") or f"sg_{idx}")
+                        raw_sid = str(item.get("id") or f"sg_{idx}").strip()
+                        sid = raw_sid if re.fullmatch(r"[A-Za-z0-9_-]{1,24}", raw_sid) else f"sg_{idx}"
                         dom = str(item.get("domain") or "general")
                         if dom not in _DOMAIN_TOOL_SLICES:
                             dom = "general"

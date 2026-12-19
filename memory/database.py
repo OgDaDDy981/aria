@@ -211,6 +211,24 @@ DEFAULT_PREFERENCES: dict[str, Any] = {
     "motion_mode": "full",
     "focus_mode": False,
     "installed_packs": [],
+    # Authoritative dependency & zero-leftover lifecycle defaults
+    "auto_start_dependencies": True,
+    "stop_owned_dependencies_on_exit": True,
+    "keep_ollama_running": False,
+    "stop_ollama_on_exit": True,
+    "everything_enabled": True,
+    "manage_everything_lifecycle": True,
+    "start_everything_with_aria": False,
+    "manage_optional_services": True,
+    "auto_reclaim_idle_resources": True,
+    "idle_unload_seconds": 180,
+    "auto_gpu_yield": True,
+    "browser_cdp_enabled": False,
+    "browser_cdp_url": "http://127.0.0.1:9222",
+    # Isolated virtual cursor & elegant minimal in-app control HUD defaults
+    "control_mode": "isolated",
+    "in_app_control_hud": True,
+    "desktop_hud_enabled": True,
 }
 
 _ACTIVE_DB_STATES = (

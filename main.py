@@ -99,6 +99,7 @@ class _EmbeddedServerController:
     def __init__(self, port: int, initial_host: str) -> None:
         self.port = int(port)
         self._lock = threading.Lock()
+        self._stopped = threading.Event()
         self._host = initial_host
         self._srv: Any = None
         self._thread: threading.Thread | None = None
@@ -114,6 +115,13 @@ class _EmbeddedServerController:
         self._srv = srv
         self._thread = t
         self._host = host
+        lifecycle_manager.register_thread("http-server", t, stop_fn=self.shutdown, join_timeout=1.5)
+        lifecycle_manager.register_shutdown_hook(
+            f"embedded_http_server:{id(self)}",
+            self.shutdown,
+            priority=89,
+            idle_reclaim=False,
+        )
         logger.info(f"ARIA HTTP listener bound to http://{host}:{self.port}", "SERVER")
 
     def current_host(self) -> str:
@@ -135,6 +143,9 @@ class _EmbeddedServerController:
                 old_thread.join(timeout=2.0)
             self._start_locked(new_host)
 
+    def wait_stopped(self, timeout: float = 0.5) -> bool:
+        return self._stopped.wait(timeout=timeout)
+
     def shutdown(self) -> None:
         with self._lock:
             if self._srv is not None:
@@ -144,6 +155,7 @@ class _EmbeddedServerController:
                 except Exception:
                     pass
                 self._srv = None
+            self._stopped.set()
 
 
 def _start_embedded_server(port: int) -> Any:
@@ -184,7 +196,26 @@ def _run_desktop_shell(port: int, smoke_window: bool = False) -> None:
         except Exception as ex:
             logger.warning(f"Native drop handler error: {ex}", "DESKTOP")
 
+    before_webview_pids = lifecycle_manager.snapshot_child_pids()
+    webview_pids: set[int] = set()
+    closing_guard = {"started": False}
+
+    def _register_aria_webview_children() -> None:
+        new_children = lifecycle_manager.snapshot_child_pids() - before_webview_pids
+        for cpid in new_children:
+            if cpid in webview_pids:
+                continue
+            webview_pids.add(cpid)
+            lifecycle_manager.register_process(
+                cpid,
+                "aria-webview2",
+                category="webview",
+                owned=True,
+                dependency_key="webview",
+            )
+
     def on_loaded(win):
+        _register_aria_webview_children()
         try:
             win.dom.document.events.dragover += DOMEventHandler(lambda e: None, True, True, debounce=400)
             win.dom.document.events.drop += DOMEventHandler(on_drop, True, True)
@@ -219,7 +250,11 @@ def _run_desktop_shell(port: int, smoke_window: bool = False) -> None:
                     pass
 
             def _quit(icon, item):
-                icon.stop()
+                lifecycle_manager.begin_shutdown("tray_quit")
+                try:
+                    icon.stop()
+                except Exception:
+                    pass
                 try:
                     window.destroy()
                 except Exception:
@@ -247,13 +282,42 @@ def _run_desktop_shell(port: int, smoke_window: bool = False) -> None:
 
     backend.set_hotkey_focus_callback(_raise_quick_overlay)
 
+    def _destroy_window_hook() -> None:
+        if closing_guard["started"]:
+            return
+        try:
+            if tray_icon:
+                tray_icon.stop()
+        except Exception:
+            pass
+        try:
+            window.destroy()
+        except Exception:
+            pass
+
     def _on_window_closed():
+        if closing_guard["started"]:
+            return
+        closing_guard["started"] = True
+        lifecycle_manager.begin_shutdown("window_closed")
+        _register_aria_webview_children()
+        try:
+            if tray_icon:
+                tray_icon.stop()
+        except Exception:
+            pass
         try:
             backend.shutdown(reason="window_closed")
         except Exception:
             pass
 
     try:
+        lifecycle_manager.register_shutdown_hook(
+            f"webview_window:{id(window)}",
+            _destroy_window_hook,
+            priority=80,
+            idle_reclaim=False,
+        )
         window.events.closed += _on_window_closed
     except Exception:
         pass
@@ -261,12 +325,19 @@ def _run_desktop_shell(port: int, smoke_window: bool = False) -> None:
     try:
         webview.start(on_loaded, window, gui="edgechromium")
     finally:
+        closing_guard["started"] = True
+        _register_aria_webview_children()
         if tray_icon:
             try:
                 tray_icon.stop()
             except Exception:
                 pass
         backend.shutdown(reason="desktop_shell_exit")
+        for wpid in list(webview_pids):
+            try:
+                lifecycle_manager.stop_process(wpid, wait_s=1.2, respect_lease=False)
+            except Exception:
+                pass
 
 
 def main() -> None:
@@ -285,8 +356,9 @@ def main() -> None:
 
     if args.server_only:
         try:
-            while True:
-                time.sleep(1.0)
+            while not srv.wait_stopped(timeout=0.35):
+                if not lifecycle_manager.is_accepting_tasks and not lifecycle_manager.is_shutting_down:
+                    break
         except KeyboardInterrupt:
             pass
         finally:
