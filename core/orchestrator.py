@@ -14,8 +14,11 @@ import json
 import re
 import threading
 import time
+import uuid
+from dataclasses import fields as dataclass_fields
 from pathlib import Path
 from typing import Any, Callable, Optional
+from urllib.parse import urlparse
 
 from config import DOCUMENTS_DIR, REACT_MAX_CONSECUTIVE_ERRORS, REACT_MAX_ITERATIONS, SCREENSHOT_TEMP_DIR
 from core.canvas_schema import (
@@ -97,6 +100,8 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
         self._takeover_mode = False
         self._contexts: dict[str, _ExecutionContext] = {}
         self._ctx_lock = threading.Lock()
+        self._tool_locks: dict[str, threading.Lock] = {}
+        self._tool_locks_guard = threading.Lock()
         self._ask_permission_cb: Optional[Callable[[str, str, str], bool]] = None
         import inspect as _inspect
         try:
@@ -154,18 +159,191 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     ctx.pause_event.set()
 
 
-    def is_paused(self) -> bool:
+    def is_paused(self, task_id: str | None = None) -> bool:
         with self._ctx_lock:
+            if task_id:
+                ctx = self._contexts.get(task_id)
+                return bool(ctx and ctx.pause_event.is_set())
             if self._contexts:
                 return any(c.pause_event.is_set() for c in self._contexts.values())
         return self._legacy_pause.is_set()
 
 
-    def is_cancelled(self) -> bool:
+    def is_cancelled(self, task_id: str | None = None) -> bool:
         with self._ctx_lock:
+            if task_id:
+                ctx = self._contexts.get(task_id)
+                return bool(ctx and ctx.cancel_event.is_set())
             if self._contexts:
                 return any(c.cancel_event.is_set() for c in self._contexts.values())
         return self._legacy_cancel.is_set()
+
+
+    def _get_tool_lock(self, tool_name: str) -> threading.Lock:
+        guard = getattr(self, "_tool_locks_guard", None)
+        if guard is None:
+            guard = threading.Lock()
+            self._tool_locks_guard = guard
+            self._tool_locks = {}
+        with guard:
+            lk = self._tool_locks.get(tool_name)
+            if lk is None:
+                lk = threading.Lock()
+                self._tool_locks[tool_name] = lk
+            return lk
+
+
+    def _exec_tool_isolated(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        ctx: _ExecutionContext,
+        emit: Callable[[dict[str, Any]], None],
+        iteration: int,
+        trusted_meta: dict[str, Any],
+    ) -> ToolResult:
+        """Bind cancel/pause/progress callbacks strictly for this execution under a per-tool lock and restore in finally."""
+        tool_inst = self.tools.get_tool(tool_name)
+        if tool_inst is None:
+            return self.tools.execute(tool_name, args, trusted_meta=trusted_meta)
+        lock = self._get_tool_lock(tool_name)
+        with lock:
+            had_cancel = hasattr(tool_inst, "_cancel_event")
+            had_pause = hasattr(tool_inst, "_pause_event")
+            had_cb = hasattr(tool_inst, "_progress_callback")
+            prev_cancel = getattr(tool_inst, "_cancel_event", None) if had_cancel else None
+            prev_pause = getattr(tool_inst, "_pause_event", None) if had_pause else None
+            prev_cb = getattr(tool_inst, "_progress_callback", None) if had_cb else None
+            try:
+                if had_cancel:
+                    tool_inst._cancel_event = ctx.cancel_event
+                if had_pause:
+                    tool_inst._pause_event = ctx.pause_event
+                if had_cb:
+                    tool_inst._progress_callback = lambda msg, t=tool_name, it=iteration: emit({
+                        "type": "step_progress", "tool": t, "message": msg, "iteration": it,
+                    })
+                return self.tools.execute(tool_name, args, trusted_meta=trusted_meta)
+            finally:
+                if had_cancel:
+                    tool_inst._cancel_event = prev_cancel
+                if had_pause:
+                    tool_inst._pause_event = prev_pause
+                if had_cb:
+                    tool_inst._progress_callback = prev_cb
+
+
+    @staticmethod
+    def _normalize_call_sig(tool_name: str, args: dict[str, Any] | None) -> str:
+        """Hash tool calls after canonicalizing common key aliases so equivalent repeats hit the circuit breaker."""
+        norm: dict[str, Any] = {}
+        alias_map = {
+            "ref": "element_id",
+            "target_ref": "element_id",
+            "file_path": "filename",
+        }
+        src = args if isinstance(args, dict) else {}
+        for k, v in src.items():
+            if str(k).startswith("_"):
+                continue
+            canon_k = alias_map.get(k, k)
+            if canon_k in norm and k != canon_k:
+                continue
+            if canon_k == "element_id" and isinstance(v, str):
+                v_clean = v.strip().strip("[]").lstrip("@")
+                if v_clean.startswith("el-") and v_clean[3:].isdigit():
+                    v_clean = "e" + v_clean[3:]
+                norm[canon_k] = v_clean
+            elif canon_k in ("action", "operation") and isinstance(v, str):
+                norm[canon_k] = v.strip().lower()
+            else:
+                norm[canon_k] = v
+        return f"{tool_name}:{json.dumps(norm, sort_keys=True, default=str)}"
+
+
+    @classmethod
+    def _check_do_not_send_violation(
+        cls,
+        tool_name: str,
+        args: dict[str, Any],
+        contract: TaskContract | None,
+        op_context: dict[str, Any],
+        tool_inst: Any = None,
+    ) -> str:
+        """Enforce preparation-only / do_not_send invariants across desktop, browser, batch, and shortcut actions."""
+        if contract is None:
+            return ""
+        excl = set(contract.exclusions or [])
+        if not ((contract.constraints or {}).get("do_not_send") or "send_message" in excl):
+            return ""
+        act = str(args.get("action") or "").strip().lower()
+        send_lbl_re = re.compile(r"\b(?:send|submit|post|publish|reply\s+all|dispatch|transmit)\b", re.IGNORECASE)
+        safe_lbl_re = re.compile(r"\b(?:cancel|save\s+draft|draft|discard|close|back|dismiss)\b", re.IGNORECASE)
+
+        if tool_name == "desktop_automation":
+            if act == "whatsapp_message" and bool(args.get("send_now")):
+                return "BLOCKED by user restriction (do_not_send): preparation-only requested."
+            if act == "type_and_submit":
+                return "BLOCKED by user restriction (do_not_send): type_and_submit is prohibited when sending is disabled."
+            if act in ("shortcut", "hotkey", "press_key", "press"):
+                combo = str(args.get("key") or args.get("keys") or args.get("shortcut") or "").strip().lower().replace(" ", "")
+                if combo in ("enter", "return", "ctrl+enter", "control+enter", "ctrl+return", "shift+enter"):
+                    return f"BLOCKED by user restriction (do_not_send): '{combo}' submission key blocked."
+            if act in ("click_control", "click_ref"):
+                c_ref = str(args.get("element_id") or args.get("ref") or args.get("control_id") or "").strip().strip("[]").lstrip("@")
+                d_map = op_context.get("desktop_controls") if isinstance(op_context.get("desktop_controls"), dict) else {}
+                d_info = d_map.get(c_ref) if c_ref else None
+                for lbl in (
+                    str(args.get("name") or ""),
+                    str(args.get("control_name") or ""),
+                    str((d_info or {}).get("name") or (d_info or {}).get("label") or ""),
+                ):
+                    if lbl and send_lbl_re.search(lbl) and not safe_lbl_re.search(lbl):
+                        return f"BLOCKED by user restriction (do_not_send): clicking '{lbl[:60]}' may transmit content."
+            if act == "som_click" and tool_inst is not None:
+                try:
+                    s_idx = int(args.get("som_index") or 0)
+                except Exception:
+                    s_idx = 0
+                s_mark = next((m for m in (getattr(tool_inst, "_last_som_marks", None) or []) if int(m.get("index", 0)) == s_idx), None)
+                s_lbl = str((s_mark or {}).get("name") or "")
+                if s_lbl and send_lbl_re.search(s_lbl) and not safe_lbl_re.search(s_lbl):
+                    return f"BLOCKED by user restriction (do_not_send): clicking '{s_lbl}' may transmit content."
+        elif tool_name == "browser_control":
+            if act == "batch":
+                for stp in (args.get("steps") or []):
+                    if isinstance(stp, dict):
+                        err_b = cls._check_do_not_send_violation(tool_name, stp, contract, op_context, tool_inst=tool_inst)
+                        if err_b:
+                            return err_b
+            if act in ("fill", "fill_ref") and (bool(args.get("press_enter")) or bool(args.get("submit"))):
+                return "BLOCKED by user restriction (do_not_send): fill with press_enter/submit is prohibited."
+            if act in ("press", "press_key"):
+                combo = str(args.get("key") or args.get("keys") or "").strip().lower().replace(" ", "")
+                if combo in ("enter", "return", "ctrl+enter", "control+enter"):
+                    return f"BLOCKED by user restriction (do_not_send): '{combo}' submission key blocked."
+            if act in ("click", "click_ref", "som_click"):
+                ref_id = str(args.get("element_id") or args.get("ref") or "").strip().strip("[]").lstrip("@")
+                el_map = op_context.get("interactive_elements") if isinstance(op_context.get("interactive_elements"), dict) else {}
+                el_info = el_map.get(ref_id) if ref_id else None
+                cand_labels = [
+                    str(args.get("name") or ""),
+                    str(args.get("selector") or ""),
+                    str((el_info or {}).get("name") or (el_info or {}).get("label") or (el_info or {}).get("text") or ""),
+                ]
+                if act == "som_click" and tool_inst is not None:
+                    try:
+                        s_idx = int(args.get("som_index") or 0)
+                    except Exception:
+                        s_idx = 0
+                    s_mark = next((m for m in (getattr(tool_inst, "_last_som_marks", None) or []) if int(m.get("index", 0)) == s_idx), None)
+                    if isinstance(s_mark, dict):
+                        cand_labels.append(str(s_mark.get("name") or ""))
+                for lbl in cand_labels:
+                    if lbl and send_lbl_re.search(lbl) and not safe_lbl_re.search(lbl):
+                        return f"BLOCKED by user restriction (do_not_send): clicking '{lbl[:60]}' may send/submit content."
+        return ""
 
 
     def _wait_if_paused(self, ctx: _ExecutionContext, emit: Callable[[dict], None]) -> bool:
@@ -244,6 +422,8 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
         browser_headless: Optional[bool] = None,
         requested_mode: str = "auto",
         extra_context: str = "",
+        web_search_enabled: bool = False,
+        web_search_images: bool = True,
     ) -> ExecutionResult:
         # Isolate each task with fresh cancel/pause events so prior cancelled tasks never poison new tasks
         with self._ctx_lock:
@@ -257,7 +437,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
         effective_cancel = cancel_event if cancel_event is not None else threading.Event()
         effective_pause = pause_event if pause_event is not None else threading.Event()
 
-        effective_task_id = task_id or f"anon-{int(t0 * 1000)}"
+        effective_task_id = task_id or f"anon-{uuid.uuid4().hex[:8]}"
         ctx = _ExecutionContext(
             task_id=effective_task_id,
             conversation_id=conversation_id,
@@ -267,6 +447,8 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             last_progress_at=t0,
             browser_headless=browser_headless,
             auth_ledger=AuthorizationLedger(task_id=effective_task_id),
+            web_search_enabled=bool(web_search_enabled),
+            web_search_images=bool(web_search_images),
         )
         rec_engine = RecoveryEngine(self.inference)
 
@@ -286,13 +468,49 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             # clear/ignore stale clarification on new greetings, questions, or topic shifts.
             effective_command = (command or "").strip()
             clarification_consumed = False
+            # Resolve short retry follow-ups (e.g. "pls try again", "retry") to the last failed/partial task in this conversation
+            if (
+                not attachments
+                and not pending_clarification
+                and conversation_id
+                and re.fullmatch(
+                    r"(?:please\s+|pls\s+|plz\s+|can\s+you\s+)?(?:try\s+again|retry(?:\s+(?:that|it|this))?|redo(?:\s+(?:that|it|this))?|run\s+(?:it|that)\s+again)(?:\s+(?:please|pls|plz))?[.!?]*",
+                    effective_command,
+                    re.IGNORECASE,
+                )
+            ):
+                retry_cmd = ""
+                try:
+                    conv_rec = db.get_conversation(conversation_id) if hasattr(db, "get_conversation") else None
+                    roll_raw = (conv_rec or {}).get("rolling_state_json") if isinstance(conv_rec, dict) else "{}"
+                    roll_st = json.loads(roll_raw or "{}") if isinstance(roll_raw, str) else (roll_raw if isinstance(roll_raw, dict) else {})
+                    cand_cmd = str(roll_st.get("last_command") or "").strip()
+                    cand_out = str(roll_st.get("last_outcome") or "").lower()
+                    if cand_cmd and cand_out in ("failed", "partially_completed", "partial", "interrupted", "cancelled", ""):
+                        retry_cmd = cand_cmd
+                    if not retry_cmd and hasattr(db, "get_recent_tasks"):
+                        for tr in db.get_recent_tasks(limit=25) or []:
+                            if (
+                                str(tr.get("conversation_id") or "") == conversation_id
+                                and str(tr.get("id") or "") != effective_task_id
+                                and str(tr.get("status") or "").upper() in ("FAILED", "PARTIALLY_COMPLETED", "INTERRUPTED", "CANCELLED")
+                            ):
+                                t_cmd = str(tr.get("command") or "").strip()
+                                if t_cmd and not re.fullmatch(r"(?:please\s+|pls\s+|plz\s+)?(?:try\s+again|retry|redo)[.!?]*", t_cmd, re.IGNORECASE):
+                                    retry_cmd = t_cmd
+                                    break
+                except Exception:
+                    retry_cmd = ""
+                if retry_cmd:
+                    effective_command = retry_cmd
+                    emit({"type": "task_stage", "stage": "understanding", "message": f"Retrying previous request: {retry_cmd[:64]}..."})
             if pending_clarification and pending_clarification.get("original_command"):
                 orig = str(pending_clarification["original_command"]).strip()
                 choices = [str(c).strip() for c in (pending_clarification.get("choices") or []) if str(c).strip()]
                 if self._should_consume_clarification(effective_command, choices):
                     clarification_consumed = True
                     reply_clean = effective_command
-                    if reply_clean.isdigit() and 1 <= int(reply_clean) <= len(choices):
+                    if choices and reply_clean.isdigit() and 1 <= int(reply_clean) <= len(choices):
                         reply_clean = choices[int(reply_clean) - 1]
                     orig_fmt = str(pending_clarification.get("formatting") or "").strip()
                     effective_command = f"{orig} (Focus specifically on: {reply_clean})"
@@ -300,6 +518,11 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                         effective_command = f"{effective_command}\nFormatting requirement: {orig_fmt}"
                     if not attachments and pending_clarification.get("attachments"):
                         attachments = list(pending_clarification.get("attachments") or [])
+                    if conversation_id:
+                        try:
+                            db.update_conversation(conversation_id, pending_clarification={}, bump_activity=False)
+                        except Exception:
+                            pass
                 elif conversation_id:
                     try:
                         db.update_conversation(conversation_id, pending_clarification={}, bump_activity=False)
@@ -407,8 +630,16 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     env_hints = db.get_relevant_env_hints(effective_command, limit=4)
             except Exception:
                 env_hints = []
+            lessons = []
+            try:
+                if hasattr(db, "get_relevant_lessons"):
+                    lessons = db.get_relevant_lessons(effective_command, limit=3)
+            except Exception:
+                lessons = []
             att_ctx = str(att_bundle.get("context_text") or "")
-            reference_context = self._format_non_authoritative_context(isolated_bundle, att_ctx, env_hints=env_hints)
+            reference_context = self._format_non_authoritative_context(
+                isolated_bundle, att_ctx, env_hints=env_hints, lessons=lessons
+            )
             if clean_extra:
                 reference_context = (
                     f"{reference_context}\n\n"
@@ -420,6 +651,10 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             if isinstance(pending_clarification, dict) and pending_clarification.get("constraints"):
                 for ck, cv in (pending_clarification.get("constraints") or {}).items():
                     contract.constraints.setdefault(ck, cv)
+            _excl_dns = set(contract.exclusions or [])
+            if (contract.constraints or {}).get("do_not_send") or ("send_message" in _excl_dns) or ("do_not_send" in _excl_dns):
+                ctx.op_context["do_not_send"] = True
+                ctx.op_context["prepare_only"] = True
             if att_bundle.get("sources"):
                 contract.sources = list(att_bundle["sources"]) + [
                     s for s in (contract.sources or [])
@@ -658,10 +893,9 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             if contract.fast_path.get("kind") == "deterministic_desktop_action":
                 fp_d = contract.fast_path
                 da_args: dict[str, Any] = {"action": fp_d["action"]}
-                if fp_d.get("app_name"):
-                    da_args["app_name"] = fp_d["app_name"]
-                if fp_d.get("arrangement"):
-                    da_args["arrangement"] = fp_d["arrangement"]
+                for k in ("app_name", "arrangement", "wallpaper", "mode", "amount"):
+                    if fp_d.get(k) not in (None, ""):
+                        da_args[k] = fp_d[k]
                 lbl = self._friendly_step_label("desktop_automation", da_args)
                 emit({"type": "task_stage", "stage": "executing", "message": lbl})
                 self._push_activity(ctx, emit, lbl, "running")
@@ -867,8 +1101,17 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     emit=emit,
                 )
 
-            # ── Pure Streaming Chat / Explanation / Code-Gen ──────────────────
-            if not contract.allowed_tools and contract.fast_path.get("kind") != "direct_document":
+            # ── Pure Streaming Chat / Explanation / Code-Gen / Keyless Web Grounding ──
+            _use_fast_web_research = False
+            if ctx.web_search_enabled and contract.intent == IntentCategory.WEB_RESEARCH:
+                from core.web_research import should_use_web_grounding
+                _use_fast_web_research = should_use_web_grounding(
+                    effective_command,
+                    contract,
+                    web_search_enabled=ctx.web_search_enabled,
+                    has_attachments=bool(effective_attachments),
+                )
+            if (not contract.allowed_tools or _use_fast_web_research) and contract.fast_path.get("kind") != "direct_document":
                 return self._execute_streaming_chat_or_canvas(
                     command=effective_command,
                     contract=contract,
@@ -884,13 +1127,21 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             if routine_match and (routine_match.get("workflow") or {}).get("steps"):
                 wf_meta = routine_match.get("workflow") or {}
                 wf_steps = wf_meta.get("steps") or []
-                is_auto_brittle = bool(wf_meta.get("auto_learned")) and any(
-                    str(st.get("tool_name") or "") in ("browser_control", "desktop_automation")
-                    and (
-                        str((st.get("params") or {}).get("action") or "").lower() in ("click", "click_ref", "fill", "fill_ref", "type_and_submit", "open_result_and_verify", "search_on_page", "som_click")
-                        or any(tok in str((st.get("params") or {}).get("url") or "") for tok in ("127.0.0.1", "localhost", ".local"))
+                wf_text_l = f"{wf_meta.get('command_template') or ''} {wf_meta.get('trigger_pattern') or ''}".lower()
+                is_auto_brittle = bool(wf_meta.get("auto_learned")) and (
+                    any(tok in wf_text_l for tok in ("127.0.0.1", "localhost", ".local"))
+                    or any(
+                        str(st.get("tool_name") or "") in ("browser_control", "desktop_automation")
+                        and (
+                            str((st.get("params") or {}).get("action") or "").lower() in (
+                                "click", "click_ref", "fill", "fill_ref", "type_text", "type_and_submit",
+                                "shortcut", "hotkey", "press", "press_key", "drag", "scroll", "hover",
+                                "set_text", "open_result_and_verify", "search_on_page", "som_click",
+                            )
+                            or any(tok in str((st.get("params") or {}).get("url") or "") for tok in ("127.0.0.1", "localhost", ".local"))
+                        )
+                        for st in wf_steps if isinstance(st, dict)
                     )
-                    for st in wf_steps if isinstance(st, dict)
                 )
                 if not is_auto_brittle:
                     done_replay, replay_res, initial_replay_steps = self._try_execute_procedural_routine(
@@ -947,7 +1198,10 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
         """Construct immutable trusted runtime policy metadata solely from orchestrator state."""
         contract = ctx.contract
         default_hl: Optional[bool] = ctx.browser_headless
-        ctrl_mode = str(db.get_pref("control_mode", "isolated") or "isolated").lower().strip()
+        try:
+            ctrl_mode = str(db.get_pref("control_mode", "isolated") or "isolated").lower().strip()
+        except Exception:
+            ctrl_mode = "isolated"
         if ctrl_mode not in ("isolated", "physical", "background"):
             ctrl_mode = "isolated"
         if default_hl is None and contract is not None:
@@ -976,10 +1230,18 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             fp = getattr(contract, "fast_path", None) or {}
             app_req = str(fp.get("app") or getattr(contract, "application", "") or "").lower()
         browser_ch = "chrome" if "chrome" in app_req else ("msedge" if "edge" in app_req else "")
+        target_url = str(((getattr(contract, "operation_details", None) or {}).get("target_url")) or "").strip() if contract else ""
+        if not target_url.lower().startswith(("http://", "https://")):
+            target_url = ""
+        _dns_meta = False
+        if contract is not None:
+            _excl_m = set(contract.exclusions or [])
+            _dns_meta = bool((contract.constraints or {}).get("do_not_send") or ("send_message" in _excl_m) or ("do_not_send" in _excl_m))
         return {
             "task_id": ctx.task_id,
             "origin": ctx.op_context.get("origin", ""),
             "url": ctx.op_context.get("url", ""),
+            "launch_url": target_url,
             "default_headless": default_hl,
             "execution_mode": exec_mode,
             "control_mode": ctrl_mode,
@@ -987,6 +1249,8 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             "allow_physical_input": allow_phys,
             "enforce_visibility_policy": True,
             "browser_channel": browser_ch,
+            "do_not_send": _dns_meta,
+            "prepare_only": _dns_meta,
         }
 
     def _execute_validated_tool(
@@ -1017,28 +1281,25 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
         if not schema_ok:
             return tool_name, ToolResult(success=False, error=f"SCHEMA ERROR: {schema_err}"), "schema_error", dict(validated_args or {}), 0
 
-        # Contract protected invariant enforcement: exclusions (e.g. do_not_send) override model parameter guesses
-        if contract is not None:
-            excl = set(contract.exclusions or [])
-            if (contract.constraints.get("do_not_send") or "send_message" in excl) and tool_name == "desktop_automation":
-                if str(validated_args.get("action") or "").lower() == "whatsapp_message" and bool(validated_args.get("send_now")):
-                    err = "BLOCKED by user restriction (do_not_send): preparation-only requested."
-                    return tool_name, ToolResult(success=False, error=err), "security_blocked", validated_args, 0
-
-        # Attach live cancel/pause/progress handles safely onto tool instance
+        # Attach tool reference for SoM label lookup (callbacks bound strictly per-call under lock in _exec_tool_isolated)
         tool_inst = self.tools.get_tool(tool_name)
-        if tool_inst is not None:
-            if hasattr(tool_inst, "_cancel_event"):
-                tool_inst._cancel_event = ctx.cancel_event
-            if hasattr(tool_inst, "_pause_event"):
-                tool_inst._pause_event = ctx.pause_event
-            if hasattr(tool_inst, "_progress_callback"):
-                tool_inst._progress_callback = lambda msg, t=tool_name, it=iteration: emit({
-                    "type": "step_progress", "tool": t, "message": msg, "iteration": it,
-                })
+
+        # Contract protected invariant enforcement: exclusions (e.g. do_not_send) override model parameter guesses
+        dns_err = self._check_do_not_send_violation(tool_name, validated_args, contract, ctx.op_context, tool_inst=tool_inst)
+        if dns_err:
+            return tool_name, ToolResult(success=False, error=dns_err), "security_blocked", validated_args, 0
 
         # Resolve Set-of-Mark target metadata into security context so labeled consequential marks cannot bypass do_not_send/ASK
         sec_ctx = dict(ctx.op_context)
+        if contract is not None:
+            _excl_s = set(contract.exclusions or [])
+            if (contract.constraints or {}).get("do_not_send") or ("send_message" in _excl_s) or ("do_not_send" in _excl_s):
+                sec_ctx["do_not_send"] = True
+                sec_ctx["prepare_only"] = True
+                ctx.op_context["do_not_send"] = True
+                ctx.op_context["prepare_only"] = True
+        if tool_name == "browser_control":
+            ctx.op_context["_used_browser"] = True
         if tool_inst is not None and str(validated_args.get("action") or "").lower() == "som_click":
             try:
                 s_idx = int(validated_args.get("som_index") or 0)
@@ -1171,7 +1432,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
         trusted_meta = self._build_trusted_meta(ctx)
 
         st = time.perf_counter()
-        t_res = self.tools.execute(tool_name, validated_args, trusted_meta=trusted_meta)
+        t_res = self._exec_tool_isolated(tool_name, validated_args, ctx=ctx, emit=emit, iteration=iteration, trusted_meta=trusted_meta)
         dur_ms = int((time.perf_counter() - st) * 1000)
 
         if tool_name == "content_generator":
@@ -1237,6 +1498,11 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                 s_ok, s_err, alt_clean = self.tools.validate_params(alt_tool, new_params, allow_internal_runtime=False)
                 if not s_ok:
                     return tool_name, ToolResult(success=False, error=f"{t_res.error} | Recovery schema error: {s_err}"), "failed", validated_args, dur_ms
+                dns_rec_err = self._check_do_not_send_violation(
+                    alt_tool, alt_clean, contract, ctx.op_context, tool_inst=self.tools.get_tool(alt_tool)
+                )
+                if dns_rec_err:
+                    return tool_name, ToolResult(success=False, error=f"{t_res.error} | Recovery blocked: {dns_rec_err}"), "security_blocked", validated_args, dur_ms
                 sec2 = self.security.validate_tool_call(
                     alt_tool,
                     alt_clean,
@@ -1270,11 +1536,15 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                         )
 
                 emit({"type": "recovery_attempt", "step": step_num, "tool": alt_tool, "note": note})
-                rec_res = self.tools.execute(alt_tool, alt_clean, trusted_meta=trusted_meta)
+                rec_res = self._exec_tool_isolated(alt_tool, alt_clean, ctx=ctx, emit=emit, iteration=iteration, trusted_meta=trusted_meta)
                 dur_ms = int((time.perf_counter() - st) * 1000)
                 self._update_op_context(ctx, alt_tool, alt_clean, rec_res)
                 if rec_res.success and ledger_key:
-                    ctx.action_ledger[ledger_key] = {"step": step_num, "tool": alt_tool, "time": time.time()}
+                    rec_ev_lvl = str((rec_res.data or {}).get("evidence_level") or "")
+                    if effect_cat == SideEffectCategory.EXTERNAL_TRANSMIT and rec_ev_lvl == "input_issued":
+                        ctx.action_ledger[ledger_key] = {"status": "uncertain_committed", "step": step_num, "tool": alt_tool, "effect_category": effect_cat, "time": time.time()}
+                    elif rec_ev_lvl == "consequential_completed" or rec_res.verified or is_conseq_effect:
+                        ctx.action_ledger[ledger_key] = {"status": "committed", "step": step_num, "tool": alt_tool, "effect_category": effect_cat, "time": time.time()}
                 return alt_tool, rec_res, "ok" if rec_res.success else "failed", alt_clean, dur_ms
 
         return tool_name, t_res, "failed", validated_args, dur_ms
@@ -1337,6 +1607,15 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
         last_call_sig = ""
         repeat_count = 0
         recent_call_sigs: list[str] = []
+        failed_call_sigs: dict[str, str] = {}
+        last_cb_error = ""
+        for _rs in step_records:
+            if not _rs.get("success") and _rs.get("error"):
+                _re_low = str(_rs["error"]).lower()
+                if any(m in _re_low for m in ("winerror 2", "cannot find the file", "unsupported", "no wallpaper matching", "invalid", "does not exist", "not found")):
+                    _rs_sig = self._normalize_call_sig(str(_rs.get("tool_name") or ""), _rs.get("params") or {})
+                    failed_call_sigs[_rs_sig] = str(_rs["error"])[:240]
+                    last_cb_error = str(_rs["error"])[:240]
         explicit_error = ""
         tool_fail_counts: dict[str, int] = {}
         tool_last_error_class: dict[str, str] = {}
@@ -1436,7 +1715,8 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
 
             emit({"type": "task_stage", "stage": "executing", "message": f"Planning next action (step {iteration})..." if iteration > 1 else "Analyzing task and selecting tools..."})
             _loop_cfg = self._inference_profile_dict(ctx.task_demand, ctx.locked_num_ctx)
-            _loop_budget = max(1024, int(_loop_cfg.get("num_ctx") or 4096) - min(2048, int(_loop_cfg.get("num_predict") or _loop_cfg.get("max_tokens") or 1200)) - 250)
+            _tools_toks = max(0, (len(json.dumps(tool_schemas, default=str)) + 3) // 4) if tool_schemas else 0
+            _loop_budget = max(512, int(_loop_cfg.get("num_ctx") or 4096) - min(2048, int(_loop_cfg.get("num_predict") or _loop_cfg.get("max_tokens") or 1200)) - _tools_toks - 250)
             # Item 11 + Item 3: Preserve byte-identical KV-cache prefix across turns;
             # compact permanently in `messages` ONLY at epoch thresholds near `_loop_budget`
             # instead of rewriting `tool_msgs[:-1]` on every turn after Step 2.
@@ -1501,13 +1781,13 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             consecutive_errors = 0
             tool_calls = resp.tool_calls or []
 
-            if not tool_calls and resp.text.strip().startswith("{"):
-                parsed = self._try_parse_json_tool(resp.text)
+            if not tool_calls and (resp.text or "").strip().startswith("{"):
+                parsed = self._try_parse_json_tool(resp.text or "")
                 if parsed:
                     tool_calls = [{"function": {"name": parsed["tool_name"], "arguments": parsed["tool_params"]}}]
 
             if not tool_calls:
-                cand_txt = resp.text.strip()
+                cand_txt = (resp.text or "").strip()
                 is_op_contract = bool(
                     contract is not None
                     and scoped_names
@@ -1525,6 +1805,16 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                         re.IGNORECASE,
                     )
                 )
+                premature_continuation = bool(
+                    cand_txt
+                    and re.search(
+                        r"\b(?:next,\s*i\s+(?:will|'ll)|now\s+i\s+(?:will|'ll)|i\s+will\s+now|"
+                        r"i(?:'ll|\s+will)\s+(?:navigate|click|compose|write|open|type|fill|proceed|wait|check|switch|send|enter|submit)|"
+                        r"(?:the\s+)?page\s+is\s+(?:now\s+)?loading|waiting\s+for\s+(?:the\s+)?page|once\s+it\s+loads)\b",
+                        cand_txt,
+                        re.IGNORECASE,
+                    )
+                )
                 needs_tool_steer = bool(
                     is_op_contract
                     and not user_denied_action
@@ -1532,7 +1822,12 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     and not ctx.paused_for_disambiguation
                     and not blocked_tools
                     and missing_tool_recoveries < 3
-                    and (not any(s.get("success") for s in step_records) or premature_refusal or _has_unsatisfied_consequential_outcome())
+                    and (
+                        not any(s.get("success") for s in step_records)
+                        or premature_refusal
+                        or premature_continuation
+                        or _has_unsatisfied_consequential_outcome()
+                    )
                 )
                 if needs_tool_steer:
                     # Goal-true media handling: if contract requires media_playing, check whether player is active or still on intermediate page
@@ -1600,7 +1895,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                                         "media_state": k_ms,
                                     })
                                     if k_res.success and k_data.get("playing_advancing"):
-                                        final_answer = cand_txt or k_res.output or "Playback started and verified."
+                                        final_answer = (k_res.output or "Playback started and verified.") if premature_refusal else (cand_txt or k_res.output or "Playback started and verified.")
                                         break
                                     messages.append({"role": "tool", "content": k_res.output if k_res.success else f"ERROR: {k_res.error}"})
                                     missing_tool_recoveries += 1
@@ -1628,14 +1923,25 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     avail_str = ", ".join(scoped_names or [])
                     excl_note = f" Honor exclusions: {contract.exclusions}." if contract and contract.exclusions else ""
                     pay_note = f" Preserve literal payloads: {contract.literal_payloads}." if contract and getattr(contract, "literal_payloads", None) else ""
-                    messages.append({
-                        "role": "user",
-                        "content": (
+                    vision_hint = (
+                        " If UI controls are missing/empty, call desktop_automation(action='som_inspect') or "
+                        "desktop_automation(action='capture_and_read') to inspect the screen visually."
+                        if "desktop_automation" in (scoped_names or []) else ""
+                    )
+                    if premature_continuation:
+                        reminder_txt = (
+                            f"SYSTEM REMINDER: Do NOT stop after announcing your next step. "
+                            f"Continue calling the appropriate tool ({avail_str}) until the objective is actually completed and verified: "
+                            f"{contract.objective}.{pay_note}{excl_note}{vision_hint} "
+                            f"If genuinely blocked (e.g. login/CAPTCHA), state clearly what is blocking you."
+                        )
+                    else:
+                        reminder_txt = (
                             f"SYSTEM REMINDER: Do NOT refuse or give hypothetical instructions. "
                             f"You have authorized local tools ({avail_str}) to execute: {contract.objective}.{pay_note}{excl_note} "
                             f"Call the appropriate tool now."
-                        ),
-                    })
+                        )
+                    messages.append({"role": "user", "content": reminder_txt})
                     continue
                 final_answer = cand_txt
                 if final_answer:
@@ -1667,14 +1973,24 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     already = {s["function"]["name"] for s in tool_schemas if isinstance(s, dict) and "function" in s}
                     discovered = self.tools.discover_tools(req_q, exclude=already, limit=2)
                     loaded_msgs: list[str] = []
+                    forbidden_set = set(contract.forbidden_tools or []) if contract is not None else set()
+                    primary_set = set((contract.allowed_tools or [])[:3]) if contract is not None else set()
                     cur_names = list(scoped_names) if scoped_names is not None else sorted(self.tools.list_tools())
+                    skipped_forbidden: list[str] = []
                     for dt in discovered:
+                        if dt in forbidden_set:
+                            skipped_forbidden.append(dt)
+                            continue
                         if dt not in cur_names:
-                            if len(cur_names) >= 7:
-                                cur_names = cur_names[-6:] + [dt]
+                            if len(cur_names) >= 9:
+                                # Evict oldest non-primary tool first so primary contract tools are never dropped
+                                evict_idx = next((i for i, n in enumerate(cur_names) if n not in primary_set), -1)
+                                if evict_idx >= 0:
+                                    cur_names.pop(evict_idx)
+                                    cur_names.append(dt)
                             else:
                                 cur_names.append(dt)
-                        if contract is not None and dt not in contract.allowed_tools and dt not in (contract.forbidden_tools or []):
+                        if contract is not None and dt not in contract.allowed_tools:
                             contract.allowed_tools.append(dt)
                         spec_d = self.tools.get_tool_spec(dt)
                         if spec_d:
@@ -1684,7 +2000,11 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     reply_txt = (
                         "Loaded tool(s) for active step (system prefix untouched):\n" + "\n".join(loaded_msgs)
                         if loaded_msgs
-                        else f"No unregistered tool matched '{req_q}'. Registered tools: {', '.join(self.tools.list_tools())}"
+                        else (
+                            f"Tool(s) blocked by active task contract exclusions: {', '.join(skipped_forbidden)}."
+                            if skipped_forbidden
+                            else f"No unregistered tool matched '{req_q}'. Registered tools: {', '.join(self.tools.list_tools())}"
+                        )
                     )
                     messages.append({"role": "tool", "content": reply_txt})
                     continue
@@ -1693,9 +2013,27 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     err_msg = f"Tool '{tool_name}' stopped after repeated deterministic failures. Conclude or explain the failure."
                     messages.append({"role": "tool", "content": err_msg})
                     halted_by_circuit_breaker = True
+                    ctx.zero_diff_streak += 1
+                    if ctx.zero_diff_streak >= 2:
+                        explicit_error = explicit_error or err_msg
+                        final_answer = final_answer or err_msg
+                        halt_loop_now = True
+                        break
                     continue
 
-                sig = f"{tool_name}:{json.dumps(raw_args, sort_keys=True, default=str)}"
+                sig = self._normalize_call_sig(tool_name, raw_args)
+                if sig in failed_call_sigs:
+                    prev_err = failed_call_sigs[sig]
+                    last_cb_error = prev_err
+                    messages.append({
+                        "role": "tool",
+                        "content": (
+                            f"FAILED CALL BLOCKED: You already ran this exact {tool_name} call and it failed deterministically ({prev_err[:180]}). "
+                            "Choose a different action/tool (for OS settings use set_wallpaper/open_settings/set_theme/volume) or report the failure truthfully."
+                        ),
+                    })
+                    halted_by_circuit_breaker = True
+                    continue
                 if sig == last_call_sig:
                     repeat_count += 1
                     if repeat_count >= 2:
@@ -1739,7 +2077,10 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
 
                 if tool_name == "browser_control" and act_lower_pre == "search_extract":
                     cur_u_se = str(ctx.op_context.get("url") or "").lower()
-                    if "127.0.0.1" in cur_u_se or "localhost" in cur_u_se:
+                    se_host = (urlparse(cur_u_se).hostname or "").lower()
+                    if se_host in ("127.0.0.1", "localhost", "::1", "0.0.0.0") or se_host.endswith(".local") or any(
+                        tok in cur_u_se for tok in ("127.0.0.1", "localhost", "[::1]", "0.0.0.0")
+                    ):
                         se_msg = (
                             f"LOCAL SESSION GUARD: Do NOT call DuckDuckGo 'search_extract' while interacting with local app {cur_u_se}. "
                             "Use click / fill / select_option / batch / scroll on the visible [eN] refs instead."
@@ -1828,6 +2169,43 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                         if vq and vk != "none":
                             raw_args["image_queries"] = [vq[:80]]
 
+                # Normalize common desktop key-press hallucinations & prevent blind double-pasting (0 schema bloat)
+                if tool_name == "desktop_automation":
+                    da_act = str(raw_args.get("action") or "").lower().strip()
+                    _key_aliases = {
+                        "press_enter": "enter",
+                        "hit_enter": "enter",
+                        "enter": "enter",
+                        "press_escape": "esc",
+                        "escape": "esc",
+                        "press_tab": "tab",
+                        "tab": "tab",
+                        "focus_address_bar": "ctrl+l",
+                    }
+                    target_da_app = str(raw_args.get("app_name") or ctx.op_context.get("app_name") or ctx.op_context.get("last_app_name") or "").strip()
+                    if da_act in _key_aliases:
+                        raw_args = {"action": "shortcut", "shortcut": _key_aliases[da_act], **({"app_name": target_da_app} if target_da_app else {})}
+                    elif da_act == "type_and_submit":
+                        cur_txt = str(raw_args.get("content") or "").strip()
+                        if cur_txt:
+                            last_mut = next(
+                                (
+                                    sr for sr in reversed(step_records)
+                                    if sr.get("tool_name") == "desktop_automation" and sr.get("success")
+                                    and str((sr.get("params") or {}).get("action") or "").lower()
+                                    not in ("list_windows", "inspect_controls", "som_inspect", "capture_and_read")
+                                ),
+                                None,
+                            )
+                            if (
+                                last_mut is not None
+                                and str((last_mut.get("params") or {}).get("action") or "").lower() == "type_text"
+                                and str((last_mut.get("params") or {}).get("content") or "").strip() == cur_txt
+                                and not bool(last_mut.get("verified"))
+                            ):
+                                raw_args = {"action": "shortcut", "shortcut": "enter", **({"app_name": target_da_app} if target_da_app else {})}
+                                emit({"type": "step_progress", "step": len(step_records) + 1, "tool": tool_name, "message": "Text already typed; sending Enter instead of pasting twice.", "iteration": iteration})
+
                 step_num = len(step_records) + 1
                 lbl_friendly = self._friendly_step_label(tool_name, raw_args)
                 self._push_activity(ctx, emit, lbl_friendly, "running")
@@ -1872,6 +2250,13 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     emit({"type": "tool_result", "step": step_num, "tool": actual_tool, "success": False, "output": obs_txt[:600], "error": t_res.error or "", "duration_ms": dur_ms, "verified": False})
                     step_records.append({"step_number": step_num, "tool_name": actual_tool, "params": exec_params, "success": False, "output": obs_txt, "error": t_res.error or "", "duration_ms": dur_ms, "data": t_res.data or {}, "verified": False})
                     messages.append({"role": "tool", "content": obs_txt[:5000]})
+                    ctx.zero_diff_streak += 1
+                    if ctx.zero_diff_streak >= 3:
+                        stall_stop = f"Stopped after {ctx.zero_diff_streak} consecutive stalled/reobserve turns: {t_res.error or 'no state progress'}."
+                        explicit_error = stall_stop
+                        final_answer = stall_stop
+                        halt_loop_now = True
+                        break
                     continue
 
                 if actual_tool == "content_generator" and t_res.success and t_res.output:
@@ -2062,6 +2447,11 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     halt_loop_now = True
                     break
 
+                if not t_res.success and t_res.error:
+                    err_low_sig = t_res.error.lower()
+                    if any(m in err_low_sig for m in ("winerror 2", "cannot find the file", "unsupported", "no wallpaper matching", "invalid", "does not exist", "not found")):
+                        failed_call_sigs[sig] = t_res.error[:240]
+                        last_cb_error = t_res.error[:240]
                 obs = redact_secrets(t_res.output if t_res.success else f"ERROR: {t_res.error}")
                 obs_cap = 4200 if actual_tool == "file_manager" else (3200 if actual_tool in ("browser_control", "desktop_automation") else 2600)
                 if actual_tool == "content_generator" and len(obs) > 700:
@@ -2107,11 +2497,21 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     stall_hint = ""
                     labeled_key = "last_labeled_browser_refs" if actual_tool == "browser_control" else "last_labeled_desktop_refs"
                     labeled_cnt = int(ctx.op_context.get(labeled_key) or 0)
-                    if not som_attempted and actual_tool in ("browser_control", "desktop_automation") and labeled_cnt < 3:
+                    if (
+                        not som_attempted
+                        and actual_tool in ("browser_control", "desktop_automation")
+                        and labeled_cnt < 3
+                        and str(exec_params.get("action") or "").lower() not in ("open_app", "set_wallpaper", "list_wallpapers", "open_settings", "set_theme", "volume")
+                    ):
                         som_attempted = True
                         aspec_som = self.tools.get_action_spec(actual_tool, {"action": "som_inspect"})
                         if aspec_som:
-                            som_res = self.tools.execute(actual_tool, {"action": "som_inspect", "objective": command[:160]}, trusted_meta=self._build_trusted_meta(ctx))
+                            som_payload: dict[str, Any] = {"action": "som_inspect", "objective": command[:160]}
+                            if actual_tool == "desktop_automation":
+                                som_app = str(exec_params.get("app_name") or ctx.op_context.get("app_name") or ctx.op_context.get("last_app_name") or "").strip()
+                                if som_app:
+                                    som_payload["app_name"] = som_app
+                            som_res = self.tools.execute(actual_tool, som_payload, trusted_meta=self._build_trusted_meta(ctx))
                             if som_res.success and som_res.output:
                                 stall_hint = f"\nON-DEMAND SET-OF-MARK VISUAL GROUNDING (<3 accessible refs):\n{som_res.output[:1200]}"
                     obs += (
@@ -2119,12 +2519,52 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                         "dismiss any modal/popup, submit with Enter or a different input/link, or scroll to reveal new content."
                         + stall_hint
                     )
+                elif (
+                    t_res.success
+                    and actual_tool == "desktop_automation"
+                    and act_lower in ("open_app", "inspect_controls")
+                    and (
+                        bool(t_data.get("needs_visual_grounding"))
+                        or (t_data.get("labeled_control_count") == 0 and "no named controls" in obs.lower())
+                        or "(no named controls found)" in obs.lower()
+                    )
+                    and not str((exec_params.get("app_name") or "")).lower().startswith("ms-settings:")
+                ):
+                    if not som_attempted:
+                        som_attempted = True
+                        aspec_som = self.tools.get_action_spec("desktop_automation", {"action": "som_inspect"})
+                        if aspec_som:
+                            som_app = str(exec_params.get("app_name") or ctx.op_context.get("app_name") or ctx.op_context.get("last_app_name") or "").strip()
+                            som_args: dict[str, Any] = {"action": "som_inspect", "objective": command[:160]}
+                            if som_app:
+                                som_args["app_name"] = som_app
+                            som_res = self.tools.execute(
+                                "desktop_automation",
+                                som_args,
+                                trusted_meta=self._build_trusted_meta(ctx),
+                            )
+                            if som_res.success and som_res.output:
+                                obs += f"\n\nAUTO VISION GROUNDING (0 UIA controls returned):\n{som_res.output[:1200]}"
+                            else:
+                                obs += (
+                                    "\n\nNO ACCESSIBLE UI CONTROLS (0 refs). Do NOT type blindly into 'active window'. "
+                                    "Call desktop_automation(action='capture_and_read') to inspect the screen visually before acting."
+                                )
+                    else:
+                        obs += (
+                            "\n\nNO ACCESSIBLE UI CONTROLS (0 refs). Call desktop_automation(action='capture_and_read') "
+                            "or focus the target control visually before typing."
+                        )
 
                 messages.append({"role": "tool", "content": obs})
 
             if halt_loop_now:
                 break
             if halted_by_circuit_breaker and all(not s.get("success") for s in step_records[-2:]):
+                if not final_answer and last_cb_error:
+                    final_answer = _friendly_error_summary(last_cb_error)
+                    if not explicit_error:
+                        explicit_error = last_cb_error
                 break
 
         timings = {
@@ -2159,9 +2599,13 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
 
         if cancelled:
             try:
-                bc_inst = self.tools.get_tool("browser_control") if hasattr(self.tools, "get_tool") else None
-                if bc_inst and hasattr(bc_inst, "has_active_page") and bc_inst.has_active_page():
-                    bc_inst.execute({"action": "close"})
+                with self._ctx_lock:
+                    other_active = any(tid != ctx.task_id for tid in self._contexts)
+                used_browser = bool(ctx.op_context.get("_used_browser"))
+                if used_browser and not other_active:
+                    bc_inst = self.tools.get_tool("browser_control") if hasattr(self.tools, "get_tool") else None
+                    if bc_inst and hasattr(bc_inst, "has_active_page") and bc_inst.has_active_page():
+                        bc_inst.execute({"action": "close"})
             except Exception:
                 pass
             msg = "Task stopped by user. No further operations will execute."
@@ -2238,13 +2682,18 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
         elif not vrep.verified:
             overall_ok = False
             partial_success = any_step_ok or bool(vrep.artifacts)
-            if final_answer and ("couldn't finish" in final_answer.lower() or "could not" in final_answer.lower() or "blocked" in final_answer.lower()):
+            has_failed_step = any(not s.get("success") for s in step_records)
+            if (
+                final_answer
+                and not has_failed_step
+                and ("couldn't finish" in final_answer.lower() or "could not" in final_answer.lower() or "blocked" in final_answer.lower())
+            ):
                 out_text = final_answer
             else:
                 out_text = (
                     "I couldn't complete the full request because verification flagged missing or incomplete results:\n\n"
                     + "\n".join(f"- {f}" for f in vrep.failures)
-                    + ("\n\nYou can retry or inspect details in the Execution Inspector." if not final_answer else f"\n\n{final_answer}")
+                    + "\n\nYou can retry or inspect details in the Execution Inspector."
                 )
         elif not step_records and final_answer:
             overall_ok = True
@@ -2255,7 +2704,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             last_sr = step_records[-1]
             out_text = str(last_sr.get("error") or last_sr.get("output") or "Task ended without completing the final action.")
         else:
-            overall_ok = all_steps_ok or (any_step_ok and vrep.verified)
+            overall_ok = all_steps_ok
             partial_success = any_step_ok and not all_steps_ok
             if not final_answer:
                 last_ok = next((s for s in reversed(step_records) if s.get("success")), None)
@@ -2297,16 +2746,23 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                             db.save_env_hint("preferred_folder", fp_p.parent.name.lower(), f"Verified saving into {fp_p.parent}", metadata={"dir": str(fp_p.parent)})
             except Exception:
                 pass
-        if overall_ok and ctx.conversation_id and hasattr(db, "update_conversation_rolling_state"):
+        if ctx.conversation_id and hasattr(db, "update_conversation_rolling_state"):
             try:
-                db.update_conversation_rolling_state(ctx.conversation_id, {
-                    "active_topic": (ctx.contract.topic or ctx.contract.subject or "") if ctx.contract else "",
-                    "last_outcome": vrep.overall_status,
-                    "recent_artifacts": [
+                roll_update: dict[str, Any] = {
+                    "last_task_id": ctx.task_id,
+                    "last_command": command[:1500],
+                    "last_outcome": vrep.overall_status if (vrep.checks or vrep.outcomes) else ("completed" if overall_ok else "failed"),
+                }
+                if overall_ok:
+                    roll_update["active_topic"] = (ctx.contract.topic or ctx.contract.subject or "") if ctx.contract else ""
+                    roll_update["last_error"] = ""
+                    roll_update["recent_artifacts"] = [
                         {"name": a.get("name") or "", "path": a.get("file_path") or "", "type": a.get("artifact_type") or ""}
                         for a in (vrep.artifacts or [])[:4] if isinstance(a, dict)
-                    ],
-                })
+                    ]
+                else:
+                    roll_update["last_error"] = (explicit_error or "; ".join(vrep.failures) or "Task failed")[:400]
+                db.update_conversation_rolling_state(ctx.conversation_id, roll_update)
             except Exception:
                 pass
         chips = list(ctx.action_chips or self._build_contextual_action_chips(out_text, ctx.contract, vrep.artifacts, list(ctx.components)))
@@ -2552,7 +3008,12 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
         if not raw_sgs:
             return ExecutionResult(command="", success=False, error=f"No task graph checkpoint saved for task '{task_id}'.")
 
-        subgoals = [SubGoal(**item) for item in raw_sgs]
+        valid_sg_fields = {f.name for f in dataclass_fields(SubGoal)}
+        subgoals = [
+            SubGoal(**{k: v for k, v in item.items() if k in valid_sg_fields})
+            for item in raw_sgs
+            if isinstance(item, dict)
+        ]
         target = next((sg for sg in subgoals if sg.id == step_id or str(sg.index) == str(step_id)), None)
         if target is None:
             return ExecutionResult(command=str(tg.get("command") or ""), success=False, error=f"Sub-goal '{step_id}' not found.")
@@ -2566,26 +3027,70 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                 sg.error = ""
                 sg.checkpoint = {}
 
-        orig_cmd = str(tg.get("command") or rec.get("command") or target.objective)
+        orig_cmd = str(tg.get("command") or (rec or {}).get("command") or target.objective)
+        conv_id = str((rec or {}).get("conversation_id") or "")
         atts = list(tg.get("attachments") or [])
+        cancel_ev = threading.Event()
+        # Load conversation context safely for the retried sub-goal
+        retry_ctx_snippet = ""
+        retry_history: list[dict[str, str]] = []
+        if conv_id:
+            try:
+                if hasattr(db, "get_conversation_messages"):
+                    msgs = db.get_conversation_messages(conv_id) or []
+                    retry_history = [
+                        {"role": str(m.get("role") or ""), "content": str(m.get("content") or "")}
+                        for m in msgs[-6:]
+                        if isinstance(m, dict) and m.get("role") in ("user", "assistant") and m.get("content")
+                    ]
+                if hasattr(db, "get_context_bundle"):
+                    cb = db.get_context_bundle(target.objective, conversation_id=conv_id)
+                    if isinstance(cb, dict):
+                        retry_ctx_snippet = self._format_non_authoritative_context(cb)
+            except Exception:
+                pass
+        # Verify against the retried sub-goal objective (not the full unretried compound command)
+        retry_contract = build_task_contract(
+            target.objective,
+            context_text=retry_ctx_snippet,
+            attachments=atts,
+            inference_manager=self.inference,
+            cancel_event=cancel_ev,
+        )
         ctx = _ExecutionContext(
             task_id=task_id,
-            conversation_id=str((rec or {}).get("conversation_id") or ""),
-            cancel_event=threading.Event(),
+            conversation_id=conv_id,
+            cancel_event=cancel_ev,
             pause_event=threading.Event(),
-            contract=build_task_contract(orig_cmd, attachments=atts, inference_manager=self.inference),
+            contract=retry_contract,
         )
         emit = event_callback or (lambda _e: None)
-        return self._execute_task_graph(
-            command=orig_cmd,
-            subgoals=subgoals,
-            ctx=ctx,
-            attachments=atts,
-            ctx_snippet="",
-            rec_engine=RecoveryEngine(self.inference),
-            emit=emit,
-            contract=ctx.contract,
-            start_from_index=target.index,
-        )
+        ctx_lock = getattr(self, "_ctx_lock", None)
+        contexts = getattr(self, "_contexts", None)
+        if ctx_lock is not None and isinstance(contexts, dict):
+            with ctx_lock:
+                contexts[ctx.task_id] = ctx
+        try:
+            return self._execute_task_graph(
+                command=orig_cmd,
+                subgoals=subgoals,
+                ctx=ctx,
+                attachments=atts,
+                ctx_snippet=retry_ctx_snippet,
+                rec_engine=RecoveryEngine(self.inference),
+                emit=emit,
+                contract=ctx.contract,
+                history_messages=retry_history,
+                start_from_index=target.index,
+            )
+        finally:
+            if hasattr(self, "_cleanup_temp_screenshots"):
+                try:
+                    self._cleanup_temp_screenshots()
+                except Exception:
+                    pass
+            if ctx_lock is not None and isinstance(contexts, dict):
+                with ctx_lock:
+                    contexts.pop(ctx.task_id, None)
 
 

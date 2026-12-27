@@ -1,5 +1,5 @@
 """
-ARIA — Native Windows Desktop Application Entry Point (v5.0)
+ARIA — Native Windows Desktop Application Entry Point (v7.1.0)
 Hosts the lightweight local Flask server in-process inside a native Edge WebView2
 desktop shell (pywebview) with system tray integration (pystray), drag-and-drop file
 resolution, and graceful shutdown.
@@ -18,7 +18,7 @@ from typing import Any
 
 from PIL import Image, ImageDraw
 
-from config import APP_NAME, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, PROJECT_DIR, SERVER_HOST, WINDOW_HEIGHT, WINDOW_WIDTH
+from config import APP_NAME, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, PROJECT_DIR, SERVER_HOST, WEB_DIR, WINDOW_HEIGHT, WINDOW_WIDTH
 from core.lifecycle import lifecycle_manager
 from memory.logger import logger
 from server import app, backend, find_available_port, register_server_controller, resolve_desired_bind_host
@@ -26,7 +26,9 @@ from server import app, backend, find_available_port, register_server_controller
 
 def _create_tray_image() -> Image.Image:
     """Create crisp ARIA obsidian/champagne geometric emblem icon in memory."""
-    ico_path = PROJECT_DIR / "web" / "aria_icon.ico"
+    ico_path = WEB_DIR / "aria_icon.ico"
+    if not ico_path.exists():
+        ico_path = PROJECT_DIR / "web" / "aria_icon.ico"
     if ico_path.exists():
         try:
             return Image.open(ico_path)
@@ -93,6 +95,28 @@ class DesktopBridge:
                 return ""
 
 
+class _AriaThreadedWSGIServer:
+    """Lazy factory for ThreadedWSGIServer with SO_EXCLUSIVEADDRUSE on Windows to prevent port hijacking."""
+
+    @staticmethod
+    def build(host: str, port: int, wsgi_app: Any) -> Any:
+        import socket
+        from werkzeug.serving import ThreadedWSGIServer
+
+        class _ExclusiveThreadedWSGIServer(ThreadedWSGIServer):
+            allow_reuse_address = (os.name != "nt")
+
+            def server_bind(self) -> None:
+                if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                    try:
+                        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                    except OSError as exc:
+                        logger.debug(f"Could not enable SO_EXCLUSIVEADDRUSE: {exc}", "SERVER")
+                super().server_bind()
+
+        return _ExclusiveThreadedWSGIServer(host, port, wsgi_app)
+
+
 class _EmbeddedServerController:
     """Thread-safe controller supporting live loopback <-> LAN bind transitions."""
 
@@ -106,10 +130,7 @@ class _EmbeddedServerController:
         self._start_locked(initial_host)
 
     def _start_locked(self, host: str) -> None:
-        from werkzeug.serving import make_server
-
-        srv = make_server(host, self.port, app, threaded=True)
-        srv.allow_reuse_address = True
+        srv = _AriaThreadedWSGIServer.build(host, self.port, app)
         t = threading.Thread(target=srv.serve_forever, daemon=True, name="ARIA-HTTP")
         t.start()
         self._srv = srv
@@ -127,21 +148,58 @@ class _EmbeddedServerController:
     def current_host(self) -> str:
         return self._host
 
+    def _close_server_pair(self, srv: Any, thread: threading.Thread | None) -> None:
+        if srv is not None:
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+
     def rebind(self, new_host: str) -> None:
         with self._lock:
             if new_host == self._host:
                 return
+            old_host = self._host
             old_srv = self._srv
             old_thread = self._thread
-            if old_srv is not None:
-                try:
-                    old_srv.shutdown()
-                    old_srv.server_close()
-                except Exception:
-                    pass
-            if old_thread is not None and old_thread.is_alive():
-                old_thread.join(timeout=2.0)
-            self._start_locked(new_host)
+            # Prefer binding the replacement socket before tearing down the live listener.
+            new_srv: Any = None
+            try:
+                new_srv = _AriaThreadedWSGIServer.build(new_host, self.port, app)
+            except OSError:
+                new_srv = None
+
+            if new_srv is not None:
+                t = threading.Thread(target=new_srv.serve_forever, daemon=True, name="ARIA-HTTP")
+                t.start()
+                self._srv = new_srv
+                self._thread = t
+                self._host = new_host
+                lifecycle_manager.register_thread("http-server", t, stop_fn=self.shutdown, join_timeout=1.5)
+                lifecycle_manager.register_shutdown_hook(
+                    f"embedded_http_server:{id(self)}",
+                    self.shutdown,
+                    priority=89,
+                    idle_reclaim=False,
+                )
+                self._close_server_pair(old_srv, old_thread)
+                logger.info(f"ARIA HTTP listener bound to http://{new_host}:{self.port}", "SERVER")
+                return
+
+            # Same-port host transitions on Windows (e.g. 127.0.0.1 <-> 0.0.0.0) can require
+            # closing the old socket first; restore old_host if binding new_host still fails.
+            self._close_server_pair(old_srv, old_thread)
+            self._srv = None
+            self._thread = None
+            try:
+                self._start_locked(new_host)
+            except Exception:
+                logger.warning(f"Rebind to {new_host}:{self.port} failed; restoring {old_host}:{self.port}", "SERVER")
+                self._start_locked(old_host)
+                raise
 
     def wait_stopped(self, timeout: float = 0.5) -> bool:
         return self._stopped.wait(timeout=timeout)
@@ -179,7 +237,7 @@ def _run_desktop_shell(port: int, smoke_window: bool = False) -> None:
         width=WINDOW_WIDTH,
         height=WINDOW_HEIGHT,
         min_size=(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
-        background_color="#151411",
+        background_color="#141614",
         js_api=bridge,
         text_select=True,
     )
@@ -262,7 +320,14 @@ def _run_desktop_shell(port: int, smoke_window: bool = False) -> None:
 
             menu = pystray.Menu(
                 pystray.MenuItem("Open ARIA", _show, default=True),
-                pystray.MenuItem("Emergency Stop", lambda i, it: backend.emergency_stop()),
+                pystray.MenuItem(
+                    "Emergency Stop",
+                    lambda i, it: threading.Thread(
+                        target=backend.emergency_stop,
+                        daemon=True,
+                        name="ARIA-Tray-EmergencyStop",
+                    ).start(),
+                ),
                 pystray.MenuItem("Quit ARIA", _quit),
             )
             tray_icon = pystray.Icon("ARIA", _create_tray_image(), "ARIA Desktop Intelligence", menu)
@@ -340,12 +405,68 @@ def _run_desktop_shell(port: int, smoke_window: bool = False) -> None:
                 pass
 
 
+_SINGLE_INSTANCE_MUTEX_NAME = "Local\\ARIA_Desktop_SingleInstance_Mutex"
+
+
+def _acquire_single_instance_mutex() -> Any:
+    """Prevent launching duplicate desktop instances that race SQLite, VRAM, and global hotkeys."""
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        handle = kernel32.CreateMutexW(None, False, _SINGLE_INSTANCE_MUTEX_NAME)
+        last_err = ctypes.get_last_error()
+        if not handle:
+            logger.warning(f"Single-instance mutex creation failed (winerr={last_err})", "MAIN")
+            return True
+        if last_err == 183:  # ERROR_ALREADY_EXISTS
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle(handle)
+            return None
+        return handle
+    except Exception as exc:
+        logger.warning(f"Single-instance mutex check error: {exc}", "MAIN")
+        return True
+
+
+def _release_single_instance_mutex(handle: Any) -> None:
+    if os.name == "nt" and handle and handle is not True:
+        try:
+            import ctypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle(handle)
+        except Exception as exc:
+            logger.debug(f"Failed closing single-instance mutex: {exc}", "MAIN")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="ARIA Local Autonomous Intelligence")
     parser.add_argument("--server-only", action="store_true", help="Run headless HTTP/SSE backend only")
     parser.add_argument("--smoke-window", action="store_true", help="Open native WebView2 window, verify DOM, and close")
     parser.add_argument("--port", type=int, default=0, help="Override local server port")
+    parser.add_argument("--allow-multiple", action="store_true", help="Bypass single-instance desktop mutex")
     args = parser.parse_args()
+
+    if args.port != 0 and not (1 <= args.port <= 65535):
+        parser.error("--port must be between 1 and 65535 (or 0 to auto-select).")
+
+    mutex_handle: Any = None
+    if not args.server_only and not args.allow_multiple:
+        mutex_handle = _acquire_single_instance_mutex()
+        if mutex_handle is None:
+            msg = "ARIA is already running on this computer. Switch to the existing ARIA window or system tray icon."
+            logger.warning(msg, "MAIN")
+            if os.name == "nt":
+                try:
+                    import ctypes
+                    ctypes.windll.user32.MessageBoxW(0, msg, APP_NAME, 0x40)
+                except Exception:
+                    pass
+            return
 
     port = args.port or find_available_port()
     srv = _start_embedded_server(port)
@@ -371,6 +492,7 @@ def main() -> None:
     finally:
         backend.shutdown(reason="main_exit")
         srv.shutdown()
+        _release_single_instance_mutex(mutex_handle)
 
 
 if __name__ == "__main__":

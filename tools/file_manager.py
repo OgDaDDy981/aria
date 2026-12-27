@@ -19,13 +19,18 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from config import APP_DATA_DIR, DESKTOP_DIR, DOCUMENTS_DIR, DOWNLOADS_DIR, ROLLBACK_DIR, WORKSPACE_DIR
+from config import APP_DATA_DIR, ARTIFACTS_DIR, DESKTOP_DIR, DOCUMENTS_DIR, DOWNLOADS_DIR, ROLLBACK_DIR, TEMP_DIR, WORKSPACE_DIR
 from core.lifecycle import lifecycle_manager
 from safety.rollback import make_rollback_backup, record_file_op, write_rollback_manifest
+import safety.security as _sec_mod
 from safety.security import Sandbox, SideEffectCategory
 from tools.registry import ToolResult
 
 _UNDO_BACKUP_DIR = ROLLBACK_DIR
+_SKIP_SCAN_DIRS = frozenset({".venv", "venv", "node_modules", ".git", "__pycache__", ".pytest_cache"})
+_MAX_ZIP_FILES = 1000
+_MAX_ZIP_UNCOMPRESSED_BYTES = 250 * 1024 * 1024  # 250 MB
+_MAX_ZIP_RATIO = 100.0
 
 
 def _record_undo_op(
@@ -48,6 +53,67 @@ def _record_undo_op(
 
 def _make_undo_backup(src: Path) -> str:
     return make_rollback_backup(src)
+
+
+def _send_to_recycle_bin(target: Path) -> tuple[bool, str]:
+    """Move a file or directory to the Windows Recycle Bin cleanly instead of permanent wipe."""
+    try:
+        import send2trash  # type: ignore
+
+        send2trash.send2trash(str(target))
+        if not target.exists():
+            return True, "recycle_bin_send2trash"
+    except Exception:
+        pass
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _SHFILEOPSTRUCTW(ctypes.Structure):
+                _fields_ = [
+                    ("hwnd", wintypes.HWND),
+                    ("wFunc", wintypes.UINT),
+                    ("pFrom", wintypes.LPCWSTR),
+                    ("pTo", wintypes.LPCWSTR),
+                    ("fFlags", wintypes.WORD),
+                    ("fAnyOperationsAborted", wintypes.BOOL),
+                    ("hNameMappings", ctypes.c_void_p),
+                    ("lpszProgressTitle", wintypes.LPCWSTR),
+                ]
+
+            FO_DELETE = 3
+            FOF_SILENT = 0x0004
+            FOF_NOCONFIRMATION = 0x0010
+            FOF_ALLOWUNDO = 0x0040
+            FOF_NOERRORUI = 0x0400
+            op = _SHFILEOPSTRUCTW()
+            op.wFunc = FO_DELETE
+            op.pFrom = str(target.resolve()) + "\0\0"
+            op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+            rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+            if rc == 0 and not op.fAnyOperationsAborted and not target.exists():
+                return True, "recycle_bin_shell32"
+        except Exception:
+            pass
+    return False, ""
+
+
+def _backup_small_directory(src_dir: Path, max_bytes: int = 50 * 1024 * 1024) -> str:
+    """Create a rollback copy of a directory if total size is <= max_bytes."""
+    try:
+        total = 0
+        for item in src_dir.rglob("*"):
+            if item.is_file():
+                total += item.stat().st_size
+                if total > max_bytes:
+                    return ""
+        ROLLBACK_DIR.mkdir(parents=True, exist_ok=True)
+        bak_dir = ROLLBACK_DIR / f"dir_{uuid.uuid4().hex[:10]}_{src_dir.name}"
+        shutil.copytree(src_dir, bak_dir, symlinks=False)
+        return str(bak_dir)
+    except Exception:
+        return ""
 
 CATEGORY_MAP = {
     "Documents": {".pdf", ".doc", ".docx", ".txt", ".md", ".rtf", ".odt"},
@@ -78,10 +144,7 @@ def _sha256_file(path: Path) -> str:
 
 
 class FileManagerTool:
-    DESCRIPTION = (
-        "Manage and search local files/folders (`search` uses Everything `es.exe` fast index when available, with scandir fallback): "
-        "read, read_pdf, write, create, list, search, exists, inspect, copy, move, rename, delete, mkdir, archive, organize."
-    )
+    DESCRIPTION = "Manage/search local files: read, write, list, search, copy, move, rename, delete, mkdir, archive, organize."
     CAPABILITIES = [
         "file_create", "file_read", "pdf_read", "list_dir", "search_files",
         "copy_move_rename_delete", "duplicates_hash", "archive_zip", "two_phase_organize",
@@ -166,18 +229,63 @@ class FileManagerTool:
         return handler(params)
 
     def _safe_path(self, raw_path: str, op: str, default_dir: Path | None = None) -> Path | ToolResult:
-        if not raw_path:
+        raw = str(raw_path or "").strip().strip("'\"")
+        if not raw:
             return ToolResult(success=False, error=f"No path provided for '{op}'")
-        p = self.sandbox.resolve_safe_path(raw_path, default_dir=default_dir)
+        if raw.startswith(("\\\\", "//")):
+            return ToolResult(success=False, error=f"Network/UNC path rejected for '{op}': {raw}")
+        cand = Path(raw).expanduser()
+        parts = cand.parts
+        if parts and not cand.is_absolute():
+            first = parts[0].lower()
+            alias_map = {
+                "documents": _sec_mod.DOCUMENTS_DIR,
+                "my documents": _sec_mod.DOCUMENTS_DIR,
+                "doc": _sec_mod.DOCUMENTS_DIR,
+                "docs": _sec_mod.DOCUMENTS_DIR,
+                "downloads": _sec_mod.DOWNLOADS_DIR,
+                "my downloads": _sec_mod.DOWNLOADS_DIR,
+                "download": _sec_mod.DOWNLOADS_DIR,
+                "desktop": _sec_mod.DESKTOP_DIR,
+                "my desktop": _sec_mod.DESKTOP_DIR,
+                "workspace": _sec_mod.WORKSPACE_DIR,
+                "artifacts": _sec_mod.ARTIFACTS_DIR,
+            }
+            if first in alias_map:
+                cand = alias_map[first] / Path(*parts[1:])
+        if not cand.is_absolute():
+            cand = (default_dir or _sec_mod.WORKSPACE_DIR) / cand
+        cand_resolved = cand.resolve()
+        ok_raw, reason_raw = self.sandbox.validate_path(str(cand_resolved), op)
+        if not ok_raw:
+            return ToolResult(success=False, error=reason_raw)
+        p = self.sandbox.resolve_safe_path(str(cand_resolved), default_dir=default_dir)
         ok, reason = self.sandbox.validate_path(str(p), op)
         if not ok:
             return ToolResult(success=False, error=reason)
         return p
 
+    def _resolve_param_path(self, params: dict[str, Any], op: str, *, key: str = "filename") -> Path | ToolResult:
+        """Resolve `filename` respecting an explicit `directory` parameter when `filename` is relative."""
+        filename = str(params.get(key) or "").strip()
+        dir_raw = str(params.get("directory") or "").strip()
+        default_dir: Path | None = None
+        if dir_raw:
+            cand_raw = filename.strip("'\"")
+            if not cand_raw:
+                return self._safe_path(dir_raw, op)
+            if not Path(cand_raw).expanduser().is_absolute():
+                resolved_dir = self._safe_path(dir_raw, op)
+                if isinstance(resolved_dir, ToolResult):
+                    return resolved_dir
+                default_dir = resolved_dir
+        return self._safe_path(filename, op, default_dir=default_dir)
+
     def _create(self, params: dict[str, Any]) -> ToolResult:
         filename = params.get("filename", "")
-        content = params.get("content", "")
-        p = self._safe_path(filename, "create")
+        raw_content = params.get("content")
+        content = "" if raw_content is None else str(raw_content)
+        p = self._resolve_param_path(params, "create")
         if isinstance(p, ToolResult):
             return p
         try:
@@ -209,7 +317,7 @@ class FileManagerTool:
         filename = params.get("filename", "")
         if filename.lower().endswith(".pdf"):
             return self._read_pdf(params)
-        p = self._safe_path(filename, "read")
+        p = self._resolve_param_path(params, "read")
         if isinstance(p, ToolResult):
             return p
         if not p.exists() or not p.is_file():
@@ -229,7 +337,7 @@ class FileManagerTool:
 
     def _read_pdf(self, params: dict[str, Any]) -> ToolResult:
         filename = params.get("filename", "")
-        p = self._safe_path(filename, "read_pdf")
+        p = self._resolve_param_path(params, "read_pdf")
         if isinstance(p, ToolResult):
             return p
         if not p.exists() or not p.is_file():
@@ -264,22 +372,30 @@ class FileManagerTool:
 
     def _list(self, params: dict[str, Any]) -> ToolResult:
         subdir = params.get("directory", "") or params.get("filename", "")
-        p = self.sandbox.resolve_safe_path(subdir) if subdir else WORKSPACE_DIR
-        ok, reason = self.sandbox.validate_path(str(p), "list")
-        if not ok:
-            return ToolResult(success=False, error=reason)
+        if subdir:
+            p = self._safe_path(subdir, "list")
+            if isinstance(p, ToolResult):
+                return p
+        else:
+            p = WORKSPACE_DIR
+            ok, reason = self.sandbox.validate_path(str(p), "list")
+            if not ok:
+                return ToolResult(success=False, error=reason)
         if not p.exists() or not p.is_dir():
             return ToolResult(success=False, error=f"Directory not found: {p}")
 
         entries = []
         file_items = []
         for item in sorted(p.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower())):
-            if item.is_dir():
-                entries.append(f"[DIR]  {item.name}/")
-            else:
-                sz = item.stat().st_size
-                entries.append(f"[FILE] {item.name} ({sz:,} bytes)")
-            file_items.append(str(item))
+            try:
+                if item.is_dir():
+                    entries.append(f"[DIR]  {item.name}/")
+                else:
+                    sz = item.stat().st_size
+                    entries.append(f"[FILE] {item.name} ({sz:,} bytes)")
+                file_items.append(str(item))
+            except OSError:
+                continue
         return ToolResult(
             success=True,
             output="\n".join(entries) if entries else "(empty directory)",
@@ -345,6 +461,8 @@ class FileManagerTool:
                 [es_bin, "-n", "1", "*"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=1.2,
                 shell=False,
                 creationflags=(0x08000000 if os.name == "nt" else 0),
@@ -475,6 +593,8 @@ class FileManagerTool:
                         cmd,
                         capture_output=True,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         timeout=3.5,
                         shell=False,
                         creationflags=(0x08000000 if os.name == "nt" else 0),
@@ -556,7 +676,8 @@ class FileManagerTool:
                         for entry in it:
                             try:
                                 if entry.is_dir(follow_symlinks=False):
-                                    stack.append(entry.path)
+                                    if entry.name.lower() not in _SKIP_SCAN_DIRS:
+                                        stack.append(entry.path)
                                 elif entry.is_file(follow_symlinks=False):
                                     if not q_low or q_low in entry.name.lower():
                                         matches.append(entry.path)
@@ -572,24 +693,17 @@ class FileManagerTool:
         raw_query = str(params.get("query") or params.get("filename") or "").strip()
         query = raw_query.lower()
         directory = str(params.get("directory") or "").strip()
-        project_root = Path(__file__).resolve().parent.parent
         if directory:
-            resolved_dir = self.sandbox.resolve_safe_path(directory)
+            resolved_dir = self._safe_path(directory, "search")
+            if isinstance(resolved_dir, ToolResult):
+                return resolved_dir
             roots = [resolved_dir]
-            if directory.lower() == "workspace" and project_root.exists() and project_root != resolved_dir:
-                ok_b, _ = self.sandbox.validate_path(str(project_root), "search")
-                if ok_b:
-                    roots = [project_root]
         else:
             roots = [DOWNLOADS_DIR, DOCUMENTS_DIR, WORKSPACE_DIR, DESKTOP_DIR]
-            if project_root.exists() and project_root not in roots:
-                ok_b, _ = self.sandbox.validate_path(str(project_root), "search")
-                if ok_b:
-                    roots.append(project_root)
 
         used_es = False
         es_ok, matches = self._search_via_es(raw_query, roots, limit=30)
-        if es_ok and matches:
+        if es_ok:
             used_es = True
         else:
             matches = self._search_via_scandir(query, roots, limit=30)
@@ -605,8 +719,7 @@ class FileManagerTool:
         )
 
     def _exists(self, params: dict[str, Any]) -> ToolResult:
-        filename = params.get("filename", "")
-        p = self._safe_path(filename, "exists")
+        p = self._resolve_param_path(params, "exists")
         if isinstance(p, ToolResult):
             return p
         exists = p.exists()
@@ -614,7 +727,7 @@ class FileManagerTool:
         return ToolResult(
             success=exists,
             output=f"Verified exists: {p} ({size:,} bytes)" if exists else f"Does not exist: {p}",
-            data={"exists": exists, "file_path": str(p), "size": size, "source_role": "read_only"},
+            data={"exists": exists, "file_path": str(p), "is_dir": p.is_dir() if exists else False, "size": size, "source_role": "read_only"},
             verified=exists,
             source_role="read_only",
         )
@@ -632,10 +745,11 @@ class FileManagerTool:
             dst = dst / src.name
         try:
             dst.parent.mkdir(parents=True, exist_ok=True)
+            bak = _make_undo_backup(dst) if (dst.exists() and dst.is_file() and dst.resolve() != src.resolve()) else ""
             shutil.copy2(src, dst)
             verified = dst.exists() and dst.stat().st_size == src.stat().st_size
             if verified:
-                _record_undo_op("copy", str(src), target_path=str(dst), reversible=True, detail=f"Copied {src.name} to {dst}")
+                _record_undo_op("copy", str(src), target_path=str(dst), backup_path=bak, reversible=True, detail=f"Copied {src.name} to {dst}")
             return ToolResult(
                 success=verified,
                 output=f"Copied {src} -> {dst} ({dst.stat().st_size:,} bytes)",
@@ -659,10 +773,11 @@ class FileManagerTool:
         try:
             orig_size = src.stat().st_size if src.is_file() else 0
             dst.parent.mkdir(parents=True, exist_ok=True)
+            bak = _make_undo_backup(dst) if (dst.exists() and dst.is_file() and dst.resolve() != src.resolve()) else ""
             shutil.move(str(src), str(dst))
             verified = dst.exists() and not src.exists()
             if verified:
-                _record_undo_op("move", str(src), target_path=str(dst), reversible=True, detail=f"Moved {src.name} -> {dst}")
+                _record_undo_op("move", str(src), target_path=str(dst), backup_path=bak, reversible=True, detail=f"Moved {src.name} -> {dst}")
             return ToolResult(
                 success=verified,
                 output=f"Moved {src} -> {dst}",
@@ -678,21 +793,48 @@ class FileManagerTool:
             return p
         if not p.exists():
             return ToolResult(success=False, error=f"Not found: {p}")
+        p_res = p.resolve()
+        protected_roots = {
+            r.resolve() for r in (
+                WORKSPACE_DIR, DOCUMENTS_DIR, DOWNLOADS_DIR, DESKTOP_DIR,
+                ARTIFACTS_DIR, TEMP_DIR, Path.home(),
+                _sec_mod.WORKSPACE_DIR, _sec_mod.DOCUMENTS_DIR, _sec_mod.DOWNLOADS_DIR,
+                _sec_mod.DESKTOP_DIR, _sec_mod.ARTIFACTS_DIR,
+            )
+        }
+        if p_res in protected_roots or p_res == p_res.parent:
+            return ToolResult(success=False, error=f"Refusing to delete protected root directory: {p_res}")
         try:
-            bak = _make_undo_backup(p) if p.is_file() else ""
-            if p.is_dir():
-                shutil.rmtree(p)
-            else:
-                p.unlink()
+            recycled, recycle_via = _send_to_recycle_bin(p)
+            bak = ""
+            if not recycled:
+                if p.is_dir():
+                    bak = _backup_small_directory(p)
+                    shutil.rmtree(p)
+                else:
+                    bak = _make_undo_backup(p)
+                    p.unlink()
             if not p.exists():
+                detail = f"Deleted {p.name}"
+                if recycled:
+                    detail += f" (moved to Recycle Bin via {recycle_via})"
+                elif bak:
+                    detail += " (rollback backup kept)"
+                else:
+                    detail += " (no backup for large directory/file)"
                 _record_undo_op(
                     "delete",
                     str(p),
                     backup_path=bak,
-                    reversible=bool(bak),
-                    detail=f"Deleted {p.name}" + (" (backup kept)" if bak else " (no backup for dir/large file)"),
+                    reversible=(recycled or bool(bak)),
+                    detail=detail,
                 )
-            return ToolResult(success=not p.exists(), output=f"Deleted: {p}", verified=not p.exists())
+            return ToolResult(
+                success=not p.exists(),
+                output=(f"Moved to Recycle Bin: {p}" if recycled else f"Deleted: {p}"),
+                data={"file_path": str(p), "recycled": recycled, "backup_path": bak},
+                verified=not p.exists(),
+            )
         except Exception as e:
             return ToolResult(success=False, error=f"Delete failed: {e}")
 
@@ -707,7 +849,7 @@ class FileManagerTool:
             return ToolResult(success=False, error=f"mkdir failed: {e}")
 
     def _inspect(self, params: dict[str, Any]) -> ToolResult:
-        p = self._safe_path(params.get("filename", "") or params.get("directory", ""), "inspect")
+        p = self._resolve_param_path(params, "inspect")
         if isinstance(p, ToolResult):
             return p
         if not p.exists():
@@ -735,10 +877,15 @@ class FileManagerTool:
 
     def _duplicates(self, params: dict[str, Any]) -> ToolResult:
         target = params.get("directory") or params.get("filename") or ""
-        p = self.sandbox.resolve_safe_path(target) if target else DOWNLOADS_DIR
-        ok, reason = self.sandbox.validate_path(str(p), "duplicates")
-        if not ok:
-            return ToolResult(success=False, error=reason)
+        if target:
+            p = self._safe_path(target, "duplicates")
+            if isinstance(p, ToolResult):
+                return p
+        else:
+            p = DOWNLOADS_DIR
+            ok, reason = self.sandbox.validate_path(str(p), "duplicates")
+            if not ok:
+                return ToolResult(success=False, error=reason)
         if not p.is_dir():
             return ToolResult(success=False, error=f"Directory not found: {p}")
 
@@ -788,12 +935,25 @@ class FileManagerTool:
             file_count = 0
             with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                 if src.is_file():
-                    zf.write(src, src.name)
+                    rp = src.resolve()
+                    ok_item, reason_item = self.sandbox.validate_path(str(rp), "read")
+                    if not ok_item:
+                        return ToolResult(success=False, error=reason_item)
+                    zf.write(rp, src.name)
                     file_count = 1
                 else:
+                    src_resolved = src.resolve()
                     for item in src.rglob("*"):
                         if item.is_file():
-                            zf.write(item, item.relative_to(src))
+                            rp = item.resolve()
+                            try:
+                                rp.relative_to(src_resolved)
+                            except ValueError:
+                                return ToolResult(success=False, error=f"Blocked symlink escaping archive source: {item.name}")
+                            ok_item, reason_item = self.sandbox.validate_path(str(rp), "read")
+                            if not ok_item:
+                                return ToolResult(success=False, error=reason_item)
+                            zf.write(rp, item.relative_to(src))
                             file_count += 1
             return ToolResult(
                 success=dst.exists(),
@@ -819,16 +979,53 @@ class FileManagerTool:
             dst.mkdir(parents=True, exist_ok=True)
             dst_resolved = dst.resolve()
             extracted = []
+            total_uncompressed = 0
             with zipfile.ZipFile(src, "r") as zf:
-                for member in zf.infolist():
+                members = zf.infolist()
+                if len(members) > _MAX_ZIP_FILES:
+                    return ToolResult(success=False, error=f"Archive exceeds maximum allowed file count ({_MAX_ZIP_FILES}).")
+                for member in members:
+                    if ((member.external_attr >> 16) & 0o170000) == 0o120000:
+                        return ToolResult(success=False, error=f"Zip symlink entry blocked: {member.filename}")
+                    if member.file_size > _MAX_ZIP_UNCOMPRESSED_BYTES:
+                        return ToolResult(success=False, error=f"Zip-bomb protection blocked oversized entry: {member.filename}")
+                    total_uncompressed += max(0, int(member.file_size))
+                    if total_uncompressed > _MAX_ZIP_UNCOMPRESSED_BYTES:
+                        return ToolResult(success=False, error="Zip-bomb protection blocked archive exceeding 250 MB uncompressed limit.")
+                    comp_sz = max(1, int(member.compress_size))
+                    if member.file_size > 1024 and (float(member.file_size) / float(comp_sz)) > _MAX_ZIP_RATIO:
+                        return ToolResult(success=False, error=f"Zip-bomb protection blocked high compression ratio entry: {member.filename}")
                     target = (dst_resolved / member.filename).resolve()
                     try:
                         target.relative_to(dst_resolved)  # Blocks zip-slip path traversal
                     except ValueError:
                         return ToolResult(success=False, error=f"Zip-slip path traversal blocked: {member.filename}")
-                    zf.extract(member, dst_resolved)
-                    if not member.is_dir():
-                        extracted.append(str(target))
+                actual_total = 0
+                for member in members:
+                    target = (dst_resolved / member.filename).resolve()
+                    if member.is_dir():
+                        target.mkdir(parents=True, exist_ok=True)
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    entry_bytes = 0
+                    comp_sz = max(1, int(member.compress_size))
+                    with zf.open(member, "r") as zsrc, open(target, "wb") as zdst:
+                        while True:
+                            chunk = zsrc.read(65536)
+                            if not chunk:
+                                break
+                            entry_bytes += len(chunk)
+                            actual_total += len(chunk)
+                            if entry_bytes > _MAX_ZIP_UNCOMPRESSED_BYTES or actual_total > _MAX_ZIP_UNCOMPRESSED_BYTES:
+                                zdst.close()
+                                target.unlink(missing_ok=True)
+                                return ToolResult(success=False, error="Zip-bomb protection aborted extraction exceeding 250 MB.")
+                            if entry_bytes > 1024 and (float(entry_bytes) / float(comp_sz)) > _MAX_ZIP_RATIO:
+                                zdst.close()
+                                target.unlink(missing_ok=True)
+                                return ToolResult(success=False, error=f"Zip-bomb protection aborted spoofing entry '{member.filename}' (actual ratio exceeded {_MAX_ZIP_RATIO:.0f}x).")
+                            zdst.write(chunk)
+                    extracted.append(str(target))
             return ToolResult(
                 success=True,
                 output=f"Extracted {len(extracted)} file(s) to {dst_resolved}",
@@ -921,21 +1118,37 @@ class FileManagerTool:
         total_bytes_before = sum(Path(m["src"]).stat().st_size for m in plan if Path(m["src"]).exists())
 
         for m in plan:
-            src = Path(m["src"])
-            dst = Path(m["dst"])
-            ok_s, r_s = self.sandbox.validate_path(str(src), "move")
-            ok_d, r_d = self.sandbox.validate_path(str(dst), "move")
+            if not isinstance(m, dict) or not m.get("src") or not m.get("dst"):
+                errors.append(f"Invalid move entry: {m!r}")
+                continue
+            raw_s = str(m["src"]).strip()
+            raw_d = str(m["dst"]).strip()
+            if raw_s.startswith(("\\\\", "//")) or raw_d.startswith(("\\\\", "//")):
+                errors.append(f"Rejected network/UNC path in plan: {raw_s} -> {raw_d}")
+                continue
+            src = Path(raw_s)
+            dst = Path(raw_d)
+            ok_s, r_s = self.sandbox.validate_path(str(src.resolve()), "move")
+            ok_d, r_d = self.sandbox.validate_path(str(dst.resolve()), "move")
             if not ok_s or not ok_d:
                 errors.append(r_s if not ok_s else r_d)
                 continue
             if not src.exists():
                 errors.append(f"Missing source: {src}")
                 continue
+            if dst.exists() and dst.resolve() != src.resolve():
+                errors.append(f"Collision: destination already exists for {src.name} -> {dst.name}")
+                continue
             try:
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(src), str(dst))
+                src_sz = src.stat().st_size if src.is_file() else 0
+                same_dev = src.stat().st_dev == dst.parent.stat().st_dev
+                if same_dev:
+                    os.replace(str(src), str(dst))
+                else:
+                    shutil.move(str(src), str(dst))
                 if dst.exists() and not src.exists():
-                    moved.append({"src": str(src), "dst": str(dst), "size": dst.stat().st_size})
+                    moved.append({"src": str(src), "dst": str(dst), "size": dst.stat().st_size if dst.is_file() else src_sz, "backup": ""})
                 else:
                     errors.append(f"Move verification failed for {src.name}")
             except Exception as e:

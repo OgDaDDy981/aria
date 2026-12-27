@@ -231,7 +231,9 @@ class TestLifecycleZeroLeftover(unittest.TestCase):
             with patch("models.ollama_client.httpx.Client", _FailingHttpClient), \
                  patch("models.ollama_client.subprocess.run", side_effect=lambda cmd, **kw: (cli_stops.append(list(cmd)) or SimpleNamespace(returncode=0))):
                 self.assertTrue(OllamaClient.unload_model("qwen3.5:4b"))
-            self.assertEqual(cli_stops, [["ollama", "stop", "qwen3.5:4b"]])
+            self.assertEqual(len(cli_stops), 1)
+            self.assertEqual(Path(cli_stops[0][0]).stem.lower(), "ollama")
+            self.assertEqual(cli_stops[0][1:], ["stop", "qwen3.5:4b"])
 
     # ── Scenario 4: Windows Job Object Attachment & Child Termination ────────
 

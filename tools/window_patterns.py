@@ -108,6 +108,32 @@ APP_REGISTRY = {
     "calc": "calc.exe",
     "explorer": "explorer.exe",
     "file explorer": "explorer.exe",
+    "control panel": "control.exe",
+    "control": "control.exe",
+    "settings": "ms-settings:",
+    "windows settings": "ms-settings:",
+    "system settings": "ms-settings:",
+    "personalization": "ms-settings:personalization",
+    "personalizer": "ms-settings:personalization-background",
+    "wallpaper": "ms-settings:personalization-background",
+    "wallpaper settings": "ms-settings:personalization-background",
+    "background settings": "ms-settings:personalization-background",
+    "display settings": "ms-settings:display",
+    "wifi settings": "ms-settings:network-wifi",
+    "bluetooth settings": "ms-settings:bluetooth",
+    "sound settings": "ms-settings:sound",
+    "windows security": "windowsdefender:",
+    "defender": "windowsdefender:",
+    "store": "ms-windows-store:",
+    "microsoft store": "ms-windows-store:",
+    "photos": "ms-photos:",
+    "clock": "ms-clock:",
+    "alarms": "ms-clock:",
+    "timer": "ms-clock:",
+    "camera": "microsoft.windows.camera:",
+    "snipping tool": "ms-screenclip:",
+    "device manager": "devmgmt.msc",
+    "recycle bin": "shell:RecycleBinFolder",
     "paint": "mspaint.exe",
     "cmd": "cmd.exe",
     "command prompt": "cmd.exe",
@@ -115,6 +141,12 @@ APP_REGISTRY = {
     "terminal": "wt.exe",
     "windows terminal": "wt.exe",
     "task manager": "taskmgr.exe",
+    "onenote": "onenote.exe",
+    "outlook": "outlook.exe",
+    "teams": "ms-teams:",
+    "zoom": "zoom.exe",
+    "7-zip": "7zFM.exe",
+    "winrar": "WinRAR.exe",
 
     # Dev tools
     "vscode": "code",
@@ -198,22 +230,38 @@ def force_activate_window(w) -> bool:
             fg_thread = user32.GetWindowThreadProcessId(fg_hwnd, None)
             cur_thread = ctypes.windll.kernel32.GetCurrentThreadId()
 
-            if fg_thread and fg_thread != cur_thread:
-                user32.AttachThreadInput(cur_thread, fg_thread, True)
+            attached = False
+            alt_down = False
+            try:
+                if fg_thread and fg_thread != cur_thread:
+                    attached = bool(user32.AttachThreadInput(cur_thread, fg_thread, True))
 
-            # Alt key trick to bypass SetForegroundWindow restrictions
-            user32.keybd_event(0x12, 0, 0, 0)  # VK_MENU down
-            user32.keybd_event(0x12, 0, 2, 0)  # VK_MENU up
+                # Alt key trick to bypass SetForegroundWindow restrictions
+                try:
+                    user32.keybd_event(0x12, 0, 0, 0)  # VK_MENU down
+                    alt_down = True
+                finally:
+                    if alt_down:
+                        user32.keybd_event(0x12, 0, 2, 0)  # VK_MENU up
+                        alt_down = False
 
-            user32.BringWindowToTop(hwnd)
-            user32.SetForegroundWindow(hwnd)
-
-            if fg_thread and fg_thread != cur_thread:
-                user32.AttachThreadInput(cur_thread, fg_thread, False)
+                user32.BringWindowToTop(hwnd)
+                user32.SetForegroundWindow(hwnd)
+            finally:
+                if alt_down:
+                    try:
+                        user32.keybd_event(0x12, 0, 2, 0)
+                    except Exception:
+                        pass
+                if attached:
+                    try:
+                        user32.AttachThreadInput(cur_thread, fg_thread, False)
+                    except Exception:
+                        pass
 
             import time
             time.sleep(0.2)
-            return True
+            return int(user32.GetForegroundWindow() or 0) == int(hwnd)
         except Exception:
             pass
 
@@ -223,7 +271,7 @@ def force_activate_window(w) -> bool:
             w.restore()
         if hasattr(w, "activate"):
             w.activate()
-        return True
+        return bool(getattr(w, "isActive", False))
     except Exception:
         return False
 

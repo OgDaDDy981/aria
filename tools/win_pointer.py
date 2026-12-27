@@ -329,16 +329,34 @@ def drag_os_cursor(
     duration: float = 0.35,
     steps: int = 16,
     cancel_event: Optional[threading.Event] = None,
+    pause_event: Optional[threading.Event] = None,
 ) -> tuple[bool, dict[str, Any]]:
     """Perform a genuine Win32 mouse drag from (sx, sy) -> (tx, ty)."""
-    ok_start, m_start = move_os_cursor_smooth(sx, sy, duration=0.16, steps=8, cancel_event=cancel_event)
+    ok_start, m_start = move_os_cursor_smooth(
+        sx,
+        sy,
+        duration=0.16,
+        steps=8,
+        cancel_event=cancel_event,
+        pause_event=pause_event,
+    )
     if not ok_start:
         return False, m_start
     if os.name != "nt":
         return False, {"moved": False, "os_cursor_moved": False, "error": "Win32 drag only on Windows."}
-    _send_mouse_input(_MOUSEEVENTF_LEFTDOWN)
+    pressed = False
     try:
-        ok_end, m_end = move_os_cursor_smooth(tx, ty, duration=duration, steps=steps, cancel_event=cancel_event)
+        pressed = _send_mouse_input(_MOUSEEVENTF_LEFTDOWN)
+        if not pressed:
+            return False, {"moved": False, "os_cursor_moved": False, "dragged": False, "error": "Failed to send LEFTDOWN."}
+        ok_end, m_end = move_os_cursor_smooth(
+            tx,
+            ty,
+            duration=duration,
+            steps=steps,
+            cancel_event=cancel_event,
+            pause_event=pause_event,
+        )
     finally:
         _send_mouse_input(_MOUSEEVENTF_LEFTUP)
     return ok_end, {

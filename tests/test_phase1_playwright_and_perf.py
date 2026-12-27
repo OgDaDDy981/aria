@@ -125,9 +125,10 @@ def test_overlay_init_and_push_callback():
     seen = []
     bc.set_overlay_callback(lambda payload: seen.append(payload))
     bc._handle_overlay_push({"type": "permission", "id": "p1", "approved": True})
-    assert seen == [{"type": "permission", "id": "p1", "approved": True}]
+    # Security invariant: untrusted page JS must NOT be allowed to self-approve HITL permissions
+    assert seen == []
     polled = bc.poll_in_page_permission("p1")
-    assert polled == {"resolved": True, "approved": True}
+    assert polled == {"resolved": False, "approved": False}
     assert sanitize_loopback_cdp_url("http://127.0.0.1:9222") == "http://127.0.0.1:9222"
     assert sanitize_loopback_cdp_url("http://evil.example.com:9222") == ""
 

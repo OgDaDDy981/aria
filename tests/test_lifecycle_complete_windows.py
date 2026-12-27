@@ -93,6 +93,14 @@ class _LifecycleGuard:
         lifecycle_manager.reset_for_restart()
         lifecycle_manager._processes.clear()
         lifecycle_manager._external_services.clear()
+        lifecycle_manager.everything_started_by_aria = False
+        lifecycle_manager.everything_pid = 0
+        lifecycle_manager.everything_exe = ""
+        lifecycle_manager.everything_ctime_win32 = 0
+        lifecycle_manager.ollama_started_by_aria = False
+        lifecycle_manager.ollama_pid = 0
+        lifecycle_manager.ollama_exe = ""
+        lifecycle_manager.ollama_ctime_win32 = 0
         return self
 
     def __exit__(self, *args) -> None:
@@ -319,9 +327,8 @@ class TestLifecycleCompleteWindows(unittest.TestCase):
             bc = None
             try:
                 bc = BrowserControlTool(sandbox=Sandbox(), profile_dir=Path(tmp_dir))
-                with patch.object(bc, "_get_agent_browser", return_value=None):
-                    with patch("memory.database.db.get_pref", return_value=False):
-                        res = bc.execute({"action": "navigate", "url": f"http://127.0.0.1:{port}/", "headless": True})
+                with patch("memory.database.db.get_pref", return_value=False):
+                    res = bc.execute({"action": "navigate", "url": f"http://127.0.0.1:{port}/", "headless": True})
                 self.assertTrue(res.success, res.error)
                 owned_pids = set(bc._owned_pids)
                 self.assertTrue(owned_pids, "Expected Playwright driver/browser PIDs to be registered.")
@@ -453,6 +460,7 @@ class TestLifecycleCompleteWindows(unittest.TestCase):
             with _LifecycleGuard():
                 lifecycle_manager.keep_ollama_running = False
                 lifecycle_manager.stop_ollama_on_exit = True
+                self.assertFalse(lifecycle_manager.is_owned_ollama_alive())
                 mgr = InferenceManager(base_url=target_url)
                 det = mgr.ensure_ollama_running()
                 self.assertTrue(det["ready"])

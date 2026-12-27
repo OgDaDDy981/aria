@@ -545,7 +545,9 @@ def get_public_component_registry() -> dict[str, Any]:
     }
 
 _UNSAFE_HTML_RE = re.compile(
-    r"<\s*(?:script|iframe|object|embed|svg|style|link|meta|form)\b|on[a-z]+\s*=|javascript:|vbscript:",
+    r"<\s*(?:script|iframe|object|embed|svg|style|link|meta|form)\b"
+    r"|\bon(?:abort|animation\w*|auxclick|before\w*|blur|cancel|canplay\w*|change|click|close|contextmenu|copy|cuechange|cut|dblclick|drag\w*|durationchange|emptied|ended|error|focus\w*|formdata|gotpointercapture|input|invalid|key\w*|load\w*|lostpointercapture|mouse\w*|paste|pause|play\w*|pointer\w*|progress|ratechange|reset|resize|scroll\w*|securitypolicyviolation|seek\w*|select\w*|slotchange|stalled|submit|suspend|timeupdate|toggle|touch\w*|transition\w*|volumechange|waiting|wheel)\s*="
+    r"|javascript:|vbscript:",
     re.IGNORECASE,
 )
 
@@ -561,8 +563,8 @@ def sanitize_plain_text(val: Any, max_len: int = 400) -> str:
 # ── Deterministic AST Math Expression Evaluator (Zero eval()) ─────────────────
 
 def _normpdf(x: float, mu: float = 0.0, sigma: float = 1.0) -> float:
-    if sigma <= 0:
-        raise ValueError("sigma must be positive")
+    if not (math.isfinite(x) and math.isfinite(mu) and math.isfinite(sigma)) or sigma <= 0:
+        raise ValueError("normpdf requires finite args and sigma > 0")
     z = (x - mu) / sigma
     return math.exp(-0.5 * z * z) / (sigma * math.sqrt(2.0 * math.pi))
 
@@ -900,9 +902,17 @@ class SafeMathExpression:
                     raise ValueError("Exponent out of bounds")
                 return float(_BIN_OPS[type(node.op)](left, right))
             if isinstance(node, ast.Call):
-                fn = _SAFE_FUNCS[node.func.id]  # type: ignore[attr-defined]
+                fn_id = node.func.id  # type: ignore[attr-defined]
+                fn = _SAFE_FUNCS[fn_id]
                 args = [_run(a) for a in node.args]
-                return float(fn(*args))
+                if not all(isinstance(a, (int, float)) and not isinstance(a, bool) and math.isfinite(a) for a in args):
+                    raise ValueError("Non-finite function argument")
+                if fn_id == "pow" and len(args) >= 2 and abs(args[1]) > 500:
+                    raise ValueError("Exponent out of bounds")
+                res = float(fn(*args))
+                if not math.isfinite(res):
+                    raise ValueError("Non-finite result")
+                return res
             raise ValueError("Invalid AST")
 
         try:
@@ -1084,7 +1094,7 @@ def sample_math_graph(
     constants: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Deterministically calculate plot series points from safe expressions (supports mixed discrete & continuous series)."""
-    if x_max <= x_min:
+    if not (math.isfinite(x_min) and math.isfinite(x_max)) or x_max <= x_min:
         raise ValueError("x_max must be greater than x_min")
     n_pts = max(8, min(int(samples), MAX_CHART_POINTS))
     compiled_series: list[dict[str, Any]] = []
@@ -1147,6 +1157,7 @@ def compute_fourier_series(
     xs = [round(x_min + i * step, 6) for i in range(n_pts)]
 
     # Target periodic function with explicit None discontinuity breaks for clean visual rendering
+    pulse_duty = 0.35
     target_pts: list[dict[str, float | None]] = []
     prev_val: float | None = None
     for x in xs:
@@ -1156,7 +1167,8 @@ def compute_fourier_series(
         elif wf == "triangle":
             val = amp * (2.0 / math.pi) * math.asin(math.sin(u))
         elif wf == "pulse":
-            val = amp if math.sin(u) >= 0.4 else 0.0
+            phase = ((u / (2.0 * math.pi) + 0.5) % 1.0) - 0.5
+            val = amp if abs(phase) <= (pulse_duty / 2.0) else 0.0
         else:  # square
             s = math.sin(u)
             val = amp if s >= 0 else -amp
@@ -1180,10 +1192,9 @@ def compute_fourier_series(
                 total += sign_k * math.sin(k * u) / (k * k)
             return amp * (8.0 / (math.pi * math.pi)) * total
         if wf == "pulse":
-            duty = 0.35
-            total = duty
+            total = pulse_duty
             for k in range(1, n_terms + 1):
-                total += (2.0 / (math.pi * k)) * math.sin(math.pi * k * duty) * math.cos(k * u)
+                total += (2.0 / (math.pi * k)) * math.sin(math.pi * k * pulse_duty) * math.cos(k * u)
             return amp * total
         # Square wave: S_N(x) = (4A/pi) * sum_{k=0}^{N-1} sin((2k+1)*w*x) / (2k+1)
         for idx in range(n_terms):
@@ -1340,8 +1351,11 @@ def parse_mermaid_pie_spec(src: str) -> dict[str, Any] | None:
         m = re.match(r'^"([^"]+)"\s*:\s*(-?\d+(?:\.\d+)?)\s*$', ln) or re.match(r"^([^:]+?)\s*:\s*(-?\d+(?:\.\d+)?)\s*$", ln)
         if m:
             lbl = _clean_mermaid_label(m.group(1))
-            val = float(m.group(2))
-            if lbl and val >= 0:
+            try:
+                val = float(m.group(2))
+            except Exception:
+                continue
+            if lbl and math.isfinite(val) and val >= 0:
                 labels.append(lbl[:60])
                 values.append(val)
     if len(labels) < 2:
@@ -1873,7 +1887,10 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
                     return False, {}, f"math_graph constant '{csym}' must be numeric."
 
         if isinstance(exprs, list) and exprs:
-            samples = int(data.get("samples", 320))
+            try:
+                samples = int(data.get("samples", 320))
+            except Exception:
+                return False, {}, "math_graph samples must be an integer."
             try:
                 sampled = sample_math_graph(
                     exprs,
@@ -1899,8 +1916,20 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
                 clean_pts = []
                 for pt in pts[:MAX_CHART_POINTS]:
                     if isinstance(pt, dict) and "x" in pt:
-                        yv = pt.get("y")
-                        clean_pts.append({"x": float(pt["x"]), "y": None if yv is None else float(yv)})
+                        try:
+                            fx = float(pt["x"])
+                            if not math.isfinite(fx):
+                                return False, {}, "math_graph coordinates must be finite numbers (NaN/Inf rejected)."
+                            yv = pt.get("y")
+                            if yv is None:
+                                fy = None
+                            else:
+                                fy = float(yv)
+                                if not math.isfinite(fy):
+                                    return False, {}, "math_graph coordinates must be finite numbers (NaN/Inf rejected)."
+                        except Exception:
+                            return False, {}, "math_graph series points must contain numeric x/y values."
+                        clean_pts.append({"x": fx, "y": fy})
                 if clean_pts:
                     s_obj: dict[str, Any] = {
                         "label": sanitize_plain_text(s.get("label") or "Series", 80),
@@ -1953,12 +1982,23 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
                 continue
             vals_clean = []
             for v in (s.get("values") or [])[:MAX_CHART_POINTS]:
-                if isinstance(v, dict) and "x" in v and "y" in v:
-                    vals_clean.append({"x": float(v["x"]), "y": float(v["y"])})
-                elif v is None:
-                    vals_clean.append(None)
-                else:
-                    vals_clean.append(float(v))
+                try:
+                    if isinstance(v, dict) and "x" in v and "y" in v:
+                        fx, fy = float(v["x"]), float(v["y"])
+                        if not (math.isfinite(fx) and math.isfinite(fy)):
+                            return False, {}, f"{ctype} values must be finite numbers (NaN/Inf rejected)."
+                        vals_clean.append({"x": fx, "y": fy})
+                    elif v is None:
+                        vals_clean.append(None)
+                    elif isinstance(v, bool):
+                        return False, {}, f"{ctype} values must be numeric, not boolean."
+                    else:
+                        fv = float(v)
+                        if not math.isfinite(fv):
+                            return False, {}, f"{ctype} values must be finite numbers (NaN/Inf rejected)."
+                        vals_clean.append(fv)
+                except Exception:
+                    return False, {}, f"{ctype} contains non-numeric value."
             clean_series.append({"name": sanitize_plain_text(s.get("name") or "Series", 60), "values": vals_clean})
         if not clean_series:
             return False, {}, "No valid numerical chart series found."
@@ -2001,7 +2041,22 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
             "title": title or kind.replace("_", " ").title(),
             "caption": sanitize_plain_text(data.get("caption") or "", 240),
             "items": [sanitize_plain_text(i, 100) for i in (data.get("items") or [])[:24]],
-            "values": [float(v) if isinstance(v, (int, float)) else sanitize_plain_text(v, 32) for v in (data.get("values") or [])[:24]],
+            "values": [
+                float(v)
+                for v in (data.get("values") or [])[:24]
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+            ] if all(
+                not isinstance(v, (int, float)) or isinstance(v, bool) or math.isfinite(float(v))
+                for v in (data.get("values") or [])[:24]
+            ) and all(
+                isinstance(v, (int, float)) and not isinstance(v, bool)
+                for v in (data.get("values") or [])[:24]
+            ) else [
+                float(v)
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+                else sanitize_plain_text("" if (isinstance(v, float) and not math.isfinite(v)) else v, 32)
+                for v in (data.get("values") or [])[:24]
+            ],
             "highlighted_indices": hl_indices,
             "nodes": clean_nodes,
             "edges": clean_edges,
@@ -2083,10 +2138,22 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
         if isinstance(raw_p, dict):
             for k, v in list(raw_p.items())[:16]:
                 sk = sanitize_plain_text(k, 40)
-                if isinstance(v, (int, float, bool)):
+                if isinstance(v, bool):
+                    clean_params[sk] = v
+                elif isinstance(v, (int, float)):
+                    if not math.isfinite(float(v)):
+                        return False, {}, f"Widget parameter '{sk}' must be finite (NaN/Inf rejected)."
                     clean_params[sk] = v
                 elif isinstance(v, list):
-                    clean_params[sk] = [v_i if isinstance(v_i, (int, float)) else sanitize_plain_text(v_i, 24) for v_i in v[:20]]
+                    clean_list = []
+                    for v_i in v[:20]:
+                        if isinstance(v_i, (int, float)) and not isinstance(v_i, bool):
+                            if not math.isfinite(float(v_i)):
+                                return False, {}, f"Widget parameter '{sk}' contains non-finite number (NaN/Inf rejected)."
+                            clean_list.append(v_i)
+                        else:
+                            clean_list.append(sanitize_plain_text(v_i, 24))
+                    clean_params[sk] = clean_list
                 else:
                     clean_params[sk] = sanitize_plain_text(v, 80)
         clean_data = {
@@ -2153,7 +2220,10 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
             pct_val = None
             if m.get("percent") is not None:
                 try:
-                    pct_val = max(0.0, min(100.0, float(m["percent"])))
+                    raw_pct = float(m["percent"])
+                    if not math.isfinite(raw_pct):
+                        return False, {}, "metric_summary percent must be finite (NaN/Inf rejected)."
+                    pct_val = max(0.0, min(100.0, raw_pct))
                 except Exception:
                     pct_val = None
             clean_metrics.append({
@@ -2209,15 +2279,25 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
             c_idx = q.get("correct_index")
             c_ans = sanitize_plain_text(q.get("correct_answer") or q.get("answer") or "", 180)
             if qtype in ("mcq", "tf") and opts:
-                if c_idx is None and c_ans:
-                    low_opts = [o.lower() for o in opts]
-                    if c_ans.lower() in low_opts:
-                        c_idx = low_opts.index(c_ans.lower())
+                if c_idx is None:
+                    if c_ans:
+                        low_opts = [o.lower() for o in opts]
+                        if c_ans.lower() in low_opts:
+                            c_idx = low_opts.index(c_ans.lower())
+                        else:
+                            return False, {}, f"quiz question {idx} correct_answer does not match any option."
+                    else:
+                        return False, {}, f"quiz question {idx} missing valid correct_index."
+                if isinstance(c_idx, bool):
+                    return False, {}, f"quiz question {idx} correct_index must be an integer."
                 try:
-                    c_idx_i = int(c_idx) if c_idx is not None else 0
+                    c_idx_i = int(c_idx)
+                    if isinstance(c_idx, float) and c_idx != float(c_idx_i):
+                        return False, {}, f"quiz question {idx} correct_index must be an integer."
                 except Exception:
-                    c_idx_i = 0
-                c_idx_i = max(0, min(len(opts) - 1, c_idx_i))
+                    return False, {}, f"quiz question {idx} correct_index must be an integer."
+                if c_idx_i < 0 or c_idx_i >= len(opts):
+                    return False, {}, f"quiz question {idx} correct_index {c_idx_i} out of range [0, {len(opts) - 1}]."
                 c_ans = opts[c_idx_i]
             else:
                 c_idx_i = None
@@ -2276,25 +2356,58 @@ def validate_visual_component(raw: Any) -> tuple[bool, dict[str, Any], str]:
         imgs_in = data.get("images") or []
         if not isinstance(imgs_in, list) or not imgs_in:
             return False, {}, "image_gallery requires non-empty 'images' list."
-        clean_imgs: list[dict[str, str]] = []
+        variant_raw = str(data.get("variant") or "local").strip().lower()
+        variant = "web_context" if variant_raw == "web_context" else "local"
+        clean_imgs: list[dict[str, Any]] = []
         for im in imgs_in[:12]:
             if not isinstance(im, dict):
                 continue
             p = sanitize_plain_text(im.get("path") or im.get("local_path") or "", 400).strip()
-            # Offline strict policy: reject remote HTTP/HTTPS URLs; allow local filesystem paths only
+            # Offline strict policy: reject remote HTTP/HTTPS URLs as image src; allow local filesystem paths only
             if not p or re.match(r"^(?:https?:|data:|javascript:)", p, re.IGNORECASE):
                 continue
-            clean_imgs.append({
+            item: dict[str, Any] = {
                 "path": p,
                 "name": sanitize_plain_text(im.get("name") or p.rsplit("\\", 1)[-1].rsplit("/", 1)[-1], 100),
                 "caption": sanitize_plain_text(im.get("caption") or "", 200),
-            })
+            }
+            if variant == "web_context":
+                src_u = str(im.get("source_url") or "").strip()
+                if re.match(r"^https?://", src_u, re.IGNORECASE) and not re.search(r"[\s<>\"']", src_u):
+                    item["source_url"] = src_u[:600]
+                src_dom = sanitize_plain_text(im.get("source_domain") or "", 120).strip()
+                if src_dom:
+                    item["source_domain"] = src_dom
+                src_title = sanitize_plain_text(im.get("source_title") or "", 160).strip()
+                if src_title:
+                    item["source_title"] = src_title
+                fit_val = str(im.get("fit") or "cover").strip().lower()
+                item["fit"] = "contain" if fit_val == "contain" else "cover"
+                if isinstance(im.get("from_article"), bool):
+                    item["from_article"] = im["from_article"]
+                for dim_k in ("width", "height"):
+                    try:
+                        dim_v = int(im.get(dim_k) or 0)
+                        if 0 < dim_v <= 10000:
+                            item[dim_k] = dim_v
+                    except (TypeError, ValueError):
+                        pass
+                try:
+                    ar_v = float(im.get("aspect_ratio") or 0.0)
+                    if 0.2 <= ar_v <= 5.0:
+                        item["aspect_ratio"] = round(ar_v, 3)
+                except (TypeError, ValueError):
+                    pass
+            clean_imgs.append(item)
         if not clean_imgs:
             return False, {}, "image_gallery requires valid local image paths (external URLs are blocked offline)."
-        clean_data = {
-            "title": title or "Local Images",
+        default_title = "Visuals from Web Sources" if variant == "web_context" else "Local Images"
+        clean_data: dict[str, Any] = {
+            "title": title or default_title,
             "images": clean_imgs,
         }
+        if variant == "web_context":
+            clean_data["variant"] = "web_context"
         return True, {"version": COMPONENT_SCHEMA_VERSION, "type": "image_gallery", "title": clean_data["title"], "data": clean_data}, ""
 
     # Fallback sanitized passthrough for text/table/task_result/artifact_card/markdown/code_block/math_formula

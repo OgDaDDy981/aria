@@ -15,8 +15,11 @@ ARIA's deterministic vector renderer (core.visual_export) rather than web photos
 """
 from __future__ import annotations
 
+import html
 import io
+import ipaddress
 import re
+import socket
 import uuid
 from pathlib import Path
 from typing import Any, Optional
@@ -102,9 +105,113 @@ def should_use_vector_diagram(description: str) -> bool:
     return bool(_VECTOR_DIAGRAM_CUE_RE.search(str(description or "")))
 
 
+_MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB download cap
+_MAX_IMAGE_REDIRECTS = 5
+_BLOCKED_SSRF_PORTS = frozenset({9222, 11434})
+
+
+def _parse_normalized_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse standard, IPv4-mapped IPv6, decimal, hex, octal, and shortened dotted IPv4 literals."""
+    h = str(host or "").strip().lower().strip("[]")
+    if not h:
+        return None
+    try:
+        ip = ipaddress.ip_address(h)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            return ip.ipv4_mapped
+        return ip
+    except ValueError:
+        pass
+    parts = h.split(".")
+    if 1 <= len(parts) <= 4:
+        nums: list[int] = []
+        try:
+            for part in parts:
+                if not part:
+                    return None
+                if part.startswith("0x"):
+                    nums.append(int(part, 16))
+                elif part.startswith("0") and len(part) > 1 and all(c in "01234567" for c in part):
+                    nums.append(int(part, 8))
+                elif part.isdigit():
+                    nums.append(int(part, 10))
+                else:
+                    return None
+            if len(parts) == 1 and 0 <= nums[0] <= 0xFFFFFFFF:
+                return ipaddress.IPv4Address(nums[0])
+            if len(parts) == 2 and 0 <= nums[0] <= 0xFF and 0 <= nums[1] <= 0xFFFFFF:
+                return ipaddress.IPv4Address((nums[0] << 24) | nums[1])
+            if len(parts) == 3 and 0 <= nums[0] <= 0xFF and 0 <= nums[1] <= 0xFF and 0 <= nums[2] <= 0xFFFF:
+                return ipaddress.IPv4Address((nums[0] << 24) | (nums[1] << 16) | nums[2])
+            if len(parts) == 4 and all(0 <= n <= 0xFF for n in nums):
+                return ipaddress.IPv4Address((nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3])
+        except Exception:
+            return None
+    return None
+
+
+def _is_ssrf_url(url: str, *, resolve_dns: bool = False) -> bool:
+    raw = str(url or "").strip()
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return True
+    if parsed.scheme.lower() not in ("http", "https"):
+        return True
+    host = (parsed.hostname or "").strip().lower().strip("[]")
+    if not host:
+        return True
+    try:
+        port = parsed.port
+    except ValueError:
+        return True
+    if port in _BLOCKED_SSRF_PORTS:
+        return True
+    if host in ("localhost", "169.254.169.254", "metadata.google.internal", "metadata.goog") or host.endswith(".localhost"):
+        return True
+    ip = _parse_normalized_ip(host)
+    if ip is not None:
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+            return True
+    elif resolve_dns:
+        try:
+            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            for _fam, _ty, _pr, _cn, sa in infos:
+                resolved_ip = _parse_normalized_ip(sa[0])
+                if resolved_ip is not None and (
+                    resolved_ip.is_private
+                    or resolved_ip.is_loopback
+                    or resolved_ip.is_link_local
+                    or resolved_ip.is_multicast
+                    or resolved_ip.is_reserved
+                    or resolved_ip.is_unspecified
+                ):
+                    return True
+        except socket.gaierror:
+            return False
+        except Exception:
+            return True
+    return False
+
+
+_UNICODE_WORD_RE = re.compile(r"[^\s,.;:!?()\[\]{}\"'`|/\\<>+=*&^%$#@~–—-]+", re.UNICODE)
+
+
+def _extract_unicode_tokens(text: str, *, min_len: int = 2) -> list[str]:
+    """Tokenize Latin, Devanagari/Indic (preserving combining vowel marks), and other Unicode scripts cleanly."""
+    out: list[str] = []
+    for tok in _UNICODE_WORD_RE.findall(str(text or "")):
+        cleaned = tok.strip("_-:.")
+        if len(cleaned) >= min_len and any(ch.isalnum() or "\u0900" <= ch <= "\u0DFF" for ch in cleaned):
+            out.append(cleaned)
+    return out
+
+
 def is_watermarked_or_blocked_url(url: str) -> bool:
     raw = str(url or "").strip().lower()
     if not raw.startswith(("http://", "https://")):
+        return True
+    if _is_ssrf_url(raw, resolve_dns=False):
         return True
     try:
         host = urlparse(raw).netloc.lower()
@@ -127,8 +234,8 @@ def build_grounded_visual_query(core_subject: str, slide_title: str = "", bullet
     if st and _NON_VISUAL_SLIDE_TITLE_RE.match(st):
         return "none", ""
 
-    subj_words = [w for w in re.findall(r"[A-Za-z0-9\-]{2,}", subj) if w.lower() not in _POETIC_QUERY_NOISE]
-    st_words = [w for w in re.findall(r"[A-Za-z0-9\-]{3,}", st) if w.lower() not in _POETIC_QUERY_NOISE]
+    subj_words = [w for w in _extract_unicode_tokens(subj, min_len=2) if w.lower() not in _POETIC_QUERY_NOISE]
+    st_words = [w for w in _extract_unicode_tokens(st, min_len=3) if w.lower() not in _POETIC_QUERY_NOISE]
     bullet_text = " ".join(str(b or "") for b in (bullets or [])[:4])
     combo = f"{subj} {st} {bullet_text}".strip()
 
@@ -140,7 +247,7 @@ def build_grounded_visual_query(core_subject: str, slide_title: str = "", bullet
     # so metaphorical/poetic slide headers cannot hijack image queries into off-topic hits.
     subj_lc = {w.lower() for w in subj_words}
     subj_stems = {w[:5] for w in subj_lc if len(w) >= 5}
-    raw_b_words = [w for w in re.findall(r"[A-Za-z0-9\-]{4,}", bullet_text) if w.lower() not in _POETIC_QUERY_NOISE]
+    raw_b_words = [w for w in _extract_unicode_tokens(bullet_text, min_len=4) if w.lower() not in _POETIC_QUERY_NOISE]
     b_lc = {w.lower() for w in raw_b_words}
     b_stems = {w[:5] for w in b_lc if len(w) >= 5}
     anchor_stems = subj_stems | b_stems
@@ -176,13 +283,13 @@ def score_image_candidate_relevance(cand: dict[str, Any], query: str, core_subje
     if is_watermarked_or_blocked_url(url_t) or _IRRELEVANT_IMAGE_META_RE.search(meta_blob):
         return -1.0
 
-    # Domain keywords from core subject and query
+    # Domain keywords from core subject and query (Unicode-aware incl. Devanagari combining marks)
     src_str = f"{core_subject} {query}".lower()
-    domain_words = [w for w in re.findall(r"[a-z0-9]{3,}", src_str) if w not in _POETIC_QUERY_NOISE]
+    domain_words = [w for w in _extract_unicode_tokens(src_str, min_len=3) if w not in _POETIC_QUERY_NOISE]
     if not domain_words:
         return 1.0
 
-    subj_words = [w for w in re.findall(r"[a-z0-9]{3,}", core_subject.lower()) if w not in _POETIC_QUERY_NOISE]
+    subj_words = [w for w in _extract_unicode_tokens(core_subject.lower(), min_len=3) if w not in _POETIC_QUERY_NOISE]
     hits = sum(1 for w in set(domain_words) if w in meta_blob)
     subj_hits = sum(1 for w in set(subj_words) if w in meta_blob) if subj_words else hits
 
@@ -227,10 +334,11 @@ def _search_wikimedia_commons(query: str, limit: int = 6) -> list[dict[str, Any]
             extmeta = ii.get("extmetadata") or {}
             lic = str((extmeta.get("LicenseShortName") or {}).get("value") or "Wikimedia Commons").strip()
             artist_raw = str((extmeta.get("Artist") or {}).get("value") or "").strip()
-            artist = re.sub(r"<[^>]+>", "", artist_raw).strip()[:60]
+            artist = html.unescape(re.sub(r"<[^>]+>", "", artist_raw)).strip()[:60]
+            lic = html.unescape(lic)
             results.append({
                 "url": img_url,
-                "title": str(pg.get("title") or query).replace("File:", "").strip(),
+                "title": html.unescape(str(pg.get("title") or query).replace("File:", "").strip()),
                 "source": "Wikimedia Commons",
                 "license": lic,
                 "attribution": f"Wikimedia Commons ({lic})" + (f" — {artist}" if artist else ""),
@@ -244,7 +352,6 @@ def _search_wikimedia_commons(query: str, limit: int = 6) -> list[dict[str, Any]
 
 def _search_ddgs_images(query: str, limit: int = 6, *, wide: bool = False) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
-    q_words = [w for w in re.findall(r"[a-z0-9]{3,}", str(query or "").lower()) if w not in ("the", "and", "for", "with", "from")]
     try:
         from ddgs import DDGS
         with DDGS() as ddgs:
@@ -366,7 +473,13 @@ def validate_and_prepare_image(
             if ori == "portrait" and w > h * 1.15:
                 return None
 
-            rgb_im = im.convert("RGB")
+            if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                rgba = im.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[-1])
+                rgb_im = bg
+            else:
+                rgb_im = im.convert("RGB")
             cropped = ImageOps.fit(
                 rgb_im,
                 (int(target_width), int(target_height)),
@@ -447,14 +560,40 @@ def fetch_web_images(
                 if dl is None:
                     continue
                 try:
-                    resp = dl.get(u)
-                    if resp.status_code != 200:
+                    cur_u = u
+                    raw_bytes = None
+                    for _hop in range(_MAX_IMAGE_REDIRECTS + 1):
+                        if is_watermarked_or_blocked_url(cur_u) or _is_ssrf_url(cur_u, resolve_dns=True):
+                            break
+                        with dl.stream("GET", cur_u, follow_redirects=False) as resp:
+                            if resp.status_code in (301, 302, 303, 307, 308):
+                                loc = resp.headers.get("location") or ""
+                                if not loc:
+                                    break
+                                from urllib.parse import urljoin
+                                cur_u = urljoin(cur_u, loc)
+                                continue
+                            if resp.status_code != 200:
+                                break
+                            final_u = str(resp.url or cur_u)
+                            if is_watermarked_or_blocked_url(final_u) or _is_ssrf_url(final_u, resolve_dns=True):
+                                break
+                            ctype = str(resp.headers.get("content-type") or "").lower()
+                            url_path = urlparse(final_u).path.lower()
+                            if "image/" not in ctype and not url_path.endswith((".jpg", ".jpeg", ".png", ".webp")):
+                                break
+                            buf = bytearray()
+                            too_big = False
+                            for chunk in resp.iter_bytes(chunk_size=65536):
+                                buf.extend(chunk)
+                                if len(buf) > _MAX_IMAGE_BYTES:
+                                    too_big = True
+                                    break
+                            if not too_big:
+                                raw_bytes = bytes(buf)
+                            break
+                    if raw_bytes is None:
                         continue
-                    ctype = str(resp.headers.get("content-type") or "").lower()
-                    url_path = urlparse(u).path.lower()
-                    if "image/" not in ctype and not url_path.endswith((".jpg", ".jpeg", ".png", ".webp")):
-                        continue
-                    raw_bytes = resp.content
                 except Exception:
                     continue
             prep = validate_and_prepare_image(
@@ -478,7 +617,7 @@ def fetch_web_images(
 
     if needs_http:
         try:
-            with httpx.Client(timeout=10.0, headers=_HEADERS, follow_redirects=True) as dl:
+            with httpx.Client(timeout=10.0, headers=_HEADERS, follow_redirects=False) as dl:
                 _process_candidates(dl)
         except Exception as e:
             logger.debug(f"Web image HTTP client error for {clean_q!r}: {e}", "IMAGES")

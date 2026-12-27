@@ -203,6 +203,7 @@ def build_task_contract(
     inference_manager: Any = None,
     requested_mode: str = "auto",
     context_bundle: dict[str, Any] | None = None,
+    cancel_event: Any = None,
 ) -> TaskContract:
     """
     Build the authoritative TaskContract before tool selection or execution.
@@ -232,6 +233,12 @@ def build_task_contract(
     has_att = bool(eff_attachments)
     if has_att and sem["action_mode"] != "analytical":
         sem = analyze_command_semantics(raw, has_attachments=True)
+        cmd = sem["normalized"]
+        cmd_l = cmd.lower()
+        aff = sem["affirmative_text"]
+        aff_l = aff.lower()
+        exclusions = list(sem["exclusions"])
+        excl_set = set(exclusions)
 
     mode_hint = str(requested_mode or "auto").strip().lower()
     if mode_hint not in ("auto", "quick", "explain", "create", "operate"):
@@ -423,7 +430,7 @@ def build_task_contract(
             forbidden_tools=["browser_control", "content_generator", "office_suite", "code_runner", "file_manager", "system_info", "visualizer"],
             required_outcomes=[OutcomeRequirement("desktop_action_verified", f"Desktop action '{act}' verified")],
             fast_path={"kind": "deterministic_desktop_action", **decision.payload},
-            authorization_required=True,
+            authorization_required=(act == "close_app"),
         )
         ctr.validate()
         return ctr
@@ -494,6 +501,24 @@ def build_task_contract(
                 try:
                     from core.canvas_schema import differentiate_math_expr
                     deriv_expr = differentiate_math_expr(prior_expr, variable=prior_var)
+                    d_xmin, d_xmax = -6.0, 6.0
+                    prior_anc = next(
+                        (a for a in reversed(list(context_bundle.get("structured_anchors") or [])) if a.get("equations")),
+                        {},
+                    )
+                    if isinstance(prior_anc, dict) and prior_anc.get("x_min") is not None and prior_anc.get("x_max") is not None:
+                        try:
+                            px0, px1 = float(prior_anc["x_min"]), float(prior_anc["x_max"])
+                            if px1 > px0:
+                                d_xmin, d_xmax = px0, px1
+                        except Exception:
+                            pass
+                    else:
+                        joined_expr = f"{prior_expr} {deriv_expr}".lower()
+                        if "log(" in joined_expr or "ln(" in joined_expr:
+                            d_xmin, d_xmax = 0.05, 10.0
+                        elif "sqrt(" in joined_expr:
+                            d_xmin, d_xmax = 0.0, 10.0
                     comp_deriv = {
                         "version": 1,
                         "type": "math_graph",
@@ -505,8 +530,8 @@ def build_task_contract(
                                 {"expr": prior_expr, "label": f"f({prior_var}) = {prior_expr}"},
                                 {"expr": deriv_expr, "label": f"f'({prior_var}) = {deriv_expr}"},
                             ],
-                            "x_min": -6.0,
-                            "x_max": 6.0,
+                            "x_min": d_xmin,
+                            "x_max": d_xmax,
                             "samples": 360,
                             "discrete": False,
                             "x_label": prior_var,
@@ -549,6 +574,12 @@ def build_task_contract(
             doc_ext = "pdf" if "pdf" in fmt_raw else ("pptx" if ("ppt" in fmt_raw or "powerpoint" in fmt_raw or "presentation" in fmt_raw) else "docx")
             prior_topic = str(context_bundle.get("latest_assistant_topic") or context_bundle.get("last_valid_topic") or "ARIA Export").strip()
             prior_comps = list(context_bundle.get("latest_assistant_components") or [])
+            prior_doc_ctx = context_bundle.get("prior_document_context") if isinstance(context_bundle.get("prior_document_context"), dict) else {}
+            exp_save_dir = (
+                extract_requested_save_dir(raw)
+                or str(prior_doc_ctx.get("save_dir") or prior_doc_ctx.get("save_directory") or "").strip()
+                or str(context_bundle.get("last_save_dir") or "").strip()
+            )
             ctr = TaskContract(
                 raw_command=raw,
                 normalized_command=cmd,
@@ -569,7 +600,9 @@ def build_task_contract(
                     "topic": prior_topic,
                     "content": prior_txt,
                     "components": prior_comps,
+                    **({"save_dir": exp_save_dir} if exp_save_dir else {}),
                 },
+                constraints={"save_directory": exp_save_dir} if exp_save_dir else {},
                 resolved_context_topic=prior_topic,
                 route_confidence=RouteConfidence.HIGH_DETERMINISTIC,
             )
@@ -581,9 +614,13 @@ def build_task_contract(
         if m_mod_slide and not sig["has_domain_nav"] and not sig["has_comm"]:
             slide_num = int(m_mod_slide.group("num"))
             pptx_path = ""
-            m_fname = re.search(r"([A-Za-z0-9_.\-/\\:]+\.pptx)\b", cmd, re.IGNORECASE)
+            m_fname = re.search(
+                r'(?:"([^"]+\.pptx)"|\'([^\']+\.pptx)\'|([A-Za-z0-9_.\-/\\:]+\.pptx)\b)',
+                cmd,
+                re.IGNORECASE,
+            )
             if m_fname:
-                pptx_path = m_fname.group(1)
+                pptx_path = (m_fname.group(1) or m_fname.group(2) or m_fname.group(3) or "").strip()
             if not pptx_path:
                 for art in (context_bundle.get("referenced_artifacts") or []):
                     ap = str(art.get("path") or art.get("name") or "")
@@ -883,7 +920,19 @@ def build_task_contract(
     ):
         rmode = ResponseMode.DETAILED_EXPLANATION
         intent_cat = IntentCategory.KNOWLEDGE_EXPLANATION
-        if code_only_visual or code_requested or _EDU_CODING_QA_RE.search(cmd) or any(w in cmd_l for w in ("write a python", "write a c", "write a java", "algorithm", "function in", "code example", "python code")):
+        if (
+            code_only_visual
+            or code_requested
+            or _EDU_CODING_QA_RE.search(cmd)
+            or re.search(
+                r"(?:\bwrite\s+a\s+(?:python|java)\b"
+                r"|\bwrite\s+a\s+c\+\+(?=\s|$|[.,!?])"
+                r"|\bwrite\s+a\s+c\b(?:\s+(?:program|code|function|script|loop|algorithm))?"
+                r"|\balgorithm\b|\bcode\s+example\b|\bpython\s+code\b"
+                r"|\bfunction\s+in\s+(?:python|c\+\+|c|java|javascript|js|typescript|ts|go|rust|sql|bash|powershell)(?=\s|$|[.,!?]))",
+                cmd_l,
+            )
+        ):
             rmode = ResponseMode.PROGRAMMING
             intent_cat = IntentCategory.CODE_GENERATION
         elif any(w in cmd_l for w in ("compare", "versus", " vs ", "difference between")):
@@ -893,7 +942,7 @@ def build_task_contract(
         elif any(w in cmd_l for w in ("solve ", "integral", "derivative", "equation", "formula")):
             rmode = ResponseMode.MATH_SOLUTION
         elif (
-            (len(cmd.split()) <= 5 and any(g in cmd_l for g in ("hi", "hello", "hey", "thanks", "who are you")))
+            (len(cmd.split()) <= 5 and bool(re.search(r"\b(?:hi|hello|hey|thanks|thank\s+you|who\s+are\s+you)\b", cmd_l)))
             or re.search(
                 r"^(?:hi|hello|hey)(?:[\s,!]+aria\b)?[\s,!.]*(?:how\s+can\s+you\s+help|what\s+can\s+you\s+do|who\s+are\s+you)\b"
                 r"|\b(?:how\s+can\s+you\s+help\s+me|what\s+can\s+you\s+do\s+for\s+me)\b",
@@ -1136,8 +1185,11 @@ def build_task_contract(
 
         if is_doc_fu and isinstance(prior_doc, dict):
             follow_up_merged = True
-            if prior_doc.get("message_id"):
-                ref_msgs.append(int(prior_doc["message_id"]))
+            if prior_doc.get("message_id") is not None:
+                try:
+                    ref_msgs.append(int(prior_doc["message_id"]))
+                except (TypeError, ValueError):
+                    pass
             prior_scope = prior_doc.get("scope") if isinstance(prior_doc.get("scope"), dict) else {}
             prior_cov = prior_doc.get("coverage") if isinstance(prior_doc.get("coverage"), dict) else {}
             if not target_sections:
@@ -1319,8 +1371,14 @@ def build_task_contract(
             missing_bits.append("recipient or chat name")
         if not op_details.get("message_payload"):
             missing_bits.append("message content")
-        # Require clarification only when both target AND (recipient or payload) are missing
-        if len(missing_bits) >= 2 and not op_details.get("service"):
+        # Require clarification when target is missing with another field, OR recipient is missing,
+        # OR both recipient and message content are missing (e.g. "Send a message on WhatsApp").
+        # Allow compose/draft requests that specify a recipient without a verbatim body (e.g. "write a birthday invitation email to ...").
+        is_compose_req = bool(re.search(r"\b(?:write|draft|compose|generate|create)\b", aff_l))
+        if (len(missing_bits) >= 2 and not op_details.get("service")) or (
+            not op_details.get("recipient")
+            and (not op_details.get("message_payload") or not is_compose_req)
+        ) or (not op_details.get("message_payload") and not is_compose_req):
             ctr = TaskContract(
                 raw_command=raw,
                 normalized_command=cmd,
@@ -1509,6 +1567,10 @@ def build_task_contract(
     _VALID_INTENT_TOOLS: dict[str, tuple[list[str], str]] = {
         IntentCategory.GENERAL_CONVERSATION: ([], ResponseMode.SHORT_ANSWER),
         IntentCategory.KNOWLEDGE_EXPLANATION: ([], ResponseMode.DETAILED_EXPLANATION),
+        IntentCategory.MATHEMATICAL_COMPUTATION: (["code_runner"], ResponseMode.MATH_SOLUTION),
+        IntentCategory.INFORMATION_RETRIEVAL: (["file_manager", "system_info", "browser_control"], ResponseMode.SHORT_ANSWER),
+        IntentCategory.DATA_ANALYSIS: (["code_runner", "file_manager", "visualizer"], ResponseMode.MIXED_RICH),
+        IntentCategory.DEBUGGING: (["code_runner", "file_manager"], ResponseMode.PROGRAMMING),
         IntentCategory.CODE_GENERATION: ([], ResponseMode.PROGRAMMING),
         IntentCategory.VISUALIZATION: (["visualizer"], ResponseMode.MIXED_RICH),
         IntentCategory.INTERACTIVE_EXPLANATION: (["visualizer"], ResponseMode.INTERACTIVE_EXPLANATION),
@@ -1575,6 +1637,16 @@ def build_task_contract(
                     "exclusions": {"type": "array", "items": {"type": "string"}},
                     "allowed_tools": {"type": "array", "items": {"type": "string"}},
                     "deliverables": {"type": "array", "items": {"type": "string"}},
+                    "required_outcomes": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "key": {"type": "string"},
+                                "name": {"type": "string"},
+                            },
+                        },
+                    },
                     "ambiguities": {"type": "array", "items": {"type": "string"}},
                 },
             }
@@ -1589,27 +1661,28 @@ def build_task_contract(
                 f"{cap_summary}\n"
                 'JSON schema: {"intent":"general_conversation|knowledge_explanation|code_generation|file_management|document_creation|document_modification|code_execution|browser_operation|communication|web_research|desktop_operation|combined_workflow|visualization","action_mode":"conversational|explanatory|analytical|creative|executable|preparation","target_resource":"...","subject":"...","objective":"...","exclusions":[],"allowed_tools":["tool1"],"deliverables":["markdown|file|source_code|action|mathematical_graph"],"required_outcomes":[{"key":"site_loaded|target_disambiguated|message_prepared|message_sent|browser_action_verified|desktop_action_verified|file_op|file_verified|code_ran|visual_rendered|source_accessed|no_prohibited_action","name":"..."}],"ambiguities":[]}'
             )
+            _sys_plan_prompt = (
+                "Classify user intent semantically: distinguish explaining how to do something from asking to execute it; "
+                "honor negations/exclusions (e.g. 'don't send it' => preparation mode + exclusion send_message); "
+                "preserve domains, recipients, paths, and quoted payloads verbatim; never mark executable tasks complete on prose alone."
+            )
+            _gj_kwargs: dict[str, Any] = {
+                "prompt": prompt,
+                "system_prompt": _sys_plan_prompt,
+                "max_tokens": 320,
+                "json_schema": _CONTRACT_SCHEMA,
+            }
+            if cancel_event is not None:
+                _gj_kwargs["cancel_event"] = cancel_event
             try:
-                jr_raw = inference_manager.generate_json(
-                    prompt=prompt,
-                    system_prompt=(
-                        "Classify user intent semantically: distinguish explaining how to do something from asking to execute it; "
-                        "honor negations/exclusions (e.g. 'don't send it' => preparation mode + exclusion send_message); "
-                        "preserve domains, recipients, paths, and quoted payloads verbatim; never mark executable tasks complete on prose alone."
-                    ),
-                    max_tokens=320,
-                    json_schema=_CONTRACT_SCHEMA,
-                )
+                jr_raw = inference_manager.generate_json(**_gj_kwargs)
             except TypeError:
-                jr_raw = inference_manager.generate_json(
-                    prompt=prompt,
-                    system_prompt=(
-                        "Classify user intent semantically: distinguish explaining how to do something from asking to execute it; "
-                        "honor negations/exclusions (e.g. 'don't send it' => preparation mode + exclusion send_message); "
-                        "preserve domains, recipients, paths, and quoted payloads verbatim; never mark executable tasks complete on prose alone."
-                    ),
-                    max_tokens=320,
-                )
+                _gj_kwargs.pop("json_schema", None)
+                try:
+                    jr_raw = inference_manager.generate_json(**_gj_kwargs)
+                except TypeError:
+                    _gj_kwargs.pop("cancel_event", None)
+                    jr_raw = inference_manager.generate_json(**_gj_kwargs)
             if isinstance(jr_raw, str):
                 from models.base_client import LLMResponse
                 jr_raw = LLMResponse(text=jr_raw, model="json", provider="local", success=True)
@@ -1747,6 +1820,16 @@ def build_task_contract(
                             c_outcomes.append(OutcomeRequirement("desktop_action_verified", "Requested desktop outcome verified"))
                         else:
                             c_outcomes.append(OutcomeRequirement("operation_verified", "Requested operational outcome verified"))
+                    if (
+                        "desktop_automation" in c_allowed
+                        and "post_launch_action_verified" not in seen_okeys
+                        and (
+                            re.search(r"\b(?:and|then)\s+(?:write|compose|draft|send|reply|type|fill|submit|search|click|play|create|delete|sign\s+in|log\s*in)\b", aff_l)
+                            or any(e.entity_type in ("email", "recipient") for e in entities)
+                        )
+                    ):
+                        c_outcomes.append(OutcomeRequirement("post_launch_action_verified", "Follow-up action inside target app/website verified (not just app launch)"))
+                        seen_okeys.add("post_launch_action_verified")
 
                     primary_c_dv = next((d for d in c_delivs if d.required and d.type in VISUAL_DELIVERABLE_TYPES), None)
                     c_vis = (
@@ -1786,7 +1869,7 @@ def build_task_contract(
                         deliverables=c_delivs,
                         code_requested=(code_requested or (c_intent == IntentCategory.CODE_GENERATION)) and ("source_code" not in merged_excl),
                         resolved_context_topic=resolved_topic,
-                        route_confidence=route_conf,
+                        route_confidence=RouteConfidence.SEMANTIC_REQUIRED,
                         constraints={
                             "requested_mode": mode_hint,
                             "grounded_in_attachments": has_att,
@@ -1803,7 +1886,11 @@ def build_task_contract(
                     )
                     ctr.validate()
                     return ctr
-        except Exception:
-            pass
+        except Exception as exc:
+            try:
+                from memory.logger import logger
+                logger.debug(f"Semantic contract planning fallback: {exc}", "INTENT")
+            except Exception:
+                pass
 
     return _build_deterministic_operational_fallback()

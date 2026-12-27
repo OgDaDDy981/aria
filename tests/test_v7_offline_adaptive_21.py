@@ -446,7 +446,8 @@ class TestAriaV7OfflineAdaptive21(unittest.TestCase):
         console_errors: list[str] = []
 
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
+            from core.studio_pdf import launch_headless_chromium
+            browser = launch_headless_chromium(p)
             context = browser.new_context(viewport={"width": 1920, "height": 1080})
             page = context.new_page()
 

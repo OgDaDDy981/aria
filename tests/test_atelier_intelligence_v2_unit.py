@@ -274,7 +274,7 @@ class TestDocumentIntelligenceAndHonestVerification(unittest.TestCase):
         c_ref = build_task_contract("Draw a population bar graph comparing the five largest economies in the world.")
         dv_ref = c_ref.primary_visual_deliverable()
         self.assertIsNotNone(dv_ref)
-        self.assertEqual(dv_ref.source_provenance, "model_estimated_historical")
+        self.assertEqual(dv_ref.source_provenance, "unavailable_offline")
 
         c_live = build_task_contract("Plot a bar chart of today's Bitcoin price right now")
         dv_live = c_live.primary_visual_deliverable()

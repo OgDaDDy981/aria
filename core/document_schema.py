@@ -144,11 +144,16 @@ def parse_markdown_to_structured_doc(
             code_buf.append(raw_line)
             continue
 
-        # Display math blocks ($$ ... $$ or \[ ... \])
-        if s.startswith("$$") or s == r"\[":
+        # Display math blocks ($$ ... $$ or \[ ... \], allowing optional trailing punctuation)
+        if s.startswith("$$") or s.startswith(r"\["):
             flush_non_text_buffers()
-            if not in_math and s.startswith("$$") and s.endswith("$$") and len(s) > 4:
-                ensure_section().blocks.append(DocumentBlock(kind="math_block", text=s[2:-2].strip()))
+            m_dd_one = re.fullmatch(r"\$\$(.+?)\$\$[.,;:]?", s)
+            m_br_one = re.fullmatch(r"\\\[(.+?)\\\][.,;:]?", s)
+            if not in_math and m_dd_one:
+                ensure_section().blocks.append(DocumentBlock(kind="math_block", text=m_dd_one.group(1).strip()))
+                continue
+            if not in_math and m_br_one:
+                ensure_section().blocks.append(DocumentBlock(kind="math_block", text=m_br_one.group(1).strip()))
                 continue
             if in_math:
                 ensure_section().blocks.append(DocumentBlock(kind="math_block", text="\n".join(math_buf).strip()))
@@ -156,21 +161,44 @@ def parse_markdown_to_structured_doc(
                 in_math = False
             else:
                 in_math = True
-                rest = s[2:].strip() if s.startswith("$$") else ""
+                rest = s[2:].strip()
                 if rest:
                     math_buf.append(rest)
             continue
         if in_math:
-            if s.endswith("$$") or s == r"\]":
-                tail = s[:-2].strip() if s.endswith("$$") else ""
+            m_dd_end = re.fullmatch(r"(.*?)\$\$[.,;:]?", s)
+            m_br_end = re.fullmatch(r"(.*?)\\\][.,;:]?", s)
+            if m_dd_end or m_br_end:
+                tail = (m_dd_end.group(1) if m_dd_end else m_br_end.group(1)).strip()
                 if tail:
                     math_buf.append(tail)
                 ensure_section().blocks.append(DocumentBlock(kind="math_block", text="\n".join(math_buf).strip()))
                 math_buf.clear()
                 in_math = False
+                continue
+            # Defensive recovery: if an LLM forgets the closing $$ / \], never swallow subsequent
+            # Markdown headings, code fences, tables, blockquotes, or prose lists into a giant math_block.
+            looks_like_markdown_exit = bool(
+                re.match(r"^(?:#{1,6}\s+\S|```|>\s+\S|[-*•]\s+\S|\d+[\.\)]\s+\S|\|.+\|$|-{3,}$|\*{3,}$)", s)
+            )
+            if looks_like_markdown_exit:
+                recovered = "\n".join(math_buf).strip()
+                math_buf.clear()
+                in_math = False
+                if recovered:
+                    # Emit unclosed math line cleanly so KaTeX renders it without swallowing the document
+                    is_single_expr = (
+                        "\n" not in recovered
+                        and not re.search(r"(?:^|\s)#{1,6}\s|\$", recovered)
+                        and len(recovered) <= 220
+                    )
+                    ensure_section().blocks.append(
+                        DocumentBlock(kind="math_block" if is_single_expr else "paragraph", text=recovered)
+                    )
+                # Fall through and parse the current Markdown line normally!
             else:
                 math_buf.append(raw_line)
-            continue
+                continue
 
         # Markdown table lines
         if s.startswith("|") and s.endswith("|") and "|" in s[1:-1]:
@@ -191,8 +219,8 @@ def parse_markdown_to_structured_doc(
             ensure_section().blocks.append(DocumentBlock(kind="divider"))
             continue
 
-        # Headings (# .. ####)
-        m_h = re.match(r"^(#{1,4})\s+(.+)$", s)
+        # Headings (# .. ######)
+        m_h = re.match(r"^(#{1,6})\s+(.+)$", s)
         if m_h:
             flush_non_text_buffers()
             level = len(m_h.group(1))

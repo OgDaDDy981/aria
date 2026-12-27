@@ -1,5 +1,5 @@
 """
-ARIA — Global Configuration (v5.0)
+ARIA — Global Configuration (v7.1.0)
 Centralizes paths, bounded storage policies, hardware performance profiles,
 and security boundaries for local-first desktop execution.
 """
@@ -142,6 +142,7 @@ LOGS_DIR = APP_DATA_DIR / "logs"
 TEMP_DIR = APP_DATA_DIR / "temp"
 SCREENSHOT_TEMP_DIR = TEMP_DIR / "screenshots"
 ARTIFACTS_DIR = APP_DATA_DIR / "artifacts"
+WEB_IMAGES_DIR = ARTIFACTS_DIR / "web_images"
 CACHE_DIR = APP_DATA_DIR / "cache"
 BROWSER_PROFILE_DIR = APP_DATA_DIR / "browser_profile"
 VOICE_MODELS_DIR = APP_DATA_DIR / "voice_models"
@@ -159,6 +160,7 @@ for _d in (
     TEMP_DIR,
     SCREENSHOT_TEMP_DIR,
     ARTIFACTS_DIR,
+    WEB_IMAGES_DIR,
     CACHE_DIR,
     BROWSER_PROFILE_DIR,
     VOICE_MODELS_DIR,
@@ -186,43 +188,72 @@ ALLOWED_USER_ROOTS = [
     TEMP_DIR,
 ]
 
-BLOCKED_PATHS = [
-    "C:\\Windows",
-    "C:\\Program Files",
-    "C:\\Program Files (x86)",
-    "C:\\ProgramData",
-    "C:\\$Recycle.Bin",
-    "C:\\System Volume Information",
-    "C:\\Recovery",
-    "C:\\Boot",
-]
+_WINDIR = os.path.normpath(os.environ.get("WINDIR") or os.environ.get("SYSTEMROOT") or r"C:\Windows").rstrip("\\")
+_SYSTEM_DRIVE = os.path.normpath(os.environ.get("SYSTEMDRIVE") or (_WINDIR[:2] if len(_WINDIR) >= 2 and _WINDIR[1] == ":" else "C:")).rstrip("\\")
+_PROGRAM_FILES = os.path.normpath(os.environ.get("PROGRAMFILES") or rf"{_SYSTEM_DRIVE}\Program Files").rstrip("\\")
+_PROGRAM_FILES_X86 = os.path.normpath(os.environ.get("PROGRAMFILES(X86)") or rf"{_SYSTEM_DRIVE}\Program Files (x86)").rstrip("\\")
+_PROGRAM_DATA = os.path.normpath(os.environ.get("PROGRAMDATA") or rf"{_SYSTEM_DRIVE}\ProgramData").rstrip("\\")
+
+BLOCKED_PATHS = list(dict.fromkeys([
+    _WINDIR,
+    _PROGRAM_FILES,
+    _PROGRAM_FILES_X86,
+    _PROGRAM_DATA,
+    rf"{_SYSTEM_DRIVE}\$Recycle.Bin",
+    rf"{_SYSTEM_DRIVE}\System Volume Information",
+    rf"{_SYSTEM_DRIVE}\Recovery",
+    rf"{_SYSTEM_DRIVE}\Boot",
+    os.path.normpath(str(DB_FILE)).rstrip("\\"),
+    os.path.normpath(str(DB_FILE) + "-wal").rstrip("\\"),
+    os.path.normpath(str(DB_FILE) + "-shm").rstrip("\\"),
+    os.path.normpath(str(DB_FILE) + ".bak").rstrip("\\"),
+    os.path.normpath(str(ROLLBACK_DIR)).rstrip("\\"),
+    os.path.normpath(str(BROWSER_PROFILE_DIR)).rstrip("\\"),
+]))
 
 BLOCKED_PATH_PATTERNS = [
-    "\\System32\\",
-    "\\SysWOW64\\",
-    "\\WinSxS\\",
-    "\\.ssh\\",
-    "\\.aws\\",
-    "\\.gnupg\\",
-    "\\.azure\\",
-    "\\.kube\\",
+    "\\System32",
+    "\\SysWOW64",
+    "\\WinSxS",
+    "\\.ssh",
+    "\\.aws",
+    "\\.gnupg",
+    "\\.azure",
+    "\\.kube",
+    "\\.aria\\browser_profile",
     "\\AppData\\Local\\Microsoft\\Credentials",
     "\\AppData\\Roaming\\Microsoft\\Protect",
+    "\\Google\\Chrome\\User Data\\Default\\Login Data",
+    "\\Google\\Chrome\\User Data\\Default\\Cookies",
+    "\\Google\\Chrome\\User Data\\Local State",
+    "\\Microsoft\\Edge\\User Data\\Default\\Login Data",
+    "\\Microsoft\\Edge\\User Data\\Default\\Cookies",
+    "\\Microsoft\\Edge\\User Data\\Local State",
+    "\\Mozilla\\Firefox\\Profiles",
+    "\\id_rsa",
+    "\\id_ed25519",
+    "\\service-account.json",
 ]
 
 # Applications permitted for direct desktop launching without elevation
 ALLOWED_COMMANDS = [
-    "notepad.exe", "notepad", "mspaint.exe", "mspaint",
+    "notepad.exe", "notepad", "mspaint.exe", "mspaint", "write.exe", "wordpad",
     "calc.exe", "calc", "calculator", "calculator.exe", "calculatorapp.exe", "explorer.exe", "explorer",
-    "python", "python3", "code", "code.exe",
-    "taskmgr.exe", "taskmgr", "wt.exe", "wt",
-    "chrome.exe", "chrome", "msedge.exe", "msedge",
-    "firefox.exe", "firefox", "brave.exe", "brave",
+    "control.exe", "control", "control panel", "settings", "systemsettings.exe", "systemsettings",
+    "snippingtool.exe", "snippingtool", "snipping tool", "devmgmt.msc", "device manager", "recycle bin",
+    "photos", "clock", "alarms", "timer", "camera", "store", "microsoft store", "windows security", "defender",
+    "personalization", "personalizer", "wallpaper", "wallpaper settings", "sticky notes",
+    "code", "code.exe", "vscode", "vs code",
+    "taskmgr.exe", "taskmgr", "task manager",
+    "chrome.exe", "chrome", "msedge.exe", "msedge", "edge", "google chrome", "microsoft edge",
+    "firefox.exe", "firefox", "brave.exe", "brave", "opera.exe", "opera",
     "winword.exe", "excel.exe", "powerpnt.exe", "winword", "excel", "powerpnt",
-    "spotify.exe", "spotify", "vlc.exe", "vlc",
-    "git", "git.exe", "node", "node.exe",
-    "discord.exe", "discord", "slack.exe", "slack",
+    "onenote.exe", "onenote", "outlook.exe", "outlook", "teams.exe", "teams", "zoom.exe", "zoom",
+    "spotify.exe", "spotify", "vlc.exe", "vlc", "obs64.exe", "obs",
+    "postman.exe", "postman", "figma.exe", "figma",
+    "discord.exe", "discord", "slack.exe", "slack", "steam.exe", "steam",
     "telegram.exe", "telegram", "whatsapp.exe", "whatsapp",
+    "winrar.exe", "winrar", "7zfm.exe", "7-zip",
 ]
 
 BLOCKED_COMMANDS = [
@@ -241,11 +272,12 @@ OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 DEFAULT_MODEL = "qwen3.5:4b"
 DEFAULT_FALLBACK_MODEL = "qwen3.5:2b"
 DEFAULT_VISION_MODEL = "qwen3.5:4b"
+OPTIONAL_LARGE_MODEL = "qwen3.5:9b-text"
 
 SUPPORTED_PROVIDERS = {
     "ollama": {
         "name": "Ollama (Local Offline AI)",
-        "models": [DEFAULT_MODEL, DEFAULT_FALLBACK_MODEL],
+        "models": [DEFAULT_MODEL, OPTIONAL_LARGE_MODEL, DEFAULT_FALLBACK_MODEL],
         "default_model": DEFAULT_MODEL,
         "default_vision_model": DEFAULT_VISION_MODEL,
         "base_url": OLLAMA_BASE_URL,
@@ -272,7 +304,7 @@ PERFORMANCE_PROFILES = {
         "prefer_fallback_model": False,
         "num_ctx": 4096,
         "max_auto_ctx": 8192,
-        "max_tokens": 2048,
+        "max_tokens": 3072,
         "think": False,
         "complex_think": False,
         "keep_alive": "5m",
@@ -308,7 +340,7 @@ AUTONOMY_LEVEL = "medium"   # "low" | "medium" | "high"
 # ─── Desktop Application Settings ──────────────────────────────────────────────
 APP_NAME = "ARIA"
 APP_SUBTITLE = "Autonomous Responsive Intelligent Agent"
-APP_VERSION = "3.0.0"
+APP_VERSION = "7.1.0"
 WINDOW_WIDTH = 1280
 WINDOW_HEIGHT = 820
 MIN_WINDOW_WIDTH = 980

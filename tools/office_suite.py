@@ -11,9 +11,11 @@ and absence of placeholders/ellipses before returning success.
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import re
+import shutil
 import time
 import winreg
 from pathlib import Path
@@ -28,9 +30,206 @@ from core.document_schema import (
     strip_inline_markdown,
 )
 from memory.logger import logger
+import safety.security as _sec_mod
 from safety.security import Sandbox, SideEffectCategory
 from tools.registry import ToolResult
 from tools.window_patterns import find_window_by_pattern, force_activate_window
+
+_SAFE_EXCEL_FORMULA_RE = re.compile(
+    r"^=\s*(?:SUM|AVERAGE|MIN|MAX|COUNT|COUNTA|IF|ROUND|MEDIAN|STDEV|STDEV\.S|STDEV\.P|PERCENTAGE)\s*\([^|!;\[\]{}]*\)$",
+    re.IGNORECASE,
+)
+_SAFE_EXCEL_ARITH_RE = re.compile(
+    r"^=\s*[\dA-Za-z$:\.\+\-\*/\(\),\s]+$",
+)
+_DANGEROUS_EXCEL_TOKENS_RE = re.compile(
+    r"\b(?:CMD|WEBSERVICE|HYPERLINK|IMPORTXML|IMPORTHTML|IMPORTRANGE|IMPORTDATA|SHELL|EXEC|MSEXCEL|POWERSHELL|CALL|REGISTER|DDE)\b",
+    re.IGNORECASE,
+)
+_PDF_LATIN1_REPLACEMENTS = (
+    ("₹", "Rs. "),
+    ("€", "EUR "),
+    ("£", "GBP "),
+    ("→", "->"),
+    ("←", "<-"),
+    ("↔", "<->"),
+    ("⇒", "=>"),
+    ("≥", ">="),
+    ("≤", "<="),
+    ("≠", "!="),
+    ("≈", "~="),
+    ("×", "x"),
+    ("÷", "/"),
+    ("±", "+/-"),
+    ("—", "--"),
+    ("–", "-"),
+    ("…", "..."),
+    ("•", "*"),
+    ("“", '"'),
+    ("”", '"'),
+    ("‘", "'"),
+    ("’", "'"),
+)
+
+
+_PDF_UNICODE_FONTS_CACHE: tuple[str, str, str, str, str] | None = None
+_DEVANAGARI_INDIC_RUN_RE = re.compile(r"([\u0900-\u0DFF\u200C\u200D]+)")
+_EXCEL_CURRENCY_MAP = {
+    "₹": '"₹"#,##0.00',
+    "$": '"$"#,##0.00',
+    "€": '"€"#,##0.00',
+    "£": '"£"#,##0.00',
+}
+
+
+def _register_pdf_unicode_fonts() -> tuple[str, str, str, str, str]:
+    """Register Unicode TrueType fonts (Latin/Greek/Math/INR + Devanagari/Hindi) once for ReportLab."""
+    global _PDF_UNICODE_FONTS_CACHE
+    if _PDF_UNICODE_FONTS_CACHE is not None:
+        return _PDF_UNICODE_FONTS_CACHE
+    base, bold, italic, indic, mono = "Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "", "Courier"
+    try:
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.ttfonts import TTFont
+
+        win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+        linux_fonts = Path("/usr/share/fonts")
+
+        def _find_font(*names: str) -> Path | None:
+            for nm in names:
+                p = win_fonts / nm
+                if p.is_file():
+                    return p
+            if linux_fonts.is_dir():
+                for nm in names:
+                    for match in linux_fonts.rglob(nm):
+                        if match.is_file():
+                            return match
+            return None
+
+        sans_reg = _find_font("segoeui.ttf", "arial.ttf", "DejaVuSans.ttf")
+        sans_bld = _find_font("segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf")
+        sans_ita = _find_font("segoeuii.ttf", "ariali.ttf", "DejaVuSans-Oblique.ttf")
+        sans_bi = _find_font("segoeuiz.ttf", "arialbi.ttf", "DejaVuSans-BoldOblique.ttf")
+        if sans_reg is not None:
+            pdfmetrics.registerFont(TTFont("AriaSans", str(sans_reg)))
+            base = "AriaSans"
+            if sans_bld is not None:
+                pdfmetrics.registerFont(TTFont("AriaSans-Bold", str(sans_bld)))
+                bold = "AriaSans-Bold"
+            else:
+                bold = base
+            if sans_ita is not None:
+                pdfmetrics.registerFont(TTFont("AriaSans-Italic", str(sans_ita)))
+                italic = "AriaSans-Italic"
+            else:
+                italic = base
+            bi_name = bold
+            if sans_bi is not None:
+                pdfmetrics.registerFont(TTFont("AriaSans-BoldItalic", str(sans_bi)))
+                bi_name = "AriaSans-BoldItalic"
+            pdfmetrics.registerFontFamily(
+                "AriaSans", normal="AriaSans", bold=bold, italic=italic, boldItalic=bi_name
+            )
+
+        indic_p = _find_font("Nirmala.ttc", "Nirmala.ttf", "mangal.ttf", "arialuni.ttf", "NotoSansDevanagari-Regular.ttf")
+        if indic_p is not None:
+            sub_idx = 0 if indic_p.suffix.lower() == ".ttc" else None
+            if sub_idx is not None:
+                pdfmetrics.registerFont(TTFont("AriaIndic", str(indic_p), subfontIndex=sub_idx))
+            else:
+                pdfmetrics.registerFont(TTFont("AriaIndic", str(indic_p)))
+            indic = "AriaIndic"
+            if base == "Helvetica":
+                base = bold = italic = "AriaIndic"
+
+        mono_p = _find_font("consola.ttf", "DejaVuSansMono.ttf")
+        if mono_p is not None:
+            pdfmetrics.registerFont(TTFont("AriaMono", str(mono_p)))
+            mono = "AriaMono"
+    except Exception as exc:
+        logger.debug(f"Unicode PDF font registration fallback to core Type1 fonts: {exc}", "OFFICE")
+    _PDF_UNICODE_FONTS_CACHE = (base, bold, italic, indic, mono)
+    return _PDF_UNICODE_FONTS_CACHE
+
+
+def _transliterate_for_helvetica(text: str) -> str:
+    s = str(text or "")
+    for src, dst in _PDF_LATIN1_REPLACEMENTS:
+        s = s.replace(src, dst)
+    # Replace remaining non-Latin-1 glyphs gracefully so Helvetica never renders black squares.
+    return s.encode("latin-1", errors="replace").decode("latin-1")
+
+
+def _extract_excel_currency_format(raw_val: str) -> str:
+    s = str(raw_val or "").strip()
+    for sym, fmt in _EXCEL_CURRENCY_MAP.items():
+        if sym in s and re.fullmatch(r"-?[₹$€£\s\d,]+(?:\.\d+)?", s):
+            return fmt
+    return ""
+
+
+def _sanitize_excel_cell_value(raw_val: str) -> tuple[Any, bool]:
+    stripped = raw_val.strip()
+    # Preserve leading-zero identifiers (ZIP codes, phone prefixes, roll numbers like "00123")
+    if re.fullmatch(r"0\d+", stripped):
+        return raw_val, False
+    clean_num = stripped.replace(",", "").replace("$", "").replace("₹", "").replace("€", "").replace("£", "").strip()
+    if re.fullmatch(r"-?\d+", clean_num):
+        return int(clean_num), False
+    if re.fullmatch(r"-?\d+\.\d+", clean_num):
+        return float(clean_num), False
+    if stripped.startswith("="):
+        is_dangerous = bool(_DANGEROUS_EXCEL_TOKENS_RE.search(stripped)) or ("|" in stripped) or ("!" in stripped)
+        is_whitelisted_fn = bool(_SAFE_EXCEL_FORMULA_RE.fullmatch(stripped))
+        is_simple_arith = (
+            bool(_SAFE_EXCEL_ARITH_RE.fullmatch(stripped))
+            and not re.search(r"[A-Za-z_][A-Za-z0-9_\.]*\s*\(", stripped)
+        )
+        if not is_dangerous and (is_whitelisted_fn or is_simple_arith):
+            return stripped, True
+        return "'" + stripped, False
+    if stripped.startswith(("+", "-", "@")):
+        return "'" + stripped, False
+    return raw_val, False
+
+
+def _restore_or_unlink(path: Path, existed_before: bool, backup_path: str) -> None:
+    if existed_before and backup_path and Path(backup_path).is_file():
+        try:
+            shutil.copy2(backup_path, path)
+            return
+        except Exception:
+            pass
+    if not existed_before:
+        path.unlink(missing_ok=True)
+
+
+def _is_dark_rgb(rgb: tuple[int, int, int]) -> bool:
+    r, g, b = rgb
+    return (0.299 * r + 0.587 * g + 0.114 * b) < 128.0
+
+
+def _slide_bg_is_dark(slide: Any) -> bool:
+    try:
+        bg = slide.background
+        if bg and bg.fill and bg.fill.type == 1:
+            col = bg.fill.fore_color.rgb
+            if col is not None:
+                return _is_dark_rgb((int(col[0]), int(col[1]), int(col[2])))
+    except Exception:
+        pass
+    try:
+        for sh in slide.shapes:
+            if sh.shape_type == 1 and sh.width >= 9000000 and sh.height >= 5000000:
+                if sh.fill and sh.fill.type == 1:
+                    col = sh.fill.fore_color.rgb
+                    if col is not None:
+                        return _is_dark_rgb((int(col[0]), int(col[1]), int(col[2])))
+                break
+    except Exception:
+        pass
+    return False
 
 
 class OfficeSuiteTool:
@@ -48,7 +247,7 @@ class OfficeSuiteTool:
     }
     PARAMETERS_SCHEMA = {
         "type": "object",
-        "required": ["doc_type", "filename"],
+        "required": ["doc_type"],
         "properties": {
             "doc_type": {"type": "string", "enum": ["docx", "xlsx", "pptx", "pdf"]},
             "filename": {"type": "string"},
@@ -58,9 +257,15 @@ class OfficeSuiteTool:
             "content": {"type": "string", "description": "Document Markdown/table/slide content."},
             "theme": {"type": "string"},
             "template_path": {"type": "string"},
+            "template_id": {"type": "string"},
             "template_name": {"type": "string"},
             "template_vars": {"type": "object"},
             "section_title": {"type": "string"},
+            "target_section": {"type": "string"},
+            "style": {"type": "string"},
+            "topic": {"type": "string"},
+            "command": {"type": "string"},
+            "add_chart": {"type": "boolean"},
             "font_family": {"type": "string"},
             "font_size_pt": {"type": "number"},
             "pdf_engine": {"type": "string", "enum": ["studio", "reportlab"]},
@@ -146,16 +351,63 @@ class OfficeSuiteTool:
             })
         return valid
 
+    def _resolve_validated_path(self, raw_path: str, op: str, default_dir: Path | None = None) -> Path | ToolResult:
+        raw = str(raw_path or "").strip().strip("'\"")
+        if not raw:
+            return ToolResult(success=False, error=f"No path provided for '{op}'.")
+        if raw.startswith(("\\\\", "//")):
+            return ToolResult(success=False, error=f"Network/UNC path rejected for '{op}': {raw}")
+        cand = Path(raw).expanduser()
+        parts = cand.parts
+        if parts and not cand.is_absolute():
+            first = parts[0].lower()
+            alias_map = {
+                "documents": _sec_mod.DOCUMENTS_DIR,
+                "my documents": _sec_mod.DOCUMENTS_DIR,
+                "doc": _sec_mod.DOCUMENTS_DIR,
+                "docs": _sec_mod.DOCUMENTS_DIR,
+                "downloads": _sec_mod.DOWNLOADS_DIR,
+                "my downloads": _sec_mod.DOWNLOADS_DIR,
+                "download": _sec_mod.DOWNLOADS_DIR,
+                "desktop": _sec_mod.DESKTOP_DIR,
+                "my desktop": _sec_mod.DESKTOP_DIR,
+                "workspace": _sec_mod.WORKSPACE_DIR,
+                "artifacts": _sec_mod.ARTIFACTS_DIR,
+            }
+            if first in alias_map:
+                cand = alias_map[first] / Path(*parts[1:])
+        if not cand.is_absolute():
+            cand = (default_dir or DOCUMENTS_DIR) / cand
+        cand_resolved = cand.resolve()
+        ok_raw, reason_raw = self.sandbox.validate_path(str(cand_resolved), op)
+        if not ok_raw:
+            return ToolResult(success=False, error=reason_raw)
+        resolved = self.sandbox.resolve_safe_path(str(cand_resolved), default_dir=default_dir)
+        ok_fin, reason_fin = self.sandbox.validate_path(str(resolved), op)
+        if not ok_fin:
+            return ToolResult(success=False, error=reason_fin)
+        return resolved
+
     def execute(self, params: dict[str, Any]) -> ToolResult:
+        params = dict(params or {})
         doc_type = str(params.get("doc_type", "docx")).lower().strip()
         filename = str(params.get("filename", "")).strip()
         if filename:
             ext = Path(filename).suffix.lower()
-            if ext in (".docx", ".doc"):
+            if ext == ".doc":
                 doc_type = "docx"
-            elif ext in (".xlsx", ".xls"):
+                params["filename"] = str(Path(filename).with_suffix(".docx"))
+            elif ext == ".docx":
+                doc_type = "docx"
+            elif ext == ".xls":
                 doc_type = "xlsx"
-            elif ext in (".pptx", ".ppt"):
+                params["filename"] = str(Path(filename).with_suffix(".xlsx"))
+            elif ext == ".xlsx":
+                doc_type = "xlsx"
+            elif ext == ".ppt":
+                doc_type = "pptx"
+                params["filename"] = str(Path(filename).with_suffix(".pptx"))
+            elif ext == ".pptx":
                 doc_type = "pptx"
             elif ext == ".pdf":
                 doc_type = "pdf"
@@ -311,7 +563,9 @@ class OfficeSuiteTool:
         filename = str(params.get("filename") or "document.docx").strip()
         if not filename.lower().endswith(".docx"):
             filename += ".docx"
-        path = self.sandbox.resolve_safe_path(filename, default_dir=DOCUMENTS_DIR)
+        path = self._resolve_validated_path(filename, "write", default_dir=DOCUMENTS_DIR)
+        if isinstance(path, ToolResult):
+            return path
         if not path.is_file():
             return ToolResult(success=False, error=f"Word document '{path.name}' not found.")
         sec_title = str(params.get("section_title") or params.get("target_section") or "").strip()
@@ -342,6 +596,7 @@ class OfficeSuiteTool:
         base_size_pt: float = 10.5,
         base_color: Any = None,
         bold_default: bool = False,
+        italic_default: bool = False,
         font_name: str = "Segoe UI",
     ) -> None:
         from core.doc_formatting import render_rich_runs_docx
@@ -353,6 +608,7 @@ class OfficeSuiteTool:
             base_color=base_color,
             font_name=font_name,
             bold_default=bold_default,
+            italic_default=italic_default,
         )
 
     def _render_structured_to_docx(
@@ -610,7 +866,9 @@ class OfficeSuiteTool:
                     data={"validation_status": "REJECTED", "issues": val.detected_issues},
                 )
 
-        path = self.sandbox.resolve_safe_path(filename, default_dir=DOCUMENTS_DIR)
+        path = self._resolve_validated_path(filename, "write", default_dir=DOCUMENTS_DIR)
+        if isinstance(path, ToolResult):
+            return path
         path.parent.mkdir(parents=True, exist_ok=True)
         theme_name = str(params.get("theme") or "university_technical_report").strip()
         design_dna = (tpl_bp or {}).get("design_dna") if tpl_bp else None
@@ -621,7 +879,9 @@ class OfficeSuiteTool:
         valid_imgs = self._resolve_images_with_web_fallback(params, target_w=1200, target_h=750, core_subject=sdoc.title)
         eq_temp_imgs: list[dict[str, Any]] = []
 
-        from safety.rollback import snapshot_before_overwrite
+        from safety.rollback import make_rollback_backup, snapshot_before_overwrite
+        existed_before = path.exists()
+        backup_path = make_rollback_backup(path) if existed_before else ""
         snapshot_before_overwrite(
             path,
             op_type="append" if append else "overwrite",
@@ -736,7 +996,7 @@ class OfficeSuiteTool:
         min_words = 6 if used_template else 20
         if not qa_ok or bad_post or word_count < min_words:
             if not append:
-                path.unlink(missing_ok=True)
+                _restore_or_unlink(path, existed_before, backup_path)
             err_detail = "; ".join(qa_issues) if not qa_ok else (post_reason or f"word count too low ({word_count})")
             return ToolResult(
                 success=False,
@@ -789,6 +1049,12 @@ class OfficeSuiteTool:
             import win32com.client
 
             pythoncom.CoInitialize()
+            word = None
+            doc = None
+            doc_created = False
+            word_owned = False
+            save_ok = False
+            save_err = ""
             try:
                 try:
                     word = win32com.client.GetActiveObject("Word.Application")
@@ -800,6 +1066,7 @@ class OfficeSuiteTool:
                     )
                 if word.Documents.Count < 1:
                     doc = word.Documents.Add()
+                    doc_created = True
                 else:
                     doc = word.ActiveDocument
                 word.Visible = True
@@ -825,30 +1092,73 @@ class OfficeSuiteTool:
                             for idx, it in enumerate(blk.items, 1):
                                 prefix = "• " if blk.kind == "bullet_list" else f"{idx}. "
                                 rng.InsertAfter(prefix + strip_inline_markdown(it) + "\r")
+                                rng.Style = "Normal"
                                 rng.Collapse(0)
                         elif blk.kind == "table" and blk.rows:
                             for row in blk.rows:
                                 rng.InsertAfter(" | ".join(strip_inline_markdown(c) for c in row) + "\r")
+                                rng.Style = "Normal"
                                 rng.Collapse(0)
 
                 full_text = str(doc.Content.Text or "").strip()
                 wc = len(full_text.split())
                 if wc < 20:
-                    return ToolResult(success=False, error="COM verification failed: active Word document has insufficient text.")
+                    return ToolResult(success=False, error=f"COM verification failed: active Word document has insufficient text ({wc} words).", verified=False)
 
                 saved_path = str(getattr(doc, "FullName", "") or "")
+                try:
+                    if saved_path or callable(getattr(doc, "Save", None)):
+                        doc.Save()
+                        save_ok = True
+                    else:
+                        save_err = "Active Word document has no saved file path or Save() method."
+                except Exception as s_exc:
+                    save_ok = False
+                    save_err = str(s_exc)
+
+                if not save_ok:
+                    return ToolResult(
+                        success=True,
+                        output=f"Inserted {wc} words into open Word document '{doc.Name}', but save could not be verified: {save_err}",
+                        data={
+                            "filename": doc.Name,
+                            "file_path": saved_path,
+                            "word_count": wc,
+                            "saved": False,
+                            "save_error": save_err,
+                            "app_opened": True,
+                            "validation_status": "UNVERIFIED_SAVE",
+                            "source_role": "modified_artifact",
+                        },
+                        verified=False,
+                        verification_summary=f"Text inserted ({wc} words) but doc.Save() failed/unverified: {save_err}",
+                        source_role="modified_artifact",
+                    )
+
                 return ToolResult(
                     success=True,
-                    output=f"Inserted {wc} words into open Word document '{doc.Name}'.",
-                    data={"filename": doc.Name, "file_path": saved_path, "word_count": wc, "app_opened": True, "validation_status": "PASSED", "source_role": "modified_artifact"},
+                    output=f"Inserted {wc} words and saved open Word document '{doc.Name}'.",
+                    data={"filename": doc.Name, "file_path": saved_path, "word_count": wc, "saved": True, "app_opened": True, "validation_status": "PASSED", "source_role": "modified_artifact"},
                     verified=True,
-                    verification_summary=f"Verified {wc} words inside active Microsoft Word document '{doc.Name}'.",
+                    verification_summary=f"Saved and verified {wc} words inside active Microsoft Word document '{doc.Name}'.",
                     source_role="modified_artifact",
                 )
             finally:
+                try:
+                    if doc_created and not save_ok and doc is not None:
+                        doc.Close(SaveChanges=False)
+                except Exception:
+                    pass
+                try:
+                    if word_owned and word is not None:
+                        word.Quit()
+                except Exception:
+                    pass
+                doc = None
+                word = None
                 pythoncom.CoUninitialize()
         except Exception as e:
-            return ToolResult(success=False, error=f"Word COM edit failed: {e}")
+            return ToolResult(success=False, error=f"Word COM edit failed: {e}", verified=False)
 
     # ── Excel (.xlsx) ─────────────────────────────────────────────────────────
 
@@ -884,8 +1194,14 @@ class OfficeSuiteTool:
         rows_data: list[list[Any]] = []
         if isinstance(rows_input, list) and rows_input:
             rows_data = [list(r) for r in rows_input if isinstance(r, (list, tuple))]
-            # Validate rows against placeholders
-            flat_cells = " ".join(str(c) for r in rows_data for c in r if c is not None)
+            # Allow legitimate "TBD"/"TODO" status cells while still rejecting placeholder sheets
+            non_status_cells = [
+                str(c).strip()
+                for r in rows_data
+                for c in r
+                if c is not None and str(c).strip() and str(c).strip().upper() not in ("TBD", "TODO", "N/A", "NONE", "PENDING")
+            ]
+            flat_cells = " ".join(non_status_cells)
             bad_ph, ph_reason = ContentValidator.is_placeholder(flat_cells)
             if bad_ph:
                 return ToolResult(success=False, error=f"Rejected Excel rows: {ph_reason}", data={"validation_status": "REJECTED"})
@@ -907,7 +1223,8 @@ class OfficeSuiteTool:
                 elif "\t" in s:
                     rows_data.append([c.strip() for c in s.split("\t")])
                 elif "," in s and not s.startswith("#"):
-                    rows_data.append([c.strip() for c in s.split(",")])
+                    parsed_row = next(csv.reader([s]), [])
+                    rows_data.append([c.strip() for c in parsed_row])
 
         if len(rows_data) < 2:
             return ToolResult(
@@ -916,128 +1233,156 @@ class OfficeSuiteTool:
                 data={"validation_status": "REJECTED"},
             )
 
-        path = self.sandbox.resolve_safe_path(filename, default_dir=DOCUMENTS_DIR)
+        path = self._resolve_validated_path(filename, "write", default_dir=DOCUMENTS_DIR)
+        if isinstance(path, ToolResult):
+            return path
         path.parent.mkdir(parents=True, exist_ok=True)
 
         wb = Workbook()
-        ws = wb.active
-        ws.title = re.sub(r'[\\/*?:\[\]]', "", title)[:30] or "Sheet1"
+        try:
+            ws = wb.active
+            ws.title = re.sub(r'[\\/*?:\[\]]', "", title)[:30] or "Sheet1"
 
-        header_fill = PatternFill(start_color="202420", end_color="202420", fill_type="solid")
-        header_font = Font(name="Segoe UI", size=10.5, bold=True, color="E9E5DB")
-        zebra_fill = PatternFill(start_color="F5F3EE", end_color="F5F3EE", fill_type="solid")
-        white_fill = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid")
-        total_fill = PatternFill(start_color="EAE4D7", end_color="EAE4D7", fill_type="solid")
-        regular_font = Font(name="Segoe UI", size=10, color="141614")
-        bold_font = Font(name="Segoe UI", size=10, bold=True, color="141614")
-        thin_border = Border(
-            left=Side(style="thin", color="D4D0C8"),
-            right=Side(style="thin", color="D4D0C8"),
-            top=Side(style="thin", color="D4D0C8"),
-            bottom=Side(style="thin", color="D4D0C8"),
-        )
+            header_fill = PatternFill(start_color="202420", end_color="202420", fill_type="solid")
+            header_font = Font(name="Segoe UI", size=10.5, bold=True, color="E9E5DB")
+            zebra_fill = PatternFill(start_color="F5F3EE", end_color="F5F3EE", fill_type="solid")
+            white_fill = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid")
+            total_fill = PatternFill(start_color="EAE4D7", end_color="EAE4D7", fill_type="solid")
+            regular_font = Font(name="Segoe UI", size=10, color="141614")
+            bold_font = Font(name="Segoe UI", size=10, bold=True, color="141614")
+            thin_border = Border(
+                left=Side(style="thin", color="D4D0C8"),
+                right=Side(style="thin", color="D4D0C8"),
+                top=Side(style="thin", color="D4D0C8"),
+                bottom=Side(style="thin", color="D4D0C8"),
+            )
 
-        formula_count = 0
-        numeric_cols: dict[int, int] = {}
+            def _is_summary_row(row_vals: list[Any]) -> bool:
+                if not row_vals:
+                    return False
+                first_lbl = str(row_vals[0] or "").strip().lower()
+                has_sum_lbl = bool(re.search(r"\b(?:total|grand\s+total|subtotal|sum|average|avg)\b", first_lbl))
+                has_formula = any(isinstance(c, str) and c.strip().startswith("=") for c in row_vals)
+                return has_sum_lbl and has_formula
 
-        for r_idx, row in enumerate(rows_data, start=1):
-            is_header = r_idx == 1
-            row_has_formula = any(isinstance(c, str) and c.strip().startswith("=") for c in row)
-            fill = header_fill if is_header else (total_fill if row_has_formula else (zebra_fill if r_idx % 2 == 0 else white_fill))
-            font = header_font if is_header else (bold_font if row_has_formula else regular_font)
+            formula_count = 0
+            numeric_cols: dict[int, int] = {}
 
-            for c_idx, raw_val in enumerate(row, start=1):
-                cell = ws.cell(row=r_idx, column=c_idx)
-                val: Any = raw_val
-                if not is_header and isinstance(raw_val, str):
-                    stripped = raw_val.strip()
-                    if stripped.startswith("="):
-                        val = stripped
-                        formula_count += 1
-                    else:
-                        clean_num = stripped.replace(",", "").replace("$", "").replace("₹", "").strip()
-                        if re.fullmatch(r"-?\d+", clean_num):
-                            val = int(clean_num)
-                        elif re.fullmatch(r"-?\d+\.\d+", clean_num):
-                            val = float(clean_num)
-                if not is_header and isinstance(val, (int, float)):
-                    numeric_cols[c_idx] = numeric_cols.get(c_idx, 0) + 1
+            for r_idx, row in enumerate(rows_data, start=1):
+                is_header = r_idx == 1
+                row_is_total = (not is_header) and _is_summary_row(row)
+                fill = header_fill if is_header else (total_fill if row_is_total else (zebra_fill if r_idx % 2 == 0 else white_fill))
+                font = header_font if is_header else (bold_font if row_is_total else regular_font)
 
-                cell.value = val
-                cell.font = font
-                cell.fill = fill
-                cell.border = thin_border
-                is_num = isinstance(val, (int, float)) or (isinstance(val, str) and val.startswith("="))
-                cell.alignment = Alignment(
-                    horizontal="center" if is_header else ("right" if is_num else "left"),
-                    vertical="center",
-                    wrap_text=True,
-                )
+                for c_idx, raw_val in enumerate(row, start=1):
+                    cell = ws.cell(row=r_idx, column=c_idx)
+                    val: Any = raw_val
+                    is_formula_cell = False
+                    curr_fmt = ""
+                    if not is_header and isinstance(raw_val, str):
+                        curr_fmt = _extract_excel_currency_format(raw_val)
+                        val, is_formula_cell = _sanitize_excel_cell_value(raw_val)
+                        if is_formula_cell:
+                            formula_count += 1
+                    elif is_header and isinstance(raw_val, str) and raw_val.strip().startswith(("=", "+", "-", "@")):
+                        val = "'" + raw_val.strip()
+                    if not is_header and isinstance(val, (int, float)):
+                        numeric_cols[c_idx] = numeric_cols.get(c_idx, 0) + 1
 
-        ws.freeze_panes = "A2"
+                    cell.value = val
+                    if curr_fmt and isinstance(val, (int, float)):
+                        cell.number_format = curr_fmt
+                    cell.font = font
+                    cell.fill = fill
+                    cell.border = thin_border
+                    is_num = isinstance(val, (int, float)) or is_formula_cell
+                    cell.alignment = Alignment(
+                        horizontal="center" if is_header else ("right" if is_num else "left"),
+                        vertical="center",
+                        wrap_text=True,
+                    )
 
-        for col in ws.columns:
-            max_len = 0
-            col_letter = get_column_letter(col[0].column)
-            for cell in col:
-                s_val = str(cell.value or "")
-                if s_val.startswith("="):
-                    s_val = "123,456.00"
-                max_len = max(max_len, len(s_val))
-            ws.column_dimensions[col_letter].width = min(max(max_len + 4, 12), 42)
+            ws.freeze_panes = "A2"
 
-        if chart_cfg or (params.get("add_chart") and numeric_cols):
-            cfg = chart_cfg if isinstance(chart_cfg, dict) else {}
-            ctype = str(cfg.get("type", "bar")).lower()
-            num_cols = max((len(r) for r in rows_data), default=2)
-            cat_col = int(cfg["cat_col"]) if cfg.get("cat_col") is not None else 1
-            raw_data_col = cfg.get("data_col")
-            default_data_col = max(numeric_cols, key=numeric_cols.get) if numeric_cols else 2
-            data_col = int(raw_data_col) if raw_data_col is not None else default_data_col
-            if cat_col == 0:
-                cat_col = 1
-                if raw_data_col is not None and data_col <= num_cols - 1:
-                    data_col += 1
-            cat_col = max(1, min(cat_col, num_cols))
-            data_col = max(1, min(data_col, num_cols))
-            if data_col == cat_col and numeric_cols:
-                cand_cols = [c for c in numeric_cols if c != cat_col]
-                if cand_cols:
-                    data_col = cand_cols[0]
+            for col in ws.columns:
+                max_len = 0
+                col_letter = get_column_letter(col[0].column)
+                for cell in col:
+                    s_val = str(cell.value or "")
+                    if s_val.startswith("="):
+                        s_val = "123,456.00"
+                    max_len = max(max_len, len(s_val))
+                ws.column_dimensions[col_letter].width = min(max(max_len + 4, 12), 42)
 
-            default_max_r = len(rows_data) - (1 if formula_count else 0)
-            max_r = int(cfg.get("max_row") or default_max_r)
-            max_r = max(2, min(max_r, len(rows_data)))
-            if max_r > 2 and any(isinstance(c, str) and c.strip().startswith("=") for c in rows_data[max_r - 1]):
-                max_r -= 1
+            if chart_cfg or (params.get("add_chart") and numeric_cols):
+                cfg = chart_cfg if isinstance(chart_cfg, dict) else {}
+                ctype = str(cfg.get("type", "bar")).lower()
+                num_cols = max((len(r) for r in rows_data), default=2)
+                cat_col = int(cfg["cat_col"]) if cfg.get("cat_col") is not None else 1
+                raw_data_col = cfg.get("data_col")
+                default_data_col = max(numeric_cols, key=numeric_cols.get) if numeric_cols else 2
+                data_col = int(raw_data_col) if raw_data_col is not None else default_data_col
+                if cat_col == 0:
+                    cat_col = 1
+                    if raw_data_col is not None and int(raw_data_col) in (0, 1):
+                        data_col = min(num_cols, int(raw_data_col) + 1)
+                cat_col = max(1, min(cat_col, num_cols))
+                data_col = max(1, min(data_col, num_cols))
+                if data_col == cat_col and numeric_cols:
+                    cand_cols = [c for c in numeric_cols if c != cat_col]
+                    if cand_cols:
+                        data_col = cand_cols[0]
 
-            chart_obj = {"pie": PieChart, "line": LineChart}.get(ctype, BarChart)()
-            chart_obj.title = str(cfg.get("title") or f"{title} Overview")
-            data_ref = Reference(ws, min_col=data_col, min_row=1, max_row=max_r)
-            cats_ref = Reference(ws, min_col=cat_col, min_row=2, max_row=max_r)
-            chart_obj.add_data(data_ref, titles_from_data=True)
-            chart_obj.set_categories(cats_ref)
-            chart_obj.width = 16
-            chart_obj.height = 10
-            anchor_col = get_column_letter(num_cols + 2)
-            ws.add_chart(chart_obj, f"{anchor_col}2")
+                # Only exclude the trailing row if it is genuinely a Total/Summary row (never drop data rows with per-row formulas!)
+                last_is_summary = len(rows_data) > 2 and _is_summary_row(rows_data[-1])
+                default_max_r = len(rows_data) - (1 if last_is_summary else 0)
+                max_r = int(cfg.get("max_row") or default_max_r)
+                max_r = max(2, min(max_r, len(rows_data)))
+                if max_r > 2 and _is_summary_row(rows_data[max_r - 1]):
+                    max_r -= 1
 
-        from safety.rollback import snapshot_before_overwrite
-        snapshot_before_overwrite(path, op_type="overwrite", detail=f"Overwrote {path.name}")
-        wb.save(str(path))
+                chart_obj = {"pie": PieChart, "line": LineChart}.get(ctype, BarChart)()
+                chart_obj.title = str(cfg.get("title") or f"{title} Overview")
+                data_ref = Reference(ws, min_col=data_col, min_row=1, max_row=max_r)
+                cats_ref = Reference(ws, min_col=cat_col, min_row=2, max_row=max_r)
+                chart_obj.add_data(data_ref, titles_from_data=True)
+                chart_obj.set_categories(cats_ref)
+                chart_obj.width = 16
+                chart_obj.height = 10
+                anchor_col = get_column_letter(num_cols + 2)
+                ws.add_chart(chart_obj, f"{anchor_col}2")
+
+            from safety.rollback import make_rollback_backup, snapshot_before_overwrite
+            existed_before = path.exists()
+            backup_path = make_rollback_backup(path) if existed_before else ""
+            snapshot_before_overwrite(path, op_type="overwrite", detail=f"Overwrote {path.name}")
+            wb.save(str(path))
+        finally:
+            try:
+                wb.close()
+            except Exception:
+                pass
         file_size = path.stat().st_size
 
         verify_wb = load_workbook(str(path), data_only=False)
-        v_ws = verify_wb.active
-        v_formulas = sum(
-            1
-            for row in v_ws.iter_rows(values_only=True)
-            for val in row
-            if isinstance(val, str) and val.startswith("=")
-        )
-        v_charts = len(getattr(v_ws, "_charts", []))
-        if v_ws.max_row < 2:
-            path.unlink(missing_ok=True)
+        try:
+            v_ws = verify_wb.active
+            v_formulas = sum(
+                1
+                for row in v_ws.iter_rows(values_only=True)
+                for val in row
+                if isinstance(val, str) and val.startswith("=")
+            )
+            v_charts = len(getattr(v_ws, "_charts", []))
+            v_max_row = v_ws.max_row
+            v_max_col = v_ws.max_column
+        finally:
+            try:
+                verify_wb.close()
+            except Exception:
+                pass
+        if v_max_row < 2:
+            _restore_or_unlink(path, existed_before, backup_path)
             return ToolResult(success=False, error="Post-save Excel verification failed: fewer than 2 rows.")
 
         app_opened = False
@@ -1047,12 +1392,12 @@ class OfficeSuiteTool:
 
         return ToolResult(
             success=True,
-            output=f"Created and verified Excel workbook '{path.name}' at {path} ({v_ws.max_row} rows, {v_ws.max_column} cols, {v_formulas} formulas, {v_charts} charts, {file_size:,} bytes).",
+            output=f"Created and verified Excel workbook '{path.name}' at {path} ({v_max_row} rows, {v_max_col} cols, {v_formulas} formulas, {v_charts} charts, {file_size:,} bytes).",
             data={
                 "file_path": str(path),
                 "filename": path.name,
-                "rows": v_ws.max_row,
-                "cols": v_ws.max_column,
+                "rows": v_max_row,
+                "cols": v_max_col,
                 "formulas": v_formulas,
                 "charts": v_charts,
                 "size": file_size,
@@ -1063,7 +1408,7 @@ class OfficeSuiteTool:
             },
             verified=True,
             source_role="created_artifact",
-            verification_summary=f"Reopened XLSX on disk: {v_ws.max_row} rows, {v_formulas} formulas, {v_charts} charts.",
+            verification_summary=f"Reopened XLSX on disk: {v_max_row} rows, {v_formulas} formulas, {v_charts} charts.",
         )
 
     # ── PowerPoint (.pptx) ────────────────────────────────────────────────────
@@ -1115,6 +1460,8 @@ class OfficeSuiteTool:
         curr: dict[str, Any] = {"slide_id": "slide_1", "title": "", "points": [], "callouts": [], "display_equations": [], "notes": ""}
         in_math = False
         math_buf: list[str] = []
+        in_code = False
+        code_buf: list[str] = []
         in_notes = False
 
         def _flush_slide() -> None:
@@ -1132,6 +1479,21 @@ class OfficeSuiteTool:
 
         for raw_ln in content.replace("\r\n", "\n").split("\n"):
             s = raw_ln.strip()
+            # Keep fenced code blocks atomic so `##` comments or `---` inside code never shatter slides
+            if s.startswith("```"):
+                in_notes = False
+                if in_code:
+                    code_txt = "\n".join(code_buf).strip("\n")
+                    if code_txt:
+                        curr["points"].append(code_txt)
+                    code_buf.clear()
+                    in_code = False
+                else:
+                    in_code = True
+                continue
+            if in_code:
+                code_buf.append(raw_ln.rstrip())
+                continue
             if s.startswith("$$") or s == r"\[":
                 in_notes = False
                 if not in_math and s.startswith("$$") and s.endswith("$$") and len(s) > 4:
@@ -1226,6 +1588,8 @@ class OfficeSuiteTool:
             else:
                 curr["points"].append(s)
 
+        if in_code and code_buf:
+            curr["points"].append("\n".join(code_buf).strip("\n"))
         if in_math and math_buf:
             curr["display_equations"].append(" ".join(math_buf).strip())
         _flush_slide()
@@ -1446,7 +1810,9 @@ class OfficeSuiteTool:
                     data={"requested_slides": requested_slides, "parsed_content_slides": len(slides_data), "validation_status": "COUNT_MISMATCH"},
                 )
 
-        path = self.sandbox.resolve_safe_path(filename, default_dir=DOCUMENTS_DIR)
+        path = self._resolve_validated_path(filename, "write", default_dir=DOCUMENTS_DIR)
+        if isinstance(path, ToolResult):
+            return path
         path.parent.mkdir(parents=True, exist_ok=True)
         tpl_path, tpl_bp = self._resolve_template_context(params, "pptx")
         tpl_vars = params.get("template_vars") if isinstance(params.get("template_vars"), dict) else {}
@@ -1477,7 +1843,9 @@ class OfficeSuiteTool:
             mins_each = round(float(duration_mins) / float(len(fitted_slides) + 1), 1)
             pacing_note = f"~{mins_each} min"
 
-        from safety.rollback import snapshot_before_overwrite
+        from safety.rollback import make_rollback_backup, snapshot_before_overwrite
+        existed_before = path.exists()
+        backup_path = make_rollback_backup(path) if existed_before else ""
         snapshot_before_overwrite(path, op_type="overwrite", detail=f"Overwrote {path.name}")
 
         def _write_deck(deck_slides: list[dict[str, Any]]) -> None:
@@ -1753,13 +2121,22 @@ class OfficeSuiteTool:
             all_slide_text.extend(texts)
         joined = " ".join(all_slide_text)
         bad_post, post_reason = ContentValidator.is_placeholder(joined)
-        if not qa_ok or bad_post or empty_slides > 0:
-            path.unlink(missing_ok=True)
-            err_msg = "; ".join(qa_issues) if not qa_ok else (post_reason or f"{empty_slides} empty slide(s)")
+        count_mismatch = (
+            requested_slides
+            and isinstance(requested_slides, int)
+            and requested_slides >= 2
+            and total_slides != requested_slides
+        )
+        if not qa_ok or bad_post or empty_slides > 0 or count_mismatch:
+            _restore_or_unlink(path, existed_before, backup_path)
+            if count_mismatch:
+                err_msg = f"slide count mismatch (expected {requested_slides}, generated {total_slides})"
+            else:
+                err_msg = "; ".join(qa_issues) if not qa_ok else (post_reason or f"{empty_slides} empty slide(s)")
             return ToolResult(
                 success=False,
                 error=f"Post-save PPTX verification failed: {err_msg}",
-                data={"validation_status": "FAILED", "qa_issues": qa_issues},
+                data={"validation_status": "FAILED", "qa_issues": qa_issues, "slides": total_slides},
             )
 
         app_opened = False
@@ -1796,14 +2173,16 @@ class OfficeSuiteTool:
         from pptx.util import Pt
         from core.doc_formatting import render_rich_runs_pptx, rich_text_to_plain_unicode
 
-        path = self.sandbox.resolve_safe_path(filename, default_dir=DOCUMENTS_DIR)
+        path = self._resolve_validated_path(filename, "write", default_dir=DOCUMENTS_DIR)
+        if isinstance(path, ToolResult):
+            return path
         if not path.is_file():
             return ToolResult(success=False, error=f"Presentation '{path.name}' not found on disk.")
         slide_num = int(params.get("slide_number") or 1)
         new_title = rich_text_to_plain_unicode(str(params.get("title") or "").strip())
         raw_content = str(params.get("content") or "")
         bullets = [
-            re.sub(r"^[\-\*•\d.\s]+", "", ln).strip()
+            re.sub(r"^(?:[\-\*•]\s+|\d+[\.\)]\s+)", "", ln.strip()).strip()
             for ln in raw_content.splitlines()
             if ln.strip()
         ]
@@ -1812,6 +2191,9 @@ class OfficeSuiteTool:
             return ToolResult(success=False, error=f"Slide {slide_num} out of bounds (deck has {len(prs.slides)} slides).")
 
         slide = prs.slides[slide_num - 1]
+        dark_bg = _slide_bg_is_dark(slide)
+        fg_color = RGBColor(233, 229, 219) if dark_bg else RGBColor(28, 32, 28)
+        accent_color = RGBColor(200, 170, 118) if dark_bg else RGBColor(47, 93, 70)
         txt_shapes = [sh for sh in slide.shapes if sh.has_text_frame and sh.text_frame.text.strip()]
         body_shapes = [sh for sh in txt_shapes if not (float(sh.top) / 914400.0 < 0.6 and "•" in sh.text_frame.text)]
         target_hdr = body_shapes[0] if body_shapes else (txt_shapes[0] if txt_shapes else None)
@@ -1820,13 +2202,13 @@ class OfficeSuiteTool:
         if target_hdr is not None and new_title:
             htf = target_hdr.text_frame
             htf.clear()
-            render_rich_runs_pptx(htf.paragraphs[0], new_title, font_size_pt=24.0, color_rgb=RGBColor(233, 229, 219), font_name="Segoe UI", bold_default=True)
+            render_rich_runs_pptx(htf.paragraphs[0], new_title, font_size_pt=24.0, color_rgb=fg_color, font_name="Segoe UI", bold_default=True)
         if target_body is not None and bullets:
             tf = target_body.text_frame
             tf.clear()
             for bi, b in enumerate(bullets[:7]):
                 cp = tf.paragraphs[0] if bi == 0 else tf.add_paragraph()
-                render_rich_runs_pptx(cp, b, font_size_pt=15.0, color_rgb=RGBColor(233, 229, 219), font_name="Segoe UI", prefix="•  ", prefix_color_rgb=RGBColor(200, 170, 118))
+                render_rich_runs_pptx(cp, b, font_size_pt=15.0, color_rgb=fg_color, font_name="Segoe UI", prefix="•  ", prefix_color_rgb=accent_color)
 
         mod_imgs = self._resolve_images_with_web_fallback(params, target_w=1000, target_h=680)
         try:
@@ -1869,23 +2251,49 @@ class OfficeSuiteTool:
     # ── PDF (.pdf) via ReportLab ──────────────────────────────────────────────
 
     @staticmethod
-    def _pdf_markup(text: str) -> str:
-        """Normalize LaTeX math to clean Unicode first, escape XML entities, then apply ReportLab <b>/<i>/<font> tags."""
+    def _pdf_markup(text: str, *, mono_font: str = "Courier", indic_font: str = "") -> str:
+        """Normalize LaTeX math to clean Unicode first, escape XML entities ONCE, then apply ReportLab inline tags."""
         from core.doc_formatting import rich_text_to_plain_unicode
         # Convert math delimiters/commands while keeping bold/italic/code for ReportLab inline tags
         s = str(text or "")
         s = re.sub(r"\$\$(.+?)\$\$", lambda m: rich_text_to_plain_unicode(m.group(0)), s, flags=re.DOTALL)
         s = re.sub(r"(?<!\$)\$([^$\n]{1,220}?)\$(?!\$)", lambda m: rich_text_to_plain_unicode(m.group(0)), s)
         esc = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        esc = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", esc)
-        esc = re.sub(r"(?<!\*)\*([^\*\n]+?)\*(?!\*)", r"<i>\1</i>", esc)
-        esc = re.sub(r"`([^`\n]+)`", r"<font name='Courier'>\1</font>", esc)
+        esc = re.sub(r"\*\*(?=\S)(.+?)(?<=\S)\*\*", r"<b>\1</b>", esc)
+        # Require non-whitespace immediately inside `*...*` so `2 * 3 * 4` is never mangled into italics
+        esc = re.sub(r"(?<!\*)\*(?=\S)([^*\n]+?)(?<=\S)\*(?!\*)", r"<i>\1</i>", esc)
+        esc = re.sub(r"`([^`\n]+)`", rf"<font name='{mono_font}'>\1</font>", esc)
+        if indic_font and indic_font != "AriaSans":
+            esc = _DEVANAGARI_INDIC_RUN_RE.sub(rf"<font name='{indic_font}'>\1</font>", esc)
         return esc
+
+    @staticmethod
+    def _prepare_rl_image(img_path: str, temp_tracker: list[dict[str, Any]]) -> str:
+        """Convert .webp (unsupported natively by ReportLab) or unusual formats to temporary PNG via Pillow."""
+        p = Path(img_path)
+        if p.suffix.lower() not in (".webp", ".bmp", ".tiff", ".tif", ".avif"):
+            return img_path
+        from config import TEMP_DIR
+        from PIL import Image as PILImage
+        import uuid
+
+        TEMP_DIR.mkdir(parents=True, exist_ok=True)
+        out_png = TEMP_DIR / f"rl_img_{uuid.uuid4().hex[:10]}.png"
+        with PILImage.open(p) as im:
+            if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                rgba = im.convert("RGBA")
+                bg = PILImage.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[-1])
+                bg.save(str(out_png), format="PNG")
+            else:
+                im.convert("RGB").save(str(out_png), format="PNG")
+        temp_tracker.append({"_temp_web_path": str(out_png)})
+        return str(out_png)
 
     def _create_pdf(self, params: dict[str, Any]) -> ToolResult:
         try:
             from reportlab.lib import colors
-            from reportlab.lib.pagesizes import letter
+            from reportlab.lib.pagesizes import A4, letter
             from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
             from reportlab.lib.units import inch
             from reportlab.platypus import Image as RLImage, Paragraph, Preformatted, SimpleDocTemplate, Spacer, Table, TableStyle
@@ -1929,16 +2337,26 @@ class OfficeSuiteTool:
         if not is_acroform and not val.is_valid:
             return ToolResult(success=False, error=f"Rejected PDF content: {'; '.join(val.detected_issues)}")
 
-        path = self.sandbox.resolve_safe_path(filename, default_dir=DOCUMENTS_DIR)
+        path = self._resolve_validated_path(filename, "write", default_dir=DOCUMENTS_DIR)
+        if isinstance(path, ToolResult):
+            return path
         path.parent.mkdir(parents=True, exist_ok=True)
-        valid_imgs = self._resolve_images_with_web_fallback(params, target_w=1200, target_h=750)
+        valid_imgs = self._resolve_images_with_web_fallback(
+            params,
+            target_w=1200,
+            target_h=750,
+            core_subject=meta.clean_title or title,
+        )
         sdoc = parse_markdown_to_structured_doc(content, fallback_title=title, subject=meta.clean_title)
 
-        from safety.rollback import snapshot_before_overwrite
+        from safety.rollback import make_rollback_backup, snapshot_before_overwrite
+        existed_before = path.exists()
+        backup_path = make_rollback_backup(path) if existed_before else ""
         snapshot_before_overwrite(path, op_type="overwrite", detail=f"Overwrote {path.name}")
 
         used_engine = "studio"
         studio_ok = False
+        rl_temp_imgs: list[dict[str, Any]] = []
         try:
             if is_acroform and tpl_path is not None:
                 from core.studio_pdf import fill_pdf_acroform
@@ -1961,24 +2379,41 @@ class OfficeSuiteTool:
                     images=valid_imgs,
                     stationery_pdf=stationery,
                 )
+                if not studio_ok:
+                    logger.warning(f"render_studio_pdf failed ({_msg}); falling back to ReportLab.", "OFFICE")
 
             if not studio_ok:
+                from reportlab.platypus import HRFlowable
                 used_engine = "reportlab"
+                base_font, bold_font, italic_font, indic_font, mono_font = _register_pdf_unicode_fonts()
+                use_unicode = (base_font != "Helvetica")
                 styles = getSampleStyleSheet()
-                title_style = ParagraphStyle("AriaTitle", parent=styles["Heading1"], fontSize=20, leading=24, spaceAfter=14, textColor=colors.HexColor("#141614"))
-                h2_style = ParagraphStyle("AriaH2", parent=styles["Heading2"], fontSize=14, leading=18, spaceBefore=10, spaceAfter=6, textColor=colors.HexColor("#202420"))
-                h3_style = ParagraphStyle("AriaH3", parent=styles["Heading3"], fontSize=12, leading=15, spaceBefore=7, spaceAfter=4, textColor=colors.HexColor("#3A403A"))
-                body_style = ParagraphStyle("AriaBody", parent=styles["BodyText"], fontSize=10.5, leading=15, spaceAfter=6, textColor=colors.HexColor("#222222"))
-                cell_style = ParagraphStyle("AriaCell", parent=styles["BodyText"], fontSize=9.0, leading=12, textColor=colors.HexColor("#222222"))
-                hdr_cell_style = ParagraphStyle("AriaHdrCell", parent=styles["BodyText"], fontSize=9.0, leading=12, textColor=colors.HexColor("#E9E5DB"))
-                code_style = ParagraphStyle("AriaCode", parent=styles["Code"], fontName="Courier", fontSize=8.5, leading=11.5, leftIndent=12, backColor=colors.HexColor("#F4F1EA"))
+                title_style = ParagraphStyle("AriaTitle", parent=styles["Heading1"], fontName=bold_font, fontSize=20, leading=24, spaceAfter=14, textColor=colors.HexColor("#141614"))
+                h2_style = ParagraphStyle("AriaH2", parent=styles["Heading2"], fontName=bold_font, fontSize=14, leading=18, spaceBefore=10, spaceAfter=6, textColor=colors.HexColor("#202420"))
+                h3_style = ParagraphStyle("AriaH3", parent=styles["Heading3"], fontName=bold_font, fontSize=12, leading=15, spaceBefore=7, spaceAfter=4, textColor=colors.HexColor("#3A403A"))
+                body_style = ParagraphStyle("AriaBody", parent=styles["BodyText"], fontName=base_font, fontSize=10.5, leading=15, spaceAfter=6, textColor=colors.HexColor("#222222"))
+                callout_style = ParagraphStyle("AriaCallout", parent=body_style, fontName=italic_font, leftIndent=12, textColor=colors.HexColor("#2F362F"))
+                caption_style = ParagraphStyle("AriaCaption", parent=body_style, fontName=bold_font, spaceAfter=3)
+                cell_style = ParagraphStyle("AriaCell", parent=styles["BodyText"], fontName=base_font, fontSize=9.0, leading=12, textColor=colors.HexColor("#222222"))
+                hdr_cell_style = ParagraphStyle("AriaHdrCell", parent=styles["BodyText"], fontName=bold_font, fontSize=9.0, leading=12, textColor=colors.HexColor("#E9E5DB"))
+                code_style = ParagraphStyle("AriaCode", parent=styles["Code"], fontName=mono_font, fontSize=8.5, leading=11.5, leftIndent=12, backColor=colors.HexColor("#F4F1EA"))
 
                 def safe_para(raw: str, st: ParagraphStyle) -> Paragraph:
+                    clean_raw = str(raw or "") if use_unicode else _transliterate_for_helvetica(raw)
                     try:
-                        return Paragraph(self._pdf_markup(raw), st)
+                        return Paragraph(self._pdf_markup(clean_raw, mono_font=mono_font, indic_font=indic_font if use_unicode else ""), st)
                     except Exception:
-                        plain = str(raw or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                        plain = clean_raw.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
                         return Paragraph(plain, st)
+
+                def _safe_pre(raw: str) -> Preformatted:
+                    txt = str(raw or "") if use_unicode else _transliterate_for_helvetica(raw)
+                    st = code_style
+                    if use_unicode and indic_font and _DEVANAGARI_INDIC_RUN_RE.search(txt):
+                        st = ParagraphStyle("AriaCodeIndic", parent=code_style, fontName=indic_font)
+                    elif use_unicode and not txt.isascii() and base_font != "Helvetica":
+                        st = ParagraphStyle("AriaCodeUni", parent=code_style, fontName=base_font)
+                    return Preformatted(txt, st)
 
                 story: list[Any] = [safe_para(sdoc.title, title_style), Spacer(1, 0.1 * inch)]
 
@@ -1991,18 +2426,21 @@ class OfficeSuiteTool:
                             story.append(safe_para(blk.text, body_style))
                         elif blk.kind == "bullet_list":
                             for item in blk.items:
-                                story.append(safe_para(f"• {item}", body_style))
+                                bullet_glyph = "• " if use_unicode else "* "
+                                story.append(safe_para(f"{bullet_glyph}{item}", body_style))
                         elif blk.kind == "numbered_list":
                             for idx, item in enumerate(blk.items, 1):
                                 story.append(safe_para(f"{idx}. {item}", body_style))
                         elif blk.kind == "callout":
-                            story.append(safe_para(f"<i>{blk.text}</i>", body_style))
+                            story.append(safe_para(blk.text, callout_style))
+                        elif blk.kind == "divider":
+                            story.append(HRFlowable(width="100%", thickness=0.6, color=colors.HexColor("#D6D0C4"), spaceBefore=4, spaceAfter=6))
                         elif blk.kind == "code_block":
-                            story.append(Preformatted(blk.text, code_style))
+                            story.append(_safe_pre(blk.text))
                             story.append(Spacer(1, 0.08 * inch))
                         elif blk.kind == "math_block":
                             from core.doc_formatting import rich_text_to_plain_unicode
-                            story.append(Preformatted(rich_text_to_plain_unicode(blk.text), code_style))
+                            story.append(_safe_pre(rich_text_to_plain_unicode(blk.text)))
                             story.append(Spacer(1, 0.08 * inch))
                         elif blk.kind == "table" and blk.rows:
                             ncols = max(len(r) for r in blk.rows)
@@ -2024,11 +2462,11 @@ class OfficeSuiteTool:
 
                 if valid_imgs:
                     story.append(Spacer(1, 0.12 * inch))
-                    story.append(safe_para("Visuals &amp; Diagrams", h2_style))
+                    story.append(safe_para("Visuals & Diagrams", h2_style))
                     for im in valid_imgs:
                         cap = im.get("caption") or im.get("title")
                         if cap:
-                            story.append(safe_para(f"<b>{cap}</b>", body_style))
+                            story.append(safe_para(str(cap), caption_style))
                         max_w = 6.2 * inch
                         max_h = 4.2 * inch
                         asp = float(im["width"]) / float(max(1, im["height"]))
@@ -2037,25 +2475,32 @@ class OfficeSuiteTool:
                         if draw_h > max_h:
                             draw_h = max_h
                             draw_w = draw_h * asp
-                        story.append(RLImage(im["path"], width=draw_w, height=draw_h))
+                        rl_path = self._prepare_rl_image(im["path"], rl_temp_imgs)
+                        story.append(RLImage(rl_path, width=draw_w, height=draw_h))
                         story.append(Spacer(1, 0.14 * inch))
 
-                doc = SimpleDocTemplate(str(path), pagesize=letter, title=sdoc.title)
+                page_sz = letter if str(params.get("page_size") or "A4").strip().lower() == "letter" else A4
+                doc = SimpleDocTemplate(str(path), pagesize=page_sz, title=sdoc.title)
                 doc.build(story)
         finally:
             self._cleanup_temp_web_images(valid_imgs)
+            self._cleanup_temp_web_images(rl_temp_imgs)
 
         file_size = path.stat().st_size
 
         import pypdf
         from core.template_intel import post_render_qa_audit
-        qa_ok, qa_issues = post_render_qa_audit(path, "pdf")
+        pdf_code_blocks = [
+            blk.text for sec in sdoc.sections for blk in sec.blocks if blk.kind == "code_block" and blk.text
+        ]
+        qa_ok, qa_issues = post_render_qa_audit(path, "pdf", code_blocks=pdf_code_blocks)
         reader = pypdf.PdfReader(str(path))
         pages = len(reader.pages)
         extracted = " ".join((p.extract_text() or "").strip() for p in reader.pages)
-        if not is_acroform and (not qa_ok or pages < 1 or len(extracted.split()) < 15):
-            path.unlink(missing_ok=True)
-            err_msg = "; ".join(qa_issues) if not qa_ok else "empty or unreadable PDF"
+        # Do NOT delete valid short PDFs — only fail/restore when unreadable, 0 pages, empty, or QA failed
+        if not is_acroform and (not qa_ok or pages < 1 or not extracted.strip()):
+            _restore_or_unlink(path, existed_before, backup_path)
+            err_msg = "; ".join(f"`{iss}`" if "$" in iss or "\\" in iss else iss for iss in qa_issues) if not qa_ok else "empty or unreadable PDF"
             return ToolResult(success=False, error=f"Post-save PDF verification failed: {err_msg}")
 
         app_opened = False
@@ -2068,8 +2513,8 @@ class OfficeSuiteTool:
 
         return ToolResult(
             success=True,
-            output=f"Created and verified PDF '{path.name}' at {path} ({pages} pages, {len(extracted.split())} words, {file_size:,} bytes).",
-            data={"file_path": str(path), "filename": path.name, "pages": pages, "embedded_images": len(valid_imgs), "size": file_size, "validation_status": "PASSED", "app_opened": app_opened, "source_role": "created_artifact"},
+            output=f"Created and verified PDF '{path.name}' at {path} ({pages} pages, {len(extracted.split())} words, {file_size:,} bytes, engine={used_engine}).",
+            data={"file_path": str(path), "filename": path.name, "pages": pages, "pdf_engine": used_engine, "embedded_images": len(valid_imgs), "size": file_size, "validation_status": "PASSED", "app_opened": app_opened, "source_role": "created_artifact"},
             verified=True,
             verification_summary=f"Reopened PDF on disk: {pages} pages, {len(extracted.split())} words.",
             source_role="created_artifact",

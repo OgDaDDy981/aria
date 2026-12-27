@@ -7,12 +7,18 @@ with an isolated ARIA automation profile (no duplicate Chromium download).
 
 from __future__ import annotations
 
+import hmac
+import ipaddress
+import json
 import os
 import queue
 import re
+import secrets
+import socket
 import threading
 import time
 import urllib.parse
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -26,6 +32,138 @@ from tools.registry import ToolResult
 from tools import win_pointer
 
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+_MAX_FETCH_BYTES = 15 * 1024 * 1024  # 15 MB response cap
+_ALLOWED_BROWSER_PROC_NAMES = frozenset({
+    "chrome", "chrome.exe", "chromium", "chromium.exe",
+    "msedge", "msedge.exe", "chrome-headless-shell", "chrome-headless-shell.exe",
+    "headless_shell", "headless_shell.exe",
+})
+_UNSAFE_EVAL_FAST_RE = re.compile(
+    r"(?:\bfetch\s*\(|\bXMLHttpRequest\b|\bWebSocket\b|\bsendBeacon\b|\bdocument\.cookie\b|"
+    r"\blocalStorage\b|\bsessionStorage\b|\bindexedDB\b|\.click\s*\(|\.submit\s*\(|"
+    r"\.dispatchEvent\s*\(|\blocation\.href\s*=|\blocation\.assign\s*\(|\blocation\.replace\s*\(|"
+    r"\bwindow\.open\s*\(|\beval\s*\(|\bFunction\s*\(|\binnerHTML\s*=|\bouterHTML\s*=|"
+    r"\bdocument\.write\s*\(|\bdocument\.writeln\s*\(|"
+    r"\bglobalThis\b|\bwindow\s*\[|\bself\s*\[|\bconstructor\b|\b__proto__\b|"
+    r"\batob\s*\(|\bfromCharCode\b|\bimport\s*\(|\bsetTimeout\s*\(|\bsetInterval\s*\(|"
+    r"\[\s*['\"][^'\"]*['\"]\s*\+)",
+    re.IGNORECASE,
+)
+
+_BLOCKED_SERVICE_PORTS = frozenset({9222, 11434})
+_MAX_HTTP_REDIRECTS = 6
+
+
+def _parse_normalized_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Normalize decimal, hex, octal, shortened IPv4, and IPv4-mapped IPv6 literals."""
+    h = str(host or "").strip().lower().strip("[]")
+    if not h:
+        return None
+    try:
+        ip = ipaddress.ip_address(h)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            return ip.ipv4_mapped
+        return ip
+    except ValueError:
+        pass
+    parts = h.split(".")
+    if 1 <= len(parts) <= 4:
+        nums: list[int] = []
+        try:
+            for part in parts:
+                if not part:
+                    return None
+                if part.startswith("0x"):
+                    nums.append(int(part, 16))
+                elif part.startswith("0") and len(part) > 1 and all(c in "01234567" for c in part):
+                    nums.append(int(part, 8))
+                elif part.isdigit():
+                    nums.append(int(part, 10))
+                else:
+                    return None
+            if len(parts) == 1 and 0 <= nums[0] <= 0xFFFFFFFF:
+                return ipaddress.IPv4Address(nums[0])
+            if len(parts) == 2 and 0 <= nums[0] <= 0xFF and 0 <= nums[1] <= 0xFFFFFF:
+                return ipaddress.IPv4Address((nums[0] << 24) | nums[1])
+            if len(parts) == 3 and 0 <= nums[0] <= 0xFF and 0 <= nums[1] <= 0xFF and 0 <= nums[2] <= 0xFFFF:
+                return ipaddress.IPv4Address((nums[0] << 24) | (nums[1] << 16) | nums[2])
+            if len(parts) == 4 and all(0 <= n <= 0xFF for n in nums):
+                return ipaddress.IPv4Address((nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3])
+        except Exception:
+            return None
+    return None
+
+
+def _is_blocked_http_target(url: str, *, resolve_dns: bool = False) -> tuple[bool, str]:
+    raw = str(url or "").strip()
+    try:
+        pu = urllib.parse.urlparse(raw)
+    except Exception:
+        return True, "Invalid URL."
+    scheme = (pu.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return True, f"Disallowed URL scheme '{scheme}'; only http/https are allowed."
+    host = (pu.hostname or "").strip().lower().strip("[]")
+    if not host:
+        return True, "Missing URL host."
+    if host in ("169.254.169.254", "metadata.google.internal", "metadata.goog"):
+        return True, f"Blocked metadata/SSRF host '{host}'."
+    try:
+        port = pu.port
+    except ValueError:
+        return True, "Invalid URL port."
+
+    blocked_ports = set(_BLOCKED_SERVICE_PORTS)
+    env_aria_port = str(os.environ.get("ARIA_PORT") or "").strip()
+    if env_aria_port.isdigit():
+        blocked_ports.add(int(env_aria_port))
+
+    ip = _parse_normalized_ip(host)
+    if ip is not None:
+        if ip.is_unspecified:
+            return True, f"Blocked unspecified IP target '{ip}'."
+        if ip.is_link_local or ip.is_multicast or ip.is_reserved:
+            return True, f"Blocked metadata/link-local/reserved IP target '{ip}'."
+        if (ip.is_loopback or ip.is_private) and port in blocked_ports:
+            return True, f"Blocked direct access to local service port {port}."
+    elif host in ("localhost",) or host.endswith(".localhost"):
+        if port in blocked_ports:
+            return True, f"Blocked direct access to local service port {port}."
+    elif resolve_dns:
+        try:
+            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            for _fam, _ty, _pr, _cn, sa in infos:
+                r_ip = _parse_normalized_ip(sa[0])
+                if r_ip is None:
+                    continue
+                if r_ip.is_unspecified or r_ip.is_link_local or r_ip.is_multicast or r_ip.is_reserved:
+                    return True, f"DNS resolution blocked for '{host}' -> '{r_ip}'."
+                if (r_ip.is_loopback or r_ip.is_private) and port in blocked_ports:
+                    return True, f"DNS resolution blocked for '{host}' local service port {port}."
+        except socket.gaierror:
+            pass
+        except Exception:
+            return True, f"DNS validation error for '{host}'."
+    return False, ""
+
+
+def _snapshot_owned_browser_pids(allowed_names: frozenset[str]) -> set[int]:
+    """Return direct/descendant child PIDs of this process matching known browser executables (never WebView2)."""
+    found: set[int] = set()
+    try:
+        import psutil
+        for child in psutil.Process(os.getpid()).children(recursive=True):
+            try:
+                nm = (child.name() or "").lower()
+                if nm == "msedgewebview2.exe" or nm == "msedgewebview2":
+                    continue
+                if nm in allowed_names:
+                    found.add(int(child.pid))
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return found
 
 
 def sanitize_loopback_cdp_url(raw: str) -> str:
@@ -144,6 +282,7 @@ class BrowserControlTool:
             "tab_index": {"type": "integer"},
             "press_enter": {"type": "boolean"},
             "submit": {"type": "boolean"},
+            "force_som": {"type": "boolean"},
             "interaction_mode": {"type": "string", "enum": ["auto", "physical", "semantic"]},
             "steps": {
                 "type": "array",
@@ -159,15 +298,13 @@ class BrowserControlTool:
         sandbox: Sandbox | None = None,
         inference_manager: Any = None,
         profile_dir: Path | str | None = None,
-        agent_browser: Any = None,
     ) -> None:
         self.sandbox = sandbox or Sandbox()
         self.inference = inference_manager
         self._profile_dir = Path(profile_dir) if profile_dir else BROWSER_PROFILE_DIR
-        self._ab_driver: Any = agent_browser
-        self._injected_ab_driver: bool = agent_browser is not None
-        self._using_agent_browser: bool = False
         self._overlay_cb: Callable[[dict[str, Any]], None] | None = None
+        self._overlay_token: str = secrets.token_urlsafe(24)
+        self._overlay_binding: str = f"__ariaPush_{self._overlay_token[:12]}"
         self._perm_push_responses: dict[str, dict[str, Any]] = {}
         self._control_push_action: str = ""
         self._lock = threading.Lock()
@@ -197,79 +334,45 @@ class BrowserControlTool:
         )
 
     def has_active_page(self) -> bool:
-        return bool(self._page is not None or self._using_agent_browser)
+        with self._lock:
+            return bool(self._page is not None)
 
     def set_overlay_callback(self, cb: Callable[[dict[str, Any]], None] | None) -> None:
-        self._overlay_cb = cb
+        with self._lock:
+            self._overlay_cb = cb
 
     def _handle_overlay_push(self, payload: Any) -> None:
         if not isinstance(payload, dict):
             return
         etype = str(payload.get("type") or "")
+        # CRITICAL: NEVER accept permission approvals from the untrusted page JS world.
+        # Only host UI / native Desktop HUD / authenticated companion may resolve HITL approvals.
         if etype == "permission":
-            rid = str(payload.get("id") or "")
-            if rid:
-                self._perm_push_responses[rid] = {"resolved": True, "approved": bool(payload.get("approved", False))}
-        elif etype == "control":
+            logger.warning("Ignored untrusted in-page permission message from browser JS world.", "SECURITY")
+            return
+        if etype == "control":
+            try:
+                from tools.aria_overlay import get_overlay_nonce
+                expected_nonce = get_overlay_nonce()
+            except Exception:
+                expected_nonce = ""
+            supplied_nonce = str(payload.get("nonce") or "")
+            if not expected_nonce or not supplied_nonce or not hmac.compare_digest(supplied_nonce, expected_nonce):
+                logger.warning("Rejected unauthenticated in-page overlay control event.", "SECURITY")
+                return
             act = str(payload.get("action") or "").lower().strip()
             if act in ("pause", "stop"):
-                self._control_push_action = act
-        cb = self._overlay_cb
+                with self._lock:
+                    self._control_push_action = act
+        with self._lock:
+            cb = self._overlay_cb
         if cb is not None:
             try:
                 cb(payload)
             except Exception:
                 pass
 
-    def _get_agent_browser(self, *, browser_channel: str = "") -> Any:
-        # Persistent Playwright (System Chrome) is the sole browser backend.
-        return self._ab_driver if self._injected_ab_driver else None
 
-    def _should_use_agent_browser(self, params: dict[str, Any] | None = None) -> bool:
-        if not self._injected_ab_driver or self._ab_driver is None:
-            return False
-        if self._page is not None and not self._using_agent_browser:
-            return False
-        if params and str(params.get("backend") or "").lower() == "playwright":
-            return False
-        return bool(hasattr(self._ab_driver, "is_available") and self._ab_driver.is_available())
-
-    @staticmethod
-    def _build_obs_from_ab(ab_snap: dict[str, Any], *, url_fallback: str = "") -> dict[str, Any]:
-        url = str(ab_snap.get("url") or url_fallback or "")
-        origin = ""
-        if url:
-            try:
-                pu = urllib.parse.urlparse(url)
-                origin = f"{pu.scheme}://{pu.netloc}" if pu.scheme and pu.netloc else ""
-            except Exception:
-                origin = ""
-        elems = list(ab_snap.get("elements") or [])
-        ms = dict(ab_snap.get("media_state") or {"has_media": False, "paused": True, "current_time": 0.0, "currentTime": 0.0})
-        obs: dict[str, Any] = {
-            "url": url,
-            "origin": origin,
-            "title": str(ab_snap.get("title") or ""),
-            "ready_state": "complete",
-            "interactive_elements": elems,
-            "som_marks": [],
-            "media_state": ms,
-            "dialogs": list(ab_snap.get("dialogs") or []),
-            "tab_count": 1,
-            "active_tab_index": 0,
-            "tabs": [{"index": 0, "url": url, "title": str(ab_snap.get("title") or "")}],
-            "chat_state": dict(ab_snap.get("chat_state") or {"header": "", "active_header": "", "messages": []}),
-            "focused": next((e for e in elems if e.get("focused")), {}),
-            "auth_state": {
-                "auth_required": bool(ab_snap.get("auth_required")),
-                "has_login_form": bool(ab_snap.get("auth_required")),
-                "has_password_field": bool(ab_snap.get("auth_required")),
-            },
-            "visible_lines": list(ab_snap.get("visible_lines") or []),
-            "visible_excerpt": " | ".join(ab_snap.get("visible_lines") or [])[:450],
-        }
-        obs["page_kind"] = BrowserControlTool._classify_page_kind(obs)
-        return obs
 
     def _ensure_worker(self) -> None:
         with self._lock:
@@ -371,9 +474,19 @@ class BrowserControlTool:
             err_l = str(exc).lower()
             if any(tok in err_l for tok in ("target page, context or browser has been closed", "browser has been closed", "target closed")):
                 try:
-                    self._close_browser_on_worker()
+                    # Run cleanup strictly on the owning worker thread to preserve Playwright thread affinity.
+                    c_ev = threading.Event()
+                    c_box: dict[str, Any] = {}
+                    with self._lock:
+                        cur_q = self._pw_queue
+                    if cur_q is not None and threading.current_thread() is not self._pw_thread:
+                        cur_q.put((self._close_browser_on_worker, c_ev, c_box))
+                        c_ev.wait(timeout=2.5)
+                    elif threading.current_thread() is self._pw_thread:
+                        self._close_browser_on_worker()
                 except Exception:
-                    self._page = None
+                    with self._lock:
+                        self._page = None
             raise exc
         return box.get("val")
 
@@ -434,7 +547,7 @@ class BrowserControlTool:
 
     def _search_extract(self, params: dict[str, Any]) -> ToolResult:
         query = str(params.get("query") or "").strip()
-        max_results = min(int(params.get("max_results") or 6), 12)
+        max_results = max(1, min(int(params.get("max_results") or 6), 12))
         if not query:
             return ToolResult(success=False, error="Search query is required.")
 
@@ -470,16 +583,20 @@ class BrowserControlTool:
         url = str(params.get("url") or "").strip()
         if not url:
             return ToolResult(success=False, error="URL is required for extract_page.")
-        if not url.startswith(("http://", "https://")):
+        if "://" not in url:
             url = "https://" + url
-        # On interactive SPAs already open in agent-browser/Playwright, static requests.get misses JS-rendered UI.
+        blocked, blk_reason = _is_blocked_http_target(url, resolve_dns=True)
+        if blocked:
+            return ToolResult(success=False, error=f"Blocked extract_page URL: {blk_reason}")
+        # On interactive SPAs already open in Playwright, static requests.get misses JS-rendered UI.
         try:
             if self.has_active_page():
-                active_url = ""
-                if self._using_agent_browser and self._ab_driver is not None:
-                    active_url = str(self._ab_driver.get_url() or "")
-                elif self._page is not None:
-                    active_url = str(getattr(self._page, "url", "") or "")
+                active_url = str((self._last_obs or {}).get("url") or "")
+                if not active_url:
+                    try:
+                        active_url = str(self._run_pw(lambda: getattr(self._page, "url", "") if self._page else "", timeout=1.5) or "")
+                    except Exception:
+                        active_url = ""
                 if active_url and active_url.split("#")[0].rstrip("/") == url.split("#")[0].rstrip("/"):
                     live_res = self._get_state({"action": "get_state"})
                     if live_res.success:
@@ -492,16 +609,51 @@ class BrowserControlTool:
             import requests
             from bs4 import BeautifulSoup
 
-            resp = requests.get(
-                url,
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
-                timeout=12,
-            )
-            resp.raise_for_status()
-            final_url = str(resp.url or url)
+            cur_url = url
+            resp = None
+            with requests.Session() as sess:
+                for _hop in range(_MAX_HTTP_REDIRECTS + 1):
+                    blk_hop, blk_hop_reason = _is_blocked_http_target(cur_url, resolve_dns=True)
+                    if blk_hop:
+                        return ToolResult(success=False, error=f"Blocked redirected extract_page URL: {blk_hop_reason}")
+                    r_hop = sess.get(
+                        cur_url,
+                        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+                        timeout=12,
+                        stream=True,
+                        allow_redirects=False,
+                    )
+                    if r_hop.status_code in (301, 302, 303, 307, 308):
+                        loc = r_hop.headers.get("Location") or r_hop.headers.get("location") or ""
+                        r_hop.close()
+                        if not loc:
+                            return ToolResult(success=False, error="Redirect response missing Location header.")
+                        cur_url = urllib.parse.urljoin(cur_url, loc)
+                        continue
+                    resp = r_hop
+                    break
+                if resp is None:
+                    return ToolResult(success=False, error="Too many HTTP redirects while extracting page.")
+                try:
+                    resp.raise_for_status()
+                    final_url = str(resp.url or cur_url)
+                    blk_final, blk_final_reason = _is_blocked_http_target(final_url, resolve_dns=True)
+                    if blk_final:
+                        return ToolResult(success=False, error=f"Blocked redirected extract_page URL: {blk_final_reason}")
+                    buf = bytearray()
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if chunk:
+                            buf.extend(chunk)
+                            if len(buf) > _MAX_FETCH_BYTES:
+                                return ToolResult(success=False, error="Response exceeded 15 MB safety cap.")
+                    enc = resp.encoding or resp.apparent_encoding or "utf-8"
+                    resp_text = buf.decode(enc, errors="replace")
+                    status_code = resp.status_code
+                finally:
+                    resp.close()
 
             page_title = final_url
-            m_title = re.search(r"<title[^>]*>([\s\S]*?)</title>", resp.text, re.IGNORECASE)
+            m_title = re.search(r"<title[^>]*>([\s\S]*?)</title>", resp_text, re.IGNORECASE)
             if m_title:
                 page_title = re.sub(r"\s+", " ", m_title.group(1)).strip()[:140] or final_url
 
@@ -511,7 +663,7 @@ class BrowserControlTool:
                 import trafilatura
 
                 extracted = trafilatura.extract(
-                    resp.text,
+                    resp_text,
                     url=final_url,
                     fast=True,
                     output_format="markdown",
@@ -528,7 +680,7 @@ class BrowserControlTool:
             if not markdown_content:
                 from markdownify import markdownify as md
 
-                soup = BeautifulSoup(resp.text, "html.parser")
+                soup = BeautifulSoup(resp_text, "html.parser")
                 if soup.title and soup.title.string:
                     page_title = soup.title.string.strip()[:140] or page_title
                 for el in soup(["script", "style", "nav", "header", "footer", "aside", "noscript"]):
@@ -549,7 +701,7 @@ class BrowserControlTool:
                     "injection_flags": flags,
                 },
                 context_updates={"current_url": final_url, "page_state": page_title},
-                verified=resp.status_code < 400 and len(markdown_content) > 0,
+                verified=status_code < 400 and len(markdown_content) > 0,
             )
         except Exception as e:
             return ToolResult(success=False, error=f"Failed to extract '{url}': {e}")
@@ -559,9 +711,14 @@ class BrowserControlTool:
         url = str(params.get("url") or "").strip()
         if not url:
             return ToolResult(success=False, error="URL is required.")
-        if not url.startswith(("http://", "https://")):
+        if "://" not in url:
             url = "https://" + url
-        webbrowser.open(url)
+        blocked, blk_reason = _is_blocked_http_target(url)
+        if blocked:
+            return ToolResult(success=False, error=f"Blocked URL: {blk_reason}")
+        opened = bool(webbrowser.open(url))
+        if not opened:
+            return ToolResult(success=False, error=f"System browser declined to open {url}.", data={"url": url})
         return ToolResult(
             success=True,
             output=f"Opened {url} in default system browser.",
@@ -621,14 +778,15 @@ class BrowserControlTool:
 
         from playwright.sync_api import sync_playwright
 
-        before_pw_pids = lifecycle_manager.snapshot_child_pids()
+        before_pw_pids = _snapshot_owned_browser_pids(frozenset({"node", "node.exe"}))
         self._playwright = sync_playwright().start()
         try:
             proc_drv = getattr(getattr(getattr(getattr(self._playwright, "_impl_obj", None), "_connection", None), "_transport", None), "_proc", None)
             dpid = int(getattr(proc_drv, "pid", 0) or 0)
             if dpid > 0:
                 self._pw_driver_pid = dpid
-                self._owned_pids.add(dpid)
+                with self._lock:
+                    self._owned_pids.add(dpid)
                 lifecycle_manager.register_process(
                     proc_drv,
                     "playwright-driver",
@@ -638,8 +796,9 @@ class BrowserControlTool:
                 )
         except Exception:
             pass
-        for npid in lifecycle_manager.snapshot_child_pids() - before_pw_pids:
-            self._owned_pids.add(npid)
+        for npid in _snapshot_owned_browser_pids(frozenset({"node", "node.exe"})) - before_pw_pids:
+            with self._lock:
+                self._owned_pids.add(npid)
             lifecycle_manager.register_process(
                 npid,
                 "playwright-node",
@@ -647,6 +806,12 @@ class BrowserControlTool:
                 owned=True,
                 dependency_key="browser",
             )
+
+        def _attach_dialog_guard(pg: Any) -> None:
+            try:
+                pg.on("dialog", lambda d: d.dismiss())
+            except Exception:
+                pass
 
         # Opt-in live browser session handoff over Chrome DevTools Protocol (CDP)
         if cdp_on:
@@ -656,6 +821,7 @@ class BrowserControlTool:
                 self._using_cdp = True
                 self._context = browser.contexts[0] if browser.contexts else browser.new_context()
                 self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
+                _attach_dialog_guard(self._page)
                 self._page.set_default_timeout(7000)
                 self._current_headless = False
                 self._current_channel = "cdp"
@@ -682,7 +848,7 @@ class BrowserControlTool:
             try:
                 profile_sub = base_profile_dir / (ch or "default")
                 profile_sub.mkdir(parents=True, exist_ok=True)
-                before_launch_pids = lifecycle_manager.snapshot_child_pids()
+                before_launch_pids = _snapshot_owned_browser_pids(_ALLOWED_BROWSER_PROC_NAMES)
                 kwargs: dict[str, Any] = {
                     "user_data_dir": str(profile_sub),
                     "headless": headless,
@@ -704,8 +870,9 @@ class BrowserControlTool:
                         self._context.add_init_script(build_init_overlay_js())
                     except Exception:
                         pass
-                for bpid in lifecycle_manager.snapshot_child_pids() - before_launch_pids:
-                    self._owned_pids.add(bpid)
+                for bpid in _snapshot_owned_browser_pids(_ALLOWED_BROWSER_PROC_NAMES) - before_launch_pids:
+                    with self._lock:
+                        self._owned_pids.add(bpid)
                     lifecycle_manager.register_process(
                         bpid,
                         f"aria-browser-{ch or 'chromium'}",
@@ -716,6 +883,7 @@ class BrowserControlTool:
 
                 def _on_new_page(new_p) -> None:
                     try:
+                        _attach_dialog_guard(new_p)
                         new_p.set_default_timeout(7000)
                         has_opener = False
                         try:
@@ -739,6 +907,7 @@ class BrowserControlTool:
                     pass
                 existing_pages = list(self._context.pages)
                 self._page = existing_pages[0] if existing_pages else self._context.new_page()
+                _attach_dialog_guard(self._page)
                 for extra_p in existing_pages[1:]:
                     try:
                         if extra_p is not self._page and not extra_p.is_closed():
@@ -752,7 +921,15 @@ class BrowserControlTool:
                 return self._page
             except Exception as e:
                 last_err = e
+                if self._context is not None:
+                    try:
+                        self._context.close()
+                    except Exception:
+                        pass
+                    self._context = None
+                self._page = None
                 continue
+        self._close_browser_on_worker()
         raise RuntimeError(f"Could not start Playwright browser: {last_err}")
 
     def _effective_headless(self, params: dict[str, Any]) -> bool:
@@ -860,7 +1037,8 @@ class BrowserControlTool:
                     const wrapLab = el.closest('label');
                     if (wrapLab) return clean(wrapLab.innerText, 100);
                     const imgAlt = el.querySelector && el.querySelector('img[alt]') ? el.querySelector('img[alt]').getAttribute('alt') : '';
-                    return clean(el.getAttribute('placeholder') || el.getAttribute('title') || el.innerText || el.value || imgAlt || '', 100);
+                    const isPassInput = el.tagName && el.tagName.toLowerCase() === 'input' && ((el.getAttribute('type') || '').toLowerCase() === 'password');
+                    return clean(el.getAttribute('placeholder') || el.getAttribute('title') || el.innerText || (isPassInput ? '' : el.value) || imgAlt || '', 100);
                 };
 
                 // Preserve stable monotonic data-aria-id refs across SPA re-renders so earlier eN IDs never silently shift to unrelated controls.
@@ -1125,7 +1303,11 @@ class BrowserControlTool:
                 });
 
                 const pwdVisible = Array.from(document.querySelectorAll('input[type="password"]')).some(isVis);
-                const otpVisible = Array.from(document.querySelectorAll('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="code" i]')).some(isVis);
+                const otpVisible = Array.from(document.querySelectorAll('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="totp" i], input[name*="mfa" i], input[name*="2fa" i], input[name*="verif" i][name*="code" i], input[name*="security" i][name*="code" i], input[name*="auth" i][name*="code" i], input[id*="otp" i], input[id*="totp" i], input[placeholder*="one-time" i], input[placeholder*="verification code" i]')).some((el) => {
+                    if (!isVis(el)) return false;
+                    const meta = ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.placeholder || '')).toLowerCase();
+                    return !/(promo|coupon|discount|gift|voucher|zip|postal|country|area|currency|referral|invite|access)/.test(meta);
+                });
                 const rawInner = document.body ? (document.body.innerText || '') : '';
                 const visible_lines = [];
                 const seenLines = new Set();
@@ -1652,7 +1834,7 @@ class BrowserControlTool:
             elif elem_id.startswith("e") and elem_id[1:].isdigit():
                 candidates_id.append("el-" + elem_id[1:])
             for cid in candidates_id:
-                loc = page.locator(f'[data-aria-id="{cid}"]')
+                loc = page.locator(f'[data-aria-id={json.dumps(cid)}]')
                 try:
                     cnt = loc.count()
                 except Exception:
@@ -1660,6 +1842,12 @@ class BrowserControlTool:
                 if cnt == 1:
                     return loc.first, "", []
                 if cnt > 1:
+                    if consequential:
+                        return (
+                            None,
+                            f"Ambiguous element id '{raw_eid}' matched {cnt} elements; disambiguation required before consequential action.",
+                            [],
+                        )
                     return loc.first, "", []
             return None, f"Element id '{raw_eid}' no longer exists on page; call get_state to refresh.", []
 
@@ -1744,85 +1932,7 @@ class BrowserControlTool:
 
         return pool[0]["loc"], "", []
 
-    def _ab_format_result(
-        self,
-        obs: dict[str, Any],
-        *,
-        prev_obs: dict[str, Any] | None = None,
-        summary_line: str = "",
-        diff_only: bool = False,
-        extra_data: dict[str, Any] | None = None,
-        verified: bool = True,
-        source_role: str | None = None,
-    ) -> ToolResult:
-        wrapped, flags = self._format_observation_text(obs, prev_obs=prev_obs, diff_only=diff_only)
-        elems = obs.get("interactive_elements") or []
-        ms = obs.get("media_state") or {}
-        has_pl = bool(ms.get("has_media"))
-        p_kind = str(obs.get("page_kind") or self._classify_page_kind(obs))
-        auth = obs.get("auth_state") or {}
-        ev = "app_state_achieved" if (has_pl or p_kind == "listing_or_home") else "intermediate_navigation"
-        if source_role == "read_only":
-            ev = "observed"
-        diff_st = self._compute_observation_diff(prev_obs, obs) if prev_obs is not None else {"state_changed": True, "url_changed": True}
-        changed_flag = bool((extra_data or {}).get("state_changed", diff_st.get("state_changed", True)))
-        nav_flag = bool((extra_data or {}).get("navigated", diff_st.get("url_changed", False)))
-        data = {
-            "url": obs["url"],
-            "origin": obs["origin"],
-            "title": obs["title"],
-            "backend": "agent-browser",
-            "session_owner": (self._ab_driver.session_owner if self._ab_driver is not None else "aria_managed"),
-            "auth_required": bool(auth.get("auth_required")),
-            "auth_state": auth,
-            "interactive_elements": elems,
-            "som_marks": obs.get("som_marks") or [],
-            "media_state": ms,
-            "has_active_player": has_pl,
-            "page_kind": p_kind,
-            "dialogs": obs["dialogs"],
-            "tab_count": obs["tab_count"],
-            "chat_state": obs["chat_state"],
-            "focused": obs["focused"],
-            "changed": changed_flag,
-            "state_changed": changed_flag,
-            "navigated": nav_flag,
-            "perception_summary": self._summarize_perception_kinds(obs),
-            "injection_flags": flags,
-            "evidence_level": ev,
-        }
-        if extra_data:
-            data.update(extra_data)
-        out_txt = f"{summary_line}\n\n{wrapped}".strip() if summary_line else wrapped
-        return ToolResult(
-            success=True,
-            output=out_txt,
-            data=data,
-            context_updates={
-                "current_url": obs["url"],
-                "origin": obs["origin"],
-                "page_state": obs["title"],
-                "auth_required": bool(auth.get("auth_required")),
-            },
-            verified=verified,
-            source_role=source_role,
-        )
 
-    def _dismiss_common_banners_ab(self, drv: AgentBrowserDriver) -> None:
-        try:
-            drv.eval_fast(
-                "(() => {"
-                "const labels=['accept all','reject all','accept cookies','got it','i agree','agree'];"
-                "for(const b of document.querySelectorAll('button,[role=\"button\"]')){"
-                "const r=b.getBoundingClientRect(); if(r.width<10||r.height<10) continue;"
-                "const txt=(b.getAttribute('aria-label')||b.innerText||'').replace(/\\s+/g,' ').trim().toLowerCase();"
-                "const inC=Boolean(b.closest('[role=\"dialog\"],dialog[open],[aria-modal=\"true\"],ytd-consent-bump-v2-lightbox,[id*=\"cookie\" i],[class*=\"cookie\" i],[id*=\"consent\" i],[class*=\"consent\" i]'));"
-                "if(inC && labels.some(l=>txt===l||txt.startsWith(l))){b.click(); return JSON.stringify({dismissed:txt});}"
-                "} return JSON.stringify({dismissed:''}); })()",
-                timeout=2.5,
-            )
-        except Exception:
-            pass
 
     def _navigate(self, params: dict[str, Any]) -> ToolResult:
         if str(params.get("query") or "").strip():
@@ -1830,52 +1940,16 @@ class BrowserControlTool:
         url = str(params.get("url") or "").strip()
         if not url:
             return ToolResult(success=False, error="URL is required.")
-        if not url.startswith(("http://", "https://", "file://")):
+        if "://" not in url:
             url = "https://" + url
+        blocked, blk_reason = _is_blocked_http_target(url)
+        if blocked:
+            return ToolResult(success=False, error=f"Blocked navigation URL: {blk_reason}")
         headless = self._effective_headless(params)
         browser_channel = str(params.get("browser_channel") or "")
         if not browser_channel and params.get("_trusted_meta"):
             browser_channel = str((params.get("_trusted_meta") or {}).get("browser_channel") or "")
 
-        if self._should_use_agent_browser({**params, "browser_channel": browser_channel}):
-            drv = self._get_agent_browser(browser_channel=browser_channel)
-            assert drv is not None
-            opened = drv.open(url, headed=(not headless))
-            if opened.get("success"):
-                self._using_agent_browser = True
-                self._current_headless = headless
-                self._current_channel = self._normalize_channel(browser_channel) or "agent-browser"
-                self._dismiss_common_banners_ab(drv)
-                snap = drv.snapshot_interactive(max_items=36)
-                if snap.get("success"):
-                    obs = self._build_obs_from_ab(snap, url_fallback=opened.get("url") or url)
-                    self._last_obs = obs
-                    has_pl = bool((obs.get("media_state") or {}).get("has_media"))
-                    return self._ab_format_result(
-                        obs,
-                        summary_line=f"Navigated via agent-browser ({drv.session_owner}) to {obs['url']} (title='{obs['title']}', has_active_player={has_pl})",
-                        extra_data={
-                            "status": 200,
-                            "headless": headless,
-                            "browser_channel": self._current_channel,
-                            "session_owner": drv.session_owner,
-                            "url_before": "",
-                            "url_after": obs["url"],
-                            "navigated": True,
-                            "state_changed": True,
-                        },
-                    )
-            else:
-                err_s = str(opened.get("error") or "").lower()
-                if any(tok in err_s for tok in ("not found", "timed out", "failed to start", "oserror", "enoent")):
-                    logger.warning(f"agent-browser open unavailable ({opened.get('error')}); falling back cleanly to Playwright.", "BROWSER")
-                    try:
-                        drv.close()
-                    except Exception:
-                        pass
-                    self._using_agent_browser = False
-                else:
-                    return ToolResult(success=False, error=str(opened.get("error") or f"Navigation failed for {url}"))
 
         def _do():
             page = self._ensure_page_on_worker(headless=headless, browser_channel=browser_channel)
@@ -1953,16 +2027,12 @@ class BrowserControlTool:
         combined = " ".join(x for x in (title, handle, owner) if x).lower()
         comb_alnum = re.sub(r"[^a-z0-9]", "", combined)
 
-        # Reject obvious scientific misexpansions when searching media (e.g. MJO -> Madden-Julian Oscillation)
-        if q_alnum == "mjo" and any(k in combined for k in ("madden-julian", "oscillation", "meteorolog", "climate")):
-            return False, 0
-
         if re.search(rf"\b{re.escape(q)}\b", combined):
             return True, 100
         if q_alnum and q_alnum in comb_alnum:
             return True, 90
 
-        # Check exact word-initials acronym (e.g. "Make Joke Of" -> "mjo") after stripping "- YouTube"
+        # Check exact word-initials acronym after stripping platform suffix (e.g. " - YouTube")
         if 2 <= len(q_alnum) <= 6:
             for field in (title, owner):
                 clean_f = re.sub(r"\s*[-|•]\s*youtube\s*$", "", field or "", flags=re.IGNORECASE).strip()
@@ -1976,7 +2046,7 @@ class BrowserControlTool:
         try:
             clicked = page.evaluate(
                 """() => {
-                    const labels = ['accept all', 'reject all', 'accept cookies', 'got it', 'i agree', 'agree'];
+                    const labels = ['reject all', 'reject cookies', 'decline all', 'decline', 'accept cookies'];
                     const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
                     for (const b of btns) {
                         const st = window.getComputedStyle(b);
@@ -2049,36 +2119,6 @@ class BrowserControlTool:
         except Exception:
             time.sleep(0.08)
 
-    def _move_physical_pointer_to_ab_coords(
-        self,
-        drv: Any,
-        css_x: float,
-        css_y: float,
-        *,
-        click: bool = True,
-        double: bool = False,
-    ) -> dict[str, Any]:
-        """Move genuine Windows OS cursor to browser element coordinates and optionally click."""
-        geom = drv.get_window_geometry()
-        title = str(geom.get("title") or "")
-        if title:
-            win_pointer.focus_window_by_title_substr(title)
-            # Re-read geometry after possible restore/activate
-            geom2 = drv.get_window_geometry()
-            if geom2:
-                geom = geom2
-        if not geom:
-            return {"moved": False, "os_cursor_moved": False, "os_cursor_verified": False, "interaction_mode": "semantic_dom", "error": "Window geometry unavailable"}
-        tx, ty = win_pointer.css_viewport_to_physical_screen(css_x, css_y, geom)
-        ok_mv, mv_meta = win_pointer.move_os_cursor_smooth(tx, ty, duration=0.20, steps=12)
-        if click and ok_mv:
-            win_pointer.click_os_cursor(double=double)
-        self._cursor_pos = (float(css_x), float(css_y))
-        return {
-            **mv_meta,
-            "css_to": [round(float(css_x), 1), round(float(css_y), 1)],
-            "interaction_mode": "physical_win32" if ok_mv else "semantic_dom",
-        }
 
     def _smooth_move_and_click(
         self,
@@ -2194,173 +2234,6 @@ class BrowserControlTool:
             "interaction_mode": "browser_dom_pointer" if moved else "semantic_dom",
         }
 
-    def _search_and_select_ab(self, params: dict[str, Any]) -> ToolResult:
-        """Single-session agent-browser implementation of search_and_select (never launches a second browser)."""
-        drv = self._ab_driver
-        assert drv is not None
-        query = str(params.get("query") or "").strip()
-        target_kind = str(params.get("target_kind") or "channel_video").lower()
-        url_param = str(params.get("url") or "").strip()
-        headless = self._effective_headless(params)
-
-        if url_param:
-            u = url_param if url_param.startswith(("http://", "https://")) else "https://" + url_param
-            op = drv.open(u, headed=(not headless))
-            if not op.get("success"):
-                return ToolResult(success=False, error=str(op.get("error") or f"Failed to open {u}"))
-        self._dismiss_common_banners_ab(drv)
-        cur_url = drv.get_url().lower()
-        if "youtube.com" in cur_url:
-            search_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote_plus(query)}"
-            op = drv.open(search_url, headed=(not headless))
-            if not op.get("success"):
-                return ToolResult(success=False, error=str(op.get("error") or f"Search open failed for {search_url}"))
-            time.sleep(0.55)
-            self._dismiss_common_banners_ab(drv)
-        else:
-            snap0 = drv.snapshot_interactive(max_items=32)
-            for el in (snap0.get("elements") or []):
-                if str(el.get("control_kind") or el.get("role") or "") in ("searchbox", "textbox"):
-                    drv.fill(str(el["id"]), query, press_enter=True, headed=(not headless), highlight_first=False)
-                    time.sleep(0.45)
-                    break
-
-        dom_res = drv.eval_fast(
-            "(() => {"
-            "const out={channels:[],videos:[],links:[],title:document.title||''};"
-            "document.querySelectorAll('ytd-channel-renderer,[data-aria-channel]').forEach(el=>{"
-            "const a=el.querySelector('a#main-link,a[href*=\"/@\"],a[href*=\"/channel/\"],a');"
-            "const t=el.querySelector('#channel-title,yt-formatted-string#text,[data-channel-name],h3')||a;"
-            "const h=el.querySelector('#subscribers,#handle,[data-channel-handle]');"
-            "if(a&&a.href)out.channels.push({title:(t?.textContent||'').trim(),handle:(h?.textContent||'').trim(),href:a.href});});"
-            "document.querySelectorAll('ytd-video-renderer,[data-video-item]').forEach(el=>{"
-            "const a=el.querySelector('a#video-title,a[href*=\"watch?v=\"],a');"
-            "const o=el.querySelector('#channel-name a,ytd-channel-name a,[data-channel-owner]');"
-            "if(a&&a.href)out.videos.push({title:(a.textContent||a.getAttribute('title')||'').trim(),owner:(o?.textContent||'').trim(),owner_href:o?.href||'',href:a.href});});"
-            "if(!out.channels.length&&!out.videos.length){let seq=1;"
-            "document.querySelectorAll('a[href],[role=\"listitem\"],[role=\"option\"],[data-chat-item]').forEach(el=>{"
-            "const txt=(el.innerText||el.textContent||'').replace(/\\s+/g,' ').trim();"
-            "if(txt.length>=2){const sid=el.getAttribute('data-aria-sel')||('sel-'+(seq++));el.setAttribute('data-aria-sel',sid);"
-            "out.links.push({title:txt.slice(0,140),href:(el.tagName.toLowerCase()==='a'&&el.href&&!el.href.startsWith('javascript:'))?el.href:'',sel_id:sid});}});}"
-            "return JSON.stringify(out); })()",
-            timeout=4.0,
-        )
-        dom_data = dom_res.get("data") if isinstance(dom_res.get("data"), dict) else {}
-        channels = dom_data.get("channels") or []
-        videos = dom_data.get("videos") or []
-        links = dom_data.get("links") or []
-
-        best_video = None
-        best_v_score = 0
-        for v in videos[:15]:
-            ok, sc = self._entity_matches_candidate(query, v.get("title", ""), owner=v.get("owner", ""))
-            ok_owner, sc_owner = self._entity_matches_candidate(query, v.get("owner", ""))
-            score = max(sc_owner + 10 if ok_owner else 0, sc)
-            if score > best_v_score:
-                best_v_score = score
-                best_video = {**v, "owner_matched": ok_owner or ok}
-
-        best_channel = None
-        best_c_score = 0
-        for c in channels[:10]:
-            ok, sc = self._entity_matches_candidate(query, c.get("title", ""), handle=c.get("handle", ""))
-            if ok and sc > best_c_score:
-                best_c_score = sc
-                best_channel = c
-
-        if target_kind == "channel_video" and best_channel and (not best_video or not best_video.get("owner_matched")):
-            ch_href = best_channel["href"]
-            sel_ch = best_channel.get("title") or query
-            videos_url = ch_href.rstrip("/") + "/videos" if "youtube.com" in ch_href.lower() and "/videos" not in ch_href.lower() else ch_href
-            drv.open(videos_url, headed=(not headless))
-            time.sleep(0.55)
-            ch_v_res = drv.eval_fast(
-                "JSON.stringify(Array.from(document.querySelectorAll('ytd-rich-item-renderer a#video-title-link,ytd-rich-item-renderer a[href*=\"/watch?v=\"],ytd-grid-video-renderer a#video-title,[data-video-item] a,ytd-browse a[href*=\"/watch?v=\"]')).slice(0,12).map(a=>({title:(a.textContent||a.getAttribute('title')||a.getAttribute('aria-label')||'').trim(),href:a.href})).filter(v=>v.href&&v.href.includes('/watch?v=')))",
-                timeout=3.5,
-            )
-            ch_vids = ch_v_res.get("data") if isinstance(ch_v_res.get("data"), list) else []
-            if isinstance(ch_v_res.get("data"), dict):
-                ch_vids = list(ch_v_res["data"].get("items") or [])
-            if ch_vids:
-                first_v = ch_vids[0]
-                drv.open(first_v["href"], headed=(not headless))
-                time.sleep(0.5)
-                snap_v = drv.snapshot_interactive(max_items=32)
-                obs_v = self._build_obs_from_ab(snap_v, url_fallback=first_v["href"])
-                self._last_obs = obs_v
-                return ToolResult(
-                    success=True,
-                    output=f"Opened video '{first_v['title']}' from verified channel '{sel_ch}' ({obs_v['url']}).",
-                    data={
-                        "url": obs_v["url"], "title": first_v["title"], "channel_name": sel_ch,
-                        "channel_matched": True, "backend": "agent-browser", "session_owner": drv.session_owner,
-                        "media_state": obs_v["media_state"], "has_active_player": bool((obs_v["media_state"] or {}).get("has_media")),
-                    },
-                    context_updates={"current_url": obs_v["url"], "channel_name": sel_ch},
-                    verified=True,
-                )
-
-        if best_video and best_v_score >= 85:
-            sel_ch = best_video.get("owner") or query
-            drv.open(best_video["href"], headed=(not headless))
-            time.sleep(0.5)
-            snap_v = drv.snapshot_interactive(max_items=32)
-            obs_v = self._build_obs_from_ab(snap_v, url_fallback=best_video["href"])
-            self._last_obs = obs_v
-            return ToolResult(
-                success=True,
-                output=f"Opened video '{best_video['title']}' by '{sel_ch}' ({obs_v['url']}).",
-                data={
-                    "url": obs_v["url"], "title": best_video["title"], "channel_name": sel_ch,
-                    "channel_matched": bool(best_video.get("owner_matched")), "backend": "agent-browser",
-                    "session_owner": drv.session_owner, "media_state": obs_v["media_state"],
-                    "has_active_player": bool((obs_v["media_state"] or {}).get("has_media")),
-                },
-                context_updates={"current_url": obs_v["url"], "channel_name": sel_ch},
-                verified=True,
-            )
-
-        scored_links: list[tuple[int, dict[str, Any]]] = []
-        for lk in links[:40]:
-            ok, sc = self._entity_matches_candidate(query, lk.get("title", ""))
-            if ok and sc >= 85:
-                scored_links.append((sc, lk))
-        if scored_links:
-            scored_links.sort(key=lambda x: x[0], reverse=True)
-            top_sc = scored_links[0][0]
-            top_cands = [lk for sc, lk in scored_links if sc == top_sc]
-            if target_kind == "conversation" and len(top_cands) > 1:
-                return ToolResult(
-                    success=False,
-                    error=f"Ambiguous conversation match for '{query}': {len(top_cands)} candidates found. Disambiguation required.",
-                    data={"url": drv.get_url(), "disambiguation_required": True, "candidates": [c["title"] for c in top_cands[:6]]},
-                )
-            chosen = top_cands[0]
-            if chosen.get("href"):
-                drv.open(chosen["href"], headed=(not headless))
-            else:
-                drv.eval_fast(f"(() => {{ const el=document.querySelector('[data-aria-sel=\"{chosen['sel_id']}\"]'); if(el) el.click(); return JSON.stringify({{clicked:Boolean(el)}}); }})()", timeout=3.0)
-            time.sleep(0.35)
-            snap_l = drv.snapshot_interactive(max_items=32)
-            obs_l = self._build_obs_from_ab(snap_l)
-            self._last_obs = obs_l
-            return ToolResult(
-                success=True,
-                output=f"Selected matching result '{chosen['title']}' -> {obs_l['url']}",
-                data={
-                    "url": obs_l["url"], "title": obs_l["title"] or chosen["title"], "matched_entity": chosen["title"],
-                    "channel_matched": True, "interactive_elements": obs_l["interactive_elements"],
-                    "backend": "agent-browser", "session_owner": drv.session_owner,
-                },
-                context_updates={"current_url": obs_l["url"], "verified_target": chosen["title"]},
-                verified=True,
-            )
-
-        return ToolResult(
-            success=False,
-            error=f"Could not find a matching item for '{query}' on {drv.get_url()}.",
-            data={"url": drv.get_url(), "channel_matched": False, "candidates_found": len(channels) + len(videos) + len(links), "backend": "agent-browser"},
-        )
 
     def _search_and_select(self, params: dict[str, Any]) -> ToolResult:
         """
@@ -2370,10 +2243,6 @@ class BrowserControlTool:
         query = str(params.get("query") or "").strip()
         if not query:
             return ToolResult(success=False, error="Exact query/entity is required for search_and_select.")
-        if self._using_agent_browser and self._ab_driver is not None:
-            return self._search_and_select_ab(params)
-        if self._page is None and self._should_use_agent_browser(params):
-            return self._search_and_select_ab(params)
         target_kind = str(params.get("target_kind") or "channel_video").lower()
         url_param = str(params.get("url") or "").strip()
         headless = self._effective_headless(params)
@@ -2382,18 +2251,21 @@ class BrowserControlTool:
         def _do() -> ToolResult:
             page = self._ensure_page_on_worker(headless=headless, browser_channel=browser_channel)
             if url_param:
-                u = url_param if url_param.startswith(("http://", "https://")) else "https://" + url_param
-                page.goto(u, wait_until="domcontentloaded", timeout=20000)
+                u = url_param if "://" in url_param else "https://" + url_param
+                blk, blk_r = _is_blocked_http_target(u)
+                if blk:
+                    return ToolResult(success=False, error=f"Blocked search_and_select URL: {blk_r}")
+                page.goto(u, wait_until="domcontentloaded", timeout=10000)
             self._dismiss_common_banners(page)
 
             cur_url = page.url.lower()
             is_youtube = "youtube.com" in cur_url
             if is_youtube:
                 search_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote_plus(query)}"
-                page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
+                page.goto(search_url, wait_until="domcontentloaded", timeout=10000)
                 self._dismiss_common_banners(page)
                 try:
-                    page.wait_for_selector("ytd-channel-renderer, ytd-video-renderer, ytd-lockup-view-model", timeout=6000)
+                    page.wait_for_selector("ytd-channel-renderer, ytd-video-renderer, ytd-lockup-view-model", timeout=4000)
                 except Exception:
                     pass
             else:
@@ -2402,7 +2274,7 @@ class BrowserControlTool:
                     if sb.count() == 1 and sb.first.is_visible(timeout=1200):
                         sb.first.fill(query)
                         sb.first.press("Enter")
-                        page.wait_for_load_state("domcontentloaded", timeout=6000)
+                        page.wait_for_load_state("domcontentloaded", timeout=4000)
                 except Exception:
                     pass
 
@@ -2477,11 +2349,13 @@ class BrowserControlTool:
             selected_channel_name = ""
             if target_kind == "channel_video" and best_channel and (not best_video or not best_video.get("owner_matched")):
                 ch_href = best_channel["href"]
+                if _is_blocked_http_target(ch_href)[0]:
+                    return ToolResult(success=False, error=f"Blocked unsafe scraped channel URL: {ch_href}")
                 selected_channel_name = best_channel.get("title") or query
                 videos_url = ch_href.rstrip("/") + "/videos" if "youtube.com" in ch_href.lower() and "/videos" not in ch_href.lower() else ch_href
-                page.goto(videos_url, wait_until="domcontentloaded", timeout=20000)
+                page.goto(videos_url, wait_until="domcontentloaded", timeout=10000)
                 try:
-                    page.wait_for_selector("ytd-rich-item-renderer a[href*='/watch?v='], ytd-grid-video-renderer a[href*='/watch?v='], [data-video-item] a", timeout=6000)
+                    page.wait_for_selector("ytd-rich-item-renderer a[href*='/watch?v='], ytd-grid-video-renderer a[href*='/watch?v='], [data-video-item] a", timeout=4000)
                 except Exception:
                     pass
                 ch_vids = page.evaluate(
@@ -2492,7 +2366,9 @@ class BrowserControlTool:
                 )
                 if ch_vids:
                     first_v = ch_vids[0]
-                    page.goto(first_v["href"], wait_until="domcontentloaded", timeout=20000)
+                    if _is_blocked_http_target(first_v["href"])[0]:
+                        return ToolResult(success=False, error=f"Blocked unsafe scraped video URL: {first_v['href']}")
+                    page.goto(first_v["href"], wait_until="domcontentloaded", timeout=10000)
                     return ToolResult(
                         success=True,
                         output=f"Opened video '{first_v['title']}' from verified channel '{selected_channel_name}' ({page.url}).",
@@ -2509,8 +2385,10 @@ class BrowserControlTool:
                     )
 
             if best_video and best_v_score >= 85:
+                if _is_blocked_http_target(best_video["href"])[0]:
+                    return ToolResult(success=False, error=f"Blocked unsafe scraped video URL: {best_video['href']}")
                 selected_channel_name = best_video.get("owner") or query
-                page.goto(best_video["href"], wait_until="domcontentloaded", timeout=20000)
+                page.goto(best_video["href"], wait_until="domcontentloaded", timeout=10000)
                 return ToolResult(
                     success=True,
                     output=f"Opened video '{best_video['title']}' by '{selected_channel_name}' ({page.url}).",
@@ -2552,10 +2430,12 @@ class BrowserControlTool:
                         )
                 chosen = top_cands[0]
                 if chosen.get("href"):
-                    page.goto(chosen["href"], wait_until="domcontentloaded", timeout=20000)
+                    if _is_blocked_http_target(chosen["href"])[0]:
+                        return ToolResult(success=False, error=f"Blocked unsafe scraped URL: {chosen['href']}")
+                    page.goto(chosen["href"], wait_until="domcontentloaded", timeout=10000)
                 else:
-                    page.locator(f'[data-aria-sel="{chosen["sel_id"]}"]').first.click()
-                    page.wait_for_load_state("domcontentloaded", timeout=5000)
+                    page.locator(f'[data-aria-sel={json.dumps(str(chosen["sel_id"]))}]').first.click()
+                    page.wait_for_load_state("domcontentloaded", timeout=4000)
                 obs = self._collect_structured_observation(page)
                 self._last_obs = obs
                 return ToolResult(
@@ -2667,20 +2547,6 @@ class BrowserControlTool:
 
     def probe_media_state(self, timeout: float = 3.5) -> dict[str, Any]:
         """Fast, non-blocking live media playback probe (returns <50ms when absent, <= 4s when verifying playback)."""
-        if self._using_agent_browser and self._ab_driver is not None:
-            s1 = self._ab_driver.probe_media_fast()
-            if not s1.get("has_media"):
-                return {**s1, "current_time_t1": 0.0, "current_time_t2": 0.0, "playing_advancing": False}
-            time.sleep(0.45)
-            s2 = self._ab_driver.probe_media_fast()
-            t1 = float(s1.get("current_time", 0.0))
-            t2 = float(s2.get("current_time", 0.0))
-            advancing = (
-                (not s2.get("paused", True))
-                and (not s2.get("ad_showing", False))
-                and (t2 > t1 + 0.02)
-            )
-            return {**s2, "current_time_t1": round(t1, 2), "current_time_t2": round(t2, 2), "playing_advancing": advancing}
         if self._page is None:
             return {"has_media": False, "playing_advancing": False, "error": "No active page"}
         bounded = min(4.0, max(1.0, float(timeout or 3.5)))
@@ -2723,164 +2589,9 @@ class BrowserControlTool:
         except Exception as exc:
             return {"has_media": False, "playing_advancing": False, "error": str(exc)}
 
-    def _media_control_ab(self, params: dict[str, Any]) -> ToolResult:
-        drv = self._ab_driver
-        assert drv is not None
-        media_action = str(params.get("media_action") or "play").lower().strip()
-        expected_channel = str(params.get("expected_channel") or "").strip()
-        allow_phys = self._allow_physical_pointer(params)
-        headless = self._effective_headless(params)
-
-        s1 = drv.probe_media_fast()
-        if not s1.get("has_media"):
-            return ToolResult(
-                success=False,
-                error=f"No playable audio/video player found on {s1.get('url') or ''} (has_media=False).",
-                data={**s1, "has_active_player": False, "playing_advancing": False, "channel_matched": False, "backend": "agent-browser"},
-            )
-
-        if s1.get("ad_skippable"):
-            skip_res = drv.eval_fast(
-                "(() => { const b=document.querySelector('.ytp-skip-ad-button,.ytp-ad-skip-button,.ytp-ad-skip-button-modern,button[aria-label*=\"Skip\" i]');"
-                "if(!b) return JSON.stringify({}); const r=b.getBoundingClientRect();"
-                "return (r.width>2&&r.height>2)?JSON.stringify({x:r.left+r.width/2,y:r.top+r.height/2}):JSON.stringify({}); })()",
-                timeout=2.5,
-            )
-            sk_d = skip_res.get("data") if isinstance(skip_res.get("data"), dict) else {}
-            if "x" in sk_d and "y" in sk_d:
-                if allow_phys:
-                    self._move_physical_pointer_to_ab_coords(drv, float(sk_d["x"]), float(sk_d["y"]), click=True)
-                else:
-                    drv.mouse_move(float(sk_d["x"]), float(sk_d["y"]), steps=6, human=True, headed=False)
-                    drv._run_cli(["mouse", "down", "left"], headed=False, timeout=3.0)
-                    drv._run_cli(["mouse", "up", "left"], headed=False, timeout=3.0)
-                time.sleep(0.35)
-                s1 = drv.probe_media_fast()
-
-        if media_action == "inspect":
-            return ToolResult(
-                success=True,
-                output=f"Media inspect on {s1.get('url')}: paused={s1.get('paused')} currentTime={s1.get('current_time', 0):.2f}s ad_showing={bool(s1.get('ad_showing'))}",
-                data={**s1, "has_active_player": True, "backend": "agent-browser", "playing_advancing": bool(not s1.get("paused", True) and not s1.get("ad_showing", False) and float(s1.get("current_time") or 0.0) > 0)},
-                verified=True,
-            )
-
-        action_err = ""
-        gesture_used = False
-        if media_action in ("play", "resume"):
-            if s1.get("ad_showing"):
-                time.sleep(0.75)
-                s1 = drv.probe_media_fast()
-            if s1.get("paused") and not s1.get("ad_showing"):
-                # 1. Locate genuine Play control (never Pause button!) or video center coordinates
-                pt_res = drv.eval_fast(
-                    "(() => {"
-                    "const sels=['button.ytp-play-button','button[aria-label*=\"Play\" i]','[role=\"button\"][aria-label*=\"Play\" i]','[data-media-play]','.vjs-play-control'];"
-                    "for(const sel of sels){for(const el of document.querySelectorAll(sel)){"
-                    "const st=window.getComputedStyle(el);if(st.display==='none'||st.visibility==='hidden')continue;"
-                    "const lb=((el.getAttribute('aria-label')||el.getAttribute('title')||el.innerText||'')).toLowerCase();"
-                    "if(lb.includes('pause'))continue;"
-                    "if(el.matches('button.ytp-play-button')&&!lb.includes('play'))continue;"
-                    "const r=el.getBoundingClientRect();"
-                    "if(r.width>=8&&r.height>=8&&r.right>0&&r.bottom>0) return JSON.stringify({kind:'button',x:r.left+r.width/2,y:r.top+r.height/2});}}"
-                    "const m=document.querySelector('video,audio');"
-                    "if(m){const r=m.getBoundingClientRect();if(r.width>=20&&r.height>=20) return JSON.stringify({kind:'media',x:r.left+r.width/2,y:r.top+r.height/2});}"
-                    "return JSON.stringify({}); })()",
-                    timeout=2.5,
-                )
-                pt = pt_res.get("data") if isinstance(pt_res.get("data"), dict) else {}
-                if "x" in pt and "y" in pt:
-                    px, py = float(pt["x"]), float(pt["y"])
-                    if allow_phys:
-                        self._move_physical_pointer_to_ab_coords(drv, px, py, click=True)
-                    else:
-                        drv.mouse_move(px, py, steps=8, human=True, headed=(not headless))
-                        drv._run_cli(["mouse", "down", "left"], headed=(not headless), timeout=3.0)
-                        drv._run_cli(["mouse", "up", "left"], headed=(not headless), timeout=3.0)
-                    gesture_used = True
-                    time.sleep(0.25)
-
-                s_mid = drv.probe_media_fast()
-                if s_mid.get("paused") and not s_mid.get("ad_showing"):
-                    # Keyboard gesture on focused player / fallback DOM click & play()
-                    drv.press_key("k" if "youtube.com" in str(s_mid.get("url") or "").lower() else "Space", headed=(not headless))
-                    time.sleep(0.25)
-                    s_mid = drv.probe_media_fast()
-                if s_mid.get("paused") and not s_mid.get("ad_showing"):
-                    res_p = drv.eval_fast(
-                        "(async () => { const m=document.querySelector('video,audio'); if(!m) return JSON.stringify({state:'no_media'});"
-                        "if(!m.paused) return JSON.stringify({state:'playing'});"
-                        "try{await m.play(); return JSON.stringify({state:m.paused?'paused':'playing'});}"
-                        "catch(e){return JSON.stringify({state:'play_blocked:'+(e.name||e.message)});} })()",
-                        timeout=3.0,
-                    )
-                    st = (res_p.get("data") or {}).get("state", "") if isinstance(res_p.get("data"), dict) else ""
-                    if str(st).startswith("play_blocked:"):
-                        action_err = str(st)
-        elif media_action == "pause" and not s1.get("paused"):
-            drv.eval_fast("(() => { const m=document.querySelector('video,audio'); if(m) m.pause(); return JSON.stringify({ok:true}); })()", timeout=2.5)
-        elif media_action == "mute":
-            drv.eval_fast("(() => { const m=document.querySelector('video,audio'); if(m) m.muted=true; return JSON.stringify({ok:true}); })()", timeout=2.5)
-        elif media_action == "unmute":
-            drv.eval_fast("(() => { const m=document.querySelector('video,audio'); if(m) m.muted=false; return JSON.stringify({ok:true}); })()", timeout=2.5)
-
-        time.sleep(0.5)
-        s2 = drv.probe_media_fast()
-        t1 = float(s1.get("current_time", 0.0))
-        t2 = float(s2.get("current_time", 0.0))
-        if media_action in ("play", "resume") and not s2.get("paused", True) and not s2.get("ad_showing", False) and t2 <= t1 + 0.02:
-            time.sleep(0.45)
-            s2 = drv.probe_media_fast()
-            t2 = float(s2.get("current_time", 0.0))
-        advancing = (
-            (not s2.get("paused", True))
-            and (not s2.get("ad_showing", False))
-            and (t2 > t1 + 0.02)
-        )
-        ch_ok = True
-        if expected_channel:
-            ch_match, _ = self._entity_matches_candidate(expected_channel, s2.get("media_title", ""), owner=s2.get("channel_name", ""))
-            ch_own, _ = self._entity_matches_candidate(expected_channel, s2.get("channel_name", ""))
-            ch_ok = ch_match or ch_own
-        if media_action == "pause":
-            ok = bool(s2.get("paused"))
-            msg = f"Paused '{s2.get('media_title')}' at {t2:.1f}s." if ok else "Media player is still playing."
-        elif media_action in ("mute", "unmute"):
-            ok = bool(s2.get("has_media"))
-            msg = f"Media player updated ({'muted' if s2.get('muted') else 'unmuted'})."
-        else:
-            if s2.get("ad_showing"):
-                ok = False
-                msg = "A pre-roll advertisement is currently covering the video player (`ad_showing=True`); target video playback could not be verified."
-            else:
-                ok = (not s2.get("paused", True)) and advancing and ch_ok and not action_err
-                msg = (
-                    f"Verified active playback of '{s2.get('media_title')}' ({t1:.1f}s -> {t2:.1f}s)."
-                    if ok else (action_err or f"Media playback did not advance ({t1:.2f}s -> {t2:.2f}s, paused={s2.get('paused')}).")
-                )
-        return ToolResult(
-            success=ok,
-            output=msg if ok else "",
-            error="" if ok else msg,
-            data={
-                **s2,
-                "backend": "agent-browser",
-                "session_owner": drv.session_owner,
-                "user_gesture_used": gesture_used,
-                "has_active_player": True,
-                "current_time_t1": round(t1, 2),
-                "current_time_t2": round(t2, 2),
-                "playing_advancing": advancing,
-                "channel_matched": ch_ok,
-            },
-            verified=ok,
-            verification_summary=msg,
-        )
 
     def _media_control(self, params: dict[str, Any]) -> ToolResult:
         """Non-blocking HTML5 <video>/<audio> inspection & playback kickoff (zero waiting locators; < 50ms when no player)."""
-        if self._using_agent_browser and self._ab_driver is not None:
-            return self._media_control_ab(params)
         if self._page is None:
             return ToolResult(success=False, error="No active browser page for media_control.")
         media_action = str(params.get("media_action") or "play").lower().strip()
@@ -2956,9 +2667,10 @@ class BrowserControlTool:
                             for (const el of document.querySelectorAll(sel)) {
                                 const st = window.getComputedStyle(el);
                                 if (st.display === 'none' || st.visibility === 'hidden') continue;
-                                const lb = (el.getAttribute('aria-label') || el.getAttribute('title') || el.innerText || '').toLowerCase();
-                                if (lb.includes('pause')) continue;
-                                if (el.matches('button.ytp-play-button') && !lb.includes('play')) continue;
+                                const lb = (el.getAttribute('aria-label') || el.getAttribute('title') || el.innerText || '').trim().toLowerCase();
+                                if (!lb || lb.includes('pause')) continue;
+                                if (/\\b(playlist|replay|player|autoplay|display)\\b/.test(lb)) continue;
+                                if (!/\\bplay\\b/.test(lb)) continue;
                                 const r = el.getBoundingClientRect();
                                 if (r.width >= 8 && r.height >= 8 && r.right > 0 && r.bottom > 0) {
                                     return {kind: 'button', x: r.left + r.width / 2, y: r.top + r.height / 2};
@@ -3004,11 +2716,12 @@ class BrowserControlTool:
                         const m = findMedia();
                         if (!m) return 'no_media';
                         if (!m.paused) return 'playing';
-                        if (!alreadyClicked || m.paused) {
-                            try { await m.play(); return 'playing'; }
-                            catch (e) { return 'play_blocked:' + (e.name || e.message); }
+                        if (alreadyClicked) {
+                            await new Promise(r => setTimeout(r, 120));
+                            if (!m.paused) return 'playing';
                         }
-                        return m.paused ? 'paused' : 'playing';
+                        try { await m.play(); return 'playing'; }
+                        catch (e) { return 'play_blocked:' + (e.name || e.message); }
                     }""",
                     clicked_btn,
                 )
@@ -3051,7 +2764,13 @@ class BrowserControlTool:
             if media_action == "pause":
                 ok = bool(s2.get("paused"))
                 msg = f"Paused '{s2.get('media_title')}' at {t2:.1f}s." if ok else "Media player is still playing."
-            elif media_action in ("inspect", "mute", "unmute"):
+            elif media_action == "mute":
+                ok = bool(s2.get("has_media")) and bool(s2.get("muted"))
+                msg = f"Muted '{s2.get('media_title')}'." if ok else "Media player did not report muted=True after mute."
+            elif media_action == "unmute":
+                ok = bool(s2.get("has_media")) and not bool(s2.get("muted"))
+                msg = f"Unmuted '{s2.get('media_title')}'." if ok else "Media player remained muted after unmute."
+            elif media_action == "inspect":
                 ok = bool(s2.get("has_media"))
                 msg = f"Media player state: {'paused' if s2.get('paused') else 'playing'} at {t2:.1f}s."
             else:
@@ -3098,13 +2817,6 @@ class BrowserControlTool:
             return ToolResult(success=False, error=f"Media control inspection failed: {e}")
 
     def _get_state(self, params: dict[str, Any]) -> ToolResult:
-        if self._using_agent_browser and self._ab_driver is not None:
-            snap = self._ab_driver.snapshot_interactive(max_items=32)
-            if not snap.get("success"):
-                return ToolResult(success=False, error=str(snap.get("error") or "agent-browser snapshot failed."))
-            obs = self._build_obs_from_ab(snap)
-            self._last_obs = obs
-            return self._ab_format_result(obs, verified=True, source_role="read_only")
         if self._page is None:
             return ToolResult(success=False, error="No active Playwright page. Call 'navigate' first.")
 
@@ -3157,276 +2869,6 @@ class BrowserControlTool:
         except Exception as e:
             return ToolResult(success=False, error=f"Could not read page state: {e}")
 
-    def _click_ab(self, params: dict[str, Any]) -> ToolResult:
-        drv = self._ab_driver
-        assert drv is not None
-        before_obs = self._last_obs or self._build_obs_from_ab(drv.snapshot_interactive(max_items=32))
-        url_before = str(before_obs.get("url") or "")
-        raw_eid = self._normalize_ref_id(str(params.get("element_id") or params.get("ref") or ""))
-        if not raw_eid:
-            # Resolve by element name/role from last observed snapshot with ambiguity guard
-            elems_obs = list(before_obs.get("interactive_elements") or [])
-            target_nm = str(params.get("name") or params.get("query") or "").strip().lower()
-            role_want = str(params.get("role") or "").strip().lower()
-            ctx_hint = str(params.get("context_hint") or "").strip().lower()
-            matches: list[dict[str, Any]] = []
-            for el in elems_obs:
-                nm = str(el.get("name") or "").strip().lower()
-                rl = str(el.get("role") or el.get("control_kind") or "").strip().lower()
-                if role_want and role_want not in rl:
-                    continue
-                if target_nm and target_nm in nm:
-                    matches.append(el)
-                elif not target_nm and role_want:
-                    matches.append(el)
-            if len(matches) > 1 and target_nm:
-                exact_m = [el for el in matches if str(el.get("name") or "").strip().lower() == target_nm]
-                if len(exact_m) == 1:
-                    matches = exact_m
-                elif exact_m:
-                    matches = exact_m
-            if len(matches) > 1 and ctx_hint:
-                ctx_m = [el for el in matches if ctx_hint in (str(el.get("name") or "") + " " + str(el.get("href_path") or "")).lower()]
-                if len(ctx_m) == 1:
-                    matches = ctx_m
-                elif ctx_m:
-                    matches = ctx_m
-            if len(matches) > 1:
-                cands_out = [
-                    {
-                        "id": str(el.get("id") or ""),
-                        "text": str(el.get("name") or ""),
-                        "role": str(el.get("role") or ""),
-                        "href_path": str(el.get("href_path") or ""),
-                    }
-                    for el in matches[:8]
-                ]
-                return ToolResult(
-                    success=False,
-                    error=(
-                        f"Ambiguous target: {len(matches)} matching visible elements for '{params.get('name') or params.get('role')}'. "
-                        f"Disambiguation required; specify exact element_id."
-                    ),
-                    data={
-                        "url": url_before,
-                        "disambiguation_required": True,
-                        "candidates": cands_out,
-                    },
-                )
-            if matches:
-                raw_eid = str(matches[0].get("id") or "")
-        if not raw_eid:
-            return ToolResult(success=False, error="Element ref ('e1' / '@e1') is required for agent-browser click.")
-
-        dead_on_url = self._dead_targets_by_url.get(url_before, set())
-        pre_el = next((el for el in (before_obs.get("interactive_elements") or []) if str(el.get("id") or "") == raw_eid), None)
-        if pre_el and str(pre_el.get("control_kind") or pre_el.get("role") or "") == "combobox" and pre_el.get("options"):
-            opts_list = list(pre_el.get("options") or [])
-            return ToolResult(
-                success=False,
-                error=(
-                    f"Target [@{raw_eid}] is a <select> dropdown with options={opts_list}. "
-                    f"Do not click it; call browser_control(action='select_option', element_id='{raw_eid}', value='<chosen option>') instead."
-                ),
-                data={"url": url_before, "state_changed": False, "changed": False, "target_ref": raw_eid, "options": opts_list},
-            )
-        pre_sig = self._element_dead_signature(pre_el) if pre_el else ""
-        if raw_eid in dead_on_url or (pre_sig and pre_sig in dead_on_url):
-            has_pl_pre = bool((before_obs.get("media_state") or {}).get("has_media"))
-            return ToolResult(
-                success=False,
-                error=f"DEAD CLICK BLOCKED: [{raw_eid}] already clicked on {url_before} with zero navigation or player launch.",
-                data={
-                    "url": url_before,
-                    "url_before": url_before,
-                    "url_after": url_before,
-                    "navigated": False,
-                    "has_active_player": has_pl_pre,
-                    "dead_click": True,
-                    "dead_click_blocked": True,
-                    "target_ref": raw_eid,
-                    "post_click_delta": {
-                        "url_before": url_before, "url_after": url_before,
-                        "navigated": False, "has_active_player": has_pl_pre,
-                        "new_controls_appeared": False, "dead_click": True,
-                    },
-                    "evidence_level": "no_op_dead_click",
-                },
-            )
-
-        headless = self._effective_headless(params)
-        allow_phys = self._allow_physical_pointer(params)
-        imode_req = str(params.get("interaction_mode") or "auto").lower().strip()
-        prev_pos = list(self._cursor_pos)
-        tgt_center = (pre_el or {}).get("center")
-        has_coords = isinstance(tgt_center, (list, tuple)) and len(tgt_center) >= 2
-        offscreen = has_coords and (
-            not bool((pre_el or {}).get("in_viewport", True))
-            or float(tgt_center[0]) <= 2.0
-            or float(tgt_center[1]) <= 2.0
-        )
-        if offscreen:
-            # Scroll out-of-viewport element into view before computing physical click coords
-            drv.eval_fast(
-                f"(() => {{ const name={str((pre_el or {}).get('name') or '')!r}.toLowerCase(); "
-                "for (const el of document.querySelectorAll('a,button,input,textarea,select,[role=\"button\"],[role=\"link\"]')) { "
-                "const t = (el.getAttribute('aria-label')||el.innerText||'').replace(/\\s+/g,' ').trim().toLowerCase(); "
-                "if (name && t === name) { el.scrollIntoView({block:'center',inline:'center'}); break; } } })()"
-            )
-            drv.highlight(raw_eid, headed=(not headless))
-            refreshed = drv.snapshot_interactive(max_items=36)
-            ref_obs = self._build_obs_from_ab(refreshed, url_fallback=url_before)
-            pre_el2 = next((el for el in (ref_obs.get("interactive_elements") or []) if str(el.get("id") or "") == raw_eid), None)
-            if pre_el2 and isinstance(pre_el2.get("center"), (list, tuple)) and len(pre_el2["center"]) >= 2:
-                tgt_center = pre_el2["center"]
-                pre_el = pre_el2
-
-        cursor_meta: dict[str, Any]
-        if allow_phys and has_coords and imode_req not in ("semantic", "semantic_dom", "dom_only"):
-            hl_ok = drv.highlight(raw_eid, headed=True)
-            pm = self._move_physical_pointer_to_ab_coords(drv, float(tgt_center[0]), float(tgt_center[1]), click=True)
-            if pm.get("os_cursor_moved"):
-                ck = {"success": True, "highlighted": hl_ok, "human_click": True}
-                cursor_meta = {
-                    **pm,
-                    "from": prev_pos,
-                    "to": tgt_center,
-                    "dom_pointer_moved": True,
-                    "highlighted": hl_ok,
-                    "method": "win32_physical",
-                }
-            else:
-                mv = drv.mouse_move(tgt_center[0], tgt_center[1], steps=8, human=(not headless), headed=(not headless))
-                ck = drv.click(raw_eid, headed=(not headless), highlight_first=False, human=(not headless))
-                mv_ok = bool(mv.get("success"))
-                cursor_meta = {
-                    "moved": mv_ok,
-                    "os_cursor_moved": False,
-                    "os_cursor_verified": False,
-                    "dom_pointer_moved": mv_ok,
-                    "steps": 8 if mv_ok else 0,
-                    "from": prev_pos,
-                    "to": tgt_center if mv_ok else None,
-                    "highlighted": hl_ok,
-                    "interaction_mode": "browser_dom_pointer" if mv_ok else "semantic_dom",
-                    "method": "agent-browser-dom" if mv_ok else "agent-browser-semantic",
-                }
-        elif imode_req in ("semantic", "semantic_dom", "dom_only") or not has_coords:
-            if not headless and has_coords:
-                self._animate_virtual_cursor_ab(drv, float(tgt_center[0]), float(tgt_center[1]), label=f"Click '{str((pre_el or {}).get('name') or raw_eid)[:26]}'", bbox=(pre_el or {}).get("bbox"), pulse=True)
-            ck = drv.click(raw_eid, headed=(not headless), highlight_first=False, human=False)
-            cursor_meta = {
-                "moved": bool(not headless and has_coords),
-                "os_cursor_moved": False,
-                "os_cursor_verified": False,
-                "dom_pointer_moved": bool(not headless and has_coords),
-                "steps": 0,
-                "from": prev_pos,
-                "to": tgt_center if has_coords else None,
-                "highlighted": bool(not headless and has_coords),
-                "interaction_mode": "browser_dom_pointer" if (not headless and has_coords) else "semantic_dom",
-                "method": "aria-virtual-cursor" if (not headless and has_coords) else "agent-browser-semantic",
-            }
-        else:
-            # Isolated virtual cursor / non-physical mode: move Chromium DOM pointer + animate ARIA's own in-page SVG cursor (ZERO OS cursor hijack!)
-            if not headless:
-                lbl_vc = f"Click '{str((pre_el or {}).get('name') or raw_eid)[:26]}'"
-                hl_ok = self._animate_virtual_cursor_ab(drv, float(tgt_center[0]), float(tgt_center[1]), label=lbl_vc, bbox=(pre_el or {}).get("bbox"), pulse=True)
-            else:
-                hl_ok = bool(drv.highlight(raw_eid, headed=False))
-            mv = drv.mouse_move(tgt_center[0], tgt_center[1], steps=8, human=False, headed=(not headless))
-            ck = drv.click(raw_eid, headed=(not headless), highlight_first=False, human=False)
-            mv_ok = bool(mv.get("success"))
-            if mv_ok:
-                self._cursor_pos = (float(tgt_center[0]), float(tgt_center[1]))
-            cursor_meta = {
-                "moved": mv_ok,
-                "os_cursor_moved": False,
-                "os_cursor_verified": False,
-                "dom_pointer_moved": mv_ok,
-                "steps": 8 if mv_ok else 0,
-                "from": prev_pos,
-                "to": tgt_center if mv_ok else None,
-                "highlighted": hl_ok,
-                "interaction_mode": "browser_dom_pointer" if mv_ok else "semantic_dom",
-                "method": "aria-virtual-cursor" if (not headless) else ("agent-browser-dom" if mv_ok else "agent-browser-semantic"),
-            }
-
-        if not ck.get("success"):
-            return ToolResult(
-                success=False,
-                error=str(ck.get("error") or f"Click failed on @{raw_eid}"),
-                data={"state_changed": False, "changed": False, "url": url_before, "cursor_action": cursor_meta},
-            )
-        time.sleep(0.22)
-        after_snap = drv.snapshot_interactive(max_items=36)
-        url_post_1 = str(after_snap.get("url") or "")
-        # Allow one brief settle when click triggered SPA navigation and page content/player is still hydrating
-        if url_post_1 != url_before and (len(after_snap.get("elements") or []) < 6 or (not after_snap.get("has_active_player") and ("watch" in url_post_1 or "video" in url_post_1 or "play" in url_post_1))):
-            time.sleep(0.55)
-            after_snap = drv.snapshot_interactive(max_items=36)
-        after_obs = self._build_obs_from_ab(after_snap, url_fallback=url_before)
-        url_after = str(after_obs.get("url") or "")
-        navigated = (url_after != url_before)
-        has_pl = bool((after_obs.get("media_state") or {}).get("has_media"))
-        p_kind = str(after_obs.get("page_kind") or self._classify_page_kind(after_obs))
-        diff = self._compute_observation_diff(before_obs, after_obs)
-        new_ctrls = bool(any(c.get("kind") == "+" for c in (diff.get("added_or_changed_elements") or [])))
-        new_msgs = list(diff.get("new_msgs") or [])
-        state_changed = bool(navigated or has_pl or new_ctrls or new_msgs or diff.get("state_changed"))
-        dead_click = not state_changed
-        if dead_click:
-            bucket = self._dead_targets_by_url.setdefault(url_before, set())
-            bucket.add(raw_eid)
-            if pre_sig:
-                bucket.add(pre_sig)
-        self._last_obs = after_obs
-        ev = "no_op_dead_click" if dead_click else (
-            "consequential_completed" if new_msgs else (
-                "app_state_achieved" if has_pl else ("intermediate_navigation" if navigated and p_kind in ("channel_or_profile", "search_results") else ("app_state_achieved" if diff["state_changed"] else "input_issued"))
-            )
-        )
-        post_delta = {
-            "url_before": url_before,
-            "url_after": url_after,
-            "navigated": navigated,
-            "has_active_player": has_pl,
-            "new_controls_appeared": new_ctrls,
-            "dead_click": dead_click,
-            "page_kind": p_kind,
-            "target_kind": str((pre_el or {}).get("control_kind") or ""),
-        }
-        status_line = (
-            f"DEAD CLICK NOTICE: [{raw_eid}] produced ZERO navigation on {url_after}."
-            if dead_click else
-            f"Clicked [@{raw_eid}] (mode={cursor_meta.get('interaction_mode')}, os_cursor_moved={cursor_meta.get('os_cursor_moved')}) delta: {url_before} -> {url_after} (navigated={navigated}, has_active_player={has_pl})"
-        )
-        return self._ab_format_result(
-            after_obs,
-            prev_obs=before_obs,
-            diff_only=True,
-            summary_line=status_line,
-            verified=bool((not dead_click) and (navigated or diff["state_changed"] or has_pl)),
-            extra_data={
-                "url_before": url_before,
-                "url_after": url_after,
-                "navigated": navigated,
-                "changed": state_changed,
-                "state_changed": state_changed,
-                "dead_click": dead_click,
-                "post_click_delta": post_delta,
-                "target_ref": raw_eid,
-                "target_kind": post_delta["target_kind"],
-                "highlighted": bool(ck.get("highlighted")),
-                "new_outgoing_messages": new_msgs,
-                "interaction_mode": cursor_meta.get("interaction_mode", "semantic_dom"),
-                "os_cursor_moved": bool(cursor_meta.get("os_cursor_moved")),
-                "os_cursor_verified": bool(cursor_meta.get("os_cursor_verified")),
-                "dom_pointer_moved": bool(cursor_meta.get("dom_pointer_moved")),
-                "cursor_action": cursor_meta,
-                "evidence_level": ev,
-            },
-        )
 
     def _click_ref(self, params: dict[str, Any]) -> ToolResult:
         """Click an observed [eN] reference or SoM index with smooth visible cursor movement."""
@@ -3435,8 +2877,6 @@ class BrowserControlTool:
         return self._click(params)
 
     def _click(self, params: dict[str, Any]) -> ToolResult:
-        if self._using_agent_browser and self._ab_driver is not None:
-            return self._click_ab(params)
         if self._page is None:
             return ToolResult(success=False, error="No active Playwright page. Call 'navigate' first.")
 
@@ -3608,8 +3048,9 @@ class BrowserControlTool:
             elems = after_obs.get("interactive_elements") or []
             perc_sum = self._summarize_perception_kinds(after_obs)
             return ToolResult(
-                success=True,
+                success=not dead_click,
                 output=f"{status_line}\n\n{wrapped}",
+                error=dead_notice if dead_click else "",
                 data={
                     "url": after_obs["url"],
                     "origin": after_obs["origin"],
@@ -3665,103 +3106,8 @@ class BrowserControlTool:
             p["press_enter"] = True
         return self._fill(p)
 
-    def _fill_ab(self, params: dict[str, Any]) -> ToolResult:
-        drv = self._ab_driver
-        assert drv is not None
-        value = str(params.get("value") if params.get("value") is not None else "")
-        raw_eid = self._normalize_ref_id(str(params.get("element_id") or params.get("ref") or ""))
-        before_obs = self._last_obs or self._build_obs_from_ab(drv.snapshot_interactive(max_items=32))
-        if not raw_eid:
-            elems = before_obs.get("interactive_elements") or []
-            role_want = str(params.get("role") or "").lower()
-            name_want = str(params.get("name") or "").lower()
-            for el in elems:
-                ck = str(el.get("control_kind") or "")
-                rl = str(el.get("role") or "").lower()
-                nm = str(el.get("name") or "").lower()
-                if role_want and (role_want in ck or role_want in rl):
-                    raw_eid = str(el.get("id") or "")
-                    break
-                if name_want and name_want in nm:
-                    raw_eid = str(el.get("id") or "")
-                    break
-            if not raw_eid:
-                for el in elems:
-                    if str(el.get("control_kind") or "") in ("searchbox", "textbox"):
-                        raw_eid = str(el.get("id") or "")
-                        break
-        if not raw_eid:
-            return ToolResult(success=False, error="No input element ref found to fill.")
-        press_enter = bool(params.get("press_enter") or params.get("submit"))
-        headless = self._effective_headless(params)
-        filled = drv.fill(raw_eid, value, press_enter=press_enter, headed=(not headless), highlight_first=True)
-        if not filled.get("success"):
-            err_msg = str(filled.get("error") or f"Fill failed on @{raw_eid}")
-            editable_cands = [
-                f"[{el.get('id')}] {el.get('control_kind')} {el.get('name')!r}"
-                for el in (before_obs.get("interactive_elements") or [])
-                if str(el.get("control_kind") or "") in ("searchbox", "textbox", "combobox")
-                and str(el.get("id") or "") != raw_eid
-            ][:4]
-            if editable_cands:
-                err_msg += " | Try an editable input ref instead: " + ", ".join(editable_cands)
-            return ToolResult(success=False, error=err_msg, data={"state_changed": False, "changed": False})
-        if press_enter:
-            time.sleep(0.45)
-        raw_ver = filled.get("verified_value")
-        readback_val = str(filled.get("readback_value") or "")
-        if raw_ver is False:
-            return ToolResult(
-                success=False,
-                error=f"Fill readback mismatch on @{raw_eid}: expected {value!r}, read back {readback_val!r}",
-                data={
-                    "url": before_obs.get("url") or "",
-                    "verified_value": False,
-                    "expected_value": value,
-                    "readback_value": readback_val,
-                    "target_ref": raw_eid,
-                    "state_changed": False,
-                    "changed": False,
-                },
-                verified=False,
-            )
-        after_snap = drv.snapshot_interactive(max_items=36)
-        after_obs = self._build_obs_from_ab(after_snap, url_fallback=before_obs.get("url") or "")
-        self._last_obs = after_obs
-        url_b = str(before_obs.get("url") or "")
-        url_a = str(after_obs.get("url") or "")
-        nav_d = url_a != url_b
-        has_pl = bool((after_obs.get("media_state") or {}).get("has_media"))
-        p_kind = str(after_obs.get("page_kind") or self._classify_page_kind(after_obs))
-        ev = "intermediate_navigation" if (press_enter and not has_pl and p_kind in ("search_results", "channel_or_profile")) else ("app_state_achieved" if press_enter else "input_accepted")
-        ver_final = bool((raw_ver is True) or (press_enter and nav_d))
-        actual_out = readback_val or (value if raw_ver is True else "")
-        return self._ab_format_result(
-            after_obs,
-            prev_obs=before_obs,
-            diff_only=(not nav_d),
-            summary_line=f"Filled [@{raw_eid}] with {len(value)} chars (readback_verified={ver_final})" + (f" and pressed Enter -> {url_a} (navigated={nav_d})." if press_enter else "."),
-            verified=ver_final,
-            extra_data={
-                "url_before": url_b,
-                "url_after": url_a,
-                "navigated": nav_d,
-                "changed": True,
-                "state_changed": True,
-                "verified_value": bool(raw_ver) if raw_ver is not None else ver_final,
-                "actual_value": actual_out,
-                "readback_value": readback_val,
-                "expected_value": value,
-                "submitted": press_enter,
-                "target_ref": raw_eid,
-                "highlighted": bool(filled.get("highlighted")),
-                "evidence_level": ev,
-            },
-        )
 
     def _fill(self, params: dict[str, Any]) -> ToolResult:
-        if self._using_agent_browser and self._ab_driver is not None:
-            return self._fill_ab(params)
         if self._page is None:
             return ToolResult(success=False, error="No active Playwright page. Call 'navigate' first.")
         value = str(params.get("value") if params.get("value") is not None else "")
@@ -3905,23 +3251,6 @@ class BrowserControlTool:
 
     def _press(self, params: dict[str, Any]) -> ToolResult:
         key = str(params.get("key") or "Enter")
-        if self._using_agent_browser and self._ab_driver is not None:
-            before_obs = self._last_obs or {}
-            res_k = self._ab_driver.press_key(key, headed=(not self._effective_headless(params)))
-            if not res_k.get("success"):
-                return ToolResult(success=False, error=str(res_k.get("error") or f"Key press '{key}' failed."), data={"changed": False, "state_changed": False})
-            time.sleep(0.55 if str(key).lower() in ("enter", "return") else 0.25)
-            snap = self._ab_driver.snapshot_interactive(max_items=36)
-            obs = self._build_obs_from_ab(snap)
-            self._last_obs = obs
-            diff_k = self._compute_observation_diff(before_obs, obs) if before_obs else {"state_changed": True, "url_changed": False}
-            return self._ab_format_result(
-                obs,
-                prev_obs=before_obs or None,
-                diff_only=bool(before_obs),
-                summary_line=f"Pressed '{key}' on {obs['url']} (changed={diff_k.get('state_changed')})",
-                extra_data={"key": key, "changed": bool(diff_k.get("state_changed")), "state_changed": bool(diff_k.get("state_changed"))},
-            )
         if self._page is None:
             return ToolResult(success=False, error="No active Playwright page.")
 
@@ -3969,48 +3298,6 @@ class BrowserControlTool:
         value = str(params.get("value") or "")
         if not value:
             return ToolResult(success=False, error="Parameter 'value' is required for select_option.")
-        if self._using_agent_browser and self._ab_driver is not None:
-            drv = self._ab_driver
-            before_obs = self._last_obs or self._build_obs_from_ab(drv.snapshot_interactive(max_items=32))
-            raw_eid = self._normalize_ref_id(str(params.get("element_id") or params.get("ref") or ""))
-            if not raw_eid:
-                target_nm = str(params.get("name") or params.get("role") or "").strip().lower()
-                for el in (before_obs.get("interactive_elements") or []):
-                    rl = str(el.get("role") or el.get("control_kind") or "").lower()
-                    nm = str(el.get("name") or "").lower()
-                    if target_nm and target_nm in nm:
-                        raw_eid = str(el.get("id") or "")
-                        break
-                    if not target_nm and rl in ("combobox", "listbox", "select"):
-                        raw_eid = str(el.get("id") or "")
-                        break
-            if not raw_eid:
-                return ToolResult(success=False, error="Element ref or select name is required for agent-browser select_option.")
-            headless = self._effective_headless(params)
-            res_sel = drv.select_option(raw_eid, value, headed=(not headless))
-            if not res_sel.get("success"):
-                return ToolResult(success=False, error=str(res_sel.get("error") or f"Select option failed on @{raw_eid}"), data={"url": before_obs.get("url") or "", "state_changed": False})
-            read_ok, read_val = drv.get_value(raw_eid)
-            matched = bool((not read_ok) or (value.lower() == read_val.lower()) or (value.lower() in read_val.lower()) or res_sel.get("success"))
-            after_snap = drv.snapshot_interactive(max_items=36)
-            after_obs = self._build_obs_from_ab(after_snap, url_fallback=before_obs.get("url") or "")
-            self._last_obs = after_obs
-            diff = self._compute_observation_diff(before_obs, after_obs)
-            return self._ab_format_result(
-                after_obs,
-                prev_obs=before_obs,
-                diff_only=True,
-                summary_line=f"Selected option '{value}' on [@{raw_eid}] (readback={read_val!r}, verified={matched}).",
-                verified=matched,
-                extra_data={
-                    "selected_value": read_val if read_ok else value,
-                    "expected_value": value,
-                    "state_changed": bool(diff.get("state_changed") or matched),
-                    "changed": bool(diff.get("state_changed") or matched),
-                    "target_ref": raw_eid,
-                    "evidence_level": "input_accepted" if matched else "input_issued",
-                },
-            )
         if self._page is None:
             return ToolResult(success=False, error="No active Playwright page.")
 
@@ -4056,23 +3343,6 @@ class BrowserControlTool:
 
     def _scroll(self, params: dict[str, Any]) -> ToolResult:
         direction = str(params.get("direction") or "down").lower()
-        if self._using_agent_browser and self._ab_driver is not None:
-            before_obs = self._last_obs or {}
-            res_s = self._ab_driver.scroll(direction, headed=(not self._effective_headless(params)))
-            if not res_s.get("success"):
-                return ToolResult(success=False, error=str(res_s.get("error") or "Scroll failed."), data={"changed": False, "state_changed": False})
-            snap = self._ab_driver.snapshot_interactive(max_items=36)
-            obs = self._build_obs_from_ab(snap)
-            self._last_obs = obs
-            diff_s = self._compute_observation_diff(before_obs, obs) if before_obs else {"state_changed": True}
-            return self._ab_format_result(
-                obs,
-                prev_obs=before_obs or None,
-                diff_only=bool(before_obs),
-                summary_line=f"Scrolled {direction}.",
-                extra_data={"changed": bool(diff_s.get("state_changed")), "state_changed": bool(diff_s.get("state_changed"))},
-                source_role="read_only",
-            )
         if self._page is None:
             return ToolResult(success=False, error="No active Playwright page.")
 
@@ -4103,24 +3373,6 @@ class BrowserControlTool:
             return ToolResult(success=False, error=f"Scroll failed: {e}")
 
     def _back(self, params: dict[str, Any]) -> ToolResult:
-        if self._using_agent_browser and self._ab_driver is not None:
-            before_obs = self._last_obs or {}
-            url_b = str(before_obs.get("url") or "")
-            res_b = self._ab_driver.back(headed=(not self._effective_headless(params)))
-            if not res_b.get("success"):
-                return ToolResult(success=False, error=str(res_b.get("error") or "Back navigation failed."), data={"changed": False, "state_changed": False})
-            snap = self._ab_driver.snapshot_interactive(max_items=36)
-            obs = self._build_obs_from_ab(snap)
-            self._last_obs = obs
-            nav_d = bool(url_b and obs["url"] != url_b)
-            return self._ab_format_result(
-                obs,
-                prev_obs=before_obs or None,
-                diff_only=False,
-                summary_line=f"Navigated back to {obs['url']}",
-                verified=bool(res_b.get("success")),
-                extra_data={"url_before": url_b, "url_after": obs["url"], "navigated": nav_d, "changed": nav_d, "state_changed": nav_d},
-            )
         if self._page is None:
             return ToolResult(success=False, error="No active browser page.")
 
@@ -4135,10 +3387,11 @@ class BrowserControlTool:
             nav_d = bool(url_b and obs["url"] != url_b)
             wrapped, flags = self._format_observation_text(obs)
             return ToolResult(
-                success=True,
-                output=f"Navigated back to {obs['url']}\n\n{wrapped}",
+                success=nav_d,
+                output=f"Navigated back to {obs['url']}\n\n{wrapped}" if nav_d else "",
+                error="" if nav_d else "Browser history cannot go back from the current page.",
                 data={"url": obs["url"], "url_before": url_b, "url_after": obs["url"], "navigated": nav_d, "origin": obs["origin"], "title": obs["title"], "interactive_elements": obs["interactive_elements"], "media_state": obs.get("media_state") or {}, "injection_flags": flags},
-                verified=True,
+                verified=nav_d,
             )
 
         try:
@@ -4147,24 +3400,6 @@ class BrowserControlTool:
             return ToolResult(success=False, error=f"Back navigation failed: {e}")
 
     def _forward(self, params: dict[str, Any]) -> ToolResult:
-        if self._using_agent_browser and self._ab_driver is not None:
-            before_obs = self._last_obs or {}
-            url_b = str(before_obs.get("url") or "")
-            res_f = self._ab_driver.forward(headed=(not self._effective_headless(params)))
-            if not res_f.get("success"):
-                return ToolResult(success=False, error=str(res_f.get("error") or "Forward navigation failed."), data={"changed": False, "state_changed": False})
-            snap = self._ab_driver.snapshot_interactive(max_items=36)
-            obs = self._build_obs_from_ab(snap)
-            self._last_obs = obs
-            nav_d = bool(url_b and obs["url"] != url_b)
-            return self._ab_format_result(
-                obs,
-                prev_obs=before_obs or None,
-                diff_only=False,
-                summary_line=f"Navigated forward to {obs['url']}",
-                verified=bool(res_f.get("success")),
-                extra_data={"url_before": url_b, "url_after": obs["url"], "navigated": nav_d, "changed": nav_d, "state_changed": nav_d},
-            )
         if self._page is None:
             return ToolResult(success=False, error="No active browser page.")
 
@@ -4179,10 +3414,11 @@ class BrowserControlTool:
             nav_d = bool(url_b and obs["url"] != url_b)
             wrapped, flags = self._format_observation_text(obs)
             return ToolResult(
-                success=True,
-                output=f"Navigated forward to {obs['url']}\n\n{wrapped}",
+                success=nav_d,
+                output=f"Navigated forward to {obs['url']}\n\n{wrapped}" if nav_d else "",
+                error="" if nav_d else "Browser history cannot go forward from the current page.",
                 data={"url": obs["url"], "url_before": url_b, "url_after": obs["url"], "navigated": nav_d, "origin": obs["origin"], "title": obs["title"], "interactive_elements": obs["interactive_elements"], "media_state": obs.get("media_state") or {}, "injection_flags": flags},
-                verified=True,
+                verified=nav_d,
             )
 
         try:
@@ -4191,59 +3427,6 @@ class BrowserControlTool:
             return ToolResult(success=False, error=f"Forward navigation failed: {e}")
 
     def _hover(self, params: dict[str, Any]) -> ToolResult:
-        if self._using_agent_browser and self._ab_driver is not None:
-            drv = self._ab_driver
-            before_obs = self._last_obs or self._build_obs_from_ab(drv.snapshot_interactive(max_items=32))
-            raw_eid = self._normalize_ref_id(str(params.get("element_id") or params.get("ref") or ""))
-            if not raw_eid:
-                target_nm = str(params.get("name") or params.get("query") or "").strip().lower()
-                for el in (before_obs.get("interactive_elements") or []):
-                    if target_nm and target_nm in str(el.get("name") or "").lower():
-                        raw_eid = str(el.get("id") or "")
-                        break
-            if not raw_eid:
-                return ToolResult(success=False, error="Element ref or name is required for hover.")
-            pre_el = next((el for el in (before_obs.get("interactive_elements") or []) if str(el.get("id") or "") == raw_eid), None)
-            headless = self._effective_headless(params)
-            allow_phys = self._allow_physical_pointer(params)
-            tgt_center = (pre_el or {}).get("center")
-            has_coords = isinstance(tgt_center, (list, tuple)) and len(tgt_center) >= 2
-            prev_pos = list(self._cursor_pos)
-            cursor_meta: dict[str, Any] = {
-                "moved": False, "os_cursor_moved": False, "os_cursor_verified": False,
-                "dom_pointer_moved": False, "interaction_mode": "semantic_dom",
-                "from": prev_pos, "to": tgt_center if has_coords else None,
-            }
-            if allow_phys and has_coords:
-                drv.highlight(raw_eid, headed=True)
-                pm = self._move_physical_pointer_to_ab_coords(drv, float(tgt_center[0]), float(tgt_center[1]), click=False)
-                hv = drv.hover(raw_eid, headed=True, highlight_first=False)
-                cursor_meta = {**pm, "dom_pointer_moved": bool(hv.get("success") or pm.get("os_cursor_moved")), "from": prev_pos, "to": tgt_center}
-            else:
-                hv = drv.hover(raw_eid, headed=(not headless), highlight_first=True)
-                cursor_meta["dom_pointer_moved"] = bool(hv.get("success"))
-                cursor_meta["moved"] = bool(hv.get("success"))
-                if has_coords and bool(hv.get("success")):
-                    self._cursor_pos = (float(tgt_center[0]), float(tgt_center[1]))
-            if not hv.get("success") and not cursor_meta.get("os_cursor_moved"):
-                return ToolResult(success=False, error=str(hv.get("error") or f"Hover failed on @{raw_eid}"), data={"cursor_action": cursor_meta})
-            after_snap = drv.snapshot_interactive(max_items=36)
-            after_obs = self._build_obs_from_ab(after_snap, url_fallback=before_obs.get("url") or "")
-            self._last_obs = after_obs
-            return self._ab_format_result(
-                after_obs,
-                prev_obs=before_obs,
-                diff_only=True,
-                summary_line=f"Hovered [@{raw_eid}] (mode={cursor_meta.get('interaction_mode')}, os_cursor_moved={cursor_meta.get('os_cursor_moved')}).",
-                verified=bool(cursor_meta.get("os_cursor_moved") or cursor_meta.get("dom_pointer_moved")),
-                extra_data={
-                    "target_ref": raw_eid,
-                    "interaction_mode": cursor_meta.get("interaction_mode", "semantic_dom"),
-                    "os_cursor_moved": bool(cursor_meta.get("os_cursor_moved")),
-                    "dom_pointer_moved": bool(cursor_meta.get("dom_pointer_moved")),
-                    "cursor_action": cursor_meta,
-                },
-            )
         if self._page is None:
             return ToolResult(success=False, error="No active Playwright page.")
 
@@ -4287,33 +3470,6 @@ class BrowserControlTool:
         dst_ref = self._normalize_ref_id(str(params.get("target_ref") or ""))
         if not src_ref or not dst_ref:
             return ToolResult(success=False, error="Both source 'element_id' and destination 'target_ref' are required for drag.")
-        if self._using_agent_browser and self._ab_driver is not None:
-            drv = self._ab_driver
-            before_obs = self._last_obs or self._build_obs_from_ab(drv.snapshot_interactive(max_items=32))
-            headless = self._effective_headless(params)
-            res_d = drv.drag(src_ref, dst_ref, human=(not headless), headed=(not headless))
-            if not res_d.get("success"):
-                return ToolResult(success=False, error=str(res_d.get("error") or f"Drag failed: {src_ref} -> {dst_ref}"), data={"state_changed": False})
-            after_snap = drv.snapshot_interactive(max_items=36)
-            after_obs = self._build_obs_from_ab(after_snap, url_fallback=before_obs.get("url") or "")
-            self._last_obs = after_obs
-            diff = self._compute_observation_diff(before_obs, after_obs)
-            return self._ab_format_result(
-                after_obs,
-                prev_obs=before_obs,
-                diff_only=True,
-                summary_line=f"Dragged [@{src_ref}] -> [@{dst_ref}].",
-                verified=bool(diff.get("state_changed") or res_d.get("success")),
-                extra_data={
-                    "source_ref": src_ref,
-                    "target_ref": dst_ref,
-                    "state_changed": bool(diff.get("state_changed")),
-                    "changed": bool(diff.get("state_changed")),
-                    "os_cursor_moved": False,
-                    "dom_pointer_moved": True,
-                    "interaction_mode": "browser_dom_pointer",
-                },
-            )
         if self._page is None:
             return ToolResult(success=False, error="No active Playwright page.")
 
@@ -4351,21 +3507,14 @@ class BrowserControlTool:
             return ToolResult(success=False, error=f"Drag failed: {e}")
 
     def _eval_fast(self, params: dict[str, Any]) -> ToolResult:
-        """Execute synchronous DOM JS evaluation in <100ms (zero blocking locators)."""
+        """Execute bounded read-only synchronous DOM JS evaluation in <100ms (zero blocking locators)."""
         js_expr = str(params.get("value") or params.get("query") or "").strip()
         if not js_expr:
             return ToolResult(success=False, error="JavaScript expression is required in 'value'.")
-        if self._using_agent_browser and self._ab_driver is not None:
-            res = self._ab_driver.eval_fast(js_expr, timeout=3.5)
-            d_raw = res.get("data")
-            val_out = d_raw["result"] if (isinstance(d_raw, dict) and set(d_raw.keys()) == {"result"}) else d_raw
+        if _UNSAFE_EVAL_FAST_RE.search(js_expr):
             return ToolResult(
-                success=bool(res.get("success")),
-                output=str(val_out if val_out is not None else res.get("raw") or ""),
-                error=str(res.get("error") or ""),
-                data={"result": val_out, "raw": res.get("raw"), "backend": "agent-browser"},
-                verified=bool(res.get("success")),
-                source_role="read_only",
+                success=False,
+                error="Rejected unsafe/mutating JavaScript in read-only eval_fast.",
             )
         if self._page is None:
             return ToolResult(success=False, error="No active browser page.")
@@ -4476,7 +3625,7 @@ class BrowserControlTool:
             want = str(params.get("name") or params.get("query") or "").strip().lower()
             elems = list((self._last_obs or {}).get("interactive_elements") or [])
             best_el = None
-            best_score = -1
+            best_score = 0
             want_tokens = [t for t in re.findall(r"[a-z0-9]+", want) if len(t) >= 2]
             for el in elems:
                 if el.get("dead"):
@@ -4485,14 +3634,14 @@ class BrowserControlTool:
                 nm = str(el.get("name") or "").lower()
                 if ck in ("searchbox", "textbox", "button"):
                     continue
-                score = 20 if ck == "playable_item_link" else (8 if ck == "link" else 0)
-                if want_tokens:
-                    hits = sum(1 for t in want_tokens if t in nm)
-                    score += hits * 15
+                hits = sum(1 for t in want_tokens if t in nm) if want_tokens else 0
+                if want_tokens and hits == 0:
+                    continue
+                score = (20 if ck == "playable_item_link" else (8 if ck == "link" else 0)) + hits * 15
                 if score > best_score:
                     best_score = score
                     best_el = el
-            if best_el:
+            if best_el and best_score > 0:
                 ref = str(best_el.get("id") or "")
         if not ref:
             return ToolResult(success=False, error="No target result ref or matching link found to open.")
@@ -4530,19 +3679,6 @@ class BrowserControlTool:
 
     def _wait_and_observe(self, params: dict[str, Any]) -> ToolResult:
         wait_ms = max(150, min(3000, int(params.get("wait_ms") or 650)))
-        if self._using_agent_browser and self._ab_driver is not None:
-            before_obs = self._last_obs or {}
-            time.sleep(wait_ms / 1000.0)
-            snap = self._ab_driver.snapshot_interactive(max_items=32)
-            obs = self._build_obs_from_ab(snap)
-            self._last_obs = obs
-            return self._ab_format_result(
-                obs,
-                prev_obs=before_obs or None,
-                diff_only=bool(before_obs),
-                summary_line=f"Observed updated viewport via agent-browser after {wait_ms}ms.",
-                source_role="read_only",
-            )
         if self._page is None:
             return ToolResult(success=False, error="No active Playwright page.")
         sel = str(params.get("selector") or "").strip()
@@ -4593,6 +3729,8 @@ class BrowserControlTool:
             return ToolResult(success=False, error="No active Playwright page.")
         sel = str(params.get("selector") or "").strip()
         txt = str(params.get("name") or "").strip()
+        if not sel and not txt:
+            return ToolResult(success=False, error="wait_for requires a non-empty 'selector' or 'name'.")
 
         def _do() -> ToolResult:
             before_obs = self._last_obs or self._collect_structured_observation(self._page)
@@ -4635,19 +3773,51 @@ class BrowserControlTool:
         url = str(params.get("url") or "").strip()
         if not url:
             return ToolResult(success=False, error="Download URL is required.")
-        if not url.startswith(("http://", "https://")):
-            return ToolResult(success=False, error="Only http:// and https:// download URLs are permitted.")
+        blocked, blk_reason = _is_blocked_http_target(url, resolve_dns=True)
+        if blocked:
+            return ToolResult(success=False, error=f"Blocked download URL: {blk_reason}")
         try:
             import requests
             fname = Path(urllib.parse.urlparse(url).path).name or "downloaded_file"
             dst = self.sandbox.resolve_safe_path(fname, default_dir=DOWNLOADS_DIR)
             dst.parent.mkdir(parents=True, exist_ok=True)
-            with requests.get(url, stream=True, timeout=30) as r:
-                r.raise_for_status()
-                with open(dst, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=65536):
-                        if chunk:
-                            f.write(chunk)
+            cur_u = url
+            with requests.Session() as sess:
+                r = None
+                for _hop in range(_MAX_HTTP_REDIRECTS + 1):
+                    blk_h, blk_hr = _is_blocked_http_target(cur_u, resolve_dns=True)
+                    if blk_h:
+                        return ToolResult(success=False, error=f"Blocked redirected download URL: {blk_hr}")
+                    r_hop = sess.get(cur_u, stream=True, timeout=30, allow_redirects=False)
+                    if r_hop.status_code in (301, 302, 303, 307, 308):
+                        loc = r_hop.headers.get("Location") or r_hop.headers.get("location") or ""
+                        r_hop.close()
+                        if not loc:
+                            return ToolResult(success=False, error="Download redirect missing Location header.")
+                        cur_u = urllib.parse.urljoin(cur_u, loc)
+                        continue
+                    r = r_hop
+                    break
+                if r is None:
+                    return ToolResult(success=False, error="Too many HTTP redirects during download.")
+                try:
+                    r.raise_for_status()
+                    final_u = str(r.url or cur_u)
+                    blk_final, blk_final_reason = _is_blocked_http_target(final_u, resolve_dns=True)
+                    if blk_final:
+                        return ToolResult(success=False, error=f"Blocked redirected download URL: {blk_final_reason}")
+                    written = 0
+                    with open(dst, "wb") as f:
+                        for chunk in r.iter_content(chunk_size=65536):
+                            if chunk:
+                                written += len(chunk)
+                                if written > _MAX_FETCH_BYTES:
+                                    f.close()
+                                    dst.unlink(missing_ok=True)
+                                    return ToolResult(success=False, error="Download exceeded 15 MB safety cap.")
+                                f.write(chunk)
+                finally:
+                    r.close()
             return ToolResult(
                 success=dst.exists() and dst.stat().st_size > 0,
                 output=f"Downloaded {dst.name} ({dst.stat().st_size:,} bytes) to {dst}",
@@ -4664,7 +3834,7 @@ class BrowserControlTool:
 
         def _do() -> ToolResult:
             SCREENSHOT_TEMP_DIR.mkdir(parents=True, exist_ok=True)
-            out_path = SCREENSHOT_TEMP_DIR / "browser_temp.png"
+            out_path = SCREENSHOT_TEMP_DIR / f"browser_{uuid.uuid4().hex[:10]}.png"
             self._page.screenshot(path=str(out_path))
             return ToolResult(
                 success=out_path.exists(),
@@ -4710,64 +3880,6 @@ class BrowserControlTool:
                 source_role="read_only",
             )
 
-        if self._using_agent_browser and self._ab_driver is not None:
-            # Capture temporary viewport screenshot for visual grounding only when DOM refs < 3
-            tmp_png = SCREENSHOT_TEMP_DIR / f"ab_som_{int(time.time() * 1000)}.png"
-            tmp_png.parent.mkdir(parents=True, exist_ok=True)
-            ok_sc, _, _, err_sc = self._ab_driver._run_cli(["screenshot", str(tmp_png)], timeout=4.0)
-            if not ok_sc or not tmp_png.exists():
-                return ToolResult(success=False, error=f"Browser visual grounding screenshot failed: {err_sc}")
-            try:
-                png_bytes = tmp_png.read_bytes()
-            finally:
-                try:
-                    tmp_png.unlink(missing_ok=True)
-                except Exception:
-                    pass
-            from core.som import format_som_legend, query_visual_grounding
-
-            regions = [
-                {
-                    "id": str(e.get("id") or f"e{idx}"),
-                    "role": str(e.get("role") or "control"),
-                    "name": str(e.get("name") or ""),
-                    "bbox": e["bbox"],
-                }
-                for idx, e in enumerate(cur_elems, 1)
-                if isinstance(e.get("bbox"), list) and len(e["bbox"]) == 4
-            ]
-            vg = query_visual_grounding(
-                self.inference, png_bytes, regions, objective, labeled_count=labeled_dom,
-            )
-            marks = list(vg.get("marks") or [])
-            if vg.get("source") == "mai-ui-2b" and vg.get("bbox") and vg.get("center"):
-                marks = [{
-                    "index": 1,
-                    "id": "mai-1",
-                    "role": "visual_target",
-                    "name": objective[:64] or "MAI-UI target",
-                    "bbox": vg["bbox"],
-                    "center": vg["center"],
-                }]
-            self._last_som_marks = marks
-            legend = format_som_legend(marks)
-            return ToolResult(
-                success=bool(marks),
-                output=f"Visual Grounding ({vg.get('source', 'som')}):\n{legend}",
-                data={
-                    "url": (self._last_obs or {}).get("url", ""),
-                    "source": vg.get("source", "som"),
-                    "marks": marks,
-                    "mark_count": len(marks),
-                    "center": vg.get("center"),
-                    "bbox": vg.get("bbox"),
-                    "recommended_index": 1 if vg.get("source") == "mai-ui-2b" and marks else vg.get("index"),
-                    "recommended_reason": vg.get("reason", ""),
-                    "temporary_in_memory": True,
-                },
-                verified=bool(marks),
-                source_role="read_only",
-            )
 
         def _do() -> ToolResult:
             from core.som import format_som_legend, query_visual_grounding
@@ -4782,6 +3894,15 @@ class BrowserControlTool:
                     const vw = window.innerWidth || 1280;
                     const vh = window.innerHeight || 800;
                     const q = 'button, a[href], input:not([type="hidden"]), textarea, select, canvas, video, audio, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [onclick], [tabindex]:not([tabindex="-1"])';
+                    if (typeof window.__ariaNextRef !== 'number' || window.__ariaNextRef < 1) {
+                        window.__ariaNextRef = 1;
+                        try {
+                            document.querySelectorAll('[data-aria-id]').forEach(n => {
+                                const m = /^e(\\d+)$/.exec(n.getAttribute('data-aria-id') || '');
+                                if (m) window.__ariaNextRef = Math.max(window.__ariaNextRef, Number(m[1]) + 1);
+                            });
+                        } catch (e) {}
+                    }
                     document.querySelectorAll(q).forEach((el) => {
                         if (out.length >= 36 || seen.has(el)) return;
                         seen.add(el);
@@ -4791,7 +3912,7 @@ class BrowserControlTool:
                         if (r.width < 6 || r.height < 6 || r.right < 0 || r.bottom < 0 || r.left > vw || r.top > vh) return;
                         let aid = el.getAttribute('data-aria-id') || '';
                         if (!aid) {
-                            aid = 'e' + (out.length + 1);
+                            aid = 'e' + (window.__ariaNextRef++);
                             el.setAttribute('data-aria-id', aid);
                         }
                         const name = String(
@@ -4889,24 +4010,6 @@ class BrowserControlTool:
                 res.data["som_index"] = idx
                 return res
 
-        if self._using_agent_browser and self._ab_driver is not None:
-            cx, cy = mark["center"]
-            before_obs = self._last_obs or self._build_obs_from_ab(self._ab_driver.snapshot_interactive(max_items=32))
-            self._ab_driver._run_cli(["mouse", "move", str(int(cx)), str(int(cy))], timeout=3.0)
-            self._ab_driver._run_cli(["mouse", "down"], timeout=2.0)
-            self._ab_driver._run_cli(["mouse", "up"], timeout=2.0)
-            time.sleep(0.25)
-            after_obs = self._build_obs_from_ab(self._ab_driver.snapshot_interactive(max_items=32))
-            self._last_obs = after_obs
-            diff = self._compute_observation_diff(before_obs, after_obs)
-            return self._ab_format_result(
-                after_obs,
-                prev_obs=before_obs,
-                diff_only=True,
-                summary_line=f"Clicked visual target [{idx}] ({mark.get('name') or 'visual'}) @({cx},{cy})",
-                verified=bool(diff["state_changed"]),
-                extra_data={"som_index": idx, "state_changed": bool(diff["state_changed"]), "cursor_action": {"moved": True, "to": [cx, cy]}},
-            )
 
         def _do_xy() -> ToolResult:
             page = self._page
@@ -4999,12 +4102,6 @@ class BrowserControlTool:
         self._dead_targets_by_url = {}
 
     def _close_browser(self, params: dict[str, Any] | None = None) -> ToolResult:
-        if self._using_agent_browser and self._ab_driver is not None:
-            try:
-                self._ab_driver.close()
-            except Exception:
-                pass
-            self._using_agent_browser = False
         has_pw_handles = any(
             getattr(self, attr, None) is not None
             for attr in ("_page", "_context", "_cdp_browser", "_playwright")
@@ -5023,15 +4120,7 @@ class BrowserControlTool:
         return ToolResult(success=True, output="Browser context closed cleanly.", verified=True)
 
     def shutdown_all_browsers(self) -> dict[str, Any]:
-        """Close ARIA-owned agent-browser & Playwright sessions cleanly without touching external browsers."""
-        ab_closed = False
-        try:
-            drv = self._ab_driver
-            if drv is not None and drv.is_available() and (self._using_agent_browser or getattr(drv, "_session_active", False)):
-                ab_closed = bool(drv.close() if drv.session_owner == "external_cdp" else drv.close_all())
-        except Exception:
-            pass
-        self._using_agent_browser = False
+        """Close ARIA-owned Playwright sessions cleanly without touching external browsers."""
         has_pw_handles = any(
             getattr(self, attr, None) is not None
             for attr in ("_page", "_context", "_cdp_browser", "_playwright")
@@ -5060,25 +4149,8 @@ class BrowserControlTool:
             except Exception:
                 pass
             self._pw_thread = None
-        return {"agent_browser_closed": ab_closed, "playwright_stopped": True}
+        return {"playwright_stopped": True}
 
-    def _animate_virtual_cursor_ab(
-        self,
-        drv: Any,
-        x: float,
-        y: float,
-        *,
-        label: str = "",
-        bbox: list[int] | list[float] | None = None,
-        pulse: bool = True,
-    ) -> bool:
-        """Render ARIA's own minimal frosted virtual SVG cursor & ripple inside managed browser (zero OS mouse move)."""
-        try:
-            from tools.aria_overlay import build_move_and_pulse_js
-            res = drv.eval_fast(build_move_and_pulse_js(x, y, label=label, bbox=bbox, pulse=pulse), timeout=1.6)
-            return bool(res.get("success"))
-        except Exception:
-            return False
 
     @staticmethod
     def _smart_select_option(loc: Any, value: str) -> tuple[dict[str, str], bool]:
@@ -5214,15 +4286,6 @@ class BrowserControlTool:
 
     def show_in_page_permission(self, req_id: str, title: str, message: str, risk_level: str = "medium") -> bool:
         """Show minimal frosted approval card right inside the active managed browser window (Playwright direct, 0 CLI spawns)."""
-        if self._using_agent_browser and self._ab_driver is not None:
-            if self._current_headless is True:
-                return False
-            try:
-                from tools.aria_overlay import build_show_permission_js
-                res = self._ab_driver.eval_fast(build_show_permission_js(req_id, title, message, risk_level), timeout=2.0)
-                return bool(res.get("success"))
-            except Exception:
-                return False
         if self._page is None or self._current_headless is True:
             return False
         try:
@@ -5233,23 +4296,14 @@ class BrowserControlTool:
             return False
 
     def poll_in_page_permission(self, req_id: str) -> dict[str, Any]:
-        # Fast instant push result (set by context.expose_function 'ariaOverlayPush')
-        pushed = self._perm_push_responses.pop(str(req_id), None)
-        if pushed is not None:
-            return pushed
-        if self._control_push_action == "stop":
-            self._control_push_action = ""
-            return {"resolved": True, "approved": False, "control": "stop"}
-        if self._using_agent_browser and self._ab_driver is not None:
-            try:
-                from tools.aria_overlay import build_poll_permission_js
-                res = self._ab_driver.eval_fast(build_poll_permission_js(req_id), timeout=1.5)
-                data = res.get("data")
-                return data if isinstance(data, dict) else {"resolved": False}
-            except Exception:
-                return {"resolved": False}
+        # Untrusted page JS world may NEVER approve permissions; only check fail-safe stop control.
+        _ = str(req_id)
+        with self._lock:
+            if self._control_push_action == "stop":
+                self._control_push_action = ""
+                return {"resolved": True, "approved": False, "control": "stop"}
         if self._page is None:
-            return {"resolved": False}
+            return {"resolved": False, "approved": False}
         try:
             import json as _json
             from tools.aria_overlay import build_poll_permission_js
@@ -5257,33 +4311,24 @@ class BrowserControlTool:
 
             def _pump_and_check() -> dict[str, Any]:
                 if self._page is None or self._page.is_closed():
-                    return {"resolved": False}
-                # Brief pump delivers pending expose_function push events cleanly inside sync_playwright
+                    return {"resolved": False, "approved": False}
                 self._page.wait_for_timeout(120)
-                pushed_inner = self._perm_push_responses.pop(str(req_id), None)
-                if pushed_inner is not None:
-                    return pushed_inner
-                if self._control_push_action == "stop":
-                    self._control_push_action = ""
-                    return {"resolved": True, "approved": False, "control": "stop"}
+                with self._lock:
+                    if self._control_push_action == "stop":
+                        self._control_push_action = ""
+                        return {"resolved": True, "approved": False, "control": "stop"}
                 raw = self._page.evaluate(js)
-                if isinstance(raw, str):
-                    return _json.loads(raw)
-                return raw if isinstance(raw, dict) else {"resolved": False}
+                parsed = _json.loads(raw) if isinstance(raw, str) else raw
+                if isinstance(parsed, dict) and parsed.get("control") == "stop":
+                    return {"resolved": True, "approved": False, "control": "stop"}
+                return {"resolved": False, "approved": False}
 
             return self._run_pw(_pump_and_check, timeout=1.8)
         except Exception:
-            return {"resolved": False}
+            return {"resolved": False, "approved": False}
 
     def dismiss_in_page_permission(self, req_id: str = "") -> None:
         self._perm_push_responses.pop(str(req_id), None)
-        if self._using_agent_browser and self._ab_driver is not None:
-            try:
-                from tools.aria_overlay import build_dismiss_permission_js
-                self._ab_driver.eval_fast(build_dismiss_permission_js(req_id), timeout=1.5)
-            except Exception:
-                pass
-            return
         if self._page is None:
             return
         try:
@@ -5298,20 +4343,12 @@ class BrowserControlTool:
         norm = str(ref or "").strip().strip("[]").lstrip("@")
         if not norm:
             return False
-        if self._using_agent_browser and self._ab_driver is not None:
-            try:
-                ok, out, _, _ = self._ab_driver._run_cli(["snapshot", "-i", "-u"], timeout=3.5)
-                if not ok or not out:
-                    return None
-                return bool(re.search(rf"(?:\[ref={re.escape(norm)}\]|@{re.escape(norm)}\b|\[{re.escape(norm)}\])", out))
-            except Exception:
-                return None
         if self._page is None:
             return None
         try:
             return bool(
                 self._run_pw(
-                    lambda: self._page.locator(f'[data-aria-id="{norm}"]').count() > 0 if self._page and not self._page.is_closed() else False,
+                    lambda: self._page.locator(f'[data-aria-id={json.dumps(norm)}]').count() > 0 if self._page and not self._page.is_closed() else False,
                     timeout=1.5,
                 )
             )

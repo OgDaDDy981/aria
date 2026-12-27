@@ -117,11 +117,16 @@ class ContentValidator:
         named placeholders, and verify all declared placeholders were expanded
         before returning. Never interpolates values recursively.
         """
-        rendered = template
+        token_map: Dict[str, str] = {}
         for key, val in values.items():
             replacement = "" if val is None else str(val)
-            rendered = rendered.replace(f"[[{key}]]", replacement)
-            rendered = rendered.replace(f"{{{key}}}", replacement)
+            token_map[f"[[{key}]]"] = replacement
+            token_map[f"{{{key}}}"] = replacement
+        if token_map:
+            pattern = re.compile("|".join(re.escape(tok) for tok in sorted(token_map, key=len, reverse=True)))
+            rendered = pattern.sub(lambda m: token_map[m.group(0)], template)
+        else:
+            rendered = template
 
         ok, missing = cls.validate_template_expansion(rendered, expected_tokens=[f"[[{k}]]" for k in values])
         if not ok:
@@ -354,10 +359,10 @@ class ContentValidator:
         if not topic or not topic.strip():
             return True, []
 
-        raw_tokens = re.findall(r"[a-zA-Z0-9+#]{2,}", topic.lower())
+        raw_tokens = re.findall(r"[\w\u0900-\u097F+#]{2,}", topic.lower())
         keywords = [
             w for w in raw_tokens
-            if w not in cls.TOPIC_STOP_WORDS and (len(w) >= 3 or w in ("c++", "c#", "ai", "ml", "os", "db", "io"))
+            if w not in cls.TOPIC_STOP_WORDS and (len(w) >= 3 or w in ("c++", "c#", "ai", "ml", "os", "db", "io") or not w.isascii())
         ]
         # Handle "C program" / "C code"
         if re.search(r"\bc\s+(?:program|code|language|syntax|sorting|pointers)\b", topic.lower()):
@@ -367,8 +372,15 @@ class ContentValidator:
             return True, []
 
         content_lower = content.lower()
-        matched = [k for k in keywords if k in content_lower]
-        missing = [k for k in keywords if k not in content_lower]
+        def _kw_present(kw: str) -> bool:
+            if not kw.isascii():
+                return re.search(rf"(?<![\w\u0900-\u097F]){re.escape(kw)}(?![\w\u0900-\u097F])", content_lower) is not None
+            if any(ch in kw for ch in "+#"):
+                return re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9+#])", content_lower) is not None
+            return re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", content_lower) is not None
+
+        matched = [k for k in keywords if _kw_present(k)]
+        missing = [k for k in keywords if not _kw_present(k)]
 
         if not matched:
             return False, missing
@@ -488,22 +500,59 @@ class ContentValidator:
             critical_issues.append(f"Incomplete generation: {trunc_reason}")
         details["truncation"] = trunc_reason
 
+        # 6. Deterministic Python syntax & invalid-escape validation for fenced ```python blocks
+        import ast as _ast
+        import warnings as _warnings
+        py_syntax_errors: List[str] = []
+        for idx_py, py_code in enumerate(re.findall(r"```(?:python|py)\s*\n([\s\S]*?)```", content, re.IGNORECASE), 1):
+            try:
+                with _warnings.catch_warnings(record=True) as caught_w:
+                    _warnings.simplefilter("always", SyntaxWarning)
+                    _ast.parse(py_code)
+                    for w in caught_w:
+                        if issubclass(w.category, SyntaxWarning) and "invalid escape sequence" in str(w.message):
+                            warnings.append(f"Python block {idx_py} line {w.lineno}: {w.message} (use raw string r'...')")
+            except SyntaxError as syn_e:
+                py_syntax_errors.append(f"Python block {idx_py} line {syn_e.lineno}: {syn_e.msg}")
+        if py_syntax_errors:
+            critical_issues.append(f"Invalid Python code syntax ({'; '.join(py_syntax_errors[:2])})")
+            details["python_syntax_errors"] = py_syntax_errors
+
+        # 7. Deterministic LaTeX static linting for fenced ```latex/```tex blocks or full \documentclass docs
+        lx_errors, lx_warnings, lx_lessons = cls.lint_latex_blocks(content)
+        if lx_errors:
+            critical_issues.extend(lx_errors)
+            details["latex_errors"] = lx_errors
+        if lx_warnings:
+            warnings.extend(lx_warnings)
+            details["latex_warnings"] = lx_warnings
+        if lx_lessons:
+            details["latex_lessons"] = lx_lessons
+
         all_issues = critical_issues + warnings
+
+        is_valid = len(critical_issues) == 0 and total_words >= min_words
 
         score = 1.0
         if total_words < min_words:
             score -= 0.3 * (1.0 - (total_words / max(min_words, 1)))
+        if code_words > 0 and prose_words < 15:
+            score -= 0.25
         if not topic_ok:
             score -= 0.4
         if is_trunc:
             score -= 0.2
         if unresolved:
             score -= 0.25
+        if py_syntax_errors:
+            score -= 0.35
+        if lx_errors:
+            score -= 0.35
         if sections < min_sections:
             score -= 0.1
         score = max(0.0, min(1.0, score))
-
-        is_valid = len(critical_issues) == 0 and total_words >= min_words
+        if not is_valid:
+            score = min(score, 0.59)
 
         return ValidationResult(
             is_valid=is_valid,
@@ -556,6 +605,216 @@ class ContentValidator:
             details={"input_validated": True, "word_count": words, "section_count": sections},
         )
 
+    # ── Deterministic LaTeX Static Linter (no TeX binary required) ────────────
+
+    _LATEX_PACKAGE_USAGE: Dict[str, str] = {
+        "pgfplots": r"\\begin\{axis\}|\\begin\{tikzpicture\}|\\addplot\b|\\pgfplotsset\b",
+        "tikz": r"\\begin\{tikzpicture\}|\\tikz\b|\\usetikzlibrary\b",
+        "booktabs": r"\\(?:toprule|midrule|bottomrule|cmidrule)\b",
+        "graphicx": r"\\includegraphics\b",
+        "listings": r"\\begin\{lstlisting\}|\\lstinputlisting\b|\\lstset\b",
+        "algorithm2e": r"\\begin\{algorithm\}|\\KwData\b|\\KwResult\b",
+        "algpseudocode": r"\\begin\{algorithmic\}|\\State\b|\\Require\b",
+        "multirow": r"\\multirow\b",
+        "subcaption": r"\\begin\{subfigure\}|\\subcaption\b",
+    }
+
+    _VERBATIM_ENVS = ("verbatim", "verbatim*", "lstlisting", "minted", "comment", "filecontents")
+
+    @classmethod
+    def _extract_latex_sources(cls, content: str) -> List[str]:
+        """Extract fenced ```latex/```tex blocks, or the whole text if it is a raw \\documentclass source."""
+        if not content:
+            return []
+        blocks = re.findall(r"```(?:latex|tex)\s*\n([\s\S]*?)```", content, re.IGNORECASE)
+        if blocks:
+            return [b for b in blocks if b.strip()]
+        if r"\documentclass" in content and (r"\begin{document}" in content or r"\usepackage" in content):
+            return [content]
+        return []
+
+    @classmethod
+    def _strip_latex_comments_and_verbatim(cls, src: str) -> str:
+        """Strip verbatim-like environments and unescaped % line comments while preserving escaped \\%."""
+        cleaned = src
+        for env in cls._VERBATIM_ENVS:
+            cleaned = re.sub(
+                rf"\\begin\{{{re.escape(env)}\}}[\s\S]*?\\end\{{{re.escape(env)}\}}",
+                "\n",
+                cleaned,
+            )
+        out_lines: List[str] = []
+        for ln in cleaned.splitlines():
+            buf: List[str] = []
+            i = 0
+            n = len(ln)
+            while i < n:
+                ch = ln[i]
+                if ch == "\\" and i + 1 < n:
+                    buf.append(ch)
+                    buf.append(ln[i + 1])
+                    i += 2
+                    continue
+                if ch == "%":
+                    break
+                buf.append(ch)
+                i += 1
+            out_lines.append("".join(buf))
+        return "\n".join(out_lines)
+
+    @classmethod
+    def _check_latex_braces(cls, src: str) -> Optional[str]:
+        """Verify balanced unescaped curly braces outside comments and verbatim blocks."""
+        depth = 0
+        i = 0
+        n = len(src)
+        while i < n:
+            ch = src[i]
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth < 0:
+                    return "Unbalanced '}' closing brace before matching '{'"
+            i += 1
+        if depth > 0:
+            return f"Unclosed '{{' brace(s) detected ({depth} unclosed)"
+        return None
+
+    @classmethod
+    def lint_latex_blocks(cls, content: str) -> Tuple[List[str], List[str], List[Dict[str, str]]]:
+        """
+        Statically validate fenced ```latex/```tex blocks (or standalone \\documentclass documents).
+        Returns (critical_errors, warnings, lesson_records). Never flags plain Markdown/KaTeX prose.
+        """
+        sources = cls._extract_latex_sources(content)
+        if not sources:
+            return [], [], []
+
+        errors: List[str] = []
+        warnings: List[str] = []
+        lessons: List[Dict[str, str]] = []
+
+        def _add_lesson(sig: str, err_pat: str, fix_rule: str) -> None:
+            if not any(ls["error_sig"] == sig for ls in lessons):
+                lessons.append({"error_sig": sig, "error_pattern": err_pat, "fix_rule": fix_rule})
+
+        for idx, raw_src in enumerate(sources, 1):
+            label = f"LaTeX block {idx}" if len(sources) > 1 else "LaTeX"
+            src = cls._strip_latex_comments_and_verbatim(raw_src)
+
+            # Collect loaded packages (handles \usepackage[opts]{pkg1,pkg2})
+            pkgs: set[str] = set()
+            for m in re.finditer(r"\\usepackage(?:\[[^\]]*\])?\{([^}]+)\}", src):
+                for p in m.group(1).split(","):
+                    pn = p.strip().lower()
+                    if pn:
+                        pkgs.add(pn)
+
+            has_doc_begin = bool(re.search(r"\\begin\{document\}", src))
+            has_doc_end = bool(re.search(r"\\end\{document\}", src))
+            if has_doc_begin and not has_doc_end:
+                errors.append(f"{label}: Missing \\end{{document}} (truncated document)")
+                _add_lesson(
+                    "latex_missing_end_document",
+                    "missing \\end{document}",
+                    "Always close every \\begin{document} with \\end{document} and avoid truncating output.",
+                )
+
+            # Environment balance stack
+            stack: List[str] = []
+            mismatch_msg = ""
+            for m in re.finditer(r"\\(begin|end)\{([A-Za-z0-9*]+)\}", src):
+                kind, env_name = m.group(1), m.group(2)
+                if kind == "begin":
+                    stack.append(env_name)
+                else:
+                    if not stack:
+                        mismatch_msg = f"{label}: Unexpected \\end{{{env_name}}} without matching \\begin{{{env_name}}}"
+                        break
+                    top = stack.pop()
+                    if top != env_name:
+                        mismatch_msg = f"{label}: Mismatched \\end{{{env_name}}} for open \\begin{{{top}}}"
+                        break
+            if mismatch_msg:
+                errors.append(mismatch_msg)
+                _add_lesson(
+                    "latex_unbalanced_env",
+                    "mismatched \\begin/\\end environments",
+                    "Match every \\begin{env} with the exact corresponding \\end{env} in LIFO order.",
+                )
+            elif stack and not (stack == ["document"] and has_doc_begin and not has_doc_end):
+                errors.append(f"{label}: Unclosed environment(s): {', '.join(stack[:3])}")
+                _add_lesson(
+                    "latex_unclosed_env",
+                    "unclosed LaTeX environment",
+                    "Close all opened \\begin{...} environments before ending the document.",
+                )
+
+            # Curly brace balance
+            brace_err = cls._check_latex_braces(src)
+            if brace_err:
+                errors.append(f"{label}: {brace_err}")
+                _add_lesson(
+                    "latex_unbalanced_braces",
+                    "unbalanced curly braces",
+                    "Balance every unescaped '{' and '}' inside LaTeX commands and math expressions.",
+                )
+
+            # amsthm + \newtheorem{proof} collision
+            if "amsthm" in pkgs and re.search(r"\\newtheorem\*?\{proof\}", src):
+                errors.append(f"{label}: \\newtheorem{{proof}} collides with amsthm (proof environment is already defined)")
+                _add_lesson(
+                    "latex_amsthm_proof_collision",
+                    "\\newtheorem{proof} with amsthm",
+                    "Never redefine \\newtheorem{proof} when loading amsthm; use amsthm's built-in proof environment.",
+                )
+
+            # Body split for TOC / unused packages / $$ checks
+            body = src.split(r"\begin{document}", 1)[1] if has_doc_begin else src
+            if has_doc_end:
+                body = body.split(r"\end{document}", 1)[0]
+
+            # \tableofcontents with only starred headings -> blank TOC
+            if re.search(r"\\tableofcontents\b", body):
+                starred = len(re.findall(r"\\(?:chapter|section|subsection)\*", body))
+                numbered = len(re.findall(r"\\(?:chapter|section|subsection)(?!\*)\s*(?:\[[^\]]*\])?\{", body))
+                if starred > 0 and numbered == 0:
+                    errors.append(f"{label}: \\tableofcontents produces a blank TOC because all headings use starred forms (\\section*)")
+                    _add_lesson(
+                        "latex_blank_toc_starred",
+                        "\\tableofcontents with starred \\section*",
+                        "Use unstarred \\section{...} / \\chapter{...} headings whenever \\tableofcontents is present.",
+                    )
+
+            # Deprecated $$...$$ inside amsmath document
+            if "amsmath" in pkgs and re.search(r"(?<!\\)\$\$[\s\S]+?(?<!\\)\$\$", body):
+                errors.append(f"{label}: Avoid deprecated $$...$$ display math with amsmath; use \\[...\\] or equation*/align*")
+                _add_lesson(
+                    "latex_amsmath_double_dollar",
+                    "deprecated $$...$$ with amsmath",
+                    "Use \\[...\\], equation*, or align* instead of $$...$$ inside LaTeX documents loading amsmath.",
+                )
+
+            # Unused heavyweight packages
+            unused_pkgs = [
+                pkg
+                for pkg, usage_rx in cls._LATEX_PACKAGE_USAGE.items()
+                if pkg in pkgs and not re.search(usage_rx, body)
+            ]
+            if unused_pkgs:
+                warnings.append(f"{label}: Unused loaded package(s): {', '.join(sorted(unused_pkgs))}")
+                _add_lesson(
+                    "latex_unused_packages",
+                    "unused LaTeX packages",
+                    "Only load \\usepackage{pgfplots,tikz,booktabs,graphicx,listings} when matching commands are actually used.",
+                )
+
+        return errors, warnings, lessons
+
 
 _PROTOCOL_TOKEN_RE = re.compile(
     r"(?:<\|(?:im_start|im_end|endoftext|end|assistant|user|system|start_of_turn|end_of_turn)[^|>]*\|>|<start_of_turn>(?:model|user)\s*|<end_of_turn>|<think>[\s\S]*?</think>)",
@@ -567,10 +826,13 @@ def sanitize_model_output(text: str) -> str:
     """
     Strip internal chat-template tokens, leaked thinking blocks, or bare role markers
     while strictly preserving math, LaTeX, Unicode, curly braces, and code indentation.
+    Unclosed <think> is only stripped when it starts the response so prose discussing
+    the literal tag is never truncated.
     """
     if not text:
         return ""
     cleaned = _PROTOCOL_TOKEN_RE.sub("", text)
+    cleaned = re.sub(r"^\s*<think>[\s\S]*$", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"^(?:\s*(?:assistant|model)\s*(?::\s*|\r?\n\s*))+", "", cleaned, flags=re.IGNORECASE)
     stripped = cleaned.strip()
     if stripped.lower() in ("assistant", "user", "system", "model"):

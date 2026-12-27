@@ -31,6 +31,7 @@
 
   const sLn = (x1, y1, x2, y2, cls = "chart-grid") => `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" class="${cls}"/>`;
   const sTx = (x, y, txt, cls = "chart-tick", anc = "middle") => `<text x="${x}" y="${y}" text-anchor="${anc}" class="${cls}">${txt}</text>`;
+  const csvCell = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
 
   function downloadBlob(blob, filename) {
     const a = document.createElement("a");
@@ -40,33 +41,66 @@
     setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   }
 
+  function resolveSvgVars(el, cs) {
+    const varRe = /var\((--[a-zA-Z0-9_-]+)(?:,\s*([^)]+))?\)/g;
+    const replaceVars = (str) => String(str || "").replace(varRe, (_, name, fb) => (cs.getPropertyValue(name) || "").trim() || (fb || "").trim() || "");
+    const attrs = ["fill", "stroke", "stop-color", "color"];
+    const nodes = [el, ...el.querySelectorAll("*")];
+    nodes.forEach((node) => {
+      attrs.forEach((a) => {
+        const val = node.getAttribute?.(a);
+        if (val && val.includes("var(")) node.setAttribute(a, replaceVars(val));
+      });
+    });
+  }
+
+  function positionTip(tip, ev) {
+    const pad = 12;
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+    const tw = tip.offsetWidth || 160;
+    const th = tip.offsetHeight || 28;
+    let left = ev.clientX + pad;
+    let top = ev.clientY - th - 10;
+    if (left + tw > vw - 8) left = Math.max(8, ev.clientX - tw - pad);
+    if (top < 8) top = Math.min(vh - th - 8, ev.clientY + 14);
+    tip.style.left = `${Math.round(left)}px`;
+    tip.style.top = `${Math.round(top)}px`;
+  }
+
   function buildStandaloneChartSvg(svgEl) {
     const clone = svgEl.cloneNode(true);
     clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
     clone.querySelector(".chart-crosshair")?.remove();
     const cs = getComputedStyle(document.documentElement);
     const v = (name, fb) => (cs.getPropertyValue(name) || "").trim() || fb;
+    resolveSvgVars(clone, cs);
     const styleEl = document.createElementNS("http://www.w3.org/2000/svg", "style");
     styleEl.textContent =
       `svg{background:${v("--bg-surface", "#141614")};font-family:Inter,system-ui,sans-serif;}` +
-      `.chart-grid{stroke:${v("--chart-grid", "rgba(255,255,255,0.08)")};stroke-width:1;}` +
-      `.chart-axis{stroke:${v("--border-strong", "#4a4e48")};stroke-width:1.4;}` +
+      `.chart-grid,.diag-grid{stroke:${v("--chart-grid", "rgba(255,255,255,0.08)")};stroke-width:1;}` +
+      `.chart-axis,.diag-axis{stroke:${v("--border-strong", "#4a4e48")};stroke-width:1.4;}` +
       `.chart-zero-axis{stroke:${v("--text-secondary", "#9b978d")};stroke-width:1.1;stroke-dasharray:4 3;}` +
       `.chart-tick,.chart-axis-lbl,.chart-val-lbl{fill:${v("--text-secondary", "#9b978d")};font-size:11px;font-family:monospace;}` +
-      `.chart-axis-lbl{fill:${v("--text-primary", "#e9e5db")};font-weight:600;}`;
+      `.chart-axis-lbl{fill:${v("--text-primary", "#e9e5db")};font-weight:600;}` +
+      `.chart-title{fill:${v("--text-primary", "#e9e5db")};font-size:16px;font-weight:650;font-family:monospace;}`;
     clone.insertBefore(styleEl, clone.firstChild);
     return new XMLSerializer().serializeToString(clone);
   }
 
   function exportSvgAsPng(svgEl, filename) {
     const xml = buildStandaloneChartSvg(svgEl);
+    const vbParts = String(svgEl.getAttribute("viewBox") || "0 0 640 310").trim().split(/\s+/).map(Number);
+    const vbW = Number.isFinite(vbParts[2]) && vbParts[2] > 0 ? vbParts[2] : 640;
+    const vbH = Number.isFinite(vbParts[3]) && vbParts[3] > 0 ? vbParts[3] : 310;
+    const scale = Math.min(2, Math.max(1, 1280 / vbW));
     const img = new Image();
     const svgBlob = new Blob([xml], { type: "image/svg+xml;charset=utf-8" });
     const url = URL.createObjectURL(svgBlob);
     img.onload = () => {
       const c = document.createElement("canvas");
-      c.width = 1280;
-      c.height = 680;
+      c.width = Math.round(vbW * scale);
+      c.height = Math.round(vbH * scale);
       const ctx = c.getContext("2d");
       const bg = getComputedStyle(document.documentElement).getPropertyValue("--bg-surface").trim() || "#1A1D1A";
       ctx.fillStyle = bg;
@@ -98,13 +132,22 @@
     document.body.appendChild(ov);
   }
 
-  function attachExportHeader(container, title, subtitle, getDataCsv, getSvgEl, onReset = null, onExpand = null) {
+  function attachExportHeader(container, title, subtitle, getDataCsv, getSvgEl, onReset = null, onExpand = null, fallbackTitle = "Chart") {
     const head = document.createElement("div");
     head.className = "canvas-card-head";
-    head.innerHTML = `<div><strong>${esc(title || "Visualization")}</strong>${subtitle ? `<div class="canvas-sub">${esc(subtitle)}</div>` : ""}</div><div class="canvas-actions">${onReset ? '<button type="button" class="tiny-btn act-reset" title="Reset view & show all series">Reset View</button>' : ""}${onExpand ? '<button type="button" class="tiny-btn act-expand" title="Expand visualization">Expand</button>' : ""}<button type="button" class="tiny-btn act-csv">Copy Data</button><button type="button" class="tiny-btn act-svg">SVG</button><button type="button" class="tiny-btn act-png">PNG</button></div>`;
+    const shownTitle = String(title || "").trim() || fallbackTitle;
+    head.innerHTML = `<div><strong>${esc(shownTitle)}</strong>${subtitle ? `<div class="canvas-sub">${esc(subtitle)}</div>` : ""}</div><div class="canvas-actions">${onReset ? '<button type="button" class="tiny-btn act-reset" title="Reset view & show all series">Reset View</button>' : ""}${onExpand ? '<button type="button" class="tiny-btn act-expand" title="Expand visualization">Expand</button>' : ""}<button type="button" class="tiny-btn act-csv">Copy Data</button><button type="button" class="tiny-btn act-svg">SVG</button><button type="button" class="tiny-btn act-png">PNG</button></div>`;
     if (onReset) head.querySelector(".act-reset").onclick = onReset;
     if (onExpand) head.querySelector(".act-expand").onclick = onExpand;
-    head.querySelector(".act-csv").onclick = () => { navigator.clipboard?.writeText(getDataCsv()); head.querySelector(".act-csv").textContent = "Copied"; setTimeout(() => (head.querySelector(".act-csv").textContent = "Copy Data"), 1300); };
+    const csvBtn = head.querySelector(".act-csv");
+    csvBtn.onclick = async () => {
+      const ok = window.AriaMarkdown?.copyText
+        ? await window.AriaMarkdown.copyText(getDataCsv())
+        : false;
+      csvBtn.textContent = ok ? "Copied" : "Copy failed";
+      if (!ok) window.ariaToast?.("Clipboard unavailable — export SVG or copy manually.", "warn");
+      setTimeout(() => (csvBtn.textContent = "Copy Data"), 1300);
+    };
     head.querySelector(".act-svg").onclick = () => { const svg = getSvgEl(); if (svg) downloadBlob(new Blob([buildStandaloneChartSvg(svg)], { type: "image/svg+xml;charset=utf-8" }), "aria_chart.svg"); };
     head.querySelector(".act-png").onclick = () => { const svg = getSvgEl(); if (svg) exportSvgAsPng(svg, "aria_chart.png"); };
     container.appendChild(head);
@@ -159,7 +202,7 @@
         (s.points || s.values || []).forEach((p, i) => {
           const x = typeof p === "object" ? p.x : (labels[i] ?? i);
           const y = typeof p === "object" ? p.y : p;
-          rows.push(`"${s.label || s.name || "Series"}",${x},${y}`);
+          rows.push(`${csvCell(s.label || s.name || "Series")},${typeof x === "number" ? x : csvCell(x)},${y}`);
         });
       });
       return rows.join("\n");
@@ -169,6 +212,7 @@
     let legEl = null;
     let redraw = () => {};
 
+    const TYPE_LABELS = { math_graph: "Function Graph", line_chart: "Line Chart", bar_chart: "Bar Chart", histogram: "Histogram", scatter_plot: "Scatter Plot" };
     attachExportHeader(
       container,
       data.title,
@@ -181,7 +225,8 @@
         xMax = baseXMax;
         redraw();
       },
-      () => openExpandModal(data.title, svgEl, legEl ? legEl.innerHTML : "")
+      () => openExpandModal(data.title || TYPE_LABELS[type] || "Chart", svgEl, legEl ? legEl.innerHTML : ""),
+      TYPE_LABELS[type] || "Chart"
     );
 
     const ns = "http://www.w3.org/2000/svg";
@@ -271,10 +316,17 @@
 
       if (type === "bar_chart" || type === "histogram") {
         const pal = activePalette();
-        const visibleIdx = series.map((_, i) => i).filter((i) => !hiddenSeries.has(i)), nCats = Math.max(labels.length, ...series.map((s) => (s.values || []).length)), slotW = pw / Math.max(1, nCats), barW = Math.max(8, (slotW * 0.72) / Math.max(1, visibleIdx.length));
+        const getBarValues = (s) => {
+          if (Array.isArray(s.values) && s.values.length) return s.values;
+          if (Array.isArray(s.points) && s.points.length) {
+            return s.points.map((p) => (p && typeof p === "object" ? p.y : p));
+          }
+          return [];
+        };
+        const visibleIdx = series.map((_, i) => i).filter((i) => !hiddenSeries.has(i)), nCats = Math.max(labels.length, ...series.map((s) => getBarValues(s).length)), slotW = pw / Math.max(1, nCats), barW = Math.max(8, (slotW * 0.72) / Math.max(1, visibleIdx.length));
         visibleIdx.forEach((si, vPos) => {
           const s = series[si], col = pal[si % pal.length];
-          (s.values || []).forEach((val, ci) => {
+          getBarValues(s).forEach((val, ci) => {
             const y = Number(val); if (!Number.isFinite(y)) return;
             const bx = M.left + ci * slotW + slotW * 0.14 + vPos * barW, by = y >= 0 ? sy(y) : sy(0), bh = Math.max(1, Math.abs(sy(0) - sy(y)));
             g += `<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${Math.max(4, barW - 2).toFixed(1)}" height="${bh.toFixed(1)}" rx="2" fill="${col}" class="bar-rect chart-hover-target" data-tip="${esc((labels[ci] || ci) + ': ' + fmtNum(y))}"/>`;
@@ -338,6 +390,12 @@
 
     redraw();
 
+    const themeAbort = new AbortController();
+    document.addEventListener("aria:theme-changed", () => {
+      if (!svgEl.isConnected) { themeAbort.abort(); return; }
+      redraw();
+    }, { signal: themeAbort.signal });
+
     // Interactive hover tooltip + crosshair guide + pan & zoom on numeric XY plots
     const canPanZoom = type !== "bar_chart" && type !== "histogram";
     let dragPan = null;
@@ -356,25 +414,29 @@
         xMax = anchor + (1 - ratio) * nextSpan;
         redraw();
       }, { passive: false });
+      const dragAbort = new AbortController();
       svgEl.addEventListener("mousedown", (ev) => {
         if (ev.button !== 0) return;
         dragPan = { startX: ev.clientX, x0: xMin, x1: xMax, width: svgEl.getBoundingClientRect().width || W };
         svgEl.style.cursor = "grabbing";
       });
       window.addEventListener("mousemove", (ev) => {
+        if (!svgEl.isConnected) { dragAbort.abort(); return; }
         if (!dragPan) return;
+        if (ev.buttons === 0) { dragPan = null; svgEl.style.cursor = "grab"; return; }
         const dxSvg = ((ev.clientX - dragPan.startX) / dragPan.width) * pw;
         const dxDomain = (dxSvg / pw) * (dragPan.x1 - dragPan.x0);
         xMin = dragPan.x0 - dxDomain;
         xMax = dragPan.x1 - dxDomain;
         redraw();
-      });
+      }, { signal: dragAbort.signal });
       window.addEventListener("mouseup", () => {
+        if (!svgEl.isConnected) { dragAbort.abort(); return; }
         if (dragPan) {
           dragPan = null;
           svgEl.style.cursor = "grab";
         }
-      });
+      }, { signal: dragAbort.signal });
     }
 
     svgEl.addEventListener("mousemove", (ev) => {
@@ -383,6 +445,7 @@
       if (target && target.dataset.tip) {
         tip.textContent = target.dataset.tip;
         tip.classList.remove("hidden");
+        positionTip(tip, ev);
         return;
       }
       if (type === "math_graph" || type === "line_chart" || type === "scatter_plot") {
@@ -411,6 +474,7 @@
             const xDisp = data.discrete ? `${data.variable || "k"}=${Math.round(xVal)}` : `${data.variable || "x"}=${fmtNum(xVal)}`;
             tip.textContent = `${xDisp} | ${vals.join(" • ")}`;
             tip.classList.remove("hidden");
+            positionTip(tip, ev);
             return;
           }
         }
@@ -425,38 +489,79 @@
   }
 
   function renderPieChart(container, data, isDonut = false) {
-    const s = (data.series || [])[0] || { values: [] }, labels = data.labels || [], vals = (s.values || []).map((v) => Math.max(0, Number(v) || 0)), total = vals.reduce((a, b) => a + b, 0) || 1;
+    const s = (data.series || [])[0] || { values: [] }, labels = data.labels || [];
+    const rawNums = (s.values || []).map((v) => Number(v));
+    const skippedNeg = rawNums.filter((v) => Number.isFinite(v) && v < 0).length;
+    const vals = rawNums.map((v) => (Number.isFinite(v) && v > 0 ? v : 0));
+    const total = vals.reduce((a, b) => a + b, 0);
+    if (total <= 0) {
+      container.innerHTML = `<div class="empty-hint">${skippedNeg ? "Pie chart values must be positive (negative entries omitted)." : "No positive data to plot."}</div>`;
+      return;
+    }
     const activeCount = vals.filter((v) => v > 0).length || vals.length;
     const H = Math.max(240, 48 + activeCount * 24);
     let svgEl = null;
-    const sub = data.illustrative ? "Illustrative example data" : (data.source_note || (data.unit ? `Unit: ${data.unit}` : ""));
+    const subParts = [];
+    if (data.illustrative) subParts.push("Illustrative example data");
+    else if (data.source_note) subParts.push(data.source_note);
+    else if (data.unit) subParts.push(`Unit: ${data.unit}`);
+    if (skippedNeg > 0) subParts.push(`${skippedNeg} negative value(s) skipped`);
+    const sub = subParts.join(" • ");
     attachExportHeader(
       container,
       data.title,
       sub,
-      () => "label,value\n" + vals.map((v, i) => `"${labels[i] || i}",${v}`).join("\n"),
+      () => "label,value\n" + vals.map((v, i) => `${csvCell(labels[i] ?? i)},${v}`).join("\n"),
       () => svgEl,
       null,
-      () => openExpandModal(data.title, svgEl, "")
+      () => openExpandModal(data.title || (isDonut ? "Donut Chart" : "Pie Chart"), svgEl, ""),
+      isDonut ? "Donut Chart" : "Pie Chart"
     );
     svgEl = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     svgEl.setAttribute("viewBox", `0 0 470 ${H}`); svgEl.setAttribute("class", "aria-svg-chart");
-    const cx = 115, cy = Math.round(H / 2), r = 82; let ang = -Math.PI / 2, body = "", rowIdx = 0;
-    vals.forEach((v, i) => {
-      if (v <= 0) return;
-      const frac = v / total, slice = frac * Math.PI * 2, x1 = cx + r * Math.cos(ang), y1 = cy + r * Math.sin(ang), x2 = cx + r * Math.cos(ang + slice), y2 = cy + r * Math.sin(ang + slice), col = activePalette()[i % activePalette().length], ly = 30 + rowIdx * 24;
-      const lblRaw = String(labels[i] || `Item ${i + 1}`);
-      const lblShow = lblRaw.length > 26 ? lblRaw.slice(0, 25) + "…" : lblRaw;
-      body += `<path d="M ${cx} ${cy} L ${x1.toFixed(1)} ${y1.toFixed(1)} A ${r} ${r} 0 ${slice > Math.PI ? 1 : 0} 1 ${x2.toFixed(1)} ${y2.toFixed(1)} Z" fill="${col}" stroke="var(--bg-surface)" stroke-width="1.5" class="chart-hover-target" data-tip="${esc(lblRaw + ': ' + fmtNum(v) + ' (' + (frac * 100).toFixed(1) + '%)')}"/><rect x="226" y="${ly - 10}" width="11" height="11" rx="2" fill="${col}"/><title>${esc(lblRaw)}</title>` + sTx(244, ly, `${esc(lblShow)} (${(frac * 100).toFixed(1)}%)`, "chart-tick", "start");
-      ang += slice;
-      rowIdx += 1;
+    const tip = document.createElement("div");
+    tip.className = "canvas-tooltip hidden";
+    const drawPie = () => {
+      const cx = 115, cy = Math.round(H / 2), r = 82; let ang = -Math.PI / 2, body = "", rowIdx = 0;
+      const pal = activePalette();
+      vals.forEach((v, i) => {
+        if (v <= 0) return;
+        const frac = v / total, slice = frac * Math.PI * 2, x1 = cx + r * Math.cos(ang), y1 = cy + r * Math.sin(ang), x2 = cx + r * Math.cos(ang + slice), y2 = cy + r * Math.sin(ang + slice), col = pal[i % pal.length], ly = 30 + rowIdx * 24;
+        const lblRaw = String(labels[i] || `Item ${i + 1}`);
+        const lblShow = lblRaw.length > 26 ? lblRaw.slice(0, 25) + "…" : lblRaw;
+        const tipTxt = esc(`${lblRaw}: ${fmtNum(v)} (${(frac * 100).toFixed(1)}%)`);
+        const shape = frac >= 0.9999
+          ? `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${col}" stroke="var(--bg-elevated)" stroke-width="1.5" class="chart-hover-target" data-tip="${tipTxt}"/>`
+          : `<path d="M ${cx} ${cy} L ${x1.toFixed(1)} ${y1.toFixed(1)} A ${r} ${r} 0 ${slice > Math.PI ? 1 : 0} 1 ${x2.toFixed(1)} ${y2.toFixed(1)} Z" fill="${col}" stroke="var(--bg-elevated)" stroke-width="1.5" class="chart-hover-target" data-tip="${tipTxt}"/>`;
+        body += `${shape}<rect x="226" y="${ly - 10}" width="11" height="11" rx="2" fill="${col}"/><title>${esc(lblRaw)}</title>` + sTx(244, ly, `${esc(lblShow)} (${(frac * 100).toFixed(1)}%)`, "chart-tick", "start");
+        ang += slice;
+        rowIdx += 1;
+      });
+      if (isDonut) {
+        const lblTot = Math.abs(total) >= 1000 ? total.toLocaleString(undefined, { maximumFractionDigits: 1 }) : fmtNum(total);
+        body += `<circle cx="${cx}" cy="${cy}" r="45" fill="var(--bg-elevated)"/>` + sTx(cx, cy + 5, esc(String(data.center_label || lblTot).slice(0, 14)), "chart-title");
+      }
+      svgEl.innerHTML = body;
+    };
+    drawPie();
+    svgEl.addEventListener("mousemove", (ev) => {
+      const target = ev.target.closest?.(".chart-hover-target");
+      if (target && target.dataset.tip) {
+        tip.textContent = target.dataset.tip;
+        tip.classList.remove("hidden");
+        positionTip(tip, ev);
+      } else {
+        tip.classList.add("hidden");
+      }
     });
-    if (isDonut) {
-      const lblTot = Math.abs(total) >= 1000 ? total.toLocaleString(undefined, { maximumFractionDigits: 1 }) : fmtNum(total);
-      body += `<circle cx="${cx}" cy="${cy}" r="45" fill="var(--bg-card, var(--bg-surface))"/>` + sTx(cx, cy + 5, esc(String(data.center_label || lblTot).slice(0, 14)), "chart-title");
-    }
-    svgEl.innerHTML = body;
+    svgEl.addEventListener("mouseleave", () => tip.classList.add("hidden"));
+    const pieThemeAbort = new AbortController();
+    document.addEventListener("aria:theme-changed", () => {
+      if (!svgEl.isConnected) { pieThemeAbort.abort(); return; }
+      drawPie();
+    }, { signal: pieThemeAbort.signal });
     container.appendChild(svgEl);
+    container.appendChild(tip);
   }
 
   window.AriaCanvasCharts = {

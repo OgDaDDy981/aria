@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import ctypes
 import ctypes.wintypes
+import html
 import json
 import os
 import re
@@ -42,52 +43,120 @@ class _DATA_BLOB(ctypes.Structure):
     ]
 
 
+_DPAPI_CONFIGURED = False
+_DPAPI_NON_NT_WARNED = False
+
+
+def _configure_dpapi_prototypes() -> None:
+    global _DPAPI_CONFIGURED
+    if _DPAPI_CONFIGURED or os.name != "nt":
+        return
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    crypt32.CryptProtectData.argtypes = [
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.wintypes.LPCWSTR,
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.wintypes.DWORD,
+        ctypes.POINTER(_DATA_BLOB),
+    ]
+    crypt32.CryptProtectData.restype = ctypes.wintypes.BOOL
+    crypt32.CryptUnprotectData.argtypes = [
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.POINTER(ctypes.wintypes.LPWSTR),
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.wintypes.DWORD,
+        ctypes.POINTER(_DATA_BLOB),
+    ]
+    crypt32.CryptUnprotectData.restype = ctypes.wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    _DPAPI_CONFIGURED = True
+
+
+def _clamp_limit(limit: Any, default: int = 100, maximum: int = 500) -> int:
+    try:
+        val = int(limit)
+    except (TypeError, ValueError):
+        return default
+    if val <= 0:
+        return maximum
+    return min(val, maximum)
+
+
+def _escape_like(term: str) -> str:
+    return str(term or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def dpapi_protect(plaintext: str) -> str:
     """Encrypt sensitive string using current Windows user's DPAPI credentials."""
+    global _DPAPI_NON_NT_WARNED
     if not plaintext:
         return ""
     if os.name != "nt":
-        return base64.b64encode(plaintext.encode("utf-8")).decode("ascii")
+        if not _DPAPI_NON_NT_WARNED:
+            logger.warning("DPAPI unavailable on non-Windows OS; storing secret with b64: encoding (not encrypted).", "DB")
+            _DPAPI_NON_NT_WARNED = True
+        return "b64:" + base64.b64encode(plaintext.encode("utf-8")).decode("ascii")
     try:
+        _configure_dpapi_prototypes()
         raw = plaintext.encode("utf-8")
-        in_blob = _DATA_BLOB(len(raw), ctypes.create_string_buffer(raw, len(raw)))
+        buf = ctypes.create_string_buffer(raw, len(raw))
+        in_blob = _DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
         out_blob = _DATA_BLOB()
         ok = ctypes.windll.crypt32.CryptProtectData(
             ctypes.byref(in_blob), "ARIA_SECRET", None, None, None, 0, ctypes.byref(out_blob)
         )
         if not ok:
-            return ""
+            raise RuntimeError(f"CryptProtectData failed (error {ctypes.get_last_error()})")
         try:
             encrypted = ctypes.string_at(out_blob.pbData, out_blob.cbData)
             return "dpapi:" + base64.b64encode(encrypted).decode("ascii")
         finally:
             ctypes.windll.kernel32.LocalFree(out_blob.pbData)
-    except Exception:
-        return ""
+    except Exception as e:
+        logger.warning(f"DPAPI encryption failed: {e}", "DB")
+        raise RuntimeError(f"DPAPI encryption failed: {e}") from e
 
 
 def dpapi_unprotect(encoded: str) -> str:
-    """Decrypt DPAPI-protected string."""
+    """Decrypt DPAPI-protected string (or decode b64: fallback on non-Windows)."""
     if not encoded:
         return ""
+    if encoded.startswith("b64:"):
+        if os.name != "nt":
+            logger.warning("Decoding b64:-encoded secret on non-Windows OS (not encrypted at rest).", "DB")
+        try:
+            return base64.b64decode(encoded[4:]).decode("utf-8")
+        except Exception:
+            return ""
     if not encoded.startswith("dpapi:"):
+        logger.warning("Encountered unprefixed plaintext secret in storage; re-save to encrypt with DPAPI.", "DB")
         return encoded
     if os.name != "nt":
         return ""
     try:
+        _configure_dpapi_prototypes()
         raw = base64.b64decode(encoded[6:])
-        in_blob = _DATA_BLOB(len(raw), ctypes.create_string_buffer(raw, len(raw)))
+        buf = ctypes.create_string_buffer(raw, len(raw))
+        in_blob = _DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
         out_blob = _DATA_BLOB()
         ok = ctypes.windll.crypt32.CryptUnprotectData(
             ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob)
         )
         if not ok:
+            logger.warning("DPAPI decryption failed (CryptUnprotectData returned FALSE).", "DB")
             return ""
         try:
             return ctypes.string_at(out_blob.pbData, out_blob.cbData).decode("utf-8")
         finally:
             ctypes.windll.kernel32.LocalFree(out_blob.pbData)
-    except Exception:
+    except Exception as e:
+        logger.warning(f"DPAPI decryption failed: {e}", "DB")
         return ""
 
 
@@ -268,9 +337,44 @@ class AriaDatabase:
             try:
                 row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
                 conn.commit()
-                return {"checkpointed": True, "wal_result": list(row) if row is not None else []}
+                busy = int(row[0]) if row is not None else 1
+                return {
+                    "checkpointed": busy == 0,
+                    "busy": busy != 0,
+                    "wal_result": list(row) if row is not None else [],
+                }
             finally:
                 conn.close()
+
+    @staticmethod
+    def _rebuild_fts_indexes(conn: sqlite3.Connection) -> None:
+        """Rebuild all FTS5 indexes safely after migrations, corruption checks, or VACUUM."""
+        try:
+            conn.execute("INSERT INTO memories_fts(memories_fts) VALUES ('rebuild')")
+        except Exception as exc:
+            logger.debug(f"Could not rebuild memories_fts: {exc}", "DB")
+        try:
+            conn.execute("DELETE FROM tasks_fts")
+            conn.execute(
+                "INSERT INTO tasks_fts(task_id, command, summary, final_output) "
+                "SELECT id, command, summary, final_output FROM tasks"
+            )
+        except Exception as exc:
+            logger.debug(f"Could not rebuild tasks_fts: {exc}", "DB")
+        try:
+            conn.execute("DELETE FROM vault_docs_fts")
+            conn.execute(
+                "INSERT INTO vault_docs_fts(doc_id, file_name, content) "
+                "SELECT id, file_name, content FROM vault_docs"
+            )
+        except Exception as exc:
+            logger.debug(f"Could not rebuild vault_docs_fts: {exc}", "DB")
+
+    def vacuum(self) -> None:
+        """Compact SQLite database safely and keep FTS5 indexes synchronized."""
+        with self._lock, self._connect() as conn:
+            conn.execute("VACUUM")
+            self._rebuild_fts_indexes(conn)
 
     def _connect(self) -> sqlite3.Connection:
         class _AutoCloseConn(sqlite3.Connection):
@@ -289,12 +393,19 @@ class AriaDatabase:
             check_same_thread=False,
             factory=_AutoCloseConn,
         )
-        conn.row_factory = sqlite3.Row
-        if not self._wal_initialized:
-            conn.execute("PRAGMA journal_mode=WAL;")
-            self._wal_initialized = True
-        conn.execute("PRAGMA foreign_keys=ON;")
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            if not self._wal_initialized:
+                conn.execute("PRAGMA journal_mode=WAL;")
+                self._wal_initialized = True
+            conn.execute("PRAGMA foreign_keys=ON;")
+            return conn
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
 
     @staticmethod
     def _ensure_column(conn: sqlite3.Connection, table: str, col: str, ddl: str) -> None:
@@ -315,6 +426,16 @@ class AriaDatabase:
                     conn.backup(bak_conn)
                 finally:
                     bak_conn.close()
+            try:
+                baks = sorted(
+                    self.db_path.parent.glob(f"{self.db_path.stem}_pre_*.db.bak"),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                for old_bak in baks[5:]:
+                    old_bak.unlink(missing_ok=True)
+            except OSError:
+                pass
             return bak
         except Exception:
             return None
@@ -383,21 +504,28 @@ class AriaDatabase:
 
     def _repair_malformed_history(self, conn: sqlite3.Connection) -> None:
         """Back up DB if malformed role/title entries exist, then clean corrupt artifacts safely."""
-        bad_msgs = conn.execute(
-            "SELECT COUNT(*) FROM messages WHERE lower(trim(role)) NOT IN ('user', 'assistant', 'system') "
-            "OR lower(trim(content)) IN ('assistant', 'user', 'system', 'model') OR trim(content) = ''"
-        ).fetchone()[0]
+        bad_msg_where = (
+            "lower(trim(role)) NOT IN ('user', 'assistant', 'system') "
+            "OR ("
+            "  lower(trim(role)) = 'assistant' "
+            "  AND lower(trim(content)) IN ('assistant', 'user', 'system', 'model') "
+            "  AND trim(coalesce(task_id, '')) = '' "
+            "  AND trim(coalesce(metadata_json, '')) IN ('', '{}')"
+            ") "
+            "OR trim(content) = ''"
+        )
+        bad_msgs = conn.execute(f"SELECT COUNT(*) FROM messages WHERE {bad_msg_where}").fetchone()[0]
         bad_convs = conn.execute(
             "SELECT id, title FROM conversations WHERE lower(trim(title)) IN ('assistant', 'user', 'system', 'model', '')"
         ).fetchall()
         if not bad_msgs and not bad_convs:
             return
-        self._backup_database(conn, "repair")
+        bak = self._backup_database(conn, "repair")
+        if bak is None and self.db_path.exists():
+            logger.warning("Aborting malformed history deletion because database backup failed.", "DB")
+            return
         if bad_msgs:
-            conn.execute(
-                "DELETE FROM messages WHERE lower(trim(role)) NOT IN ('user', 'assistant', 'system') "
-                "OR lower(trim(content)) IN ('assistant', 'user', 'system', 'model') OR trim(content) = ''"
-            )
+            conn.execute(f"DELETE FROM messages WHERE {bad_msg_where}")
             logger.info(f"Removed {bad_msgs} malformed role/empty message row(s) from SQLite history.", "DB")
         for cr in conn.execute("SELECT id, title, manual_title FROM conversations").fetchall():
             tl = str(cr["title"] or "").strip().lower()
@@ -534,7 +662,7 @@ class AriaDatabase:
                 );
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS tasks_fts USING fts5(
-                    command, summary, final_output, content='tasks', content_rowid='rowid'
+                    task_id UNINDEXED, command, summary, final_output
                 );
 
                 CREATE TABLE IF NOT EXISTS projects (
@@ -582,7 +710,7 @@ class AriaDatabase:
                 );
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS vault_docs_fts USING fts5(
-                    file_name, content, content='vault_docs', content_rowid='rowid'
+                    doc_id UNINDEXED, file_name, content
                 );
 
                 CREATE TABLE IF NOT EXISTS todo_items (
@@ -685,6 +813,21 @@ class AriaDatabase:
                     UNIQUE(category, hint_key)
                 );
 
+                CREATE TABLE IF NOT EXISTS lessons (
+                    id TEXT PRIMARY KEY,
+                    domain TEXT NOT NULL,
+                    error_sig TEXT NOT NULL,
+                    error_pattern TEXT NOT NULL,
+                    fix_rule TEXT NOT NULL,
+                    example_context TEXT DEFAULT '',
+                    confidence REAL DEFAULT 0.85,
+                    verified_count INTEGER DEFAULT 1,
+                    hit_count INTEGER DEFAULT 0,
+                    last_used_at REAL NOT NULL,
+                    created_at REAL NOT NULL,
+                    UNIQUE(domain, error_sig)
+                );
+
                 CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
                     INSERT INTO memories_fts(rowid, category, key, content)
                     VALUES (new.id, new.category, new.key, new.content);
@@ -701,18 +844,16 @@ class AriaDatabase:
                 END;
 
                 CREATE TRIGGER IF NOT EXISTS tasks_ai AFTER INSERT ON tasks BEGIN
-                    INSERT INTO tasks_fts(rowid, command, summary, final_output)
-                    VALUES (new.rowid, new.command, new.summary, new.final_output);
+                    INSERT INTO tasks_fts(task_id, command, summary, final_output)
+                    VALUES (new.id, new.command, new.summary, new.final_output);
                 END;
                 CREATE TRIGGER IF NOT EXISTS tasks_ad AFTER DELETE ON tasks BEGIN
-                    INSERT INTO tasks_fts(tasks_fts, rowid, command, summary, final_output)
-                    VALUES ('delete', old.rowid, old.command, old.summary, old.final_output);
+                    DELETE FROM tasks_fts WHERE task_id = old.id;
                 END;
                 CREATE TRIGGER IF NOT EXISTS tasks_au AFTER UPDATE ON tasks BEGIN
-                    INSERT INTO tasks_fts(tasks_fts, rowid, command, summary, final_output)
-                    VALUES ('delete', old.rowid, old.command, old.summary, old.final_output);
-                    INSERT INTO tasks_fts(rowid, command, summary, final_output)
-                    VALUES (new.rowid, new.command, new.summary, new.final_output);
+                    DELETE FROM tasks_fts WHERE task_id = old.id;
+                    INSERT INTO tasks_fts(task_id, command, summary, final_output)
+                    VALUES (new.id, new.command, new.summary, new.final_output);
                 END;
                 """
             )
@@ -745,25 +886,105 @@ class AriaDatabase:
             self._ensure_column(conn, "artifacts", "bookmarked", "INTEGER DEFAULT 0")
             self._ensure_column(conn, "vault_folders", "project_id", "TEXT DEFAULT ''")
             self._ensure_column(conn, "vault_docs", "content_hash", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "paired_devices", "expires_at", "REAL DEFAULT 0")
+            self._ensure_column(conn, "queued_tasks", "payload_json", "TEXT DEFAULT '{}'")
+
+            # Migrate legacy external-content rowid FTS tables (unsafe across VACUUM on TEXT PRIMARY KEY tables)
+            # to standalone FTS tables keyed by stable TEXT primary keys (`task_id` / `doc_id`).
+            tasks_fts_cols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks_fts)").fetchall()}
+            if "task_id" not in tasks_fts_cols:
+                conn.executescript(
+                    """
+                    DROP TRIGGER IF EXISTS tasks_ai;
+                    DROP TRIGGER IF EXISTS tasks_ad;
+                    DROP TRIGGER IF EXISTS tasks_au;
+                    DROP TABLE IF EXISTS tasks_fts;
+                    CREATE VIRTUAL TABLE tasks_fts USING fts5(
+                        task_id UNINDEXED, command, summary, final_output
+                    );
+                    CREATE TRIGGER tasks_ai AFTER INSERT ON tasks BEGIN
+                        INSERT INTO tasks_fts(task_id, command, summary, final_output)
+                        VALUES (new.id, new.command, new.summary, new.final_output);
+                    END;
+                    CREATE TRIGGER tasks_ad AFTER DELETE ON tasks BEGIN
+                        DELETE FROM tasks_fts WHERE task_id = old.id;
+                    END;
+                    CREATE TRIGGER tasks_au AFTER UPDATE ON tasks BEGIN
+                        DELETE FROM tasks_fts WHERE task_id = old.id;
+                        INSERT INTO tasks_fts(task_id, command, summary, final_output)
+                        VALUES (new.id, new.command, new.summary, new.final_output);
+                    END;
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO tasks_fts(task_id, command, summary, final_output) "
+                    "SELECT id, command, summary, final_output FROM tasks"
+                )
+            else:
+                try:
+                    conn.execute("INSERT INTO tasks_fts(tasks_fts) VALUES ('integrity-check')")
+                except sqlite3.DatabaseError:
+                    conn.execute("DELETE FROM tasks_fts")
+                    conn.execute(
+                        "INSERT INTO tasks_fts(task_id, command, summary, final_output) "
+                        "SELECT id, command, summary, final_output FROM tasks"
+                    )
+
+            vault_fts_cols = {r["name"] for r in conn.execute("PRAGMA table_info(vault_docs_fts)").fetchall()}
+            if "doc_id" not in vault_fts_cols:
+                conn.executescript(
+                    """
+                    DROP TRIGGER IF EXISTS vault_docs_ai;
+                    DROP TRIGGER IF EXISTS vault_docs_ad;
+                    DROP TRIGGER IF EXISTS vault_docs_au;
+                    DROP TABLE IF EXISTS vault_docs_fts;
+                    CREATE VIRTUAL TABLE vault_docs_fts USING fts5(
+                        doc_id UNINDEXED, file_name, content
+                    );
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO vault_docs_fts(doc_id, file_name, content) "
+                    "SELECT id, file_name, content FROM vault_docs"
+                )
+            else:
+                try:
+                    conn.execute("INSERT INTO vault_docs_fts(vault_docs_fts) VALUES ('integrity-check')")
+                except sqlite3.DatabaseError:
+                    conn.execute("DELETE FROM vault_docs_fts")
+                    conn.execute(
+                        "INSERT INTO vault_docs_fts(doc_id, file_name, content) "
+                        "SELECT id, file_name, content FROM vault_docs"
+                    )
 
             conn.executescript(
                 """
                 CREATE TRIGGER IF NOT EXISTS vault_docs_ai AFTER INSERT ON vault_docs BEGIN
-                    INSERT INTO vault_docs_fts(rowid, file_name, content) VALUES (new.rowid, new.file_name, new.content);
+                    INSERT INTO vault_docs_fts(doc_id, file_name, content) VALUES (new.id, new.file_name, new.content);
                 END;
                 CREATE TRIGGER IF NOT EXISTS vault_docs_ad AFTER DELETE ON vault_docs BEGIN
-                    INSERT INTO vault_docs_fts(vault_docs_fts, rowid, file_name, content) VALUES ('delete', old.rowid, old.file_name, old.content);
+                    DELETE FROM vault_docs_fts WHERE doc_id = old.id;
                 END;
                 CREATE TRIGGER IF NOT EXISTS vault_docs_au AFTER UPDATE ON vault_docs BEGIN
-                    INSERT INTO vault_docs_fts(vault_docs_fts, rowid, file_name, content) VALUES ('delete', old.rowid, old.file_name, old.content);
-                    INSERT INTO vault_docs_fts(rowid, file_name, content) VALUES (new.rowid, new.file_name, new.content);
+                    DELETE FROM vault_docs_fts WHERE doc_id = old.id;
+                    INSERT INTO vault_docs_fts(doc_id, file_name, content) VALUES (new.id, new.file_name, new.content);
                 END;
                 """
             )
 
             conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_task_role ON messages(task_id, role)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_conv ON tasks(conversation_id, created_at)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_task_steps_task_step ON task_steps(task_id, step_num)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_artifacts_conv ON artifacts(conversation_id, created_at)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_artifacts_task ON artifacts(task_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_queued_tasks_status_created ON queued_tasks(status, created_at)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_undo_journal_created ON undo_journal(created_at)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_conversations_proj_arch_act ON conversations(project_id, archived, last_activity_at)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_vault_docs_folder ON vault_docs(folder_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_todo_items_proj_comp_due ON todo_items(project_id, completed, due_at)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_bookmarks_project ON bookmarks(project_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_lessons_domain ON lessons(domain, confidence, last_used_at)")
 
             self._repair_malformed_history(conn)
             self._reconcile_missing_task_messages(conn)
@@ -871,6 +1092,16 @@ class AriaDatabase:
                 """,
                 (now, *_ACTIVE_DB_STATES),
             )
+            conn.execute(
+                """
+                UPDATE queued_tasks
+                SET status = 'interrupted',
+                    error = CASE WHEN error = '' THEN 'Task interrupted when ARIA closed before completion.' ELSE error END,
+                    completed_at = COALESCE(completed_at, ?)
+                WHERE status = 'running'
+                """,
+                (now,),
+            )
             return int(cur.rowcount)
 
     # ── Preferences & Secrets ─────────────────────────────────────────────────
@@ -971,8 +1202,9 @@ class AriaDatabase:
         return plaintext
 
     def delete_secret(self, key: str) -> bool:
-        old = self.get_secret(key, "")
         with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT ciphertext FROM secrets WHERE key = ?", (key,)).fetchone()
+            old = dpapi_unprotect(row["ciphertext"]) if row else ""
             cur = conn.execute("DELETE FROM secrets WHERE key = ?", (key,))
         if old:
             try:
@@ -983,15 +1215,29 @@ class AriaDatabase:
         return cur.rowcount > 0
 
     def get_all_secret_values(self) -> list[str]:
-        """Decrypt all stored secret values inside the backend strictly for runtime redaction."""
+        """Decrypt all stored secret values (including MCP env secrets) strictly for runtime redaction."""
         vals: list[str] = []
         with self._lock, self._connect() as conn:
             rows = conn.execute("SELECT ciphertext FROM secrets").fetchall()
+            mcp_rows = conn.execute("SELECT env_json FROM mcp_servers").fetchall()
         for r in rows:
             try:
                 dec = dpapi_unprotect(r["ciphertext"])
                 if dec and len(dec.strip()) >= 6:
                     vals.append(dec.strip())
+            except Exception:
+                pass
+        for mr in mcp_rows:
+            try:
+                raw_env = str(mr["env_json"] or "{}")
+                if raw_env.startswith(("dpapi:", "b64:")):
+                    raw_env = dpapi_unprotect(raw_env) or "{}"
+                parsed_env = json.loads(raw_env)
+                if isinstance(parsed_env, dict):
+                    for ev in parsed_env.values():
+                        sv = str(ev or "").strip()
+                        if len(sv) >= 6:
+                            vals.append(sv)
             except Exception:
                 pass
         return vals
@@ -1125,13 +1371,13 @@ class AriaDatabase:
                 where.append("COALESCE(c.project_id, '') = ?")
                 params.append(project_id)
             if query.strip():
-                where.append("(c.title LIKE ? OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.content LIKE ?))")
-                like = f"%{query.strip()}%"
+                where.append("(c.title LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.content LIKE ? ESCAPE '\\'))")
+                like = f"%{_escape_like(query.strip())}%"
                 params.extend([like, like])
             if where:
                 sql += " WHERE " + " AND ".join(where)
             sql += " ORDER BY (CASE WHEN c.active_task_id != '' THEN 0 ELSE 1 END), COALESCE(c.pinned, 0) DESC, c.last_activity_at DESC LIMIT ?"
-            params.append(limit)
+            params.append(_clamp_limit(limit, default=80, maximum=500))
             rows = conn.execute(sql, params).fetchall()
             out = []
             for r in rows:
@@ -1263,11 +1509,12 @@ class AriaDatabase:
             return int(cur.lastrowid)
 
     def get_conversation_messages(self, conversation_id: str, limit: int = 100) -> list[dict]:
+        eff_limit = _clamp_limit(limit, default=100, maximum=500)
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 "SELECT id, conversation_id, task_id, role, content, attachments_json, metadata_json, created_at "
                 "FROM messages WHERE conversation_id = ? ORDER BY id DESC LIMIT ?",
-                (conversation_id, limit),
+                (conversation_id, eff_limit),
             ).fetchall()
             out = []
             for r in reversed(rows):
@@ -1336,23 +1583,33 @@ class AriaDatabase:
         return refs
 
     def get_recent_messages(self, limit: int = 12, session_id: str = "default", conversation_id: str = "") -> list[dict]:
+        eff_limit = _clamp_limit(limit, default=12, maximum=500)
         if conversation_id:
-            return self.get_conversation_messages(conversation_id, limit=limit)
+            return self.get_conversation_messages(conversation_id, limit=eff_limit)
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 "SELECT id, conversation_id, task_id, role, content, attachments_json, metadata_json, created_at FROM messages "
                 "WHERE session_id = ? ORDER BY id DESC LIMIT ?",
-                (session_id, limit),
+                (session_id, eff_limit),
             ).fetchall()
             out = []
             for r in reversed(rows):
+                try:
+                    meta = json.loads(r["metadata_json"] or "{}")
+                except Exception:
+                    meta = {}
+                try:
+                    atts = json.loads(r["attachments_json"] or "[]")
+                except Exception:
+                    atts = []
                 out.append({
                     "id": r["id"],
                     "conversation_id": r["conversation_id"],
                     "task_id": r["task_id"],
                     "role": r["role"],
                     "content": r["content"],
-                    "attachments": json.loads(r["attachments_json"] or "[]"),
+                    "attachments": atts,
+                    "metadata": meta,
                     "created_at": r["created_at"],
                 })
             return out
@@ -1393,16 +1650,19 @@ class AriaDatabase:
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     conversation_id = CASE WHEN excluded.conversation_id != '' THEN excluded.conversation_id ELSE tasks.conversation_id END,
+                    command = CASE WHEN excluded.command != '' THEN excluded.command ELSE tasks.command END,
                     status = excluded.status,
                     current_operation = CASE WHEN excluded.current_operation != '' THEN excluded.current_operation ELSE tasks.current_operation END,
+                    profile = CASE WHEN excluded.profile != '' THEN excluded.profile ELSE tasks.profile END,
+                    model = CASE WHEN excluded.model != '' THEN excluded.model ELSE tasks.model END,
                     plan_json = CASE WHEN excluded.plan_json != '[]' THEN excluded.plan_json ELSE tasks.plan_json END,
-                    summary = excluded.summary,
-                    final_output = excluded.final_output,
-                    error = excluded.error,
+                    summary = CASE WHEN excluded.summary != '' THEN excluded.summary ELSE tasks.summary END,
+                    final_output = CASE WHEN excluded.final_output != '' THEN excluded.final_output ELSE tasks.final_output END,
+                    error = CASE WHEN excluded.error != '' THEN excluded.error ELSE tasks.error END,
                     verification_json = CASE WHEN excluded.verification_json != '{}' THEN excluded.verification_json ELSE tasks.verification_json END,
                     timings_json = CASE WHEN excluded.timings_json != '{}' THEN excluded.timings_json ELSE tasks.timings_json END,
-                    duration_ms = excluded.duration_ms,
-                    completed_at = excluded.completed_at
+                    duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE tasks.duration_ms END,
+                    completed_at = COALESCE(excluded.completed_at, tasks.completed_at)
                 """,
                 (
                     task_id,
@@ -1450,12 +1710,12 @@ class AriaDatabase:
                     task_id,
                     step_num,
                     tool_name,
-                    redact_sensitive(json.dumps(params, default=str)[:4000]),
+                    redact_sensitive(json.dumps(params, default=str))[:4000],
                     1 if success else 0,
-                    output[:4000],
-                    error[:2000],
+                    redact_sensitive(str(output or ""))[:4000],
+                    redact_sensitive(str(error or ""))[:2000],
                     duration_ms,
-                    json.dumps(verification or {}),
+                    redact_sensitive(json.dumps(verification or {}, default=str)),
                 ),
             )
 
@@ -1479,7 +1739,7 @@ class AriaDatabase:
             rows = conn.execute(
                 "SELECT id, conversation_id, command, status, current_operation, profile, model, summary, final_output, error, duration_ms, created_at, completed_at "
                 "FROM tasks WHERE TRIM(command) != '' ORDER BY created_at DESC LIMIT ?",
-                (limit,),
+                (_clamp_limit(limit, default=40, maximum=500),),
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -1537,14 +1797,14 @@ class AriaDatabase:
                 where.append("COALESCE(project_id, '') = ?")
                 params.append(project_id)
             if query.strip():
-                like = f"%{query.strip()}%"
-                where.append("(name LIKE ? OR file_path LIKE ?)")
+                like = f"%{_escape_like(query.strip())}%"
+                where.append("(name LIKE ? ESCAPE '\\' OR file_path LIKE ? ESCAPE '\\')")
                 params.extend([like, like])
             sql = "SELECT * FROM artifacts"
             if where:
                 sql += " WHERE " + " AND ".join(where)
             sql += " ORDER BY COALESCE(bookmarked, 0) DESC, created_at DESC LIMIT ?"
-            params.append(limit)
+            params.append(_clamp_limit(limit, default=100, maximum=500))
             rows = conn.execute(sql, params).fetchall()
             items = []
             for r in rows:
@@ -1554,6 +1814,19 @@ class AriaDatabase:
                 d["project_id"] = str(d.get("project_id") or "")
                 items.append(d)
             return items
+
+    def get_artifact_by_id(self, art_id: str) -> dict | None:
+        if not art_id:
+            return None
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM artifacts WHERE id = ? LIMIT 1", (str(art_id),)).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["exists"] = Path(d["file_path"]).exists()
+            d["bookmarked"] = bool(d.get("bookmarked", 0))
+            d["project_id"] = str(d.get("project_id") or "")
+            return d
 
     def update_artifact_meta(self, artifact_id: str, project_id: str | None = None, bookmarked: bool | None = None) -> dict | None:
         sets: list[str] = []
@@ -1641,7 +1914,7 @@ class AriaDatabase:
 
     def list_memories(self, limit: int = 200) -> list[dict]:
         with self._lock, self._connect() as conn:
-            rows = conn.execute("SELECT * FROM memories ORDER BY updated_at DESC LIMIT ?", (limit,)).fetchall()
+            rows = conn.execute("SELECT * FROM memories ORDER BY updated_at DESC LIMIT ?", (_clamp_limit(limit, default=200, maximum=500),)).fetchall()
             return [dict(r) for r in rows]
 
     _SEARCH_STOPWORDS = frozenset({
@@ -2139,9 +2412,10 @@ class AriaDatabase:
         }
 
     def update_conversation_rolling_state(self, conversation_id: str, state: dict[str, Any]) -> None:
-        """Persist compact rolling session state on a conversation without touching existing history rows."""
+        """Persist compact rolling session state on a conversation without corrupting JSON."""
         if not conversation_id or not isinstance(state, dict):
             return
+        max_len = 6000
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT rolling_state_json FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
             if not row:
@@ -2155,9 +2429,27 @@ class AriaDatabase:
             for k, v in state.items():
                 if v not in (None, "", [], {}):
                     cur[k] = v
+
+            serialized = json.dumps(cur, ensure_ascii=False)
+            while len(serialized) > max_len and cur:
+                trimmed = False
+                for k, v in sorted(cur.items(), key=lambda kv: len(json.dumps(kv[1], ensure_ascii=False)), reverse=True):
+                    if isinstance(v, list) and len(v) > 1:
+                        cur[k] = v[1:]
+                        trimmed = True
+                        break
+                    if isinstance(v, str) and len(v) > 80:
+                        cur[k] = v[: max(64, len(v) // 2)] + "…"
+                        trimmed = True
+                        break
+                if not trimmed:
+                    largest_k = max(cur.keys(), key=lambda k: len(json.dumps(cur[k], ensure_ascii=False)))
+                    cur.pop(largest_k, None)
+                serialized = json.dumps(cur, ensure_ascii=False)
+
             conn.execute(
                 "UPDATE conversations SET rolling_state_json = ?, updated_at = ? WHERE id = ?",
-                (json.dumps(cur)[:6000], time.time(), conversation_id),
+                (serialized, time.time(), conversation_id),
             )
 
     def get_selective_prompt_context(
@@ -2229,144 +2521,156 @@ class AriaDatabase:
         task_id: str = "",
         conversation_id: str = "",
     ) -> dict[str, Any]:
-        """Persist idempotent per-component frontend DOM render acknowledgments and reconcile verification metadata."""
+        """Persist idempotent per-component frontend DOM render acknowledgments atomically."""
         now_ts = round(time.time(), 3)
-        msg = self.get_message_row(message_id=message_id, task_id=task_id)
-        if not msg:
-            return {"ok": False, "reason": "message_not_found"}
+        with self._lock, self._connect() as conn:
+            row = None
+            if message_id and int(message_id) > 0:
+                row = conn.execute("SELECT * FROM messages WHERE id = ?", (int(message_id),)).fetchone()
+            if not row and task_id:
+                row = conn.execute(
+                    "SELECT * FROM messages WHERE task_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1",
+                    (str(task_id),),
+                ).fetchone()
+            if not row:
+                return {"ok": False, "reason": "message_not_found"}
 
-        msg_conv = str(msg.get("conversation_id") or "")
-        if conversation_id and msg_conv and msg_conv != str(conversation_id):
-            return {"ok": False, "reason": "conversation_mismatch"}
+            msg = dict(row)
+            try:
+                meta = json.loads(msg.get("metadata_json") or "{}")
+            except Exception:
+                meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
 
-        eff_msg_id = int(msg["id"])
-        eff_task_id = str(task_id or msg.get("task_id") or "")
-        meta = dict(msg.get("metadata") or {})
-        existing_ack = dict(meta.get("render_ack") or {}) if isinstance(meta.get("render_ack"), dict) else {}
-        comp_acks = dict(existing_ack.get("components") or {}) if isinstance(existing_ack.get("components"), dict) else {}
+            msg_conv = str(msg.get("conversation_id") or "")
+            if conversation_id and msg_conv and msg_conv != str(conversation_id):
+                return {"ok": False, "reason": "conversation_mismatch"}
 
-        expected_comps = [c for c in (meta.get("components") or []) if isinstance(c, dict)]
-        expected_ids = [
-            str(c.get("component_id") or f"idx-{i}")
-            for i, c in enumerate(expected_comps)
-        ]
+            eff_msg_id = int(msg["id"])
+            eff_task_id = str(task_id or msg.get("task_id") or "")
+            existing_ack = dict(meta.get("render_ack") or {}) if isinstance(meta.get("render_ack"), dict) else {}
+            comp_acks = dict(existing_ack.get("components") or {}) if isinstance(existing_ack.get("components"), dict) else {}
 
-        # Normalize incoming component-level acknowledgments idempotently
-        incoming_list = [c for c in (components or []) if isinstance(c, dict)]
-        for idx, entry in enumerate(incoming_list):
-            cid = str(entry.get("component_id") or (expected_ids[idx] if idx < len(expected_ids) else f"idx-{idx}"))
-            comp_acks[cid] = {
-                "component_id": cid,
-                "rendered": bool(entry.get("rendered", True)) and not bool(entry.get("error")),
-                "error": str(entry.get("error") or "")[:240],
-                "timestamp": now_ts,
-            }
+            expected_comps = [c for c in (meta.get("components") or []) if isinstance(c, dict)]
+            expected_ids = [
+                str(c.get("component_id") or f"idx-{i}")
+                for i, c in enumerate(expected_comps)
+            ]
 
-        failed_list: list[dict[str, str]] = [
-            {"component_id": str(fc.get("component_id") or ""), "error": str(fc.get("error") or "")[:240]}
-            for fc in (failed_components or [])
-            if isinstance(fc, dict)
-        ]
-        for fc in failed_list:
-            fc_id = fc["component_id"]
-            if fc_id:
-                comp_acks[fc_id] = {
-                    "component_id": fc_id,
-                    "rendered": False,
-                    "error": fc["error"] or str(error or "Render failed")[:240],
+            incoming_list = [c for c in (components or []) if isinstance(c, dict)]
+            for idx, entry in enumerate(incoming_list):
+                cid = str(entry.get("component_id") or (expected_ids[idx] if idx < len(expected_ids) else f"idx-{idx}"))
+                comp_acks[cid] = {
+                    "component_id": cid,
+                    "rendered": bool(entry.get("rendered", True)) and not bool(entry.get("error")),
+                    "error": str(entry.get("error") or "")[:240],
                     "timestamp": now_ts,
                 }
 
-        acked_failed = [v for v in comp_acks.values() if isinstance(v, dict) and v.get("rendered") is False]
-        acked_ok = [v for v in comp_acks.values() if isinstance(v, dict) and v.get("rendered") is True]
+            failed_list: list[dict[str, str]] = [
+                {"component_id": str(fc.get("component_id") or ""), "error": str(fc.get("error") or "")[:240]}
+                for fc in (failed_components or [])
+                if isinstance(fc, dict)
+            ]
+            for fc in failed_list:
+                fc_id = fc["component_id"]
+                if fc_id:
+                    comp_acks[fc_id] = {
+                        "component_id": fc_id,
+                        "rendered": False,
+                        "error": fc["error"] or str(error or "Render failed")[:240],
+                        "timestamp": now_ts,
+                    }
 
-        eff_total = max(len(expected_comps), int(component_count or 0), len(comp_acks))
-        eff_rendered_cnt = (
-            len(acked_ok)
-            if comp_acks
-            else (int(rendered_count) if rendered_count is not None else (eff_total if rendered and not error else 0))
-        )
-        all_expected_acked = bool(expected_ids) and all(
-            isinstance(comp_acks.get(eid), dict) and comp_acks[eid].get("rendered") is True
-            for eid in expected_ids
-        )
-        all_rendered = (
-            (not error)
-            and (not failed_list)
-            and (not acked_failed)
-            and bool(rendered)
-            and (all_expected_acked if (comp_acks and expected_ids) else (eff_total == 0 or eff_rendered_cnt >= eff_total))
-        )
-        combined_err = str(error or "").strip()
-        if not combined_err and acked_failed:
-            combined_err = "; ".join(f.get("error") or f"Failed component {f.get('component_id')}" for f in acked_failed[:3])
+            acked_failed = [v for v in comp_acks.values() if isinstance(v, dict) and v.get("rendered") is False]
+            acked_ok = [v for v in comp_acks.values() if isinstance(v, dict) and v.get("rendered") is True]
 
-        ack_payload = {
-            "rendered": bool(all_rendered),
-            "component_count": eff_total,
-            "rendered_count": eff_rendered_cnt,
-            "failed_components": failed_list or [
-                {"component_id": f.get("component_id", ""), "error": f.get("error", "")}
-                for f in acked_failed
-            ],
-            "components": comp_acks,
-            "error": combined_err[:300],
-            "timestamp": now_ts,
-        }
-        meta["render_ack"] = ack_payload
+            eff_total = max(len(expected_comps), int(component_count or 0), len(comp_acks))
+            eff_rendered_cnt = (
+                len(acked_ok)
+                if comp_acks
+                else (int(rendered_count) if rendered_count is not None else (eff_total if rendered and not error else 0))
+            )
+            all_expected_acked = bool(expected_ids) and all(
+                isinstance(comp_acks.get(eid), dict) and comp_acks[eid].get("rendered") is True
+                for eid in expected_ids
+            )
+            all_rendered = (
+                (not error)
+                and (not failed_list)
+                and (not acked_failed)
+                and bool(rendered)
+                and (all_expected_acked if (comp_acks and expected_ids) else (eff_total == 0 or eff_rendered_cnt >= eff_total))
+            )
+            combined_err = str(error or "").strip()
+            if not combined_err and acked_failed:
+                combined_err = "; ".join(f.get("error") or f"Failed component {f.get('component_id')}" for f in acked_failed[:3])
 
-        # Reconcile stored verification dict on message + task row when present
-        ver = dict(meta.get("verification") or {}) if isinstance(meta.get("verification"), dict) else {}
-        if ver:
-            ver["frontend_rendered"] = bool(all_rendered)
-            ver["frontend_render_error"] = combined_err[:300]
-            ver["frontend_rendered_count"] = eff_rendered_cnt
-            ver["frontend_component_count"] = eff_total
-            if eff_total > 0:
-                if not all_rendered:
-                    has_partial = eff_rendered_cnt > 0 and eff_total > eff_rendered_cnt
-                    ver["delivery_stage"] = "partial_render" if has_partial else "render_failed"
-                    ver["verified"] = False
-                    ver["overall_status"] = "partial" if has_partial else "failed"
-                    ver["verified_basis"] = "unverified" if has_partial else "failed"
-                    ver["summary"] = (
-                        f"Rendered {eff_rendered_cnt}/{eff_total} visual components ({combined_err or 'partial render failure'})."
-                        if has_partial
-                        else f"Frontend rendering failed: {combined_err or 'visual component failed to mount in ARIA Canvas.'}"
-                    )
-                    for o in (ver.get("outcomes") or []):
-                        if isinstance(o, dict) and str(o.get("key") or "") == "visual_rendered":
-                            o["status"] = "partial" if has_partial else "failed"
-                            o["detail"] = combined_err or "Frontend failed to render all visual components cleanly in ARIA Canvas."
-                    if combined_err:
+            ack_payload = {
+                "rendered": bool(all_rendered),
+                "component_count": eff_total,
+                "rendered_count": eff_rendered_cnt,
+                "failed_components": failed_list or [
+                    {"component_id": f.get("component_id", ""), "error": f.get("error", "")}
+                    for f in acked_failed
+                ],
+                "components": comp_acks,
+                "error": combined_err[:300],
+                "timestamp": now_ts,
+            }
+            meta["render_ack"] = ack_payload
+
+            ver = dict(meta.get("verification") or {}) if isinstance(meta.get("verification"), dict) else {}
+            if ver:
+                ver["frontend_rendered"] = bool(all_rendered)
+                ver["frontend_render_error"] = combined_err[:300]
+                ver["frontend_rendered_count"] = eff_rendered_cnt
+                ver["frontend_component_count"] = eff_total
+                if eff_total > 0:
+                    if not all_rendered:
+                        has_partial = eff_rendered_cnt > 0 and eff_total > eff_rendered_cnt
+                        ver["delivery_stage"] = "partial_render" if has_partial else "render_failed"
+                        ver["verified"] = False
+                        ver["overall_status"] = "partial" if has_partial else "failed"
+                        ver["verified_basis"] = "unverified" if has_partial else "failed"
+                        ver["summary"] = (
+                            f"Rendered {eff_rendered_cnt}/{eff_total} visual components ({combined_err or 'partial render failure'})."
+                            if has_partial
+                            else f"Frontend rendering failed: {combined_err or 'visual component failed to mount in ARIA Canvas.'}"
+                        )
+                        for o in (ver.get("outcomes") or []):
+                            if isinstance(o, dict) and str(o.get("key") or "") == "visual_rendered":
+                                o["status"] = "partial" if has_partial else "failed"
+                                o["detail"] = combined_err or "Frontend failed to render all visual components cleanly in ARIA Canvas."
+                        if combined_err:
+                            f_list = [f for f in (ver.get("failures") or []) if not str(f).startswith("Frontend render failure:")]
+                            f_list.append(f"Frontend render failure: {combined_err[:200]}")
+                            ver["failures"] = f_list
+                        meta["success"] = False
+                        meta["partial_success"] = has_partial
+                    else:
+                        ver["delivery_stage"] = "rendered_confirmed"
                         f_list = [f for f in (ver.get("failures") or []) if not str(f).startswith("Frontend render failure:")]
-                        f_list.append(f"Frontend render failure: {combined_err[:200]}")
                         ver["failures"] = f_list
-                    meta["success"] = False
-                    meta["partial_success"] = has_partial
-                else:
-                    ver["delivery_stage"] = "rendered_confirmed"
-                    f_list = [f for f in (ver.get("failures") or []) if not str(f).startswith("Frontend render failure:")]
-                    ver["failures"] = f_list
-                    for o in (ver.get("outcomes") or []):
-                        if isinstance(o, dict) and str(o.get("key") or "") == "visual_rendered" and o.get("status") in ("partial", "failed"):
-                            o["status"] = "verified"
-                            o["detail"] = f"Frontend verified rendering of {eff_rendered_cnt}/{eff_total} visual component(s)."
-                    other_unverified = any(
-                        isinstance(o, dict) and o.get("status") in ("failed", "partial", "unverified")
-                        for o in (ver.get("outcomes") or [])
-                    )
-                    if not f_list and not other_unverified:
-                        ver["verified"] = True
-                        ver["overall_status"] = "completed"
-                        ver["verified_basis"] = "objective_verified"
-                        if str(ver.get("summary") or "").startswith(("Rendered ", "Frontend rendering failed:")):
-                            ver["summary"] = f"Validated and rendered {eff_rendered_cnt}/{eff_total} visual component(s) cleanly."
-                        meta["success"] = True
-                        meta["partial_success"] = False
-            meta["verification"] = ver
+                        for o in (ver.get("outcomes") or []):
+                            if isinstance(o, dict) and str(o.get("key") or "") == "visual_rendered" and o.get("status") in ("partial", "failed"):
+                                o["status"] = "verified"
+                                o["detail"] = f"Frontend verified rendering of {eff_rendered_cnt}/{eff_total} visual component(s)."
+                        other_unverified = any(
+                            isinstance(o, dict) and o.get("status") in ("failed", "partial", "unverified")
+                            for o in (ver.get("outcomes") or [])
+                        )
+                        if not f_list and not other_unverified:
+                            ver["verified"] = True
+                            ver["overall_status"] = "completed"
+                            ver["verified_basis"] = "objective_verified"
+                            if str(ver.get("summary") or "").startswith(("Rendered ", "Frontend rendering failed:")):
+                                ver["summary"] = f"Validated and rendered {eff_rendered_cnt}/{eff_total} visual component(s) cleanly."
+                            meta["success"] = True
+                            meta["partial_success"] = False
+                meta["verification"] = ver
 
-        with self._lock, self._connect() as conn:
             conn.execute(
                 "UPDATE messages SET metadata_json = ? WHERE id = ?",
                 (json.dumps(meta), eff_msg_id),
@@ -2405,7 +2709,9 @@ class AriaDatabase:
         return bool(res.get("ok"))
 
     def export_memory_bundle(self) -> dict:
-        return {
+        from safety.secrets import redact_structured
+
+        bundle = {
             "exported_at": time.time(),
             "preferences": self.get_all_prefs(),
             "memories": self.list_memories(500),
@@ -2414,6 +2720,97 @@ class AriaDatabase:
             "tasks": self.get_recent_tasks(100),
             "artifacts": self.list_artifacts(limit=200),
         }
+        return redact_structured(bundle)
+
+    def export_full_workspace_bundle(self) -> dict[str, Any]:
+        """Export redacted full workspace state excluding secrets, tokens, and paired device credentials."""
+        from safety.secrets import redact_structured
+
+        with self._lock, self._connect() as conn:
+            conversations = [dict(r) for r in conn.execute("SELECT * FROM conversations ORDER BY last_activity_at DESC").fetchall()]
+            messages = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, conversation_id, task_id, role, content, attachments_json, metadata_json, created_at "
+                    "FROM messages ORDER BY id ASC"
+                ).fetchall()
+            ]
+            tasks = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, conversation_id, command, status, current_operation, profile, model, "
+                    "summary, final_output, error, duration_ms, created_at, completed_at "
+                    "FROM tasks ORDER BY created_at DESC"
+                ).fetchall()
+            ]
+            task_steps = [dict(r) for r in conn.execute("SELECT * FROM task_steps ORDER BY id ASC").fetchall()]
+            projects = [dict(r) for r in conn.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()]
+            workflows = [self._decode_workflow_row(r) for r in conn.execute("SELECT * FROM workflows ORDER BY success_count DESC, usage_count DESC, created_at DESC").fetchall()]
+            bookmarks = [self._row_to_bookmark(r) for r in conn.execute("SELECT * FROM bookmarks ORDER BY created_at DESC").fetchall()]
+            todos = [dict(r) for r in conn.execute("SELECT * FROM todo_items ORDER BY completed ASC, created_at DESC").fetchall()]
+            memories = [dict(r) for r in conn.execute("SELECT * FROM memories ORDER BY updated_at DESC").fetchall()]
+            schedules = [dict(r) for r in conn.execute("SELECT * FROM scheduled_routines ORDER BY created_at DESC").fetchall()]
+            templates = [dict(r) for r in conn.execute("SELECT * FROM templates ORDER BY updated_at DESC").fetchall()]
+            artifacts = [dict(r) for r in conn.execute("SELECT * FROM artifacts ORDER BY created_at DESC").fetchall()]
+            vault_folders = [dict(r) for r in conn.execute("SELECT * FROM vault_folders ORDER BY created_at DESC").fetchall()]
+            vault_docs = [dict(r) for r in conn.execute("SELECT * FROM vault_docs ORDER BY indexed_at DESC").fetchall()]
+            lessons = [dict(r) for r in conn.execute("SELECT * FROM lessons ORDER BY confidence DESC, last_used_at DESC").fetchall()]
+            queued_tasks = [self._decode_queued_task_row(r) for r in conn.execute("SELECT * FROM queued_tasks ORDER BY created_at DESC").fetchall()]
+            undo_journal = [dict(r) for r in conn.execute("SELECT * FROM undo_journal ORDER BY created_at DESC").fetchall()]
+            raw_mcp = [self._decode_mcp_row(r) for r in conn.execute("SELECT * FROM mcp_servers ORDER BY name").fetchall()]
+
+        redacted_mcp = []
+        for s in raw_mcp:
+            env_map = s.get("env") if isinstance(s.get("env"), dict) else {}
+            redacted_mcp.append({
+                **s,
+                "env": {str(k): "[REDACTED]" for k in env_map.keys()},
+            })
+
+        bundle = {
+            "exported_at": time.time(),
+            "truncated": False,
+            "preferences": self.get_all_prefs(),
+            "conversations": conversations,
+            "messages": messages,
+            "tasks": tasks,
+            "task_steps": task_steps,
+            "projects": projects,
+            "workflows": workflows,
+            "bookmarks": bookmarks,
+            "todos": todos,
+            "memories": memories,
+            "schedules": schedules,
+            "templates": templates,
+            "artifacts": artifacts,
+            "vault_folders": vault_folders,
+            "vault_docs": vault_docs,
+            "lessons": lessons,
+            "mcp_servers": redacted_mcp,
+            "queued_tasks": queued_tasks,
+            "undo_journal": undo_journal,
+            "counts": {
+                "conversations": len(conversations),
+                "messages": len(messages),
+                "tasks": len(tasks),
+                "task_steps": len(task_steps),
+                "projects": len(projects),
+                "workflows": len(workflows),
+                "bookmarks": len(bookmarks),
+                "todos": len(todos),
+                "memories": len(memories),
+                "schedules": len(schedules),
+                "templates": len(templates),
+                "artifacts": len(artifacts),
+                "vault_folders": len(vault_folders),
+                "vault_docs": len(vault_docs),
+                "lessons": len(lessons),
+                "mcp_servers": len(redacted_mcp),
+                "queued_tasks": len(queued_tasks),
+                "undo_journal": len(undo_journal),
+            },
+        }
+        return redact_structured(bundle)
 
     def clear_all_memories(self) -> None:
         """Clear saved personal memories ONLY (never deletes conversations or messages)."""
@@ -2541,19 +2938,38 @@ class AriaDatabase:
                 continue
             # Parameterized placeholder matching, e.g. "organize {directory}"
             placeholders = re.findall(r"\{([a-zA-Z0-9_]+)\}", tpl)
-            if placeholders:
+            if placeholders and len(placeholders) <= 6 and len(raw) <= 500:
                 esc_parts = []
                 last = 0
+                group_to_orig: dict[str, str] = {}
+                seen_keys: dict[str, int] = {}
                 for m in re.finditer(r"\{([a-zA-Z0-9_]+)\}", tpl):
+                    orig_key = m.group(1)
                     esc_parts.append(re.escape(tpl[last:m.start()]))
-                    esc_parts.append(rf"(?P<{m.group(1)}>.+?)")
+                    count = seen_keys.get(orig_key, 0)
+                    seen_keys[orig_key] = count + 1
+                    safe_base = orig_key if orig_key.isidentifier() else f"p_{orig_key}"
+                    if count == 0:
+                        gname = safe_base
+                        while gname in group_to_orig:
+                            gname = f"p_{gname}"
+                        group_to_orig[gname] = orig_key
+                        esc_parts.append(rf"(?P<{gname}>.{{1,200}}?)")
+                    else:
+                        first_g = next(k for k, v in group_to_orig.items() if v == orig_key)
+                        esc_parts.append(rf"(?P={first_g})")
                     last = m.end()
                 esc_parts.append(re.escape(tpl[last:]))
                 pat = "^" + "".join(esc_parts).replace(r"\ ", r"\s+") + "$"
                 try:
                     m_exact = re.match(pat, raw, re.IGNORECASE)
                     if m_exact:
-                        return {"workflow": rt, "params": {k: v.strip(" \"'") for k, v in m_exact.groupdict().items()}, "score": 1.0}
+                        extracted = {
+                            group_to_orig[gk]: gv.strip(" \"'")
+                            for gk, gv in m_exact.groupdict().items()
+                            if gk in group_to_orig and gv is not None
+                        }
+                        return {"workflow": rt, "params": extracted, "score": 1.0}
                 except re.error:
                     pass
 
@@ -2605,7 +3021,7 @@ class AriaDatabase:
 
     def get_audit_log(self, limit: int = 100) -> list[dict]:
         with self._lock, self._connect() as conn:
-            rows = conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+            rows = conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (_clamp_limit(limit, default=100, maximum=500),)).fetchall()
             return [dict(r) for r in rows]
 
     # ── Project Workspaces ────────────────────────────────────────────────────
@@ -2706,7 +3122,7 @@ class AriaDatabase:
         bid = f"bm-{uuid.uuid4().hex[:8]}"
         now = time.time()
         clean_title = (title or "Saved Response").strip()[:120]
-        clean_kind = kind if kind in ("answer", "code", "diagram", "widget", "chart") else "answer"
+        clean_kind = kind if kind in ("answer", "code", "diagram", "widget", "chart", "visual") else "answer"
         with self._lock, self._connect() as conn:
             conn.execute(
                 "INSERT INTO bookmarks(id, title, kind, content, payload_json, conversation_id, message_id, project_id, tags, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -2739,13 +3155,13 @@ class AriaDatabase:
                 where.append("b.project_id = ?")
                 params.append(project_id)
             if query.strip():
-                like = f"%{query.strip()}%"
-                where.append("(b.title LIKE ? OR b.content LIKE ? OR b.tags LIKE ?)")
+                like = f"%{_escape_like(query.strip())}%"
+                where.append("(b.title LIKE ? ESCAPE '\\' OR b.content LIKE ? ESCAPE '\\' OR b.tags LIKE ? ESCAPE '\\')")
                 params.extend([like, like, like])
             if where:
                 sql += " WHERE " + " AND ".join(where)
             sql += " ORDER BY b.created_at DESC LIMIT ?"
-            params.append(limit)
+            params.append(_clamp_limit(limit, default=120, maximum=500))
             return [self._row_to_bookmark(r) for r in conn.execute(sql, params).fetchall()]
 
     def delete_bookmark(self, bookmark_id: str) -> bool:
@@ -2827,23 +3243,28 @@ class AriaDatabase:
     def get_vault_doc_mtimes(self, folder_id: str) -> dict[str, float]:
         with self._lock, self._connect() as conn:
             rows = conn.execute("SELECT file_path, mtime FROM vault_docs WHERE folder_id = ?", (folder_id,)).fetchall()
-            return {str(r["file_path"]).split("#p", 1)[0]: float(r["mtime"]) for r in rows}
+            return {str(r["file_path"]).rsplit("#p", 1)[0]: float(r["mtime"]) for r in rows}
 
     def get_vault_doc_hashes(self, folder_id: str) -> dict[str, str]:
         with self._lock, self._connect() as conn:
             rows = conn.execute("SELECT file_path, COALESCE(content_hash, '') AS content_hash FROM vault_docs WHERE folder_id = ?", (folder_id,)).fetchall()
-            return {str(r["file_path"]).split("#p", 1)[0]: str(r["content_hash"]) for r in rows if r["content_hash"]}
+            return {str(r["file_path"]).rsplit("#p", 1)[0]: str(r["content_hash"]) for r in rows if r["content_hash"]}
 
     def remove_missing_vault_docs(self, folder_id: str, live_paths: set[str]) -> int:
         removed = 0
         with self._lock, self._connect() as conn:
             rows = conn.execute("SELECT id, file_path FROM vault_docs WHERE folder_id = ?", (folder_id,)).fetchall()
             for r in rows:
-                base = str(r["file_path"]).split("#p", 1)[0]
+                base = str(r["file_path"]).rsplit("#p", 1)[0]
                 if base not in live_paths:
                     conn.execute("DELETE FROM vault_docs WHERE id = ?", (r["id"],))
                     removed += 1
         return removed
+
+    @staticmethod
+    def _escape_fts_snippet(raw_snippet: str) -> str:
+        s = html.escape(str(raw_snippet or ""))
+        return s.replace("\ue000ARIA_HL_S\ue001", "<b>").replace("\ue000ARIA_HL_E\ue001", "</b>")
 
     def search_workspace_fts(
         self,
@@ -2870,16 +3291,16 @@ class AriaDatabase:
             where_extra.append("COALESCE(vf.project_id, '') = ?")
             params.append(project_id)
         extra_sql = (" AND " + " AND ".join(where_extra)) if where_extra else ""
-        params.append(limit)
+        params.append(_clamp_limit(limit, default=12, maximum=500))
         with self._lock:
             conn = self._connect()
             try:
                 rows = conn.execute(
                     "SELECT d.id, d.folder_id, d.file_path, d.file_name, d.page_num, d.content, "
                     "COALESCE(vf.project_id, '') AS project_id, bm25(vault_docs_fts) AS rank_score, "
-                    "snippet(vault_docs_fts, 1, '<b>', '</b>', '…', 24) AS snippet "
+                    "snippet(vault_docs_fts, 2, '\ue000ARIA_HL_S\ue001', '\ue000ARIA_HL_E\ue001', '…', 24) AS snippet "
                     "FROM vault_docs_fts f "
-                    "JOIN vault_docs d ON d.rowid = f.rowid "
+                    "JOIN vault_docs d ON d.id = f.doc_id "
                     "LEFT JOIN vault_folders vf ON vf.id = d.folder_id "
                     f"WHERE vault_docs_fts MATCH ?{extra_sql} "
                     "ORDER BY bm25(vault_docs_fts) LIMIT ?",
@@ -2888,8 +3309,10 @@ class AriaDatabase:
                 out = []
                 for r in rows:
                     d = dict(r)
-                    d["excerpt"] = d.get("snippet", "")
-                    d["real_path"] = str(d.get("file_path") or "").split("#p", 1)[0]
+                    safe_snip = self._escape_fts_snippet(d.get("snippet", ""))
+                    d["snippet"] = safe_snip
+                    d["excerpt"] = safe_snip
+                    d["real_path"] = str(d.get("file_path") or "").rsplit("#p", 1)[0]
                     out.append(d)
                 return out
             except Exception:
@@ -2906,20 +3329,23 @@ class AriaDatabase:
         if not tokens:
             return []
         fts_q = " OR ".join(f'"{t}"' for t in tokens[:8])
+        eff_limit = _clamp_limit(limit, default=12, maximum=500)
         with self._lock:
             conn = self._connect()
             try:
                 rows = conn.execute(
-                    "SELECT d.id, d.folder_id, d.file_path, d.file_name, d.page_num, snippet(vault_docs_fts, 1, '<b>', '</b>', '…', 24) AS snippet "
-                    "FROM vault_docs_fts f JOIN vault_docs d ON d.rowid = f.rowid "
+                    "SELECT d.id, d.folder_id, d.file_path, d.file_name, d.page_num, snippet(vault_docs_fts, 2, '\ue000ARIA_HL_S\ue001', '\ue000ARIA_HL_E\ue001', '…', 24) AS snippet "
+                    "FROM vault_docs_fts f JOIN vault_docs d ON d.id = f.doc_id "
                     "WHERE vault_docs_fts MATCH ? ORDER BY bm25(vault_docs_fts) LIMIT ?",
-                    (fts_q, limit),
+                    (fts_q, eff_limit),
                 ).fetchall()
                 out = []
                 for r in rows:
                     d = dict(r)
-                    d["excerpt"] = d.get("snippet", "")
-                    d["real_path"] = str(d.get("file_path") or "").split("#p", 1)[0]
+                    safe_snip = self._escape_fts_snippet(d.get("snippet", ""))
+                    d["snippet"] = safe_snip
+                    d["excerpt"] = safe_snip
+                    d["real_path"] = str(d.get("file_path") or "").rsplit("#p", 1)[0]
                     out.append(d)
                 return out
             except Exception:
@@ -3006,7 +3432,7 @@ class AriaDatabase:
 
     def list_file_ops(self, limit: int = 30) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
-            rows = conn.execute("SELECT * FROM undo_journal ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+            rows = conn.execute("SELECT * FROM undo_journal ORDER BY created_at DESC LIMIT ?", (_clamp_limit(limit, default=30, maximum=500),)).fetchall()
             out = []
             for r in rows:
                 d = dict(r)
@@ -3106,8 +3532,8 @@ class AriaDatabase:
                     (q, q),
                 ).fetchone()
             if not row and len(q) >= 3:
-                sql = "SELECT * FROM templates WHERE LOWER(name) LIKE LOWER(?)"
-                params: list[Any] = [f"%{q}%"]
+                sql = "SELECT * FROM templates WHERE LOWER(name) LIKE LOWER(?) ESCAPE '\\'"
+                params: list[Any] = [f"%{_escape_like(q)}%"]
                 if doc_type:
                     sql += " AND doc_type = ?"
                     params.append(doc_type.lower().strip())
@@ -3130,15 +3556,17 @@ class AriaDatabase:
         token_hash: str,
         raw_token: str,
         pairing_method: str = "qr_code",
+        expires_at: float = 0.0,
     ) -> str:
         did = f"dev-{uuid.uuid4().hex[:8]}"
         now = time.time()
+        eff_exp = float(expires_at) if expires_at and float(expires_at) > 0 else (now + 365 * 86400)
         enc = dpapi_protect(raw_token)
         with self._lock, self._connect() as conn:
             conn.execute(
-                "INSERT INTO paired_devices(id, device_name, user_agent, token_hash, token_dpapi, pairing_method, revoked, last_seen_at, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)",
-                (did, device_name[:80], user_agent[:200], token_hash, enc, pairing_method[:32], now, now),
+                "INSERT INTO paired_devices(id, device_name, user_agent, token_hash, token_dpapi, pairing_method, revoked, last_seen_at, created_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+                (did, device_name[:80], user_agent[:200], token_hash, enc, pairing_method[:32], now, now, eff_exp),
             )
         return did
 
@@ -3146,11 +3574,16 @@ class AriaDatabase:
         now = time.time()
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT id, device_name, user_agent, pairing_method, revoked, last_seen_at, created_at "
+                "SELECT id, device_name, user_agent, pairing_method, revoked, last_seen_at, created_at, COALESCE(expires_at, 0) AS expires_at "
                 "FROM paired_devices WHERE token_hash = ? AND revoked = 0 LIMIT 1",
                 (token_hash,),
             ).fetchone()
             if not row:
+                return None
+            exp = float(row["expires_at"] or 0.0)
+            if exp <= 0.0:
+                exp = float(row["created_at"] or now) + 365 * 86400
+            if now > exp:
                 return None
             conn.execute("UPDATE paired_devices SET last_seen_at = ? WHERE id = ?", (now, row["id"]))
             d = dict(row)
@@ -3160,7 +3593,7 @@ class AriaDatabase:
     def list_paired_devices(self, include_revoked: bool = False) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
             sql = (
-                "SELECT id, device_name, user_agent, pairing_method, revoked, last_seen_at, created_at "
+                "SELECT id, device_name, user_agent, pairing_method, revoked, last_seen_at, created_at, COALESCE(expires_at, 0) AS expires_at "
                 "FROM paired_devices "
                 + ("" if include_revoked else "WHERE revoked = 0 ")
                 + "ORDER BY COALESCE(last_seen_at, created_at) DESC, created_at DESC LIMIT 40"
@@ -3178,7 +3611,7 @@ class AriaDatabase:
             row = conn.execute("SELECT token_dpapi FROM paired_devices WHERE id = ?", (device_id,)).fetchone()
             if not row:
                 return None
-            conn.execute("UPDATE paired_devices SET revoked = 1 WHERE id = ?", (device_id,))
+            conn.execute("UPDATE paired_devices SET revoked = 1, token_dpapi = '' WHERE id = ?", (device_id,))
         try:
             return dpapi_unprotect(row["token_dpapi"]) or ""
         except Exception:
@@ -3190,7 +3623,7 @@ class AriaDatabase:
         with self._lock, self._connect() as conn:
             rows = conn.execute("SELECT token_dpapi FROM paired_devices WHERE revoked = 0").fetchall()
             if rows:
-                conn.execute("UPDATE paired_devices SET revoked = 1 WHERE revoked = 0")
+                conn.execute("UPDATE paired_devices SET revoked = 1, token_dpapi = '' WHERE revoked = 0")
         for r in rows:
             try:
                 tok = dpapi_unprotect(r["token_dpapi"]) or ""
@@ -3215,30 +3648,61 @@ class AriaDatabase:
 
     # ── Background Task Queue (Phase 4) ───────────────────────────────────────
 
-    def enqueue_task(self, command: str, *, conversation_id: str = "", project_id: str = "", response_mode: str = "auto") -> dict[str, Any]:
+    @staticmethod
+    def _decode_queued_task_row(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        raw_p = d.pop("payload_json", "{}") or "{}"
+        try:
+            parsed = json.loads(raw_p)
+            d["payload"] = parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            d["payload"] = {}
+        return d
+
+    def get_message_conversation_id(self, message_id: int) -> str | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT conversation_id FROM messages WHERE id = ?", (int(message_id),)).fetchone()
+            return str(row["conversation_id"]) if row else None
+
+    def enqueue_task(
+        self,
+        command: str,
+        *,
+        conversation_id: str = "",
+        project_id: str = "",
+        response_mode: str = "auto",
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         qid = f"q-{uuid.uuid4().hex[:8]}"
         now = time.time()
+        payload_s = json.dumps(payload if isinstance(payload, dict) else {})
         with self._lock, self._connect() as conn:
             conn.execute(
-                "INSERT INTO queued_tasks(id, command, conversation_id, project_id, response_mode, status, created_at) "
-                "VALUES (?, ?, ?, ?, ?, 'queued', ?)",
-                (qid, command[:2000], conversation_id[:64], project_id[:64], response_mode[:32], now),
+                "INSERT INTO queued_tasks(id, command, conversation_id, project_id, response_mode, status, created_at, payload_json) "
+                "VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)",
+                (qid, command[:2000], conversation_id[:64], project_id[:64], response_mode[:32], now, payload_s),
             )
             row = conn.execute("SELECT * FROM queued_tasks WHERE id = ?", (qid,)).fetchone()
-        return dict(row) if row else {"id": qid, "command": command, "status": "queued"}
+        return self._decode_queued_task_row(row) if row else {"id": qid, "command": command, "status": "queued", "payload": payload or {}}
 
     def list_queued_tasks(self, limit: int = 40) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
-            rows = conn.execute("SELECT * FROM queued_tasks ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
-        return [dict(r) for r in rows]
+            rows = conn.execute("SELECT * FROM queued_tasks ORDER BY created_at DESC LIMIT ?", (_clamp_limit(limit, default=40, maximum=500),)).fetchall()
+        return [self._decode_queued_task_row(r) for r in rows]
 
     def pop_next_queued_task(self) -> dict[str, Any] | None:
         with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM queued_tasks WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1").fetchone()
             if not row:
                 return None
-            conn.execute("UPDATE queued_tasks SET status = 'running', started_at = ? WHERE id = ?", (time.time(), row["id"]))
-            d = dict(row)
+            cur = conn.execute(
+                "UPDATE queued_tasks SET status = 'running', started_at = ? WHERE id = ? AND status = 'queued'",
+                (time.time(), row["id"]),
+            )
+            if cur.rowcount != 1:
+                return None
+            d = self._decode_queued_task_row(row)
             d["status"] = "running"
             return d
 
@@ -3305,12 +3769,22 @@ class AriaDatabase:
         mid = f"mcp-{uuid.uuid4().hex[:8]}"
         now = time.time()
         clean_name = "".join(c if c.isalnum() or c in ("_", "-") else "_" for c in name.strip().lower())[:40] or "server"
+        env_dict = dict(env or {})
+        env_raw = json.dumps(env_dict)
+        env_enc = dpapi_protect(env_raw) if env_raw else "{}"
+        try:
+            from safety.secrets import register_runtime_secret
+            for ev in env_dict.values():
+                if ev and len(str(ev).strip()) >= 6:
+                    register_runtime_secret(str(ev).strip())
+        except Exception:
+            pass
         with self._lock, self._connect() as conn:
             conn.execute(
                 "INSERT INTO mcp_servers(id, name, command, args_json, env_json, enabled, trust_level, created_at, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(name) DO UPDATE SET command=excluded.command, args_json=excluded.args_json, env_json=excluded.env_json, enabled=excluded.enabled, trust_level=excluded.trust_level, updated_at=excluded.updated_at",
-                (mid, clean_name, command.strip(), json.dumps(list(args or [])), json.dumps(dict(env or {})), 1 if enabled else 0, trust_level, now, now),
+                (mid, clean_name, command.strip(), json.dumps(list(args or [])), env_enc, 1 if enabled else 0, trust_level, now, now),
             )
             row = conn.execute("SELECT * FROM mcp_servers WHERE name = ?", (clean_name,)).fetchone()
         return self._decode_mcp_row(row)
@@ -3323,10 +3797,21 @@ class AriaDatabase:
             d["args"] = json.loads(d.pop("args_json") or "[]")
         except Exception:
             d["args"] = []
+        raw_env = str(d.pop("env_json", "") or "{}")
+        if raw_env.startswith(("dpapi:", "b64:")):
+            raw_env = dpapi_unprotect(raw_env) or "{}"
         try:
-            d["env"] = json.loads(d.pop("env_json") or "{}")
+            parsed_env = json.loads(raw_env)
+            d["env"] = parsed_env if isinstance(parsed_env, dict) else {}
         except Exception:
             d["env"] = {}
+        try:
+            from safety.secrets import register_runtime_secret
+            for ev in d["env"].values():
+                if ev and len(str(ev).strip()) >= 6:
+                    register_runtime_secret(str(ev).strip())
+        except Exception:
+            pass
         return d
 
     def list_mcp_servers(self) -> list[dict[str, Any]]:
@@ -3419,6 +3904,156 @@ class AriaDatabase:
             scored.append((score, d))
         scored.sort(key=lambda pair: pair[0], reverse=True)
         return [d for _, d in scored[:max(1, int(limit or 4))]]
+
+    # ── Verified Lesson Memory ("Error -> Fix" Cross-Run Improvement, 0 VRAM) ─
+
+    MAX_LESSONS = 200
+
+    @staticmethod
+    def _normalize_lesson_sig(error_sig: str, error_pattern: str) -> str:
+        raw = str(error_sig or error_pattern or "").strip().lower()
+        slug = re.sub(r"[^a-z0-9_]+", "_", raw).strip("_")
+        return (slug or "lesson")[:96]
+
+    def record_lesson(
+        self,
+        domain: str,
+        error_pattern: str,
+        fix_rule: str,
+        *,
+        error_sig: str = "",
+        example_context: str = "",
+        confidence: float = 0.85,
+    ) -> str:
+        """Persist a verified, redacted error->fix rule (deduped and bounded at MAX_LESSONS)."""
+        dom = re.sub(r"[^a-z0-9_]+", "_", str(domain or "general").strip().lower()).strip("_")[:32] or "general"
+        err_p = redact_sensitive(re.sub(r"\s+", " ", str(error_pattern or "").strip()))[:200]
+        fix_r = redact_sensitive(re.sub(r"\s+", " ", str(fix_rule or "").strip()))[:260]
+        if not err_p or not fix_r:
+            return ""
+        sig = self._normalize_lesson_sig(error_sig, err_p)
+        ex_ctx = redact_sensitive(re.sub(r"\s+", " ", str(example_context or "").strip()))[:180]
+        conf = max(0.1, min(1.0, float(confidence or 0.85)))
+        now = time.time()
+        lid = f"ls-{uuid.uuid5(uuid.NAMESPACE_OID, f'{dom}:{sig}').hex[:10]}"
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO lessons(id, domain, error_sig, error_pattern, fix_rule, example_context, confidence, verified_count, hit_count, last_used_at, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?)
+                ON CONFLICT(domain, error_sig) DO UPDATE SET
+                    error_pattern = excluded.error_pattern,
+                    fix_rule = excluded.fix_rule,
+                    example_context = CASE WHEN excluded.example_context != '' THEN excluded.example_context ELSE lessons.example_context END,
+                    confidence = MIN(1.0, MAX(lessons.confidence, excluded.confidence) + 0.02),
+                    verified_count = lessons.verified_count + 1,
+                    last_used_at = excluded.last_used_at
+                """,
+                (lid, dom, sig, err_p, fix_r, ex_ctx, conf, now, now),
+            )
+            cnt = conn.execute("SELECT COUNT(*) FROM lessons").fetchone()[0]
+            if cnt > self.MAX_LESSONS:
+                excess = int(cnt - self.MAX_LESSONS)
+                conn.execute(
+                    """
+                    DELETE FROM lessons WHERE id IN (
+                        SELECT id FROM lessons ORDER BY confidence ASC, verified_count ASC, last_used_at ASC LIMIT ?
+                    )
+                    """,
+                    (excess,),
+                )
+        return lid
+
+    def get_relevant_lessons(
+        self,
+        query: str = "",
+        *,
+        domain: str = "",
+        limit: int = 3,
+        bump_hit: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Retrieve ranked verified lessons matching domain/query keywords (0 VRAM, read-only by default)."""
+        dom = re.sub(r"[^a-z0-9_]+", "_", str(domain or "").strip().lower()).strip("_")[:32]
+        q_tokens = {
+            t.lower()
+            for t in re.findall(r"[A-Za-z0-9_\\.\-]{3,}", str(query or ""))
+            if t.lower() not in {
+                "the", "and", "for", "with", "from", "into", "this", "that",
+                "create", "make", "write", "give", "about", "using", "notes", "please",
+            }
+        }
+        with self._lock, self._connect() as conn:
+            if dom:
+                rows = conn.execute(
+                    "SELECT * FROM lessons WHERE domain = ? OR domain = 'general' ORDER BY confidence DESC, verified_count DESC, last_used_at DESC LIMIT ?",
+                    (dom, self.MAX_LESSONS),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM lessons ORDER BY confidence DESC, verified_count DESC, last_used_at DESC LIMIT ?",
+                    (self.MAX_LESSONS,),
+                ).fetchall()
+        scored: list[tuple[float, dict[str, Any]]] = []
+        q_res = [(tk, re.compile(rf"\b{re.escape(tk)}\b")) for tk in q_tokens]
+        for r in rows:
+            d = dict(r)
+            blob = f"{d.get('domain', '')} {d.get('error_sig', '')} {d.get('error_pattern', '')} {d.get('fix_rule', '')} {d.get('example_context', '')}".lower()
+            overlap = sum(1 for _, rx in q_res if rx.search(blob))
+            dom_bonus = 1.5 if (dom and d.get("domain") == dom) else 0.0
+            if q_tokens and overlap == 0 and dom_bonus == 0.0:
+                continue
+            # When scoped to a specific domain with a query, still include high-confidence verified domain rules
+            if dom and q_tokens and overlap == 0 and float(d.get("verified_count", 1) or 1) < 2:
+                continue
+            score = (
+                (overlap * 2.5)
+                + dom_bonus
+                + float(d.get("confidence", 0.85) or 0.85)
+                + min(1.0, float(d.get("verified_count", 1) or 1) * 0.12)
+            )
+            scored.append((score, d))
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        selected = [d for _, d in scored[:max(1, int(limit or 3))]]
+        if bump_hit and selected:
+            now = time.time()
+            with self._lock, self._connect() as conn:
+                conn.executemany(
+                    "UPDATE lessons SET hit_count = hit_count + 1, last_used_at = ? WHERE id = ?",
+                    [(now, item["id"]) for item in selected],
+                )
+        return selected
+
+    def format_lessons_block(
+        self,
+        query: str = "",
+        *,
+        domain: str = "",
+        limit: int = 3,
+        max_chars: int = 420,
+        bump_hit: bool = False,
+    ) -> str:
+        """Render a compact user-prompt block of verified lessons (never modifies static system prompts)."""
+        items = self.get_relevant_lessons(query=query, domain=domain, limit=limit, bump_hit=bump_hit)
+        if not items:
+            return ""
+        lines: list[str] = ["[VERIFIED LESSONS FROM PRIOR RUNS — APPLY IF RELEVANT]"]
+        used = len(lines[0])
+        for it in items:
+            rule = str(it.get("fix_rule") or "").strip()
+            if not rule:
+                continue
+            entry = f"- Avoid {str(it.get('error_pattern') or '')[:80]}: {rule}"
+            if used + len(entry) + 1 > max_chars and len(lines) > 1:
+                break
+            if len(entry) > max_chars - 60:
+                entry = entry[: max(40, max_chars - 60)].rstrip() + "…"
+            lines.append(entry)
+            used += len(entry) + 1
+        return "\n".join(lines) if len(lines) > 1 else ""
+
+    def count_lessons(self) -> int:
+        with self._lock, self._connect() as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM lessons").fetchone()[0])
 
 
 db = AriaDatabase()

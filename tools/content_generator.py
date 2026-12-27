@@ -9,6 +9,7 @@ very long documents.
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from typing import Any, Callable, Optional
@@ -24,7 +25,7 @@ Write substantive, accurate, well-structured content directly addressing the top
 Requirements:
 - Begin Line 1 with a concise '# Clean Topic Title' (3 to 7 words max, topic only — NEVER repeat request phrasing, speaker counts, durations, or save destinations).
 - Use clean Markdown: # Title, ## Section Headings, ### Subheadings, - Bullet Points, | Tables |, > Callouts, and fenced ```lang code blocks when showing code.
-- Mathematical formulas, LaTeX (e.g. \\frac{1}{2}, x^{2}, |\\psi\\rangle), code blocks, and JSON examples are encouraged whenever appropriate for the topic.
+- Mathematical formulas, LaTeX (e.g. \\frac{1}{2}, x^{2}, |\\psi\\rangle), code blocks, and JSON examples are encouraged whenever appropriate for the topic. When writing documents/PDFs requesting figures or plots, focus on clear prose, equations, worked step-by-step examples, and tables — do NOT substitute `plt.show()` Python plotting scripts unless code was explicitly requested.
 - For presentation slides (`style == slides`): keep slide bullets concise and complete (3-5 bullets, 8-15 words per bullet, complete sentences with no trailing '...'), include `Speaker Notes: ...` (2-3 spoken sentences) per slide, and use short conceptual slide titles.
 - Never output placeholder markers, ellipses ("..."), stubs, "[insert ...]", or "TODO" items.
 - Do NOT write conversational meta-talk like "Here are your notes:" — begin directly with '# Title'.
@@ -114,12 +115,16 @@ class ContentGeneratorTool:
             "medium": "Well-structured 420-680 words with clear headings, formulas/code where appropriate, concrete examples, and a summary table.",
             "long": "Comprehensive 700-1100 words with detailed sections, mathematical derivations/code examples, real applications, and a comparison table.",
         }
-        token_map = {"short": 900, "medium": 1600, "long": 2400}
+        token_map = {"short": 900, "medium": 1800, "long": 3072}
         max_tokens = token_map.get(length, 1600)
 
-        # Auto-enable sectioned generation only when explicitly requested or clearly multi-chapter (>1200 words)
+        # Auto-enable sectioned generation when explicitly requested or clearly textbook/multi-chapter depth
         wants_very_long = explicit_sectioned or any(
-            k in f"{topic} {extra}".lower() for k in ("monograph", "1500 word", "2000 word", "multi-chapter", "detailed textbook")
+            k in f"{topic} {extra}".lower()
+            for k in (
+                "monograph", "1500 word", "2000 word", "multi-chapter", "textbook",
+                "comprehensive guide", "complete guide", "in-depth notes", "study guide", "handbook",
+            )
         )
         if wants_very_long and style != "slides":
             return self._execute_sectioned(
@@ -134,6 +139,14 @@ class ContentGeneratorTool:
             )
 
         context_block = f"Relevant conversation context:\n{context_note}\n" if context_note else ""
+        try:
+            from memory.database import db as _aria_db
+            if hasattr(_aria_db, "format_lessons_block"):
+                _lblock = _aria_db.format_lessons_block(query=f"{topic} {extra}", domain="document", limit=3, max_chars=400)
+                if _lblock:
+                    context_block = f"{context_block}{_lblock}\n"
+        except Exception:
+            pass
         constraints_block = f"Mandatory constraints: {extra}\n" if extra else ""
 
         prompt = ContentValidator.render_template(
@@ -159,6 +172,10 @@ class ContentGeneratorTool:
 
             def on_tok(delta: str, count: int) -> None:
                 nonlocal last_emit
+                while pause_event and pause_event.is_set():
+                    if cancel_event and cancel_event.is_set():
+                        return
+                    time.sleep(0.1)
                 chunks.append(delta)
                 now = time.time()
                 if progress_cb and (count == 1 or count % 25 == 0 or now - last_emit >= 1.5):
@@ -203,6 +220,7 @@ class ContentGeneratorTool:
         prev_issue_sig = "|".join(sorted(val.detected_issues))
         best_text = raw_text
         best_val = val
+        repaired_from_val = val if not val.is_valid else None
 
         # Bounded corrective attempts (up to MAX_CORRECTIVE_ATTEMPTS=2), stopping immediately if deterministic error repeats
         for attempt in range(1, self.MAX_CORRECTIVE_ATTEMPTS + 1):
@@ -230,7 +248,8 @@ class ContentGeneratorTool:
                     + (f"Mandatory constraints: {extra}\n" if extra else "")
                 )
 
-            retry_resp = _generate_once(retry_prompt, min(max_tokens + 400, 2600), f"[Refining {attempt}] ")
+            retry_budget = max(max_tokens, min(max_tokens + 400, 3600))
+            retry_resp = _generate_once(retry_prompt, retry_budget, f"[Refining {attempt}] ")
             timings["retry_ms"] += int((time.perf_counter() - t_ret0) * 1000)
 
             if getattr(retry_resp, "user_cancelled", False) or (cancel_event and cancel_event.is_set()):
@@ -253,6 +272,9 @@ class ContentGeneratorTool:
             prev_issue_sig = cur_sig
 
         timings["total_ms"] = int((time.perf_counter() - t_start) * 1000)
+
+        if best_val.is_valid and repaired_from_val is not None:
+            self._record_repaired_lessons(repaired_from_val, topic)
 
         if not best_val.is_valid:
             return ToolResult(
@@ -298,6 +320,42 @@ class ContentGeneratorTool:
             verified=True,
             verification_summary=f"Validated {best_val.word_count} words across {best_val.section_count} sections ({timings['inference_calls']} inference call(s)).",
         )
+
+    @staticmethod
+    def _record_repaired_lessons(failed_val: Any, topic: str) -> None:
+        """Persist verified error->fix lessons after a corrective retry resolves real validation defects."""
+        try:
+            from memory.database import db as _aria_db
+            if not hasattr(_aria_db, "record_lesson"):
+                return
+            details = getattr(failed_val, "details", None) or {}
+            for lx in (details.get("latex_lessons") or [])[:3]:
+                if isinstance(lx, dict) and lx.get("error_pattern") and lx.get("fix_rule"):
+                    _aria_db.record_lesson(
+                        "latex",
+                        str(lx["error_pattern"]),
+                        str(lx["fix_rule"]),
+                        error_sig=str(lx.get("error_sig") or ""),
+                        example_context=topic[:100],
+                    )
+            if details.get("python_syntax_errors"):
+                _aria_db.record_lesson(
+                    "python",
+                    "invalid Python syntax in generated snippet",
+                    "Verify balanced parentheses/colons and use raw strings r'...' for LaTeX backslashes inside Python.",
+                    error_sig="python_syntax_error_doc",
+                    example_context=topic[:100],
+                )
+            if details.get("truncation"):
+                _aria_db.record_lesson(
+                    "document",
+                    "truncated output / unclosed code block",
+                    "Close every fenced block cleanly and finish sections concisely within the token budget.",
+                    error_sig="doc_truncation_unclosed_fence",
+                    example_context=topic[:100],
+                )
+        except Exception:
+            pass
 
     def _execute_sectioned(
         self,
@@ -417,7 +475,13 @@ class ContentGeneratorTool:
                     break
 
                 cand = (s_resp.text or "").strip()
-                if cand and not cand.lstrip().startswith("##"):
+                # Strip accidental repeated '# Document Title' emitted inside a section body
+                cand = re.sub(r"^#\s+[^\n]+\n+", "", cand).strip()
+                m_dup_h = re.match(r"^##\s+([^\n]+)", cand)
+                if not m_dup_h:
+                    cand = f"## {sec_title}\n\n{cand}"
+                elif m_dup_h.group(1).strip().lower() != sec_title.strip().lower():
+                    # Model started directly with a subheading; keep under the planned section title
                     cand = f"## {sec_title}\n\n{cand}"
 
                 tv = time.perf_counter()

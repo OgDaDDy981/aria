@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#141614" />
+  <meta name="theme-color" content="#151411" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <title>ARIA — Autonomous Responsive Intelligent Agent</title>
   <link rel="manifest" href="/manifest.webmanifest" />
@@ -55,7 +55,7 @@
           </select>
         </div>
 
-        <button id="btn-quick-undo" class="btn-ghost" title="One-click Undo latest file change" aria-label="Undo latest file change">
+        <button id="btn-quick-undo" class="btn-ghost host-only-btn" title="Undo Latest File Change" aria-label="Undo latest file change">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"/></svg>
           <span>Undo</span>
         </button>
@@ -73,11 +73,11 @@
         <div class="status-popover-wrap">
           <button id="pill-status" class="status-pill" aria-expanded="false" aria-controls="hardware-popover" title="Local Engine &amp; Hardware Controls">
             <span id="status-dot" class="dot online"></span>
-            <span id="status-model">qwen3.5:4b</span>
+            <span id="status-model">Loading…</span>
             <span class="sep">•</span>
             <span id="status-profile">Balanced</span>
             <span class="sep">•</span>
-            <span id="status-tps">— tok/s</span>
+            <span id="status-tps">—</span>
           </button>
 
           <div id="hardware-popover" class="hardware-popover hidden" role="dialog" aria-label="Local Hardware &amp; Performance">
@@ -100,12 +100,12 @@
               </div>
             </div>
             <div class="profile-switcher" role="group" aria-label="Performance Mode">
-              <button class="prof-btn" data-prof="eco" title="Minimum RAM/VRAM (qwen3.5:2b)">Eco</button>
-              <button class="prof-btn active" data-prof="balanced" title="Balanced RTX 3050 Default (qwen3.5:4b)">Balanced</button>
+              <button class="prof-btn" data-prof="eco" title="Minimum RAM/VRAM (lightweight)">Eco</button>
+              <button class="prof-btn active" data-prof="balanced" title="Balanced — Recommended (Auto-tuned)">Balanced</button>
               <button class="prof-btn" data-prof="performance" title="Extended Context &amp; Reasoning">Perf</button>
             </div>
             <div class="rail-quick-actions">
-              <button id="btn-unload-vram" class="tiny-link" title="Immediately release Ollama GPU VRAM">Unload VRAM</button>
+              <button id="btn-unload-vram" class="tiny-link host-only-btn" title="Immediately release loaded AI model from GPU memory (Ollama VRAM)">Free GPU Memory</button>
               <button id="btn-quick-storage" class="tiny-link" title="Inspect &amp; clean temporary files">Storage &amp; Models</button>
             </div>
           </div>
@@ -122,6 +122,7 @@
         </button>
 
         <button id="btn-companion-logout" class="btn-ghost danger btn-logout-pill hidden" title="Log out this phone session cleanly" aria-label="Log out mobile companion">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
           <span>Log Out</span>
         </button>
 
@@ -134,14 +135,16 @@
         <div class="mobile-more-wrap">
           <button id="btn-mobile-more" type="button" class="icon-btn" title="More views &amp; tools" aria-label="More options" aria-expanded="false" aria-controls="mobile-more-menu">⋯</button>
           <div id="mobile-more-menu" class="mobile-more-menu hidden" role="menu" aria-label="Mobile menu">
-            <button type="button" class="menu-row-btn" data-mobile-nav="command">Command Chat</button>
-            <button type="button" class="menu-row-btn" data-mobile-nav="artifacts">Artifacts</button>
-            <button type="button" class="menu-row-btn" data-mobile-nav="memory">Library &amp; Vault</button>
-            <button type="button" class="menu-row-btn" data-mobile-nav="settings">Settings &amp; Companion</button>
-            <button type="button" class="menu-row-btn" id="btn-mobile-undo">Undo Latest File</button>
-            <button type="button" class="menu-row-btn" id="btn-mobile-theme">Switch Theme</button>
-            <button type="button" class="menu-row-btn" id="btn-mobile-palette">Command Palette</button>
-            <button type="button" class="menu-row-btn danger hidden" id="btn-mobile-logout">Log Out Phone</button>
+            <button type="button" class="menu-row-btn" role="menuitem" data-mobile-nav="command">Command Chat</button>
+            <button type="button" class="menu-row-btn" role="menuitem" data-mobile-nav="artifacts">Artifacts</button>
+            <button type="button" class="menu-row-btn" role="menuitem" data-mobile-nav="memory">Library &amp; Vault</button>
+            <button type="button" class="menu-row-btn" role="menuitem" data-mobile-nav="settings">Settings &amp; Companion</button>
+            <button type="button" class="menu-row-btn" role="menuitem" id="btn-mobile-studio">Open Studio</button>
+            <button type="button" class="menu-row-btn" role="menuitem" id="btn-mobile-focus">Focus Mode</button>
+            <button type="button" class="menu-row-btn host-only-btn" role="menuitem" id="btn-mobile-undo">Undo File Change</button>
+            <button type="button" class="menu-row-btn" role="menuitem" id="btn-mobile-theme">Switch Theme</button>
+            <button type="button" class="menu-row-btn" role="menuitem" id="btn-mobile-palette">Command Palette</button>
+            <button type="button" class="menu-row-btn danger hidden" role="menuitem" id="btn-mobile-logout">Log Out Phone</button>
           </div>
         </div>
       </div>
@@ -172,7 +175,7 @@
               <button id="btn-refresh-tasks" class="tiny-btn" title="Refresh conversation history">↻</button>
             </div>
           </div>
-          <input id="conv-search" type="search" class="input-field rail-search" placeholder="Filter conversations..." aria-label="Search conversations" />
+          <input id="conv-search" type="search" class="input-field rail-search" placeholder="Filter chats…" aria-label="Search conversations" />
           <div id="tasks-history-list" class="rail-list scrollable">
             <div class="empty-hint">No conversations yet.</div>
           </div>
@@ -275,6 +278,10 @@
                     <button type="button" class="mode-pill" data-mode="operate" title="File, app, or browser actions (approval-gated)">Operate</button>
                   </div>
                   <div class="composer-ctx-controls">
+                    <button type="button" id="btn-web-search" class="ctx-toggle web-toggle" aria-pressed="false" title="Search the web (keyless) &amp; display relevant website images for deeper answers">
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+                      <span>Web</span>
+                    </button>
                     <button type="button" id="btn-attach-project-ctx" class="ctx-toggle hidden" aria-pressed="false" title="Include active workspace notes in this turn">Project Context</button>
                     <button type="button" id="btn-cite-vault" class="ctx-toggle" title="Search &amp; cite indexed local files">Cite Vault</button>
                     <button type="button" id="btn-dry-run" class="ctx-toggle" aria-pressed="false" title="Preview tools, permissions &amp; plan before executing">Dry-Run</button>
@@ -294,7 +301,7 @@
                 </div>
                 <div id="voice-live-banner" class="voice-live-banner hidden">
                   <span class="rec-dot"></span>
-                  <span id="voice-live-label">Listening locally on CPU INT8...</span>
+                  <span id="voice-live-label">Listening locally on this device…</span>
                   <button id="btn-voice-stop" class="tiny-btn danger">Stop &amp; Transcribe</button>
                 </div>
 
@@ -302,28 +309,29 @@
                   <input id="file-picker-input" type="file" multiple class="hidden" />
                   <input id="file-camera-input" type="file" accept="image/*" capture="environment" class="hidden" />
                   <div class="composer-plus-wrap">
-                    <button id="btn-composer-plus" type="button" class="composer-icon-btn" title="Attachments, Clipboard &amp; Vault Tools" aria-expanded="false">+</button>
+                    <button id="btn-composer-plus" type="button" class="composer-icon-btn" title="Attachments, Clipboard &amp; Vault Tools" aria-label="Open composer tools menu" aria-expanded="false">+</button>
                     <div id="composer-tools-menu" class="composer-tools-menu hidden" role="menu">
-                      <button type="button" id="btn-menu-attach" class="menu-row-btn">Attach local file(s)…</button>
-                      <button type="button" id="btn-menu-camera" class="menu-row-btn">Camera Photo / Scan Drop…</button>
-                      <button type="button" id="btn-menu-voice" class="menu-row-btn mobile-tray-item">Voice Dictation (Mic)…</button>
-                      <button type="button" id="btn-menu-paste" class="menu-row-btn">Paste &amp; inspect clipboard</button>
-                      <button type="button" id="btn-menu-cite-vault" class="menu-row-btn mobile-tray-item">Toggle Cite Vault</button>
-                      <button type="button" id="btn-menu-dry-run" class="menu-row-btn mobile-tray-item">Toggle Dry-Run Preview</button>
-                      <button type="button" id="btn-menu-vault" class="menu-row-btn">Search Knowledge Vault…</button>
-                      <button type="button" id="btn-menu-project" class="menu-row-btn">Manage Project Workspaces…</button>
+                      <button type="button" id="btn-menu-attach" class="menu-row-btn" role="menuitem">Attach local file(s)…</button>
+                      <button type="button" id="btn-menu-camera" class="menu-row-btn" role="menuitem">Camera Photo / Scan Drop…</button>
+                      <button type="button" id="btn-menu-voice" class="menu-row-btn mobile-tray-item" role="menuitem">Voice Dictation (Mic)…</button>
+                      <button type="button" id="btn-menu-paste" class="menu-row-btn" role="menuitem">Paste &amp; inspect clipboard</button>
+                      <button type="button" id="btn-menu-cite-vault" class="menu-row-btn mobile-tray-item" role="menuitem">Open Vault</button>
+                      <button type="button" id="btn-menu-web-search" class="menu-row-btn mobile-tray-item" role="menuitem">Toggle Web Search</button>
+                      <button type="button" id="btn-menu-dry-run" class="menu-row-btn mobile-tray-item" role="menuitem">Toggle Dry-Run Preview</button>
+                      <button type="button" id="btn-menu-vault" class="menu-row-btn" role="menuitem">Search Knowledge Vault…</button>
+                      <button type="button" id="btn-menu-project" class="menu-row-btn" role="menuitem">Manage Project Workspaces…</button>
                     </div>
                   </div>
-                  <button id="btn-attach" class="composer-icon-btn" title="Attach local file(s)">
+                  <button id="btn-attach" class="composer-icon-btn" title="Attach local file(s)" aria-label="Attach local files">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
                   </button>
-                  <button id="btn-camera-drop" class="composer-icon-btn" title="Snap Photo / Upload Handwritten Notes or Whiteboard">
+                  <button id="btn-camera-drop" class="composer-icon-btn" title="Snap Photo / Upload Handwritten Notes or Whiteboard" aria-label="Upload photo or scan">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
                   </button>
-                  <button id="btn-voice-mic" class="composer-icon-btn" title="Push-to-Talk Local Whisper Dictation (Ctrl+Space)">
+                  <button id="btn-voice-mic" class="composer-icon-btn" title="Voice Dictation (Ctrl+Shift+Space)" aria-label="Toggle voice dictation">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
                   </button>
-                  <textarea id="command-input" rows="1" placeholder="Ask a question, draft notes, plot curves, or request an action..." aria-label="Command input"></textarea>
+                  <textarea id="command-input" rows="1" placeholder="Ask ARIA anything…" aria-label="Command input"></textarea>
                   <div id="running-controls" class="running-controls hidden">
                     <button id="btn-pause" class="btn-ctrl" title="Pause between steps">Pause</button>
                     <button id="btn-resume" class="btn-ctrl hidden" title="Resume execution">Resume</button>
@@ -336,7 +344,7 @@
                   </button>
                 </div>
                 <div class="composer-hints">
-                  <span>Enter sends • Shift+Enter newline • Ctrl+K palette • Esc stops</span>
+                  <span>Enter sends • Shift+Enter newline • Ctrl+K palette • Shift+Esc stops</span>
                   <span id="tts-pill-status" class="tts-indicator">TTS Off</span>
                 </div>
               </div>
@@ -351,10 +359,10 @@
                   <strong id="studio-title">Workspace Preview</strong>
                 </div>
                 <div class="studio-head-actions">
-                  <button type="button" id="btn-studio-revise" class="tiny-btn hidden" title="Revise highlighted text selection in place">Revise Selection</button>
+                  <button type="button" id="btn-studio-revise" class="tiny-btn host-only-btn hidden" title="Revise highlighted text selection in place">Revise Selection</button>
                   <button type="button" id="btn-studio-save" class="tiny-btn accent hidden">Save Changes</button>
                   <button type="button" id="btn-studio-bookmark" class="tiny-btn hidden">Bookmark</button>
-                  <button type="button" id="btn-studio-close" class="tiny-btn" title="Close Studio (Esc)">✕</button>
+                  <button type="button" id="btn-studio-close" class="tiny-btn" title="Close Studio (Esc)" aria-label="Close Studio">✕</button>
                 </div>
               </div>
               <div id="studio-body" class="studio-body scrollable">
@@ -375,7 +383,7 @@
               <p class="muted">Every document, workbook, presentation, PDF, and compiled program independently verified on disk.</p>
             </div>
             <div class="view-toolbar">
-              <input id="artifact-search" type="search" class="input-field" placeholder="Filter by filename or extension (.pptx, .c, .xlsx)..." />
+              <input id="artifact-search" type="search" class="input-field" placeholder="Filter files…" aria-label="Filter artifacts" />
               <button id="btn-prune-artifacts" class="btn-ghost" title="Remove missing file entries">Clean Missing</button>
               <button id="btn-refresh-artifacts" class="btn-ghost">Refresh</button>
             </div>
@@ -390,44 +398,47 @@
           <div class="view-header">
             <div>
               <h2>Personal Knowledge Library</h2>
-              <p class="muted">Private SQLite memories, saved bookmarks, indexed local files, tasks, and reversible file history.</p>
+              <p class="muted">Saved notes, bookmarks, local files, tasks, and file undo history.</p>
             </div>
             <div class="lib-subtabs" role="tablist" aria-label="Library sections">
-              <button type="button" class="lib-tab active" data-lib="memories">Memories</button>
-              <button type="button" class="lib-tab" data-lib="bookmarks">Bookmarks</button>
-              <button type="button" class="lib-tab" data-lib="vault">Knowledge Vault</button>
-              <button type="button" class="lib-tab" data-lib="todos">Tasks</button>
-              <button type="button" class="lib-tab" data-lib="undo">Undo Journal</button>
+              <button type="button" class="lib-tab active" role="tab" aria-selected="true" data-lib="memories">Memories</button>
+              <button type="button" class="lib-tab" role="tab" aria-selected="false" data-lib="bookmarks">Bookmarks</button>
+              <button type="button" class="lib-tab" role="tab" aria-selected="false" data-lib="vault">Knowledge Vault</button>
+              <button type="button" class="lib-tab" role="tab" aria-selected="false" data-lib="todos">Tasks</button>
+              <button type="button" class="lib-tab" role="tab" aria-selected="false" data-lib="undo">Undo Journal</button>
             </div>
           </div>
 
-          <div id="lib-panel-memories" class="lib-panel active scrollable">
+          <div id="lib-panel-memories" class="lib-panel active scrollable" role="tabpanel">
             <div class="lib-toolbar">
-              <input id="memory-search" type="search" class="input-field" placeholder="Search stored facts or preferences..." />
-              <button id="btn-export-memory" class="btn-ghost">Export JSON</button>
-              <button id="btn-clear-memory" class="btn-danger-outline">Clear All</button>
+              <input id="memory-search" type="search" class="input-field lib-search-wide" placeholder="Search memories…" aria-label="Search memories" />
+              <div class="row-actions">
+                <button id="btn-export-memory" class="btn-ghost">Export JSON</button>
+                <button id="btn-clear-memory" class="btn-danger-outline host-only-btn">Clear All</button>
+              </div>
             </div>
             <div class="panel-card">
               <h3>Add Memory Fact</h3>
               <form id="form-add-memory" class="inline-form">
-                <select id="mem-category" class="input-field">
+                <select id="mem-category" class="input-field" aria-label="Memory category">
                   <option value="fact">Fact</option>
                   <option value="preference">Preference</option>
                   <option value="project">Project</option>
                   <option value="contact">Contact</option>
+                  <option value="notes">Note</option>
                 </select>
-                <input id="mem-key" type="text" class="input-field" placeholder="Short key (e.g. university_major)" required />
-                <input id="mem-content" type="text" class="input-field grow" placeholder="Details ARIA should remember selectively..." required />
+                <input id="mem-key" type="text" class="input-field mem-key-input" placeholder="Short key (e.g. exam_date)" aria-label="Memory key" required />
+                <input id="mem-content" type="text" class="input-field grow" placeholder="What ARIA should remember (e.g. coding style, exam date)…" aria-label="Memory details" required />
                 <button type="submit" class="btn-primary">Save</button>
               </form>
               <div id="memory-list" class="memory-list"></div>
             </div>
           </div>
 
-          <div id="lib-panel-bookmarks" class="lib-panel scrollable">
+          <div id="lib-panel-bookmarks" class="lib-panel scrollable" role="tabpanel">
             <div class="lib-toolbar">
-              <input id="bookmark-search" type="search" class="input-field" placeholder="Search saved answers, diagrams, formulas, code..." />
-              <select id="bookmark-kind-filter" class="input-field">
+              <input id="bookmark-search" type="search" class="input-field lib-search-wide" placeholder="Search bookmarks…" aria-label="Search bookmarks" />
+              <select id="bookmark-kind-filter" class="input-field" aria-label="Filter bookmarks by kind">
                 <option value="">All Kinds</option>
                 <option value="answer">Answers</option>
                 <option value="visual">Visuals &amp; Diagrams</option>
@@ -439,10 +450,10 @@
             </div>
           </div>
 
-          <div id="lib-panel-vault" class="lib-panel scrollable">
+          <div id="lib-panel-vault" class="lib-panel scrollable" role="tabpanel">
             <div class="lib-toolbar">
-              <input id="vault-search" type="search" class="input-field grow" placeholder="Full-text search across indexed PDFs, Markdown, text &amp; code..." />
-              <button id="btn-vault-add-folder" class="btn-primary">+ Add Local Folder</button>
+              <input id="vault-search" type="search" class="input-field grow" placeholder="Search vault…" aria-label="Search local knowledge vault" />
+              <button id="btn-vault-add-folder" class="btn-primary host-only-btn">+ Add Local Folder</button>
             </div>
             <div class="vault-split">
               <div class="panel-card">
@@ -454,24 +465,36 @@
               <div class="panel-card">
                 <h3>Search Results</h3>
                 <div id="vault-results-list" class="vault-results-list">
-                  <div class="empty-hint">Type keywords above to search indexed documents with local SQLite FTS5.</div>
+                  <div class="empty-hint">Type keywords above to search your indexed documents offline.</div>
                 </div>
               </div>
             </div>
           </div>
 
-          <div id="lib-panel-todos" class="lib-panel scrollable">
+          <div id="lib-panel-todos" class="lib-panel scrollable" role="tabpanel">
             <div class="panel-card">
               <h3>Local Tasks &amp; Reminders</h3>
               <form id="form-add-todo" class="inline-form">
-                <input id="todo-title-input" type="text" class="input-field grow" placeholder="Add a study task or local reminder..." required />
+                <input id="todo-title-input" type="text" class="input-field grow" placeholder="Add a study task or local reminder..." aria-label="New task title" required />
                 <button type="submit" class="btn-primary">Add Task</button>
               </form>
               <div id="todos-list" class="todos-list"></div>
             </div>
+            <div id="queue-panel-card" class="panel-card">
+              <div class="lib-toolbar" style="margin-bottom:8px;">
+                <div>
+                  <h3 style="margin:0;">Queued Background Commands</h3>
+                  <small class="muted">Commands waiting to run sequentially after the active task finishes.</small>
+                </div>
+                <button id="btn-refresh-queue" type="button" class="tiny-btn">Refresh Queue</button>
+              </div>
+              <div id="queue-list" class="todos-list">
+                <div class="empty-hint">No queued commands right now.</div>
+              </div>
+            </div>
           </div>
 
-          <div id="lib-panel-undo" class="lib-panel scrollable">
+          <div id="lib-panel-undo" class="lib-panel scrollable" role="tabpanel">
             <div class="panel-card">
               <div class="lib-toolbar">
                 <div>
@@ -488,78 +511,81 @@
         <!-- VIEW 4: SETTINGS & DIAGNOSTICS (9 Functional Sections) -->
         <section id="view-settings" class="view-panel">
           <div class="settings-layout">
-            <nav class="settings-subnav" aria-label="Settings categories">
-              <button class="subnav-btn active" data-sec="sec-general">General &amp; Appearance</button>
-              <button class="subnav-btn" data-sec="sec-models">Local AI Models</button>
-              <button class="subnav-btn" data-sec="sec-performance">Performance &amp; Power</button>
-              <button class="subnav-btn" data-sec="sec-privacy">Privacy &amp; Sandbox</button>
-              <button class="subnav-btn" data-sec="sec-voice">Voice &amp; Audio Packs</button>
-              <button class="subnav-btn" data-sec="sec-storage">Storage &amp; Cleanup</button>
-              <button class="subnav-btn" data-sec="sec-diagnostics">Hardware Diagnostics</button>
-              <button class="subnav-btn" data-sec="sec-audit">Security Audit Trail</button>
-              <button class="subnav-btn" data-sec="sec-logs">Live System Logs</button>
+            <nav class="settings-subnav" role="tablist" aria-label="Settings categories">
+              <button class="subnav-btn active" role="tab" aria-selected="true" data-sec="sec-general">General &amp; Appearance</button>
+              <button class="subnav-btn" role="tab" aria-selected="false" data-sec="sec-models">Local AI Models</button>
+              <button class="subnav-btn" role="tab" aria-selected="false" data-sec="sec-performance">Performance &amp; Power</button>
+              <button class="subnav-btn" role="tab" aria-selected="false" data-sec="sec-privacy">Privacy &amp; Sandbox</button>
+              <button class="subnav-btn" role="tab" aria-selected="false" data-sec="sec-voice">Voice &amp; Audio Packs</button>
+              <button class="subnav-btn" role="tab" aria-selected="false" data-sec="sec-storage">Storage &amp; Cleanup</button>
+              <button class="subnav-btn" role="tab" aria-selected="false" data-sec="sec-diagnostics">Hardware Diagnostics</button>
+              <button class="subnav-btn" role="tab" aria-selected="false" data-sec="sec-audit">Security Audit Trail</button>
+              <button class="subnav-btn" role="tab" aria-selected="false" data-sec="sec-logs">Live System Logs</button>
             </nav>
 
             <div class="settings-content scrollable">
+              <div id="remote-host-only-note" class="notice-banner remote-only-note hidden">Host-only — adjust laptop settings directly on your computer.</div>
               <!-- 1. General -->
-              <div id="sec-general" class="setting-section active">
+              <div id="sec-general" class="setting-section active" role="tabpanel">
                 <h2>General &amp; Appearance</h2>
                 <div class="setting-group">
                   <div class="setting-row">
-                    <div>
+                    <div class="setting-info">
                       <strong>Color Theme</strong>
                       <p>Switch between matte Obsidian Ink dark and Warm Porcelain light.</p>
                     </div>
-                    <select id="set-theme" class="input-field">
+                    <select id="set-theme" class="input-field" aria-label="Color theme">
                       <option value="obsidian">Obsidian Ink (Default)</option>
                       <option value="ivory">Warm Porcelain Light</option>
                     </select>
                   </div>
                   <div class="setting-row">
-                    <div>
+                    <div class="setting-info">
                       <strong>Interface Motion</strong>
                       <p>Control transition and spring motion intensity across the workspace.</p>
                     </div>
-                    <select id="set-motion" class="input-field">
+                    <select id="set-motion" class="input-field" aria-label="Interface motion">
                       <option value="full">Full (Smooth &amp; Expressive)</option>
                       <option value="subtle">Subtle (Quiet Transitions)</option>
                       <option value="reduced">Reduced (Instant)</option>
                     </select>
                   </div>
                   <div class="setting-row">
-                    <div>
+                    <div class="setting-info">
                       <strong>Interactive First-Run Onboarding</strong>
-                      <p>Inspect hardware readiness, verify Ollama service, and test setup anytime.</p>
+                      <p>Inspect hardware readiness, verify the local AI service, and test setup anytime.</p>
                     </div>
-                    <button id="btn-launch-onboarding" class="btn-ghost">Open Setup Wizard</button>
+                    <button id="btn-launch-onboarding" class="btn-ghost host-only-btn">Open Setup Wizard</button>
                   </div>
                 </div>
               </div>
 
               <!-- 2. Local AI Models -->
-              <div id="sec-models" class="setting-section">
-                <h2>Local AI Models (Ollama Offline Engine)</h2>
+              <div id="sec-models" class="setting-section" role="tabpanel">
+                <h2>Local AI Models (Offline Engine)</h2>
                 <div class="setting-group">
                   <div class="setting-row">
-                    <div>
+                    <div class="setting-info">
                       <strong>Active Primary Model</strong>
                       <p>Used for planning, tool execution, Office documents, coding, and screenshot vision.</p>
                     </div>
                     <div class="row-actions">
-                      <select id="set-model" class="input-field"></select>
+                      <select id="set-model" class="input-field" aria-label="Active primary model">
+                        <option value="">Loading local models…</option>
+                      </select>
                       <button id="btn-test-model" class="btn-ghost">Test Response</button>
-                      <button id="btn-settings-unload" class="btn-ghost">Unload VRAM</button>
+                      <button id="btn-settings-unload" class="btn-ghost host-only-btn" title="Immediately release loaded AI model from GPU memory (Ollama VRAM)">Free GPU Memory</button>
                     </div>
                   </div>
                   <div id="model-test-output" class="notice-banner hidden"></div>
                   <div class="setting-row">
-                    <div>
+                    <div class="setting-info">
                       <strong>Pull Additional Local Model</strong>
-                      <p>Download another Ollama tag (e.g. <code>qwen3.5:2b</code>) on demand.</p>
+                      <p>Download another local model tag (for example, <code>qwen3.5:2b</code>) on demand.</p>
                     </div>
                     <div class="row-actions">
-                      <input id="input-pull-model" type="text" class="input-field" placeholder="model:tag" />
-                      <button id="btn-pull-model" class="btn-primary">Pull Model</button>
+                      <input id="input-pull-model" type="text" class="input-field" placeholder="model:tag" aria-label="Model tag to pull" />
+                      <button id="btn-pull-model" class="btn-primary host-only-btn">Pull Model</button>
                     </div>
                   </div>
                   <h3>Installed Local Models</h3>
@@ -568,18 +594,18 @@
               </div>
 
               <!-- 3. Performance & Hardware Adaptation -->
-              <div id="sec-performance" class="setting-section">
+              <div id="sec-performance" class="setting-section" role="tabpanel">
                 <h2>Performance &amp; Multitasking Adaptation</h2>
                 <div class="setting-group">
                   <div class="setting-row">
-                    <div>
+                    <div class="setting-info">
                       <strong>Active Inference Profile</strong>
-                      <p>Controls context window, idle VRAM release timer, and Eco fallback behavior.</p>
+                      <p>Controls context window, idle GPU memory release timer, and low-memory fallback behavior.</p>
                     </div>
-                    <select id="set-profile" class="input-field">
-                      <option value="eco">Eco — Lightweight (2B fallback, 90s unload)</option>
-                      <option value="balanced">Balanced — Default RTX 3050 (4B, 5m unload)</option>
-                      <option value="performance">Performance — Deep Context (8K ctx, 10m unload)</option>
+                    <select id="set-profile" class="input-field" aria-label="Performance profile">
+                      <option value="eco">Eco — Lightweight (Low memory)</option>
+                      <option value="balanced">Balanced — Recommended (Auto-tuned)</option>
+                      <option value="performance">Performance — Deep Context (Extended memory)</option>
                     </select>
                   </div>
                   <div class="setting-row">
@@ -599,8 +625,8 @@
                     </div>
                     <select id="set-idle-unload-seconds" class="input-field compact">
                       <option value="60">1 minute</option>
-                      <option value="180" selected>3 minutes (Default)</option>
-                      <option value="300">5 minutes</option>
+                      <option value="180">3 minutes</option>
+                      <option value="300" selected>5 minutes (Default)</option>
                       <option value="600">10 minutes</option>
                       <option value="0">Never auto-unload</option>
                     </select>
@@ -656,19 +682,9 @@
                     </label>
                   </div>
                   <div class="setting-row">
-                    <div>
-                      <strong>Stop ARIA-Owned Ollama Server on Exit</strong>
-                      <p>ARIA always unloads model weights on exit. Turn OFF to keep an ARIA-started Ollama server running after ARIA closes (externally started Ollama is never stopped).</p>
-                    </div>
-                    <label class="toggle">
-                      <input id="set-stop-ollama-on-exit" type="checkbox" checked />
-                      <span>Stop Owned on Exit</span>
-                    </label>
-                  </div>
-                  <div class="setting-row">
-                    <div>
-                      <strong>Keep Ollama Running After Exit</strong>
-                      <p>Explicit override to keep an ARIA-started Ollama server running in the background after ARIA exits.</p>
+                    <div class="setting-info">
+                      <strong>Keep local AI server running after exit</strong>
+                      <p>ARIA always unloads model memory when closing. Turn ON only if you want an ARIA-started local AI server to stay running afterward (externally launched servers are never stopped).</p>
                     </div>
                     <label class="toggle">
                       <input id="set-keep-ollama-running" type="checkbox" />
@@ -680,7 +696,7 @@
               </div>
 
               <!-- 4. Privacy, Sandbox & Approvals -->
-              <div id="sec-privacy" class="setting-section">
+              <div id="sec-privacy" class="setting-section" role="tabpanel">
                 <h2>Privacy, Sandbox &amp; Approvals</h2>
                 <div class="setting-group">
                   <div class="setting-row">
@@ -726,15 +742,16 @@
                     </div>
                   </div>
                   <div class="setting-row">
-                    <div>
+                    <div class="setting-info">
                       <strong>Remote Companion Mode (Off by Default)</strong>
                       <p>Safely pair and control ARIA from your phone over a <strong>Phone Hotspot</strong>, <strong>Home Wi-Fi</strong>, or <strong>Tailscale</strong> (4G/5G anywhere).</p>
                     </div>
                     <div class="row-actions">
                       <label class="toggle"><input id="set-remote" type="checkbox" /><span>Enable Companion</span></label>
-                      <button id="btn-pair-mobile" class="btn-ghost">Pair Phone (QR / Code)</button>
+                      <button id="btn-pair-mobile" class="btn-ghost host-only-btn">Pair Phone (QR / Code)</button>
                       <button id="btn-refresh-companion" class="btn-ghost" title="Re-detect current Hotspot / Wi-Fi IP, Firewall, and Tailscale status">Refresh Network</button>
-                      <button id="btn-gen-token" class="btn-ghost">Legacy Token</button>
+                      <button id="btn-gen-token" class="btn-ghost host-only-btn" title="Generate a manual bearer access token (legacy API clients)">Access Token</button>
+                      <span id="remote-token-status" class="badge-pill ok hidden">Configured</span>
                     </div>
                   </div>
                   <div class="setting-row">
@@ -807,28 +824,41 @@
                     </div>
                   </div>
                   <div class="setting-row">
-                    <div>
-                      <strong>Opt-In Local MCP Servers (Off by Default)</strong>
-                      <p>Connect external stdio MCP tools into ARIA's contract-budgeted toolset behind approval gates.</p>
+                    <div class="setting-info">
+                      <strong>Opt-In Local Tool Servers (MCP, Off by Default)</strong>
+                      <p>Connect external local tool servers behind ARIA's approval gates and safety limits.</p>
                     </div>
                     <div class="row-actions">
                       <label class="toggle"><input id="set-mcp-enabled" type="checkbox" /><span>Enable MCP Client</span></label>
                     </div>
                   </div>
+                  <div id="mcp-servers-card" class="companion-diag-card">
+                    <div class="companion-diag-head">
+                      <strong>Configured Local Tool Servers (MCP)</strong>
+                      <button id="btn-mcp-sync" type="button" class="tiny-btn host-only-btn">Sync Tools</button>
+                    </div>
+                    <div id="mcp-servers-list" class="data-list"></div>
+                    <form id="form-add-mcp" class="inline-form" style="margin-bottom:0;">
+                      <input id="mcp-name-input" type="text" class="input-field" placeholder="Server name" aria-label="MCP server name" required />
+                      <input id="mcp-cmd-input" type="text" class="input-field grow" placeholder="Command (e.g. npx or python)" aria-label="MCP server command" required />
+                      <input id="mcp-args-input" type="text" class="input-field grow" placeholder="Arguments (space-separated)" aria-label="MCP server arguments" />
+                      <button type="submit" class="btn-ghost host-only-btn">Add Server</button>
+                    </form>
+                  </div>
                   <div class="setting-row">
-                    <div>
-                      <strong>Live Browser CDP Profile Handoff (Opt-In)</strong>
-                      <p>Attach Playwright to a user-launched Chrome/Edge remote-debugging session so logged-in tabs work seamlessly behind ARIA approval gates.</p>
+                    <div class="setting-info">
+                      <strong>Live Browser Session Handoff (Opt-In)</strong>
+                      <p>Connect to a Chrome or Edge remote-debugging session you launched so logged-in tabs work seamlessly behind ARIA approval gates.</p>
                     </div>
                     <div class="row-actions wrap">
-                      <label class="toggle"><input id="set-browser-cdp-enabled" type="checkbox" /><span>Use CDP Session</span></label>
-                      <input id="set-browser-cdp-url" type="text" class="input-field compact" value="http://127.0.0.1:9222" placeholder="http://127.0.0.1:9222" aria-label="CDP Endpoint URL" />
+                      <label class="toggle"><input id="set-browser-cdp-enabled" type="checkbox" /><span>Use Live Browser</span></label>
+                      <input id="set-browser-cdp-url" type="text" class="input-field compact" value="http://127.0.0.1:9222" placeholder="http://127.0.0.1:9222" aria-label="Browser debugging endpoint URL" />
                     </div>
                   </div>
                   <div class="setting-row">
-                    <div>
-                      <strong>Manage Everything Lifecycle with ARIA (Auto-Start on Demand, Exit on Close)</strong>
-                      <p>Start user-mode Voidtools Everything only when ARIA searches files and exit cleanly when ARIA closes (0 MB RAM leftover).</p>
+                    <div class="setting-info">
+                      <strong>Manage Everything File Search with ARIA</strong>
+                      <p>Start Voidtools Everything only when ARIA searches files, and exit cleanly when ARIA closes to keep memory usage at zero.</p>
                     </div>
                     <div class="row-actions wrap">
                       <label class="toggle"><input id="set-manage-everything-lifecycle" type="checkbox" checked /><span>Auto-Manage</span></label>
@@ -836,9 +866,19 @@
                     </div>
                   </div>
                   <div class="setting-row">
-                    <div>
-                      <strong>Enable Voidtools Everything (<code>es.exe</code>) NTFS Indexer</strong>
-                      <p>Turn OFF to disable Everything completely and use pure Python <code>os.scandir</code> file search for zero extra background RAM.</p>
+                    <div class="setting-info">
+                      <strong>Web Search Grounding (Keyless)</strong>
+                      <p>No API keys required. When enabled, ARIA searches the web (DuckDuckGo + Wikipedia + readable page extraction) and ranks relevant excerpts for deeper local answers. Local AI inference remains 100% offline; only sanitized search queries leave your PC.</p>
+                    </div>
+                    <div class="row-actions wrap">
+                      <label class="toggle"><input id="set-web-search-enabled" type="checkbox" /><span>Enable Web</span></label>
+                      <label class="toggle"><input id="set-web-search-images" type="checkbox" checked /><span>Show Website Images</span></label>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-info">
+                      <strong>Fast Local File Search (Everything)</strong>
+                      <p>Turn OFF to disable Everything completely and use built-in lightweight file scanning with zero background memory.</p>
                     </div>
                     <div class="row-actions">
                       <label class="toggle"><input id="set-everything-enabled" type="checkbox" checked /><span>Enabled</span></label>
@@ -848,41 +888,43 @@
               </div>
 
               <!-- 5. Voice & Audio -->
-              <div id="sec-voice" class="setting-section">
+              <div id="sec-voice" class="setting-section" role="tabpanel">
                 <h2>Local Voice &amp; Optional Audio Packs</h2>
                 <div class="setting-group">
                   <div class="setting-row">
-                    <div>
+                    <div class="setting-info">
                       <strong>Automatic Spoken Replies (TTS)</strong>
-                      <p>Speak final responses aloud using Piper neural voice or Windows native SAPI.</p>
+                      <p>Speak final responses aloud using Piper neural voice or Windows native voice.</p>
                     </div>
                     <div class="row-actions">
                       <label class="toggle"><input id="set-tts" type="checkbox" /><span>Read Replies</span></label>
-                      <button id="btn-test-tts" class="btn-ghost">Test Voice</button>
+                      <button id="btn-test-tts" class="btn-ghost host-only-btn">Test Voice</button>
                       <button id="btn-stop-tts" class="btn-ghost">Stop</button>
                     </div>
                   </div>
                   <div class="setting-row">
-                    <div>
+                    <div class="setting-info">
                       <strong>Dictation Language &amp; Speed</strong>
-                      <p>Multilingual Whisper INT8 CPU speech recognition (unloads automatically after 120s idle).</p>
+                      <p>Private offline speech recognition (automatically releases memory when idle).</p>
                     </div>
                     <div class="row-actions">
-                      <select id="set-voice-lang" class="input-field">
+                      <select id="set-voice-lang" class="input-field" aria-label="Dictation language">
                         <option value="auto">Auto Detect (EN / HI)</option>
                         <option value="en">English (en)</option>
                         <option value="hi">Hindi (hi)</option>
                       </select>
-                      <input id="set-voice-rate" type="range" min="0.7" max="1.6" step="0.1" value="1.0" />
+                      <input id="set-voice-rate" type="range" min="0.7" max="1.6" step="0.1" value="1.0" aria-label="Speech playback speed" />
                       <span id="voice-rate-val">1.0x</span>
                     </div>
                   </div>
                   <div class="setting-row">
-                    <div>
+                    <div class="setting-info">
                       <strong>Input Microphone</strong>
-                      <p>Detected Windows capture devices.</p>
+                      <p>Detected local capture devices.</p>
                     </div>
-                    <select id="set-mic-device" class="input-field"></select>
+                    <select id="set-mic-device" class="input-field" aria-label="Input microphone">
+                      <option value="">System Default Microphone</option>
+                    </select>
                   </div>
                   <h3>Optional Modular Voice Packs</h3>
                   <div id="packs-list" class="data-list"></div>
@@ -890,35 +932,45 @@
               </div>
 
               <!-- 6. Storage & Cleanup -->
-              <div id="sec-storage" class="setting-section">
+              <div id="sec-storage" class="setting-section" role="tabpanel">
                 <h2>Storage Inventory &amp; Safe Cleanup</h2>
                 <div class="setting-group">
-                  <div id="storage-breakdown-grid" class="metrics-grid"></div>
+                  <div id="storage-breakdown-grid" class="metrics-grid">
+                    <div class="metric-box skeleton-box"><span>Storage</span><strong>Loading…</strong><small>Scanning disk usage…</small></div>
+                    <div class="metric-box skeleton-box"><span>AI Models</span><strong>—</strong><small>Checking installed models…</small></div>
+                    <div class="metric-box skeleton-box"><span>Browser Cache</span><strong>—</strong><small>Measuring cache size…</small></div>
+                    <div class="metric-box skeleton-box"><span>Temp &amp; __pycache__</span><strong>—</strong><small>Measuring reclaimable files…</small></div>
+                  </div>
                   <div class="row-actions">
-                    <button id="btn-storage-dryrun" class="btn-ghost">Preview Reclaimable Temp &amp; Cache</button>
-                    <button id="btn-storage-clean" class="btn-primary">Clean Temp, Cache &amp; Screenshots</button>
+                    <button id="btn-storage-dryrun" class="btn-ghost host-only-btn">Preview Reclaimable Temp, Cache &amp; __pycache__</button>
+                    <button id="btn-storage-clean" class="btn-primary host-only-btn">Clean Temp, Browser Cache &amp; __pycache__</button>
                   </div>
                   <div id="storage-cleanup-result" class="notice-banner hidden"></div>
                 </div>
               </div>
 
               <!-- 7. Diagnostics & ARIA Doctor -->
-              <div id="sec-diagnostics" class="setting-section">
+              <div id="sec-diagnostics" class="setting-section" role="tabpanel">
                 <h2>Live Hardware &amp; Toolchain Diagnostics (ARIA Doctor)</h2>
                 <div class="setting-group">
-                  <div id="diagnostics-cards" class="metrics-grid"></div>
+                  <div id="diagnostics-cards" class="metrics-grid">
+                    <div class="metric-box skeleton-box"><span>Loading</span><strong>—</strong><small>Checking system health…</small></div>
+                    <div class="metric-box skeleton-box"><span>Memory</span><strong>—</strong><small>Measuring RAM…</small></div>
+                    <div class="metric-box skeleton-box"><span>Graphics</span><strong>—</strong><small>Inspecting GPU…</small></div>
+                    <div class="metric-box skeleton-box"><span>Runtime</span><strong>—</strong><small>Checking local engine…</small></div>
+                  </div>
                   <div id="doctor-engines-list" class="data-list monospace-list"></div>
                   <h3 style="margin-top:12px;font-size:0.9rem;">ARIA-Managed Active Processes &amp; Resources</h3>
                   <div id="doctor-lifecycle-list" class="data-list monospace-list"></div>
                   <div class="row-actions">
                     <button id="btn-refresh-diag" class="btn-ghost">Refresh Diagnostics &amp; Doctor</button>
-                    <button id="btn-reclaim-idle" type="button" class="btn-primary">Stop All Background Tools Now</button>
+                    <button id="btn-reclaim-idle" type="button" class="btn-primary host-only-btn">Stop All Background Tools Now</button>
                   </div>
                 </div>
               </div>
 
               <!-- 8. Security Audit Trail -->
-              <div id="sec-audit" class="setting-section">
+              <div id="sec-audit" class="setting-section" role="tabpanel">
                 <h2>Security &amp; Permission Audit Log</h2>
                 <div class="setting-group">
                   <button id="btn-refresh-audit" class="btn-ghost">Refresh Trail</button>
@@ -927,10 +979,14 @@
               </div>
 
               <!-- 9. Live Logs -->
-              <div id="sec-logs" class="setting-section">
-                <h2>Real-Time System Logs (SSE)</h2>
+              <div id="sec-logs" class="setting-section" role="tabpanel">
+                <h2>Real-Time System Logs</h2>
                 <div class="setting-group">
-                  <pre id="live-logs-box" class="logs-pre scrollable"></pre>
+                  <div class="row-actions">
+                    <button id="btn-copy-logs" type="button" class="btn-ghost">Copy Logs</button>
+                    <button id="btn-clear-logs" type="button" class="btn-ghost">Clear Display</button>
+                  </div>
+                  <pre id="live-logs-box" class="logs-pre scrollable">Waiting for live system logs… Activity appears here in real time.</pre>
                 </div>
               </div>
             </div>
@@ -976,7 +1032,7 @@
     <div class="modal-card modal-wide">
       <div class="modal-head">
         <h3 id="proj-modal-title">Project Workspaces</h3>
-        <button id="btn-proj-modal-close" type="button" class="tiny-btn">✕</button>
+        <button id="btn-proj-modal-close" type="button" class="tiny-btn" aria-label="Close project workspaces modal">✕</button>
       </div>
       <div class="proj-modal-grid">
         <div>
@@ -1030,7 +1086,7 @@
       <pre id="preview-content" class="preview-pre scrollable"></pre>
       <div class="modal-actions">
         <button id="btn-preview-copy" class="btn-ghost">Copy Content</button>
-        <button id="btn-preview-open" class="btn-primary">Open in Default App</button>
+        <button id="btn-preview-open" class="btn-primary host-only-btn">Open in Default App</button>
       </div>
     </div>
   </div>
@@ -1038,7 +1094,7 @@
   <!-- Ctrl+K Command Palette -->
   <div id="modal-palette" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Command Palette">
     <div class="modal-card modal-palette">
-      <input id="palette-input" type="search" class="palette-search" placeholder="Type an action, view, or workflow..." />
+      <input id="palette-input" type="search" class="palette-search" placeholder="Type an action, view, or workflow..." aria-label="Search command palette" />
       <div id="palette-results" class="palette-list scrollable"></div>
     </div>
   </div>
@@ -1048,7 +1104,7 @@
     <div class="modal-card">
       <div class="modal-head">
         <h3 id="wf-modal-title">Save Reusable Workflow</h3>
-        <button id="btn-close-wf" class="tiny-btn">✕</button>
+        <button id="btn-close-wf" class="tiny-btn" aria-label="Close workflow dialog">✕</button>
       </div>
       <form id="form-workflow" class="stack-form">
         <label>Name <input id="wf-name" type="text" class="input-field" placeholder="e.g. Clean Downloads Safely" required /></label>
@@ -1082,9 +1138,9 @@
       <div class="modal-head">
         <div class="brand-lockup">
           <img src="/aria_logo.svg" alt="" width="24" height="24" />
-          <h3 id="onboard-title">Welcome to ARIA — Hardware &amp; Local Readiness Check</h3>
+          <h3 id="onboard-title">Welcome to ARIA — Quick Setup</h3>
         </div>
-        <button id="btn-onboard-skip" class="tiny-btn" title="Close">✕</button>
+        <button id="btn-onboard-skip" class="tiny-btn" title="Close" aria-label="Close setup wizard">✕</button>
       </div>
       <div id="onboard-body" class="onboard-grid"></div>
       <div class="modal-actions">
@@ -1099,10 +1155,10 @@
     <div class="modal-card">
       <div class="modal-head">
         <h3 id="input-dlg-title">Edit</h3>
-        <button id="btn-input-dlg-close" type="button" class="tiny-btn">✕</button>
+        <button id="btn-input-dlg-close" type="button" class="tiny-btn" aria-label="Close dialog">✕</button>
       </div>
       <form id="form-input-dlg" class="stack-form">
-        <label id="input-dlg-label1">Title <input id="input-dlg-val1" type="text" class="input-field" required /></label>
+        <label id="input-dlg-label1">Title <input id="input-dlg-val1" type="text" class="input-field" /></label>
         <label id="input-dlg-label2" class="hidden">Details <textarea id="input-dlg-val2" rows="3" class="input-field"></textarea></label>
         <div class="modal-actions">
           <button type="button" id="btn-input-dlg-cancel" class="btn-ghost">Cancel</button>

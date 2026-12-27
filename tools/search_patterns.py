@@ -48,18 +48,53 @@ SITE_SEARCH_PATTERNS = {
 }
 
 
+_REGIONAL_TLDS = (
+    ".co.in", ".co.uk", ".co.jp", ".co.nz", ".co.za", ".com.au", ".com.br", ".com.mx",
+    ".in", ".uk", ".de", ".fr", ".ca", ".jp", ".au", ".sg", ".ae", ".nl", ".es", ".it",
+)
+_REGIONAL_HOST_PATTERNS = {
+    "amazon": "https://www.{host}/s?k={q}",
+    "ebay": "https://www.{host}/sch/i.html?_nkw={q}",
+    "google": "https://www.{host}/search?q={q}",
+}
+
+
 def get_search_url(site: str, query: str) -> str:
-    """Get deterministic search URL. Falls back to Google site: search for unknown sites."""
-    encoded = urllib.parse.quote_plus(query)
-    
-    # Normalize site name (strip .com, .org, etc.)
-    site_key = site.lower().strip()
-    for suffix in (".com", ".org", ".net", ".io", ".in", ".co", ".tv", ".dev", ".ai", ".app"):
-        site_key = site_key.replace(suffix, "")
-    site_key = site_key.strip(".")
-    
-    if site_key in SITE_SEARCH_PATTERNS:
-        return SITE_SEARCH_PATTERNS[site_key].format(q=encoded)
-    
-    # Universal fallback: Google site: search (works for ANY website)
-    return f"https://www.google.com/search?q={encoded}+site:{site}"
+    """Get deterministic search URL preserving regional TLDs (e.g. amazon.in, amazon.co.uk). Falls back to Google site: search."""
+    raw_site = str(site or "").strip()
+    site_low = raw_site.lower().strip("/")
+    if site_low.startswith(("https://", "http://")):
+        site_low = urllib.parse.urlparse(site_low).netloc.lower()
+    if site_low.startswith("www."):
+        site_low = site_low[4:]
+
+    site_key = site_low
+    regional_tld = ""
+    for suffix in _REGIONAL_TLDS:
+        if site_low.endswith(suffix):
+            site_key = site_low.removesuffix(suffix).strip(".")
+            regional_tld = suffix
+            break
+    if not regional_tld:
+        for suffix in (".com", ".org", ".net", ".io", ".co", ".tv", ".dev", ".ai", ".app"):
+            if site_low.endswith(suffix):
+                site_key = site_low.removesuffix(suffix).strip(".")
+                break
+
+    if regional_tld and site_key in _REGIONAL_HOST_PATTERNS:
+        tpl = _REGIONAL_HOST_PATTERNS[site_key].format(host=f"{site_key}{regional_tld}", q="{q}")
+        encoded = urllib.parse.quote_plus(query)
+        return tpl.format(q=encoded)
+
+    if site_key in SITE_SEARCH_PATTERNS and not regional_tld:
+        tpl = SITE_SEARCH_PATTERNS[site_key]
+        # Path-segment templates (no `?` before `{q}`) require RFC 3986 `%20`, not `+`.
+        q_pos = tpl.find("{q}")
+        is_path_seg = "?" not in tpl[:q_pos] if q_pos >= 0 else False
+        encoded = urllib.parse.quote(query, safe="") if is_path_seg else urllib.parse.quote_plus(query)
+        return tpl.format(q=encoded)
+
+    # Universal fallback: Google site: search (works for ANY website & preserves regional domains)
+    encoded_q = urllib.parse.quote_plus(query)
+    encoded_site = urllib.parse.quote(raw_site, safe=".:-")
+    return f"https://www.google.com/search?q={encoded_q}+site:{encoded_site}"

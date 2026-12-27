@@ -41,9 +41,9 @@ def _make_png_bytes(width: int = 320, height: int = 200) -> bytes:
 
 
 class TestPeakAgencyEngines(unittest.TestCase):
-    # ── Scenario 1: Native Rust agent-browser + Compound Search-and-Play ──────
+    # ── Scenario 1: Playwright Driver + Compound Search-and-Play ──────────────
 
-    def test_01_agent_browser_driver_semantic_search_and_low_step_play(self) -> None:
+    def test_01_playwright_driver_semantic_search_and_low_step_play(self) -> None:
         from core.intent_contract import build_task_contract
         from core.intent_spans import normalize_informal_command
         from tools.browser_control import BrowserControlTool
@@ -55,7 +55,6 @@ class TestPeakAgencyEngines(unittest.TestCase):
         self.assertLessEqual(len(contract.plan_steps), 3)
 
         bc = BrowserControlTool()
-        self.assertFalse(bc._should_use_agent_browser())
         self.assertIn("batch", bc.ACTION_SPECS)
 
     # ── Scenario 2: Playwright Direct & Zero 6.0s Timeout on Media Check ────
@@ -64,7 +63,6 @@ class TestPeakAgencyEngines(unittest.TestCase):
         from tools.browser_control import BrowserControlTool
 
         bc = BrowserControlTool()
-        self.assertFalse(bc._should_use_agent_browser())
         if True:
 
             # Attach fake Playwright page with ZERO <video> elements; probe must finish in <0.1s (never 6s timeout)
@@ -235,7 +233,6 @@ class TestPeakAgencyEngines(unittest.TestCase):
         self.assertEqual(res.data.get("engine"), "trafilatura")
         self.assertIn("Zero-browser web reading", res.output)
         self.assertIsNone(bc._playwright)
-        self.assertFalse(bc._using_agent_browser)
 
     # ── Scenario 6: Everything `es.exe` Instant Search & Safe Fallback ───────────
 

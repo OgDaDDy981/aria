@@ -6,6 +6,7 @@ import ast
 import csv
 import datetime
 import difflib
+import math
 import operator
 import re
 from dataclasses import dataclass
@@ -59,18 +60,31 @@ def safe_eval_math(expr: str) -> float | int | None:
         if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
             return _UNARY_OPS[type(node.op)](_eval(node.operand))
         if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
+            left = _eval(node.left)
+            right = _eval(node.right)
             if isinstance(node.op, ast.Pow):
-                right = _eval(node.right)
                 if abs(right) > 1000:
                     raise ValueError("Exponent too large")
-            return _BIN_OPS[type(node.op)](_eval(node.left), _eval(node.right))
+                if left != 0 and right > 0 and (right * math.log10(abs(left)) > 1000.0):
+                    raise ValueError("Exponentiation result exceeds 1000-digit bound")
+            return _BIN_OPS[type(node.op)](left, right)
         raise ValueError("Unsupported expression")
 
     try:
         res = _eval(tree)
-        if isinstance(res, float) and res.is_integer():
-            return int(res)
-        return round(res, 6) if isinstance(res, float) else res
+        if isinstance(res, complex):
+            return None
+        if isinstance(res, float):
+            if not math.isfinite(res):
+                return None
+            if res.is_integer():
+                if abs(res) >= 10**1000:
+                    return None
+                return int(res)
+            return round(res, 6)
+        if isinstance(res, int) and abs(res) >= 10**1000:
+            return None
+        return res
     except Exception:
         return None
 
@@ -89,6 +103,30 @@ _COMMON_DOMAIN_TLDS = frozenset({
     "local", "internal", "test", "localhost", "example",
 })
 
+_STOPWORD_TWO_LETTER_TLDS = frozenset({
+    "is", "in", "it", "to", "of", "on", "at", "or", "by", "as", "an", "be", "do", "go",
+    "he", "hi", "if", "me", "my", "no", "so", "up", "us", "we", "am", "vs",
+})
+
+_CODE_NAMESPACE_PREFIXES = frozenset({
+    "java", "javax", "kotlin", "scala", "self", "cls", "this", "super", "torch", "tf",
+    "numpy", "np", "pandas", "pd", "scipy", "sklearn", "os", "sys", "re", "pathlib",
+    "typing", "collections", "itertools", "functools", "asyncio", "threading", "subprocess",
+    "std", "boost", "fmt", "console", "window", "document", "react",
+})
+
+_STRONG_WEB_TLDS = frozenset({
+    "com", "org", "net", "edu", "gov", "mil", "int", "info", "biz", "site", "online",
+    "shop", "store", "cloud", "wiki", "local", "internal", "localhost", "example",
+})
+
+_SECOND_LEVEL_DOMAIN_LABELS = frozenset({"co", "ac", "gov", "org", "net", "edu", "nic"})
+
+_URL_VERB_BEFORE_RE = re.compile(
+    r"\b(?:open|launch|visit|browse(?:\s+to)?|navigate(?:\s+to)?|go\s+to|load|site|website|domain|url|curl|fetch)\s+(?:the\s+)?$",
+    re.IGNORECASE,
+)
+
 _PROTECTED_SPAN_RE = re.compile(
     r"(?P<code_block>```[\s\S]*?```)"
     r"|(?P<inline_code>`[^`\n]+`)"
@@ -97,7 +135,7 @@ _PROTECTED_SPAN_RE = re.compile(
     r"|(?P<single_quote>(?<![A-Za-z0-9_])'[^'\n]{1,1000}'(?![A-Za-z0-9_]))"
     r"|(?P<email>\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,12}\b)"
     r"|(?P<win_path>[A-Za-z]:\\[^\s\"'<>|?*]+|\\\\[^\s\"'<>|?*]+)"
-    r"|(?P<rel_path>(?:~|\.{1,2})?/[^\s\"'<>|?*]+|\b(?:Documents|Downloads|Desktop|Workspace|Artifacts)[/\\][^\s\"'<>|?*]+)"
+    r"|(?P<rel_path>(?:~|\.{1,2})/[^\s\"'<>|?*]+|(?<![A-Za-z0-9_.\-/])/(?:[A-Za-z0-9_.\-]+/)+[A-Za-z0-9_.\-]+|(?<![A-Za-z0-9_.\-/])/[A-Za-z0-9_\-]+\.[A-Za-z0-9]{1,8}\b|\b(?:Documents|Downloads|Desktop|Workspace|Artifacts)[/\\][^\s\"'<>|?*]+)"
     r"|(?P<localhost>\blocalhost(?::\d{2,5})?(?:/[^\s<>\"']*)?)"
     r"|(?P<ipv4>\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{2,5})?(?:/[^\s<>\"']*)?)"
     r"|(?P<version>\bv?\d+(?:\.\d+){2,}[A-Za-z0-9._\-]*\b)"
@@ -108,21 +146,39 @@ _PROTECTED_SPAN_RE = re.compile(
 )
 
 
-def _classify_dotted_span(raw_val: str) -> str | None:
-    """Distinguish filenames and domain/hostnames from accidental missing-space sentence periods."""
+def _classify_dotted_span(raw_val: str, context_before: str = "") -> str | None:
+    """Distinguish filenames and domain/hostnames from code namespaces and English typos/words."""
+    has_path_or_port = "/" in raw_val or ":" in raw_val
     base = raw_val.split("/", 1)[0].split(":", 1)[0]
     parts = base.split(".")
     if len(parts) < 2:
         return None
+    first = parts[0].lower()
     last = parts[-1].lower()
-    if last in _COMMON_FILE_EXTENSIONS and "/" not in raw_val and ":" not in raw_val:
+    if last in _COMMON_FILE_EXTENSIONS and not has_path_or_port:
+        # Exclude dotted code paths ending in short language extensions only if clearly module-prefixed? Keep normal files.
+        if first in _CODE_NAMESPACE_PREFIXES and len(parts) >= 3 and last in {"c", "h", "go", "rs"}:
+            return None
         return "filename"
-    if last in _COMMON_DOMAIN_TLDS or (len(last) == 2 and last.isalpha() and len(parts[0]) >= 2):
-        # Reject obvious accidental lowercase sentence joins only if preceded by nothing? Domains have valid labels.
+
+    has_url_cue = bool(context_before and _URL_VERB_BEFORE_RE.search(context_before))
+    if not has_path_or_port and not has_url_cue and first in _CODE_NAMESPACE_PREFIXES and last not in _STRONG_WEB_TLDS:
+        return None
+
+    # Stopword 2-letter TLDs (e.g. 'it.is', 'this.in', 'youtu.be') require URL verb, path/port, or ccSLD (co.in/ac.in)
+    if len(last) == 2 and last in _STOPWORD_TWO_LETTER_TLDS:
+        is_ccsld = len(parts) >= 3 and parts[-2].lower() in _SECOND_LEVEL_DOMAIN_LABELS
+        if has_path_or_port or has_url_cue or is_ccsld:
+            return "domain"
+        return None
+
+    if last in _STRONG_WEB_TLDS:
         return "domain"
-    if len(parts) >= 3 and all(p and p.replace("-", "").isalnum() for p in parts) and last.isalpha() and 2 <= len(last) <= 10:
+    if last in _COMMON_DOMAIN_TLDS and last not in _STOPWORD_TWO_LETTER_TLDS:
         return "domain"
-    if "/" in raw_val or ":" in raw_val:
+    if len(last) == 2 and last.isalpha() and len(parts[0]) >= 2 and last not in _STOPWORD_TWO_LETTER_TLDS:
+        return "domain"
+    if has_path_or_port and last.isalpha() and 2 <= len(last) <= 10:
         return "domain"
     return None
 
@@ -153,7 +209,7 @@ def extract_protected_spans(text: str) -> list[dict[str, Any]]:
         elif kind in ("localhost", "ipv4"):
             kind = "domain"
         elif kind == "dotted":
-            sub_kind = _classify_dotted_span(raw_val)
+            sub_kind = _classify_dotted_span(raw_val, context_before=s[max(0, start - 32):start])
             if sub_kind is None:
                 continue
             kind = sub_kind
@@ -345,8 +401,9 @@ def strip_visual_modifiers(text: str) -> str:
         r"\b(?:(?:and\s+)?(?:also\s+)?(?:please\s+)?(?:show|include|add|give|draw|render|create|make|generate|provide|display)\s+)?"
         r"(?:with\s+|using\s+|via\s+|through\s+|as\s+|having\s+|showing\s+|the\s+|a\s+|an\s+)*"
         r"(?:neat|simple|clear|brief|helpful|basic|relevant|appropriate|clean|conceptual|mathematical)?\s*"
-        r"(?:(?:diagrammatic|illustrative|pictorial|schematic|visual|graphic(?:al)?)\s+)*"
+        r"(?:(?:(?:diagrammatic|illustrative|pictorial|schematic|visual|graphic(?:al)?)\s+)+"
         r"(?:diagrams?|illustrations?|figures?|sketches?|schematics?|visuals?|visualizations?|visualisations?|aids?|representations?)"
+        r"|(?:diagrams?|illustrations?|figures?|sketches?|schematics?|visuals?|visualizations?|visualisations?|representations?))"
         r"(?:\s+(?:too|as\s+well|for\s+it|here|please))*\b",
         " ",
         s,

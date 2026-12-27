@@ -31,6 +31,7 @@ flask-cors>=5.0.0
 segno>=1.6.0
 psutil>=6.0.0
 colorama>=0.4.6
+numpy>=1.26.0
 
 # Search & Readable Web Extraction
 ddgs>=9.0.0

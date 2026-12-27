@@ -484,13 +484,13 @@ def _inspect_docx_template(path: Path) -> dict[str, Any]:
 
     doc = Document(str(path))
     sec0 = doc.sections[0]
-    w_in = round(float(sec0.page_width) / 914400.0, 2)
-    h_in = round(float(sec0.page_height) / 914400.0, 2)
+    w_in = round(float(sec0.page_width) / 914400.0, 2) if sec0.page_width is not None else 8.5
+    h_in = round(float(sec0.page_height) / 914400.0, 2) if sec0.page_height is not None else 11.0
     margins = {
-        "top": round(float(sec0.top_margin) / 914400.0, 2),
-        "bottom": round(float(sec0.bottom_margin) / 914400.0, 2),
-        "left": round(float(sec0.left_margin) / 914400.0, 2),
-        "right": round(float(sec0.right_margin) / 914400.0, 2),
+        "top": round(float(sec0.top_margin) / 914400.0, 2) if sec0.top_margin is not None else 1.0,
+        "bottom": round(float(sec0.bottom_margin) / 914400.0, 2) if sec0.bottom_margin is not None else 1.0,
+        "left": round(float(sec0.left_margin) / 914400.0, 2) if sec0.left_margin is not None else 1.0,
+        "right": round(float(sec0.right_margin) / 914400.0, 2) if sec0.right_margin is not None else 1.0,
     }
 
     slots: list[dict[str, Any]] = []
@@ -597,6 +597,8 @@ def _inspect_pdf_template(path: Path) -> dict[str, Any]:
 
     reader = pypdf.PdfReader(str(path))
     pages = len(reader.pages)
+    if pages == 0:
+        raise ValueError(f"PDF template '{path.name}' contains 0 pages.")
     first = reader.pages[0]
     w_pt = float(first.mediabox.width)
     h_pt = float(first.mediabox.height)
@@ -927,7 +929,18 @@ def fit_slides_to_slot_budgets(
 
     if exact_slide_limit and exact_slide_limit >= 2:
         max_content = exact_slide_limit - 1
-        fitted = fitted[:max_content]
+        if len(fitted) > max_content:
+            omitted = fitted[max_content:]
+            fitted = fitted[:max_content]
+            if fitted:
+                target_notes = list(fitted[-1].get("overflow_notes") or [])
+                for om in omitted:
+                    om_pts = "; ".join(rich_text_to_plain_unicode(pt) for pt in (om.get("points") or []) if pt)
+                    note_txt = f"[Truncated to fit {exact_slide_limit}-slide limit — omitted '{om.get('title', 'Slide')}']"
+                    if om_pts:
+                        note_txt += f": {om_pts}"
+                    target_notes.append(note_txt)
+                fitted[-1]["overflow_notes"] = target_notes
     return fitted
 
 
@@ -936,6 +949,7 @@ def post_render_qa_audit(
     doc_type: str,
     *,
     template_mode: bool = False,
+    code_blocks: list[str] | None = None,
 ) -> tuple[bool, list[str]]:
     """
     Fail-closed on-disk QA audit across .pptx, .docx, and .pdf:
@@ -968,8 +982,10 @@ def post_render_qa_audit(
         issues.append(f"Filename leaked prompt instructions: {stem_reason}")
 
     texts: list[str] = []
+    non_code_texts: list[str] = []
     prose_segments: list[str] = []
     media_issues: list[str] = []
+    vector_media_exts = {".svg", ".emf", ".wmf"}
 
     try:
         if ext == "pptx":
@@ -986,6 +1002,8 @@ def post_render_qa_audit(
                         raw_b = zf.read(nm)
                         if not raw_b:
                             media_issues.append(f"Empty embedded PPTX media: {nm}")
+                            continue
+                        if Path(nm).suffix.lower() in vector_media_exts:
                             continue
                         with Image.open(io.BytesIO(raw_b)) as im:
                             im.verify()
@@ -1007,6 +1025,7 @@ def post_render_qa_audit(
                     runs_all = [r for para in sh.text_frame.paragraphs for r in para.runs]
                     is_code = bool(runs_all) and all((getattr(r.font, "name", "") or "").lower() == "consolas" for r in runs_all)
                     if not is_code:
+                        non_code_texts.append(t)
                         for leak in detect_raw_markup_leaks(t):
                             issues.append(f"Slide {s_idx} {leak}")
                         for para in sh.text_frame.paragraphs:
@@ -1030,6 +1049,8 @@ def post_render_qa_audit(
                         if not raw_b:
                             media_issues.append(f"Empty embedded DOCX media: {nm}")
                             continue
+                        if Path(nm).suffix.lower() in vector_media_exts:
+                            continue
                         with Image.open(io.BytesIO(raw_b)) as im:
                             im.verify()
                     except Exception as me:
@@ -1044,6 +1065,7 @@ def post_render_qa_audit(
                 runs_all = list(para.runs)
                 is_code = bool(runs_all) and all((getattr(r.font, "name", "") or "").lower() == "consolas" for r in runs_all)
                 if not is_code:
+                    non_code_texts.append(pt)
                     for leak in detect_raw_markup_leaks(pt):
                         issues.append(f"DOCX paragraph {leak}")
                     style_nm = str(getattr(para.style, "name", "") or "").lower()
@@ -1055,6 +1077,7 @@ def post_render_qa_audit(
                         pt = (para.text or "").strip()
                         if pt:
                             texts.append(pt)
+                            non_code_texts.append(pt)
                             leaked_h, reason_h = has_prompt_leakage(pt)
                             if leaked_h:
                                 issues.append(f"DOCX header/footer prompt leakage: {reason_h}")
@@ -1064,25 +1087,111 @@ def post_render_qa_audit(
                         ct = cell.text.strip()
                         if ct:
                             texts.append(ct)
+                            non_code_texts.append(ct)
                             for leak in detect_raw_markup_leaks(ct):
                                 issues.append(f"DOCX table {leak}")
 
         elif ext == "pdf":
             import pypdf
 
+            code_lines = {
+                re.sub(r"\s+", " ", ln.strip())
+                for blk in (code_blocks or [])
+                for ln in str(blk or "").splitlines()
+                if ln.strip() and len(ln.strip()) >= 4
+            }
+            code_blobs = [
+                re.sub(r"\s+", "", str(blk))
+                for blk in (code_blocks or [])
+                if len(re.sub(r"\s+", "", str(blk))) >= 12
+            ]
+
+            def _strip_pdf_code_lines(page_text: str) -> str:
+                lines = page_text.splitlines()
+                if not lines:
+                    return ""
+                drop = [
+                    re.sub(r"\s+", " ", ln.strip()) in code_lines
+                    for ln in lines
+                ]
+                if code_blobs:
+                    compacts = [re.sub(r"\s+", "", ln) for ln in lines]
+                    for blob in code_blobs:
+                        i = 0
+                        while i < len(lines):
+                            if not compacts[i]:
+                                i += 1
+                                continue
+                            # 1. Exact contiguous full code-block span (handles Chromium soft-wrapping inside <pre>)
+                            if blob.startswith(compacts[i]):
+                                acc = compacts[i]
+                                j = i
+                                matched_end = i if acc == blob else -1
+                                while j + 1 < len(lines) and len(acc) < len(blob):
+                                    nxt = compacts[j + 1]
+                                    if not nxt:
+                                        j += 1
+                                        continue
+                                    cand = acc + nxt
+                                    if blob.startswith(cand):
+                                        acc = cand
+                                        j += 1
+                                        if acc == blob:
+                                            matched_end = j
+                                            break
+                                    else:
+                                        break
+                                if matched_end >= i:
+                                    for k in range(i, matched_end + 1):
+                                        drop[k] = True
+                                    i = matched_end + 1
+                                    continue
+                                if len(acc) >= 12 and (j > i or len(acc) >= 24):
+                                    # Partial prefix at bottom of a page break
+                                    for k in range(i, j + 1):
+                                        drop[k] = True
+                                    i = j + 1
+                                    continue
+                            # 2. Continuation chunk from a previous page break (suffix or long interior substring)
+                            if not drop[i] and len(compacts[i]) >= 8 and compacts[i] in blob:
+                                acc = compacts[i]
+                                j = i
+                                while j + 1 < len(lines):
+                                    nxt = compacts[j + 1]
+                                    if not nxt:
+                                        j += 1
+                                        continue
+                                    cand = acc + nxt
+                                    if cand in blob:
+                                        acc = cand
+                                        j += 1
+                                    else:
+                                        break
+                                if (blob.endswith(acc) and len(acc) >= 12) or len(acc) >= 48:
+                                    for k in range(i, j + 1):
+                                        drop[k] = True
+                                    i = j + 1
+                                    continue
+                            i += 1
+                return "\n".join(ln for idx, ln in enumerate(lines) if not drop[idx])
+
             reader = pypdf.PdfReader(str(p))
+            if len(reader.pages) == 0:
+                return False, ["PDF output contains 0 pages."]
             for pg_i, pg in enumerate(reader.pages, start=1):
                 t = (pg.extract_text() or "").strip()
                 if t:
                     texts.append(t)
-                    for leak in detect_raw_markup_leaks(t):
-                        # PDF Studio renders KaTeX glyphs; flag unrendered raw LaTeX/Markdown leaks if ReportLab fallback left them
+                    scan_t = _strip_pdf_code_lines(t) if (code_lines or code_blobs) else t
+                    non_code_texts.append(scan_t)
+                    for leak in detect_raw_markup_leaks(scan_t):
+                        # PDF Studio renders KaTeX glyphs; flag unrendered raw LaTeX/Markdown leaks outside code blocks
                         if leak.startswith("Raw LaTeX:") or leak.startswith("Raw Markdown: **") or leak.startswith("Raw Markdown: ##"):
                             issues.append(f"PDF page {pg_i} {leak}")
     except Exception as e:
         return False, [f"Failed reopening {ext.upper()} for QA audit: {e}"]
 
-    joined = "\n".join(texts)
+    joined = "\n".join(non_code_texts)
     if LEFTOVER_JUNK_RE.search(joined):
         m = LEFTOVER_JUNK_RE.search(joined)
         issues.append(f"Leftover placeholder junk detected: '{m.group(0)}'")

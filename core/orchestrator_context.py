@@ -168,29 +168,41 @@ class OrchestratorContextMixin:
 
     @staticmethod
     def _should_consume_clarification(reply: str, choices: list[str]) -> bool:
-        """Accept a clarification reply ONLY if it answers the prompt rather than starting a new topic/greeting."""
+        """Accept a clarification reply when it answers choices OR supplies free-text detail for open clarifications."""
         s = (reply or "").strip()
         if not s:
             return False
         low = s.lower()
-        if any(w in low for w in ("cancel", "nevermind", "never mind", "stop", "ignore that", "forget it")):
+        if re.search(r"\b(?:cancel|nevermind|never\s+mind|stop|ignore\s+that|forget\s+it)\b", low):
             return False
-        if s.isdigit() and 1 <= int(s) <= len(choices):
+        if not choices:
+            if s.endswith("?"):
+                return False
+            if re.fullmatch(r"(?:hi|hello|hey|yo|thanks|thank\s+you|bye|goodbye)[!. ]*", low):
+                return False
+            if re.match(r"^(?:open|launch|play|calculate|delete|uninstall|shutdown)\s+\S+", low):
+                return False
             return True
+        if s.isascii() and s.isdigit() and 1 <= int(s) <= len(choices):
+            return True
+        clar_stop = {
+            "this", "that", "with", "from", "what", "which", "about", "into", "your",
+            "have", "will", "would", "could", "should", "then", "than", "them", "they",
+            "there", "here", "option", "choice", "love", "like", "want", "need",
+        }
+        reply_words = {w for w in re.findall(r"[a-z0-9]{4,}", low) if w not in clar_stop}
         for ch in choices:
             cl = str(ch).strip().lower()
-            if cl and (low == cl or (len(low) >= 3 and low in cl)):
+            if not cl:
+                continue
+            if low == cl:
+                return True
+            ch_words = {w for w in re.findall(r"[a-z0-9]{4,}", cl) if w not in clar_stop}
+            if reply_words and ch_words and (reply_words & ch_words):
                 return True
         if s.endswith("?"):
             return False
-        if re.match(
-            r"^(?:h[iey]+|hello|good\s+(?:morning|afternoon|evening)|thanks?|thank\s+you|"
-            r"what|who|why|how|when|where|explain|teach|compare|write|create|make|plot|draw|graph|"
-            r"open|launch|run|compile|execute|search|calculate|tell|show|help)\b",
-            low,
-        ):
-            return False
-        return len(s.split()) <= 4
+        return False
 
 
     @staticmethod
@@ -198,6 +210,7 @@ class OrchestratorContextMixin:
         context_bundle: dict[str, Any] | None,
         att_ctx: str = "",
         env_hints: list[dict[str, Any]] | None = None,
+        lessons: list[dict[str, Any]] | None = None,
     ) -> str:
         """Format clearly delimited, non-authoritative reference memory, compacted session state, hints & artifacts."""
         parts: list[str] = []
@@ -235,6 +248,14 @@ class OrchestratorContextMixin:
             hint_lines = [f"- [{h.get('category', 'env')}] {str(h.get('hint_text', ''))[:200]}" for h in env_hints[:4] if h.get("hint_text")]
             if hint_lines:
                 parts.append("[LOCAL ENVIRONMENT & RECOVERY HINTS - REFERENCE ONLY]\n" + "\n".join(hint_lines))
+        if lessons:
+            lesson_lines = [
+                f"- [{ls.get('domain', 'general')}] Avoid {str(ls.get('error_pattern', ''))[:70]}: {str(ls.get('fix_rule', ''))[:160]}"
+                for ls in lessons[:3]
+                if ls.get("fix_rule")
+            ]
+            if lesson_lines:
+                parts.append("[VERIFIED LESSONS FROM PRIOR RUNS - APPLY IF RELEVANT]\n" + "\n".join(lesson_lines))
         if att_ctx:
             parts.append(att_ctx)
         return "\n\n".join(parts)
@@ -409,8 +430,11 @@ class OrchestratorContextMixin:
                     + [str(a.get("name") or "") for a in (m.get("attachments") or []) if isinstance(a, dict)]
                 )
                 content_l = str(m.get("content") or "").lower()
-                # Direct match ONLY if exact URL/domain/target appears OR topic/attachment shares structured operational target
-                exact_hit = any(len(et) >= 4 and et in content_l for et in exact_targets)
+                # Direct match ONLY if exact URL/domain/target appears on word boundaries OR topic/attachment shares structured operational target
+                exact_hit = any(
+                    len(et) >= 4 and re.search(rf"(?<![a-z0-9]){re.escape(et)}(?![a-z0-9])", content_l)
+                    for et in exact_targets
+                )
                 hdr_toks = _extract_tokens(hdr_txt)
                 if exact_hit or (target_tokens and (hdr_toks & target_tokens)):
                     kept_hist.append(m)
@@ -419,7 +443,10 @@ class OrchestratorContextMixin:
                 if (target_tokens or exact_targets)
                 and (
                     (_extract_tokens(f"{r.get('title', '')} {r.get('name', '')} {r.get('topic', '')}") & target_tokens)
-                    or any(et in f"{r.get('title', '')} {r.get('name', '')}".lower() for et in exact_targets if len(et) >= 4)
+                    or any(
+                        len(et) >= 4 and re.search(rf"(?<![a-z0-9]){re.escape(et)}(?![a-z0-9])", f"{r.get('title', '')} {r.get('name', '')}".lower())
+                        for et in exact_targets
+                    )
                 )
             ]
             kept_mems = [
@@ -427,7 +454,10 @@ class OrchestratorContextMixin:
                 if (target_tokens or exact_targets)
                 and (
                     (_extract_tokens(f"{m.get('key', '')} {m.get('content', '')}") & target_tokens)
-                    or any(et in f"{m.get('key', '')} {m.get('content', '')}".lower() for et in exact_targets if len(et) >= 4)
+                    or any(
+                        len(et) >= 4 and re.search(rf"(?<![a-z0-9]){re.escape(et)}(?![a-z0-9])", f"{m.get('key', '')} {m.get('content', '')}".lower())
+                        for et in exact_targets
+                    )
                 )
             ]
             bundle["history_messages"] = kept_hist
@@ -717,7 +747,10 @@ class OrchestratorContextMixin:
         steps: list[dict[str, str]] = []
         if any(k in cmd_l for k in ("search", "research", "online", "web")):
             steps.append({"step": len(steps) + 1, "title": "Search and extract relevant web sources", "tool": "browser_control"})
-        if any(k in cmd_l for k in ("read ", "pdf", "attached")):
+        is_reading_source = bool(
+            re.search(r"\b(?:read\s+|attached|uploaded|from\s+(?:the\s+|this\s+|that\s+)?pdf|summarize\s+(?:the\s+|this\s+)?pdf|extract\s+from)\b", cmd_l)
+        )
+        if is_reading_source:
             steps.append({"step": len(steps) + 1, "title": "Read source file contents", "tool": "file_manager"})
         if any(k in cmd_l for k in ("word", ".docx", "pdf", "powerpoint", ".pptx", "notes", "report", "slides")):
             steps.append({"step": len(steps) + 1, "title": "Generate structured content", "tool": "content_generator"})
@@ -1010,10 +1043,23 @@ class OrchestratorContextMixin:
             p = s.get("params") or {}
             tname = str(s.get("tool_name") or "")
             act = str(p.get("action") or p.get("operation") or "").lower()
-            if act in ("whatsapp_message", "send_whatsapp", "type_password") or "password" in json.dumps(p).lower():
+            try:
+                p_ser = json.dumps(p, default=str).lower()
+            except Exception:
+                return
+            if act in ("whatsapp_message", "send_whatsapp", "type_password") or re.search(
+                r"password|token|api_key|apikey|secret|bearer|cookie|\botp\b|\bpin\b",
+                p_ser,
+            ):
+                return
+            if not s.get("verified"):
                 return
             if tname in ("browser_control", "desktop_automation") and (
-                act in ("click", "click_ref", "fill", "fill_ref", "type_and_submit", "open_result_and_verify", "search_on_page", "som_click")
+                act in (
+                    "click", "click_ref", "fill", "fill_ref", "type_text", "type_and_submit",
+                    "shortcut", "hotkey", "press", "press_key", "drag", "scroll", "hover",
+                    "set_text", "open_result_and_verify", "search_on_page", "som_click",
+                )
                 or p.get("element_id")
                 or p.get("ref")
             ):

@@ -457,7 +457,8 @@ class TestMilestoneUpgrades(unittest.TestCase):
             route.fulfill(status=404, body="")
 
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
+            from core.studio_pdf import launch_headless_chromium
+            browser = launch_headless_chromium(p)
             try:
                 page = browser.new_page(viewport={"width": 1280, "height": 900})
                 errors: list[str] = []

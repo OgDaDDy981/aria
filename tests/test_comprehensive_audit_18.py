@@ -804,8 +804,12 @@ class TestComprehensiveAudit18(unittest.TestCase):
 
         class _FakeDoc:
             Name = "Blank1.docx"
-            FullName = ""
+            FullName = r"C:\Temp\Blank1.docx"
             Content = _FakeRange()
+            saved = False
+
+            def Save(self):
+                self.saved = True
 
         class _FakeDocs:
             Count = 1
@@ -831,6 +835,7 @@ class TestComprehensiveAudit18(unittest.TestCase):
                 "content": valid_md,
             })
         self.assertTrue(ok_com.success and ok_com.verified, ok_com.error)
+        self.assertTrue(fake_word.ActiveDocument.saved)
         self.assertEqual(ok_com.data["filename"], "Blank1.docx")
         self.assertGreater(ok_com.data["word_count"], 20)
 

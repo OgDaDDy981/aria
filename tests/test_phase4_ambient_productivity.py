@@ -118,8 +118,10 @@ class TestPhase4AmbientProductivity(unittest.TestCase):
         self.assertEqual(len(notifications), 2)
 
         # 3. Safe Routine Scheduler battery, idle & SecurityEngine ASK gates
-        target_del = self.td_p / "protected_note.txt"
+        from config import TEMP_DIR
+        target_del = TEMP_DIR / f"protected_note_{id(self)}.txt"
         target_del.write_text("do not delete without approval", encoding="utf-8")
+        self.addCleanup(target_del.unlink, missing_ok=True)
         wf_rec = self.test_db.save_workflow(
             name="Cleanup Note",
             description="Delete protected note",

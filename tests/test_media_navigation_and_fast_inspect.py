@@ -356,14 +356,14 @@ class TestMediaNavigationAndFastInspect(unittest.TestCase):
             self.assertIsNotNone(dead_el, f"Expected dead interactive container test control, got {els}")
             self.assertIsNotNone(play_el, f"Expected playable_item_link, got {els}")
 
-            # 3a. First click on non-navigating container reports navigated=False, dead_click=True, DEAD CLICK NOTICE
+            # 3a. First click on non-navigating container honestly reports success=False, navigated=False, dead_click=True, DEAD CLICK NOTICE
             clk1 = bc.execute({"action": "click_ref", "element_id": dead_el["id"]})
-            self.assertTrue(clk1.success)
+            self.assertFalse(clk1.success)
             self.assertFalse(clk1.data.get("navigated"))
             self.assertFalse(clk1.data.get("has_active_player"))
             self.assertTrue(clk1.data.get("dead_click"))
             self.assertEqual(clk1.data.get("evidence_level"), "no_op_dead_click")
-            self.assertIn("DEAD CLICK NOTICE", clk1.output)
+            self.assertIn("DEAD CLICK NOTICE", (clk1.output or "") + (clk1.error or ""))
 
             # 3b. Repeating the exact same dead ref on the same URL MUST be blocked immediately
             clk2 = bc.execute({"action": "click_ref", "element_id": dead_el["id"]})

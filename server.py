@@ -6,7 +6,9 @@ Maintains authoritative conversation, task, artifact, and execution-state persis
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import math
 import os
 import queue
 import re
@@ -20,6 +22,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from flask import Flask, Response, g, jsonify, make_response, redirect, request, send_file, send_from_directory
 from flask_cors import CORS
@@ -34,6 +37,7 @@ from config import (
     BROWSER_PROFILE_DIR,
     CACHE_DIR,
     DEFAULT_MODEL,
+    IS_FROZEN,
     LOGS_DIR,
     PERFORMANCE_PROFILES,
     PROJECT_DIR,
@@ -67,12 +71,216 @@ from tools.system_info import SystemInfoTool
 from tools.visualizer import VisualizationTool
 
 app = Flask(__name__, static_folder=str(WEB_DIR))
-CORS(app, resources={r"/api/*": {"origins": ["http://127.0.0.1:*", "http://localhost:*"]}})
+app.config["MAX_CONTENT_LENGTH"] = 64 * 1024 * 1024
+_LOOPBACK_ORIGIN_RE = re.compile(r"^http://(127\.0\.0\.1|localhost)(:\d{1,5})?$")
+CORS(app, resources={r"/api/*": {"origins": [_LOOPBACK_ORIGIN_RE]}})
 try:
     from safety.companion_auth import companion_auth as _init_companion_auth
     app.secret_key = _init_companion_auth.get_signing_key(db)
 except Exception:
     app.secret_key = secrets.token_hex(32)
+
+
+# ── Shared Request Validation, Security & Server Helpers ─────────────────────
+
+_STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_LOOPBACK_HOST_RE = re.compile(r"^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$", re.IGNORECASE)
+_LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
+_WINDOWS_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+_MAX_VOICE_UPLOAD_BYTES = 25 * 1024 * 1024
+_ALLOWED_TEMPLATE_EXTS = frozenset({".pptx", ".docx", ".pdf"})
+_ALLOWED_PREF_KEYS = frozenset({
+    "provider",
+    "model",
+    "fallback_model",
+    "vision_model",
+    "performance_profile",
+    "auto_adapt_profile",
+    "theme",
+    "autonomy_level",
+    "safe_mode",
+    "sandbox_enabled",
+    "max_retries",
+    "dynamic_replan",
+    "voice_enabled",
+    "voice_tts_enabled",
+    "voice_wake_word",
+    "voice_rate",
+    "voice_language",
+    "voice_whisper_model",
+    "voice_mic_device",
+    "remote_access_enabled",
+    "companion_same_network",
+    "companion_mode",
+    "remote_screen_peek_enabled",
+    "global_shortcut",
+    "global_hotkey_enabled",
+    "global_hotkey",
+    "mcp_enabled",
+    "onboarding_completed",
+    "active_conversation_id",
+    "active_project_id",
+    "motion_mode",
+    "focus_mode",
+    "installed_packs",
+    "auto_start_dependencies",
+    "stop_owned_dependencies_on_exit",
+    "keep_ollama_running",
+    "stop_ollama_on_exit",
+    "everything_enabled",
+    "manage_everything_lifecycle",
+    "start_everything_with_aria",
+    "manage_optional_services",
+    "auto_reclaim_idle_resources",
+    "idle_unload_seconds",
+    "auto_gpu_yield",
+    "browser_cdp_enabled",
+    "browser_cdp_url",
+    "control_mode",
+    "in_app_control_hud",
+    "desktop_hud_enabled",
+    "web_search_enabled",
+    "web_search_images",
+})
+
+
+def _json_body() -> dict[str, Any]:
+    raw = request.get_json(silent=True)
+    return raw if isinstance(raw, dict) else {}
+
+
+def _safe_int(
+    val: Any,
+    *,
+    default: int = 0,
+    min_val: int | None = None,
+    max_val: int | None = None,
+    field: str = "value",
+) -> tuple[int, str | None]:
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return default, None
+    if isinstance(val, bool):
+        return default, f"{field} must be an integer."
+    try:
+        if isinstance(val, float):
+            if not math.isfinite(val) or not val.is_integer():
+                return default, f"{field} must be an integer."
+            num = int(val)
+        elif isinstance(val, str):
+            s = val.strip()
+            num = int(s)
+        else:
+            num = int(val)
+    except (TypeError, ValueError, OverflowError):
+        return default, f"{field} must be a valid integer."
+    if min_val is not None and num < min_val:
+        return default, f"{field} must be >= {min_val}."
+    if max_val is not None and num > max_val:
+        return default, f"{field} must be <= {max_val}."
+    return num, None
+
+
+def _safe_float(
+    val: Any,
+    *,
+    default: float = 0.0,
+    min_val: float | None = None,
+    max_val: float | None = None,
+    field: str = "value",
+) -> tuple[float, str | None]:
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return default, None
+    if isinstance(val, bool):
+        return default, f"{field} must be a number."
+    try:
+        num = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return default, f"{field} must be a valid number."
+    if not math.isfinite(num):
+        return default, f"{field} must be a finite number."
+    if min_val is not None and num < min_val:
+        return default, f"{field} must be >= {min_val}."
+    if max_val is not None and num > max_val:
+        return default, f"{field} must be <= {max_val}."
+    return num, None
+
+
+def _is_windows_reserved_name(name: str) -> bool:
+    base = Path(str(name or "").strip()).name
+    stem = base.split(".", 1)[0].strip().upper()
+    return stem in _WINDOWS_RESERVED_NAMES
+
+
+def _get_artifact_by_id(artifact_id: str) -> dict[str, Any] | None:
+    fn = getattr(db, "get_artifact_by_id", None)
+    if callable(fn):
+        return fn(artifact_id)
+    items = db.list_artifacts(limit=1000)
+    return next((a for a in items if a.get("id") == artifact_id), None)
+
+
+def _is_valid_loopback_host(req: Any) -> bool:
+    try:
+        from safety import companion_auth as _ca_mod
+        fn = getattr(_ca_mod, "is_valid_loopback_host", None)
+        if callable(fn):
+            return bool(fn(req))
+    except Exception:
+        pass
+    host = str(getattr(req, "host", "") or "").strip()
+    if not host:
+        return False
+    m = _LOOPBACK_HOST_RE.match(host)
+    if not m:
+        return False
+    port_s = m.group(1)
+    if port_s is not None:
+        try:
+            p = int(port_s)
+        except ValueError:
+            return False
+        if not (1 <= p <= 65535):
+            return False
+    return True
+
+
+def _is_same_origin_request(req: Any, *, is_loopback: bool) -> bool:
+    hdrs = getattr(req, "headers", None) or {}
+    origin = str(hdrs.get("Origin") or "").strip()
+    if not origin:
+        return True
+    try:
+        from safety import companion_auth as _ca_mod
+        fn = getattr(_ca_mod, "is_same_origin_request", None)
+        if callable(fn):
+            return bool(fn(req))
+    except Exception:
+        pass
+    if origin.lower() == "null":
+        return False
+    parsed = urlparse(origin)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.username or parsed.password:
+        return False
+    orig_host = (parsed.hostname or "").lower()
+    if not orig_host:
+        return False
+    try:
+        orig_port = parsed.port
+    except ValueError:
+        return False
+    if orig_port is not None and not (1 <= orig_port <= 65535):
+        return False
+    if is_loopback:
+        return parsed.scheme == "http" and orig_host in _LOOPBACK_HOSTNAMES
+    allowed_hosts = {str(getattr(req, "host", "") or "").strip().lower()}
+    xfh = str(hdrs.get("X-Forwarded-Host") or "").split(",")[0].strip().lower()
+    if xfh:
+        allowed_hosts.add(xfh)
+    return parsed.netloc.lower() in allowed_hosts
 
 
 def _clean_stale_temp_files() -> int:
@@ -81,7 +289,8 @@ def _clean_stale_temp_files() -> int:
     cutoff = time.time() - (TEMP_MAX_AGE_HOURS * 3600)
     try:
         protected_paths = db.get_referenced_attachment_paths()
-    except Exception:
+    except Exception as prot_exc:
+        logger.debug(f"Could not load protected attachment paths for cleanup: {prot_exc}", "SERVER")
         protected_paths = set()
     for root in (TEMP_DIR, SCREENSHOT_TEMP_DIR):
         if not root.exists():
@@ -97,6 +306,11 @@ def _clean_stale_temp_files() -> int:
                         removed += 1
                 except OSError:
                     pass
+    try:
+        from core.web_research import prune_web_images_cache
+        removed += prune_web_images_cache()
+    except Exception:
+        pass
     return removed
 
 
@@ -124,15 +338,20 @@ class AriaBackend:
         self.tools.register("office_suite", OfficeSuiteTool(self.security.sandbox))
         self.tools.register("content_generator", ContentGeneratorTool(self.inference))
         self.tools.register("code_runner", CodeRunnerTool(self.security.sandbox))
+        self._pending_permissions: dict[str, dict[str, Any]] = {}
+        self._perm_lock = threading.Lock()
+        self._queued_job_extras: dict[str, dict[str, Any]] = {}
+        self._queue_extras_lock = threading.Lock()
         bc_tool = BrowserControlTool(self.security.sandbox, inference_manager=self.inference)
         def _on_browser_overlay_push(payload: dict[str, Any]) -> None:
             etype = str(payload.get("type") or "")
             if etype == "permission":
                 rid = str(payload.get("id") or "")
-                p = self._pending_permissions.get(rid)
-                if p is not None and not p["event"].is_set():
-                    p["approved"] = bool(payload.get("approved", False))
-                    p["event"].set()
+                with self._perm_lock:
+                    p = self._pending_permissions.get(rid)
+                    if p is not None and not p["event"].is_set():
+                        p["approved"] = bool(payload.get("approved", False))
+                        p["event"].set()
             elif etype == "control":
                 act = str(payload.get("action") or "").lower().strip()
                 if act == "stop":
@@ -142,8 +361,8 @@ class AriaBackend:
                         t_act = task_manager.get_active_task()
                         if t_act and hasattr(self.orchestrator, "pause"):
                             self.orchestrator.pause(t_act.task_id)
-                        elif hasattr(self.orchestrator, "request_takeover"):
-                            self.orchestrator.request_takeover()
+                        elif hasattr(self.orchestrator, "enable_takeover"):
+                            self.orchestrator.enable_takeover(t_act.task_id if t_act else None)
                     except Exception:
                         pass
         bc_tool.set_overlay_callback(_on_browser_overlay_push)
@@ -153,7 +372,6 @@ class AriaBackend:
         self.tools.register("visualizer", VisualizationTool())
 
         self.orchestrator = Orchestrator(self.tools, self.inference, self.security)
-        self._pending_permissions: dict[str, dict[str, Any]] = {}
         self._companion_subs: list[queue.Queue[dict[str, Any]]] = []
         self._companion_lock = threading.Lock()
         self.orchestrator.set_permission_callback(self._ask_permission_web)
@@ -162,6 +380,7 @@ class AriaBackend:
         self._current_task_id: str | None = None
         self._active_worker: threading.Thread | None = None
         self._exec_lock = threading.Lock()
+        self._task_origins: dict[str, dict[str, str]] = {}
         self._hotkey_focus_cb: Any = None
 
         from core.ambient_hotkey import GlobalHotkeyManager
@@ -238,25 +457,200 @@ class AriaBackend:
         self.publish_companion_event("task_completed", {"title": title, "message": msg, **payload})
 
     def _execute_queued_job(self, job: dict[str, Any]) -> dict[str, Any]:
-        # Wait briefly if user foreground execution is active so single-model VRAM stays respected
-        while self.is_executing:
-            if lifecycle_manager._shutting_down or self.task_queue._stop.is_set():
+        # Wait briefly if user foreground execution is active so single-model VRAM stays respected.
+        # Re-check self.is_executing under self._exec_lock to eliminate check-then-act races.
+        while True:
+            if lifecycle_manager.is_shutting_down or self.task_queue._stop.is_set():
                 return {"success": False, "summary": "", "error": "Cancelled during shutdown."}
+            with self._exec_lock:
+                if lifecycle_manager.is_shutting_down or self.task_queue._stop.is_set():
+                    return {"success": False, "summary": "", "error": "Cancelled during shutdown."}
+                if not self.is_executing:
+                    self.is_executing = True
+                    break
             time.sleep(0.25)
-        with self._exec_lock:
-            if lifecycle_manager._shutting_down or self.task_queue._stop.is_set():
-                return {"success": False, "summary": "", "error": "Cancelled during shutdown."}
-            self.is_executing = True
-            try:
-                res = self.orchestrator.execute_command(
-                    job.get("command", ""),
-                    conversation_id=job.get("conversation_id", ""),
-                    requested_mode=job.get("response_mode", "auto"),
-                    browser_headless=True,
+
+        qid = str(job.get("id") or "")
+        with self._queue_extras_lock:
+            extras = self._queued_job_extras.pop(qid, {}) if qid else {}
+        persisted_payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
+
+        command = str(job.get("command") or "")
+        conv_id = str(job.get("conversation_id") or "").strip()
+        project_id = str(job.get("project_id") or "").strip()
+        requested_mode = str(job.get("response_mode") or "auto").strip().lower()
+        raw_atts = extras.get("attachments") if isinstance(extras.get("attachments"), list) else persisted_payload.get("attachments")
+        attachments = raw_atts if isinstance(raw_atts, list) else []
+        raw_vids = extras.get("vault_doc_ids") if isinstance(extras.get("vault_doc_ids"), list) else persisted_payload.get("vault_doc_ids")
+        vault_doc_ids = raw_vids if isinstance(raw_vids, list) else []
+        include_project_context = bool(extras.get("include_project_context", persisted_payload.get("include_project_context", False)))
+        q_web_enabled = bool(extras.get("web_search_enabled", persisted_payload.get("web_search_enabled", db.get_pref("web_search_enabled", False))))
+        q_web_images = bool(db.get_pref("web_search_images", True))
+        origin_info = persisted_payload.get("origin_info") if isinstance(persisted_payload.get("origin_info"), dict) else None
+
+        task = None
+        user_msg_id: int | None = None
+        active_model = ""
+        eff_profile = "balanced"
+        try:
+            conv = db.get_conversation(conv_id) if conv_id else None
+            if not conv:
+                conv = db.create_conversation(
+                    title=derive_conversation_title(command),
+                    conv_id=conv_id or None,
+                    project_id=project_id or str(db.get_pref("active_project_id", "") or ""),
                 )
-                return {"success": res.success, "summary": res.summary or res.final_output, "error": res.error}
-            finally:
+                conv_id = conv["id"]
+            eff_proj_id = (conv or {}).get("project_id") or project_id or str(db.get_pref("active_project_id", "") or "")
+            assembled_extra_ctx = _assemble_extra_context(
+                command=command,
+                eff_proj_id=eff_proj_id,
+                include_project_context=include_project_context,
+                vault_doc_ids=vault_doc_ids,
+            )
+            _, active_model = self.inference.get_preferred_info()
+            eff_profile, _, _ = self.inference.get_profile_config()
+            task = task_manager.create_task(
+                command,
+                model_used=active_model,
+                conversation_id=conv_id,
+                profile=eff_profile,
+                attachments=attachments,
+            )
+            task.started_at = time.time()
+            with self._exec_lock:
+                self._current_task_id = task.task_id
+                self._active_worker = threading.current_thread()
+                if origin_info:
+                    self._task_origins[task.task_id] = {
+                        "origin": str(origin_info.get("origin") or "laptop"),
+                        "device_id": str(origin_info.get("device_id") or ""),
+                    }
+
+            user_msg_id = db.add_message(
+                "user",
+                command,
+                conversation_id=conv_id,
+                task_id=task.task_id,
+                attachments=attachments,
+                metadata={"queued": True, "queue_id": qid, "response_mode": requested_mode, "project_id": eff_proj_id},
+            )
+            db.save_task_record(
+                task_id=task.task_id,
+                conversation_id=conv_id,
+                command=command,
+                status=TaskState.EXECUTING,
+                current_operation="Running queued task...",
+                profile=eff_profile,
+                model=active_model,
+            )
+            db.update_conversation(conv_id, status=TaskState.EXECUTING, active_task_id=task.task_id)
+
+            def _on_queued_event(evt: dict[str, Any]) -> None:
+                if task is None:
+                    return
+                etype = evt.get("type", "update")
+                cur_op = str(evt.get("message") or "") if etype == "task_stage" else None
+                new_state = TaskState.CANCELLED if etype == "task_cancelled" else None
+                if task.cancel_event.is_set() and new_state != TaskState.CANCELLED:
+                    task.emit_event(etype, evt)
+                    return
+                task.emit_event(etype, evt, new_state=new_state, current_operation=cur_op)
+
+            res = self.orchestrator.execute_command(
+                command,
+                task_id=task.task_id,
+                conversation_id=conv_id,
+                current_message_id=user_msg_id,
+                attachments=attachments,
+                event_callback=_on_queued_event,
+                cancel_event=task.cancel_event,
+                pause_event=task.pause_event,
+                requested_mode=requested_mode,
+                extra_context=assembled_extra_ctx,
+                browser_headless=True,
+                web_search_enabled=q_web_enabled,
+                web_search_images=q_web_images,
+            )
+            final_text = str(res.final_output or res.summary or "")
+            final_state = (
+                TaskState.CANCELLED
+                if (res.cancelled or task.cancel_event.is_set())
+                else (TaskState.COMPLETED if res.success else (TaskState.PARTIALLY_COMPLETED if res.partial_success else TaskState.FAILED))
+            )
+            task.final_output = final_text
+            task.completed_at = time.time()
+            db.add_message(
+                "assistant",
+                final_text or ("Task completed." if res.success else (res.error or "Task failed.")),
+                conversation_id=conv_id,
+                task_id=task.task_id,
+                metadata={
+                    "success": final_state == TaskState.COMPLETED,
+                    "cancelled": final_state == TaskState.CANCELLED,
+                    "error": res.error,
+                    "artifacts": list(res.artifacts or []),
+                    "components": list(res.components or []),
+                    "web_sources": list(getattr(res, "web_sources", []) or []),
+                    "web_search_status": dict(getattr(res, "web_search_status", {}) or {}),
+                    "verification": dict(res.verification or {}),
+                    "queued": True,
+                },
+            )
+            db.save_task_record(
+                task_id=task.task_id,
+                conversation_id=conv_id,
+                command=command,
+                status=final_state,
+                current_operation=final_state.title(),
+                profile=eff_profile,
+                model=active_model,
+                summary=str(res.summary or ""),
+                final_output=final_text,
+                error=str(res.error or ""),
+                verification=dict(res.verification or {}),
+                timings=dict(res.timings or {}),
+                duration_ms=res.total_duration_ms,
+                completed_at=task.completed_at,
+            )
+            db.update_conversation(conv_id, status=final_state, active_task_id="")
+            task.emit_event(
+                "complete",
+                {"success": final_state == TaskState.COMPLETED, "cancelled": final_state == TaskState.CANCELLED, "final_output": final_text, "error": res.error},
+                new_state=final_state,
+                current_operation=final_state.title(),
+            )
+            return {"success": final_state == TaskState.COMPLETED, "summary": res.summary or final_text, "error": res.error}
+        except Exception as e:
+            if task is not None:
+                try:
+                    task.error = str(e)
+                    task.completed_at = time.time()
+                    db.save_task_record(
+                        task_id=task.task_id,
+                        conversation_id=conv_id,
+                        command=command,
+                        status=TaskState.FAILED,
+                        current_operation="Failed",
+                        profile=eff_profile,
+                        model=active_model,
+                        error=str(e),
+                        completed_at=task.completed_at,
+                    )
+                    if conv_id:
+                        db.update_conversation(conv_id, status=TaskState.FAILED, active_task_id="")
+                    task.emit_event("complete", {"success": False, "error": str(e)}, new_state=TaskState.FAILED, current_operation="Failed")
+                except Exception as inner_exc:
+                    logger.debug(f"Queued task failure persistence warning for '{qid}': {inner_exc}", "SERVER")
+            return {"success": False, "summary": "", "error": str(e)}
+        finally:
+            with self._exec_lock:
+                if task is not None:
+                    self._task_origins.pop(task.task_id, None)
                 self.is_executing = False
+                self._current_task_id = ""
+                if self._active_worker is threading.current_thread():
+                    self._active_worker = None
 
     def _ensure_ollama_running(self, *, start_if_needed: bool = False) -> None:
         """
@@ -330,19 +724,24 @@ class AriaBackend:
         if task is None and not self._companion_subs and not has_remote_companion:
             logger.warning(f"Approval required ('{title}') without active UI/companion session; failing closed.", "SECURITY")
             return False
+        with self._exec_lock:
+            origin_info = dict(self._task_origins.get(task.task_id) or {}) if task else {}
         perm_payload = {
             "id": req_id,
             "title": title,
             "message": message,
             "risk_level": risk_level,
             "task_id": task.task_id if task else "",
+            "origin": str(origin_info.get("origin") or "laptop"),
+            "origin_device_id": str(origin_info.get("device_id") or ""),
             "created_at": time.time(),
         }
-        self._pending_permissions[req_id] = {
-            **perm_payload,
-            "event": ev,
-            "approved": False,
-        }
+        with self._perm_lock:
+            self._pending_permissions[req_id] = {
+                **perm_payload,
+                "event": ev,
+                "approved": False,
+            }
         in_app_hud = bool(db.get_pref("in_app_control_hud", True))
         desktop_hud_on = bool(db.get_pref("desktop_hud_enabled", True))
         bc_tool = self.tools.get_tool("browser_control") if hasattr(self.tools, "get_tool") else None
@@ -358,14 +757,15 @@ class AriaBackend:
                 browser_hud_shown = bool(bc_tool.show_in_page_permission(req_id, title, message, risk_level))
             except Exception:
                 browser_hud_shown = False
-        if in_app_hud and desktop_hud_on and not browser_hud_shown:
+        if desktop_hud_on and not browser_hud_shown:
             try:
                 from tools.desktop_hud import desktop_hud
                 def _on_hud_resolve(ok_flag: bool) -> None:
-                    p = self._pending_permissions.get(req_id)
-                    if p is not None and not p["event"].is_set():
-                        p["approved"] = bool(ok_flag)
-                        p["event"].set()
+                    with self._perm_lock:
+                        p = self._pending_permissions.get(req_id)
+                        if p is not None and not p["event"].is_set():
+                            p["approved"] = bool(ok_flag)
+                            p["event"].set()
                 t_rect = getattr(da_tool, "_last_window_rect", None) if da_tool is not None else None
                 desktop_hud_shown = bool(desktop_hud.show_permission(req_id, title, message, risk_level, _on_hud_resolve, target_rect=t_rect))
             except Exception:
@@ -380,10 +780,11 @@ class AriaBackend:
                             if res_p.get("control") == "stop":
                                 self.emergency_stop(wait_timeout=0.5)
                                 return
-                            p = self._pending_permissions.get(req_id)
-                            if p is not None and not p["event"].is_set():
-                                p["approved"] = bool(res_p.get("approved", False))
-                                p["event"].set()
+                            with self._perm_lock:
+                                p = self._pending_permissions.get(req_id)
+                                if p is not None and not p["event"].is_set():
+                                    p["approved"] = bool(res_p.get("approved", False))
+                                    p["event"].set()
                             return
                     except Exception:
                         return
@@ -417,7 +818,8 @@ class AriaBackend:
                 desktop_hud.dismiss_permission(req_id)
             except Exception:
                 pass
-        perm = self._pending_permissions.pop(req_id, {})
+        with self._perm_lock:
+            perm = self._pending_permissions.pop(req_id, {})
         approved = bool(perm.get("approved", False))
         self.publish_companion_event("permission_resolved", {"id": req_id, "approved": approved})
         if task and task.state == TaskState.AWAITING_APPROVAL:
@@ -433,10 +835,12 @@ class AriaBackend:
         task = task_manager.get_active_task()
         tid = task.task_id if task else None
         self.orchestrator.cancel(tid)
-        for req in list(self._pending_permissions.values()):
+        with self._perm_lock:
+            pending_snapshot = list(self._pending_permissions.values())
+            self._pending_permissions.clear()
+        for req in pending_snapshot:
             req["approved"] = False
             req["event"].set()
-        self._pending_permissions.clear()
         cancelled = task_manager.cancel_active_task("Stopped by user.")
         self.publish_companion_event("emergency_stop", {"task_id": tid or "", "cancelled": bool(cancelled)})
         if task:
@@ -451,11 +855,16 @@ class AriaBackend:
             )
             if task.conversation_id:
                 db.update_conversation(task.conversation_id, status=TaskState.CANCELLED, active_task_id="")
-        worker = self._active_worker
+        with self._exec_lock:
+            worker = self._active_worker
         if worker and worker.is_alive() and worker is not threading.current_thread():
             worker.join(timeout=wait_timeout)
         if not (worker and worker.is_alive()):
-            self.is_executing = False
+            with self._exec_lock:
+                self.is_executing = False
+                self._current_task_id = ""
+                if self._active_worker is worker:
+                    self._active_worker = None
         try:
             browser = self.tools.get_tool("browser_control")
             if browser and getattr(browser, "has_active_page", None) and browser.has_active_page():
@@ -473,6 +882,42 @@ class AriaBackend:
         except Exception:
             pass
         return lifecycle_manager.shutdown_all(reason=reason, timeout_s=8.0)
+
+
+def _assemble_extra_context(
+    *,
+    command: str,
+    eff_proj_id: str,
+    include_project_context: bool,
+    vault_doc_ids: list[str],
+) -> str:
+    extra_ctx_parts: list[str] = []
+    if include_project_context and eff_proj_id:
+        proj = db.get_project(eff_proj_id)
+        if proj:
+            p_lines = [f"Project: {proj.get('name', '')}"]
+            if proj.get("description"):
+                p_lines.append(f"Goal: {proj['description']}")
+            if proj.get("context_note"):
+                p_lines.append(f"Workspace Note:\n{proj['context_note']}")
+            if proj.get("folder_path"):
+                p_lines.append(f"Linked Folder: {proj['folder_path']}")
+            extra_ctx_parts.append("\n".join(p_lines))
+        try:
+            from core.workspace_rag import retrieve_workspace_passages
+            ws_rag = retrieve_workspace_passages(command, db, project_id=eff_proj_id, top_k=4)
+            if ws_rag.get("context_block"):
+                extra_ctx_parts.append(ws_rag["context_block"])
+        except Exception:
+            pass
+
+    if vault_doc_ids:
+        for vr in db.get_vault_docs_by_ids(vault_doc_ids[:5]):
+            extra_ctx_parts.append(
+                f"[Vault Citation: {vr['file_name']} (p.{vr['page_num']}) | {vr['file_path']}]\n"
+                f"{str(vr['content'] or '')[:1400]}"
+            )
+    return "\n\n".join(extra_ctx_parts)
 
 
 backend = AriaBackend()
@@ -570,33 +1015,76 @@ def _clear_companion_cookie(resp: Any, req: Any) -> Any:
     return resp
 
 
+def _is_remote_blocked_path(p: str, method: str) -> bool:
+    if (
+        p.startswith("/api/companion/pair/create")
+        or p.startswith("/api/companion/devices")
+        or p.startswith("/api/mcp/")
+        or p.startswith("/api/voice/record/")
+        or p.startswith("/api/packs/")
+        or p == "/api/undo"
+        or p.startswith("/api/undo/")
+        or p in (
+            "/api/system/shutdown",
+            "/api/system/reclaim",
+            "/api/code/run",
+            "/api/code/save",
+            "/api/storage/cleanup",
+            "/api/artifacts/open",
+            "/api/artifacts/reveal",
+            "/api/artifacts/read_text",
+            "/api/artifacts/save_text",
+            "/api/local_image",
+            "/api/workspace/export",
+            "/api/studio/revise_selection",
+            "/api/voice/speak",
+            "/api/models/pull",
+            "/api/models/delete",
+            "/api/models/unload",
+            "/api/memory/clear",
+            "/api/logs",
+            "/api/stream_logs",
+        )
+        or (p.startswith("/api/memory/") and method == "DELETE")
+        or (p == "/api/settings" and method != "GET")
+        or ((p == "/api/templates" or p.startswith("/api/templates/")) and method in ("POST", "DELETE"))
+        or (p.startswith("/api/vault/") and method in ("POST", "DELETE"))
+        or ((p == "/api/schedules" or p.startswith("/api/schedules/")) and method in ("POST", "PATCH", "DELETE"))
+    ):
+        return True
+    return False
+
+
 @app.before_request
 def enforce_access_policy():
     from safety.companion_auth import companion_auth, is_direct_loopback_request
 
     g.companion_auth = None
     g.companion_logout = False
+    is_state_change = request.method in _STATE_CHANGING_METHODS
     if is_direct_loopback_request(request):
+        if not _is_valid_loopback_host(request):
+            return jsonify({"error": "Rejected untrusted Host header (DNS-rebinding protection)."}), 403
+        if is_state_change and not _is_same_origin_request(request, is_loopback=True):
+            return jsonify({"error": "Cross-origin state-changing request rejected."}), 403
         return None
 
     # Allow ONLY static PWA shell, one-scan /pair landing, session probe, and pairing exchange
     p = request.path or "/"
     if p in _PUBLIC_COMPANION_SHELL_PATHS or p.startswith(("/icons/", "/vendor/", "/canvas/")):
+        if is_state_change and not _is_same_origin_request(request, is_loopback=False):
+            return jsonify({"error": "Cross-origin state-changing request rejected."}), 403
         return None
 
     # Pairing management & privileged host administration remain strict local-laptop-only operations!
-    if (
-        p.startswith("/api/companion/pair/create")
-        or p.startswith("/api/companion/devices")
-        or p in ("/api/system/shutdown", "/api/code/run", "/api/storage/cleanup")
-        or p.startswith("/api/mcp/")
-        or (p == "/api/settings" and request.method != "GET")
-    ):
+    if _is_remote_blocked_path(p, request.method):
         return jsonify({"error": "Privileged host control requires direct local laptop access."}), 403
 
     ok, info, status_code = companion_auth.authorize_remote_request(request, db)
     if not ok:
         return jsonify(info), status_code
+    if is_state_change and not _is_same_origin_request(request, is_loopback=False):
+        return jsonify({"error": "Cross-origin state-changing request rejected."}), 403
     g.companion_auth = info
     return None
 
@@ -637,7 +1125,11 @@ def pair_landing_redeem():
 
     purpose = (request.headers.get("Sec-Purpose") or request.headers.get("Purpose") or request.headers.get("X-Moz") or "").lower()
     if request.method == "HEAD" or "prefetch" in purpose or "preview" in purpose:
-        return ("", 204)
+        resp_empty = make_response("", 204)
+        resp_empty.headers["Referrer-Policy"] = "no-referrer"
+        resp_empty.headers["Cache-Control"] = "no-store, max-age=0"
+        resp_empty.headers["X-Robots-Tag"] = "noindex, nofollow"
+        return resp_empty
 
     want_json = (
         "application/json" in str(request.headers.get("Accept") or "").lower()
@@ -645,15 +1137,27 @@ def pair_landing_redeem():
     )
     code = str(request.args.get("code") or request.args.get("pair_code") or "").strip()
     if is_direct_loopback_request(request):
-        return (jsonify({"success": True, "loopback": True}) if want_json else redirect("/"))
+        r_lb = make_response(jsonify({"success": True, "loopback": True}) if want_json else redirect("/"))
+        r_lb.headers["Referrer-Policy"] = "no-referrer"
+        r_lb.headers["Cache-Control"] = "no-store, max-age=0"
+        r_lb.headers["X-Robots-Tag"] = "noindex, nofollow"
+        return r_lb
 
     prefs = db.get_all_prefs()
     if not prefs.get("remote_access_enabled", False):
         msg = "Remote companion mode is disabled in ARIA Laptop Settings."
-        return (jsonify({"success": False, "error": msg}), 403) if want_json else (redirect("/?pair_error=disabled"))
+        r_off = make_response(jsonify({"success": False, "error": msg}), 403) if want_json else make_response(redirect("/?pair_error=disabled"))
+        r_off.headers["Referrer-Policy"] = "no-referrer"
+        r_off.headers["Cache-Control"] = "no-store, max-age=0"
+        r_off.headers["X-Robots-Tag"] = "noindex, nofollow"
+        return r_off
 
     if not code:
-        return (jsonify({"success": False, "error": "Missing pairing code."}), 400) if want_json else redirect("/?pair_error=missing")
+        r_miss = make_response(jsonify({"success": False, "error": "Missing pairing code."}), 400) if want_json else make_response(redirect("/?pair_error=missing"))
+        r_miss.headers["Referrer-Policy"] = "no-referrer"
+        r_miss.headers["Cache-Control"] = "no-store, max-age=0"
+        r_miss.headers["X-Robots-Tag"] = "noindex, nofollow"
+        return r_miss
 
     ok, payload, status_code = companion_auth.exchange_pairing_code(
         code=code,
@@ -664,16 +1168,24 @@ def pair_landing_redeem():
     )
     if not ok:
         if want_json:
-            return jsonify({"success": False, **payload}), status_code
+            r_err = make_response(jsonify({"success": False, **payload}), status_code)
+            r_err.headers["Referrer-Policy"] = "no-referrer"
+            r_err.headers["Cache-Control"] = "no-store, max-age=0"
+            r_err.headers["X-Robots-Tag"] = "noindex, nofollow"
+            return r_err
         resp = make_response(redirect("/?pair_error=expired"))
+        resp.headers["Referrer-Policy"] = "no-referrer"
         resp.headers["Cache-Control"] = "no-store, max-age=0"
+        resp.headers["X-Robots-Tag"] = "noindex, nofollow"
         return resp
 
     if want_json:
         resp = make_response(jsonify({"success": True, **payload}))
     else:
         resp = make_response(redirect("/?paired=1"))
+    resp.headers["Referrer-Policy"] = "no-referrer"
     resp.headers["Cache-Control"] = "no-store, max-age=0"
+    resp.headers["X-Robots-Tag"] = "noindex, nofollow"
     _set_persistent_companion_cookie(resp, payload["cookie_token"], request)
     return resp
 
@@ -758,6 +1270,18 @@ def api_doctor():
 @app.route("/api/system/reclaim", methods=["POST"])
 def api_system_reclaim():
     res = lifecycle_manager.reclaim_idle_resources(timeout_s=4.0, force=True)
+    # Guarantee explicit user reclaim evicts loaded models cleanly even if the idle hook was skipped/unregistered.
+    hooks_out = res.get("hooks") if isinstance(res.get("hooks"), dict) else {}
+    vram_hook_ran = any(
+        k.startswith("inference_vram_reclaim:") and isinstance(v, list)
+        for k, v in hooks_out.items()
+    )
+    if not vram_hook_ran and not backend.is_executing and not getattr(backend.inference, "_is_inferring", False):
+        try:
+            res["ollama_unloaded"] = OllamaClient.unload_all_models(backend.inference._base_url)
+        except Exception as exc:
+            logger.debug(f"Explicit reclaim Ollama unload warning: {exc}", "SERVER")
+            res["ollama_unloaded"] = []
     res["lifecycle"] = lifecycle_manager.get_managed_status()
     res["inference"] = backend.inference.get_diagnostics()
     return jsonify(res)
@@ -810,7 +1334,7 @@ def api_conversations():
             "active_project_id": db.get_pref("active_project_id", ""),
         })
 
-    data = request.json or {}
+    data = _json_body()
     title = str(data.get("title") or "New Chat").strip()
     project_id = str(data.get("project_id") or "").strip()
     conv = db.create_conversation(title=title, project_id=project_id)
@@ -882,7 +1406,7 @@ def api_conversation_detail(conv_id: str):
         })
 
     if request.method == "PATCH":
-        data = request.json or {}
+        data = _json_body()
         conv = db.get_conversation(conv_id)
         if not conv:
             return jsonify({"success": False, "error": "Conversation not found"}), 404
@@ -914,7 +1438,7 @@ def api_conversation_detail(conv_id: str):
         return jsonify({"success": False, "error": "Conversation not found"}), 404
     live_task = task_manager.get_task_for_conversation(conv_id)
     has_active = bool(live_task and live_task.is_active) or bool(conv.get("active_task_id"))
-    force = str(request.args.get("force", "false")).lower() == "true" or bool((request.json or {}).get("force", False))
+    force = str(request.args.get("force", "false")).lower() == "true" or bool(_json_body().get("force", False))
     if has_active and not force:
         return jsonify({
             "success": False,
@@ -936,14 +1460,34 @@ def api_conversation_detail(conv_id: str):
 def api_chat():
     if not lifecycle_manager.is_accepting_tasks or lifecycle_manager.is_shutting_down:
         return jsonify({"success": False, "error": "ARIA is shutting down and cannot accept new tasks."}), 503
-    data = request.json or {}
+    data = _json_body()
     command = str(data.get("command") or "").strip()
-    attachments = data.get("attachments") or []
+    raw_attachments = data.get("attachments")
+    if raw_attachments is not None and not isinstance(raw_attachments, list):
+        return jsonify({"success": False, "error": "attachments must be a list."}), 400
+    attachments = raw_attachments or []
     conv_id = str(data.get("conversation_id") or "").strip()
     requested_mode = str(data.get("response_mode") or "auto").strip().lower()
     include_project_context = bool(data.get("include_project_context", False))
-    vault_doc_ids = [str(x).strip() for x in (data.get("vault_doc_ids") or []) if str(x).strip()]
+    if isinstance(data.get("web_search_enabled"), bool):
+        web_search_enabled = bool(data.get("web_search_enabled"))
+    else:
+        web_search_enabled = bool(db.get_pref("web_search_enabled", False))
+    web_search_images = bool(db.get_pref("web_search_images", True))
+    raw_vault_ids = data.get("vault_doc_ids")
+    if raw_vault_ids is not None and not isinstance(raw_vault_ids, list):
+        return jsonify({"success": False, "error": "vault_doc_ids must be a list."}), 400
+    vault_doc_ids = [str(x).strip() for x in (raw_vault_ids or []) if str(x).strip()]
     req_project_id = str(data.get("project_id") or "").strip()
+    companion_info = getattr(g, "companion_auth", None)
+    origin_info = (
+        {
+            "origin": "companion",
+            "device_id": str((companion_info or {}).get("device_id") or (companion_info or {}).get("device", {}).get("id") or ""),
+        }
+        if companion_info
+        else {"origin": "laptop", "device_id": ""}
+    )
 
     if not command:
         return jsonify({"success": False, "error": "Please enter a command."}), 400
@@ -952,18 +1496,29 @@ def api_chat():
         from core.task_queue import build_dry_run_preview
         return jsonify(build_dry_run_preview(command, backend.tools, backend.security, requested_mode=requested_mode))
 
-    if bool(data.get("queue_if_busy", False)) and backend.is_executing:
-        q_rec = db.enqueue_task(
-            command,
-            conversation_id=conv_id,
-            project_id=req_project_id or str(db.get_pref("active_project_id", "") or ""),
-            response_mode=requested_mode,
-        )
-        backend.task_queue.wake()
-        return jsonify({"success": True, "queued": True, "queue_task": q_rec}), 202
-
     with backend._exec_lock:
         if backend.is_executing:
+            if bool(data.get("queue_if_busy", False)):
+                q_payload = {
+                    "attachments": attachments,
+                    "vault_doc_ids": vault_doc_ids,
+                    "include_project_context": include_project_context,
+                    "web_search_enabled": web_search_enabled,
+                    "origin_info": origin_info,
+                }
+                q_rec = db.enqueue_task(
+                    command,
+                    conversation_id=conv_id,
+                    project_id=req_project_id or str(db.get_pref("active_project_id", "") or ""),
+                    response_mode=requested_mode,
+                    payload=q_payload,
+                )
+                qid = str(q_rec.get("id") or "")
+                if qid:
+                    with backend._queue_extras_lock:
+                        backend._queued_job_extras[qid] = dict(q_payload)
+                backend.task_queue.wake()
+                return jsonify({"success": True, "queued": True, "queue_task": q_rec}), 202
             return jsonify({"success": False, "error": "A task is currently running. Wait, pause, or stop it first."}), 409
 
         # Ensure conversation exists and promote provisional greeting title cleanly on first substantive subject
@@ -983,35 +1538,13 @@ def api_chat():
                 if cand_title != "New Chat":
                     db.update_conversation(conv_id, title=cand_title)
 
-        extra_ctx_parts: list[str] = []
         eff_proj_id = (conv or {}).get("project_id") or req_project_id or str(db.get_pref("active_project_id", "") or "")
-        if include_project_context and eff_proj_id:
-            proj = db.get_project(eff_proj_id)
-            if proj:
-                p_lines = [f"Project: {proj.get('name', '')}"]
-                if proj.get("description"):
-                    p_lines.append(f"Goal: {proj['description']}")
-                if proj.get("context_note"):
-                    p_lines.append(f"Workspace Note:\n{proj['context_note']}")
-                if proj.get("folder_path"):
-                    p_lines.append(f"Linked Folder: {proj['folder_path']}")
-                extra_ctx_parts.append("\n".join(p_lines))
-            try:
-                from core.workspace_rag import retrieve_workspace_passages
-                ws_rag = retrieve_workspace_passages(command, db, project_id=eff_proj_id, top_k=4)
-                if ws_rag.get("context_block"):
-                    extra_ctx_parts.append(ws_rag["context_block"])
-            except Exception:
-                pass
-
-        if vault_doc_ids:
-            for vr in db.get_vault_docs_by_ids(vault_doc_ids[:5]):
-                extra_ctx_parts.append(
-                    f"[Vault Citation: {vr['file_name']} (p.{vr['page_num']}) | {vr['file_path']}]\n"
-                    f"{str(vr['content'] or '')[:1400]}"
-                )
-
-        assembled_extra_ctx = "\n\n".join(extra_ctx_parts)
+        assembled_extra_ctx = _assemble_extra_context(
+            command=command,
+            eff_proj_id=eff_proj_id,
+            include_project_context=include_project_context,
+            vault_doc_ids=vault_doc_ids,
+        )
         pending_clar = conv.get("pending_clarification") or {}
         db.set_pref("active_conversation_id", conv_id)
 
@@ -1047,25 +1580,54 @@ def api_chat():
 
         backend.is_executing = True
         backend._current_task_id = task.task_id
+        backend._task_origins[task.task_id] = origin_info
 
     def run_task() -> None:
         task.started_at = time.time()
-        task.emit_event(
-            "task_started",
-            {"model": active_model, "profile": eff_profile, "conversation_id": conv_id},
-            new_state=TaskState.EXECUTING,
-            current_operation="Understanding your request...",
-        )
-        db.save_task_record(
-            task_id=task.task_id,
-            conversation_id=conv_id,
-            command=command,
-            status=TaskState.EXECUTING,
-            current_operation="Understanding your request...",
-            profile=eff_profile,
-            model=active_model,
-        )
-        db.update_conversation(conv_id, status=TaskState.EXECUTING, active_task_id=task.task_id)
+        # Guard cancel race between thread start and first EXECUTING persistence write.
+        if task.cancel_event.is_set() or task.state in TERMINAL_TASK_STATES:
+            try:
+                db.save_task_record(
+                    task_id=task.task_id,
+                    conversation_id=conv_id,
+                    command=command,
+                    status=TaskState.CANCELLED,
+                    current_operation="Stopped",
+                    error="Stopped by user.",
+                    profile=eff_profile,
+                    model=active_model,
+                    completed_at=time.time(),
+                )
+                db.update_conversation(conv_id, status=TaskState.CANCELLED, active_task_id="")
+            except Exception as db_exc:
+                logger.error(f"Failed to persist early-cancel state for task {task.task_id}: {db_exc}", "SERVER")
+            finally:
+                with backend._exec_lock:
+                    backend.is_executing = False
+                    backend._current_task_id = ""
+                    if backend._active_worker is threading.current_thread():
+                        backend._active_worker = None
+            return
+        try:
+            task.emit_event(
+                "task_started",
+                {"model": active_model, "profile": eff_profile, "conversation_id": conv_id},
+                new_state=TaskState.EXECUTING,
+                current_operation="Understanding your request...",
+            )
+            if not task.cancel_event.is_set():
+                db.save_task_record(
+                    task_id=task.task_id,
+                    conversation_id=conv_id,
+                    command=command,
+                    status=TaskState.EXECUTING,
+                    current_operation="Understanding your request...",
+                    profile=eff_profile,
+                    model=active_model,
+                )
+                db.update_conversation(conv_id, status=TaskState.EXECUTING, active_task_id=task.task_id)
+        except Exception as start_exc:
+            logger.error(f"Failed to persist startup state for task {task.task_id}: {start_exc}", "SERVER")
 
         def on_event(evt: dict[str, Any]) -> None:
             etype = evt.get("type", "update")
@@ -1102,8 +1664,13 @@ def api_chat():
                 new_state = TaskState.CANCELLED
                 cur_op = "Stopped"
 
+            if task.cancel_event.is_set() and new_state != TaskState.CANCELLED:
+                task.emit_event(etype, evt)
+                return
             emitted = task.emit_event(etype, evt, new_state=new_state, current_operation=cur_op)
             if new_state or cur_op:
+                if task.cancel_event.is_set() and emitted["state"] != TaskState.CANCELLED:
+                    return
                 db.save_task_record(
                     task_id=task.task_id,
                     conversation_id=conv_id,
@@ -1130,6 +1697,8 @@ def api_chat():
                 pending_clarification=pending_clar if pending_clar else None,
                 requested_mode=requested_mode,
                 extra_context=assembled_extra_ctx,
+                web_search_enabled=web_search_enabled,
+                web_search_images=web_search_images,
             )
             from core.content_validator import sanitize_model_output
             clean_final = sanitize_model_output(res.final_output or res.summary or "")
@@ -1218,6 +1787,9 @@ def api_chat():
                 "duration_ms": res.total_duration_ms,
                 "task_graph": list(getattr(res, "task_graph", []) or []),
                 "action_chips": list(getattr(res, "action_chips", []) or []),
+                "web_sources": list(getattr(res, "web_sources", []) or []),
+                "web_search_status": dict(getattr(res, "web_search_status", {}) or {}),
+                "web_search_enabled": web_search_enabled,
                 "pending_clarification": res.pending_clarification if res.needs_clarification else {},
             }
             if early_ack:
@@ -1282,6 +1854,9 @@ def api_chat():
                     "duration_ms": res.total_duration_ms,
                     "task_graph": list(getattr(res, "task_graph", []) or []),
                     "action_chips": list(getattr(res, "action_chips", []) or []),
+                    "web_sources": list(getattr(res, "web_sources", []) or []),
+                    "web_search_status": dict(getattr(res, "web_search_status", {}) or {}),
+                    "web_search_enabled": web_search_enabled,
                 },
                 new_state=final_state,
                 current_operation=final_state.title(),
@@ -1347,10 +1922,16 @@ def api_chat():
                 current_operation="Failed",
             )
         finally:
-            backend.is_executing = False
+            with backend._exec_lock:
+                backend.is_executing = False
+                backend._current_task_id = ""
+                backend._task_origins.pop(task.task_id, None)
+                if backend._active_worker is threading.current_thread():
+                    backend._active_worker = None
 
     t = threading.Thread(target=run_task, daemon=True, name=f"ARIA-Task-{task.task_id}")
-    backend._active_worker = t
+    with backend._exec_lock:
+        backend._active_worker = t
     t.start()
     return jsonify({
         "success": True,
@@ -1365,7 +1946,9 @@ def api_chat():
 
 @app.route("/api/task_stream/<task_id>", methods=["GET"])
 def api_task_stream(task_id: str):
-    after_seq = int(request.args.get("after_seq", 0) or 0)
+    after_seq, err_msg = _safe_int(request.args.get("after_seq", 0), default=0, min_val=0, field="after_seq")
+    if err_msg:
+        return jsonify({"error": err_msg}), 400
     task = task_manager.get_task(task_id)
     if not task:
         # Check persistent SQLite record if task completed in a previous session
@@ -1389,7 +1972,7 @@ def api_task_stream(task_id: str):
                 "artifacts": rec.get("artifacts") or [],
                 "duration_ms": rec.get("duration_ms", 0),
             }
-            yield f"data: {json.dumps(evt)}\n\n"
+            yield f"data: {json.dumps(evt, default=str)}\n\n"
 
         return Response(single_done(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
@@ -1397,19 +1980,19 @@ def api_task_stream(task_id: str):
 
     def gen():
         try:
-            while True:
+            while not lifecycle_manager.is_shutting_down:
                 try:
                     evt = event_q.get(timeout=4.0)
-                    yield f"data: {json.dumps(evt)}\n\n"
+                    yield f"data: {json.dumps(evt, default=str)}\n\n"
                     if evt.get("type") in ("complete", "task_cancelled") and task.state in TERMINAL_TASK_STATES:
                         while not event_q.empty():
                             try:
-                                yield f"data: {json.dumps(event_q.get_nowait())}\n\n"
+                                yield f"data: {json.dumps(event_q.get_nowait(), default=str)}\n\n"
                             except Exception:
                                 break
                         return
                 except queue.Empty:
-                    if task.state in TERMINAL_TASK_STATES:
+                    if lifecycle_manager.is_shutting_down or task.state in TERMINAL_TASK_STATES:
                         return
                     yield ": keep-alive\n\n"
         finally:
@@ -1432,7 +2015,7 @@ def api_task_snapshot(task_id: str):
 @app.route("/api/tasks/<task_id>/retry_step", methods=["POST"])
 def api_task_retry_step(task_id: str):
     """Retry or revise a single failed/target sub-goal from saved checkpoints without re-running completed steps."""
-    data = request.json or {}
+    data = _json_body()
     step_id = str(data.get("step_id") or "").strip()
     edited_objective = str(data.get("edited_objective") or "").strip()
     if not step_id:
@@ -1440,23 +2023,33 @@ def api_task_retry_step(task_id: str):
     rec = db.get_task_record(task_id)
     if not rec:
         return jsonify({"success": False, "error": "Task not found."}), 404
-    events: list[dict[str, Any]] = []
-    res = backend.orchestrator.retry_task_step(
-        task_id,
-        step_id,
-        edited_objective=edited_objective,
-        event_callback=events.append,
-    )
-    return jsonify({
-        "success": bool(res.success),
-        "summary": res.summary,
-        "final_output": res.final_output,
-        "error": res.error,
-        "artifacts": list(res.artifacts or []),
-        "task_graph": list(getattr(res, "task_graph", []) or []),
-        "verification": res.verification,
-        "events": events[-20:],
-    })
+    with backend._exec_lock:
+        if backend.is_executing:
+            return jsonify({"success": False, "error": "A task is currently running. Wait or stop it before retrying a step."}), 409
+        backend.is_executing = True
+        backend._current_task_id = task_id
+    try:
+        events: list[dict[str, Any]] = []
+        res = backend.orchestrator.retry_task_step(
+            task_id,
+            step_id,
+            edited_objective=edited_objective,
+            event_callback=events.append,
+        )
+        return jsonify({
+            "success": bool(res.success),
+            "summary": res.summary,
+            "final_output": res.final_output,
+            "error": res.error,
+            "artifacts": list(res.artifacts or []),
+            "task_graph": list(getattr(res, "task_graph", []) or []),
+            "verification": res.verification,
+            "events": events[-20:],
+        }), (200 if res.success else 500)
+    finally:
+        with backend._exec_lock:
+            backend.is_executing = False
+            backend._current_task_id = ""
 
 
 @app.route("/api/cancel", methods=["POST"])
@@ -1503,14 +2096,23 @@ def api_takeover():
 
 @app.route("/api/permission_response", methods=["POST"])
 def api_permission_response():
-    data = request.json or {}
+    data = _json_body()
     req_id = str(data.get("id") or "")
     approved = bool(data.get("approved", False))
-    perm = backend._pending_permissions.get(req_id)
-    if not perm:
-        return jsonify({"success": False, "error": "Approval request expired or unknown"}), 404
-    perm["approved"] = approved
-    perm["event"].set()
+    companion_info = getattr(g, "companion_auth", None)
+    with backend._perm_lock:
+        perm = backend._pending_permissions.get(req_id)
+        if not perm:
+            return jsonify({"success": False, "error": "Approval request expired or unknown"}), 404
+        # Prevent remote companion self-approval for companion-initiated tasks (laptop tasks may still be approved remotely).
+        if approved and companion_info is not None:
+            perm_origin = str(perm.get("origin") or "laptop")
+            perm_dev = str(perm.get("origin_device_id") or "")
+            caller_dev = str((companion_info or {}).get("device_id") or (companion_info or {}).get("device", {}).get("id") or "")
+            if perm_origin == "companion" or (perm_dev and caller_dev and perm_dev == caller_dev):
+                return jsonify({"success": False, "error": "Companion-initiated actions cannot self-approve remotely; approve on the laptop."}), 403
+        perm["approved"] = approved
+        perm["event"].set()
     return jsonify({"success": True, "approved": approved})
 
 
@@ -1540,10 +2142,7 @@ def _is_authorized_artifact_path(path: Path) -> bool:
     try:
         resolved = path.resolve()
         ok, _ = backend.security.sandbox.validate_path(str(resolved), "open")
-        if ok:
-            return True
-        known = db.list_artifacts(limit=500)
-        return any(Path(a["file_path"]).resolve() == resolved for a in known)
+        return bool(ok)
     except Exception:
         return False
 
@@ -1565,6 +2164,16 @@ def api_local_image():
 
 @app.route("/api/attachments", methods=["POST"])
 def api_upload_attachment():
+    from safety.companion_auth import is_direct_loopback_request
+
+    raw_as_tpl = (
+        request.args.get("as_template")
+        or request.form.get("as_template")
+        or (_json_body().get("as_template") if request.is_json else "")
+    )
+    as_template = str(raw_as_tpl or "").strip().lower() in ("1", "true", "yes")
+    if as_template and not is_direct_loopback_request(request):
+        return jsonify({"success": False, "error": "Importing templates requires direct local laptop access."}), 403
     upload_dir = TEMP_DIR / "uploads"
     upload_dir.mkdir(parents=True, exist_ok=True)
     saved = []
@@ -1575,7 +2184,7 @@ def api_upload_attachment():
         dst = upload_dir / f"{uuid.uuid4().hex[:6]}_{safe_name}"
         f.save(str(dst))
         rec = {"name": safe_name, "path": str(dst), "size": dst.stat().st_size}
-        if dst.suffix.lower() in (".pptx", ".docx", ".pdf") and str(request.form.get("as_template", "")).lower() in ("1", "true", "yes"):
+        if dst.suffix.lower() in (".pptx", ".docx", ".pdf") and as_template:
             try:
                 from core.template_intel import compile_template_blueprint
                 tpl_dir = APP_DATA_DIR / "templates"
@@ -1608,32 +2217,49 @@ def api_templates():
 
     tpl_dir = APP_DATA_DIR / "templates"
     tpl_dir.mkdir(parents=True, exist_ok=True)
-    custom_name = str(request.form.get("name") or (request.json or {}).get("name") or "").strip() if request.files or request.is_json else ""
+    json_data = _json_body()
+    custom_name = str(request.form.get("name") or json_data.get("name") or "").strip()
     if "file" in request.files:
         f = request.files["file"]
         if not f.filename:
             return jsonify({"success": False, "error": "Empty filename"}), 400
         safe_name = Path(f.filename).name
-        if Path(safe_name).suffix.lower() not in (".pptx", ".docx", ".pdf"):
+        if Path(safe_name).suffix.lower() not in _ALLOWED_TEMPLATE_EXTS:
             return jsonify({"success": False, "error": "Unsupported template format (use .pptx, .docx, or .pdf)"}), 400
         dst = tpl_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
-        f.save(str(dst))
-        bp = compile_template_blueprint(dst, name=custom_name or Path(safe_name).stem)
-        tid = db.save_template(name=bp["name"], doc_type=bp["doc_type"], file_path=str(dst), blueprint=bp)
+        try:
+            f.save(str(dst))
+            bp = compile_template_blueprint(dst, name=custom_name or Path(safe_name).stem)
+            tid = db.save_template(name=bp["name"], doc_type=bp["doc_type"], file_path=str(dst), blueprint=bp)
+        except Exception as e:
+            try:
+                dst.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return jsonify({"success": False, "error": f"Failed to import template: {e}"}), 400
         return jsonify({"success": True, "template": db.get_template(tid)}), 201
 
-    data = dict(request.json or {})
+    data = json_data
     src_path_raw = str(data.get("file_path") or "").strip()
     if not src_path_raw:
         return jsonify({"success": False, "error": "file or file_path is required"}), 400
     src_p = Path(src_path_raw)
+    if src_p.suffix.lower() not in _ALLOWED_TEMPLATE_EXTS:
+        return jsonify({"success": False, "error": "Unsupported template format (use .pptx, .docx, or .pdf)"}), 400
     ok_read, reason = backend.security.sandbox.validate_path(str(src_p), "read")
     if not ok_read or not src_p.is_file():
         return jsonify({"success": False, "error": reason or "Template file not found"}), 400
     dst = tpl_dir / f"{uuid.uuid4().hex[:8]}_{src_p.name}"
-    shutil.copy2(src_p, dst)
-    bp = compile_template_blueprint(dst, name=str(data.get("name") or src_p.stem))
-    tid = db.save_template(name=bp["name"], doc_type=bp["doc_type"], file_path=str(dst), blueprint=bp)
+    try:
+        shutil.copy2(src_p, dst)
+        bp = compile_template_blueprint(dst, name=str(data.get("name") or src_p.stem))
+        tid = db.save_template(name=bp["name"], doc_type=bp["doc_type"], file_path=str(dst), blueprint=bp)
+    except Exception as e:
+        try:
+            dst.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return jsonify({"success": False, "error": f"Failed to import template: {e}"}), 400
     return jsonify({"success": True, "template": db.get_template(tid)}), 201
 
 
@@ -1668,7 +2294,7 @@ def api_artifact_delete(artifact_id: str):
         ok = db.delete_artifact_record(artifact_id)
         return jsonify({"success": ok}), (200 if ok else 404)
 
-    data = request.json or {}
+    data = _json_body()
     if "project_id" in data or "bookmarked" in data:
         kw = {}
         if "project_id" in data:
@@ -1677,26 +2303,31 @@ def api_artifact_delete(artifact_id: str):
             kw["bookmarked"] = bool(data.get("bookmarked"))
         ok = db.update_artifact_meta(artifact_id, **kw)
         if not data.get("name"):
-            return jsonify({"success": ok})
+            return jsonify({"success": ok}), (200 if ok else 404)
 
     new_name = Path(str(data.get("name") or "").strip()).name
     if not new_name:
         return jsonify({"success": False, "error": "Valid filename is required"}), 400
-    items = db.list_artifacts(limit=300)
-    art = next((a for a in items if a["id"] == artifact_id), None)
+    if _is_windows_reserved_name(new_name):
+        return jsonify({"success": False, "error": f"'{new_name}' is a reserved Windows device name."}), 400
+    art = _get_artifact_by_id(artifact_id)
     if not art:
         return jsonify({"success": False, "error": "Artifact not found"}), 404
     old_p = Path(art["file_path"])
     if not _is_authorized_artifact_path(old_p):
         return jsonify({"success": False, "error": "Access denied"}), 403
+    if not old_p.exists() or not old_p.is_file():
+        return jsonify({"success": False, "error": "Artifact file no longer exists on disk."}), 404
     if not new_name.lower().endswith(old_p.suffix.lower()) and old_p.suffix:
         new_name += old_p.suffix
-    new_p = old_p.parent / re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", new_name)
+    cleaned_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", new_name)
+    if _is_windows_reserved_name(cleaned_name):
+        return jsonify({"success": False, "error": f"'{cleaned_name}' is a reserved Windows device name."}), 400
+    new_p = old_p.parent / cleaned_name
     if new_p.exists() and new_p != old_p:
         return jsonify({"success": False, "error": f"'{new_p.name}' already exists."}), 409
     try:
-        if old_p.exists():
-            old_p.rename(new_p)
+        old_p.rename(new_p)
         updated = db.rename_artifact_record(artifact_id, new_p.name, str(new_p))
         return jsonify({"success": True, "artifact": updated})
     except Exception as e:
@@ -1705,7 +2336,7 @@ def api_artifact_delete(artifact_id: str):
 
 @app.route("/api/messages/<int:message_id>/widget_state", methods=["PATCH"])
 def api_message_widget_state(message_id: int):
-    data = request.json or {}
+    data = _json_body()
     widget_state = data.get("widget_state")
     if not isinstance(widget_state, dict):
         return jsonify({"success": False, "error": "widget_state must be a JSON object"}), 400
@@ -1722,13 +2353,26 @@ def api_canvas_registry():
 @app.route("/api/messages/render_ack", methods=["POST"])
 def api_message_render_ack():
     """Confirm independent frontend DOM visual rendering status back to specific task/message."""
-    data = request.json or {}
+    data = _json_body()
     rendered = bool(data.get("rendered", False))
-    component_count = int(data.get("component_count", 0) or 0)
-    rendered_count = data.get("rendered_count")
-    rendered_count = int(rendered_count) if rendered_count is not None else (component_count if rendered else 0)
-    raw_comps = [c for c in (data.get("components") or [])[:16] if isinstance(c, dict)]
-    raw_failed = data.get("failed_components") or []
+    component_count, cc_err = _safe_int(data.get("component_count", 0), default=0, min_val=0, field="component_count")
+    if cc_err:
+        return jsonify({"success": False, "error": cc_err}), 400
+    raw_rendered_count = data.get("rendered_count")
+    if raw_rendered_count is not None and str(raw_rendered_count).strip() != "":
+        rendered_count, rc_err = _safe_int(raw_rendered_count, default=0, min_val=0, field="rendered_count")
+        if rc_err:
+            return jsonify({"success": False, "error": rc_err}), 400
+    else:
+        rendered_count = component_count if rendered else 0
+    raw_comps_in = data.get("components")
+    if raw_comps_in is not None and not isinstance(raw_comps_in, list):
+        return jsonify({"success": False, "error": "components must be a list."}), 400
+    raw_comps = [c for c in (raw_comps_in or [])[:16] if isinstance(c, dict)]
+    raw_failed_in = data.get("failed_components")
+    if raw_failed_in is not None and not isinstance(raw_failed_in, list):
+        return jsonify({"success": False, "error": "failed_components must be a list."}), 400
+    raw_failed = raw_failed_in or []
     failed_components: list[dict[str, str]] = []
     for fc in raw_failed[:8]:
         if isinstance(fc, dict):
@@ -1736,7 +2380,12 @@ def api_message_render_ack():
         elif str(fc or "").strip():
             failed_components.append({"component_id": str(fc)[:80], "error": str(data.get("error") or "Component render failed")[:240]})
     expected_msg_id = data.get("message_id")
-    msg_id_int = int(expected_msg_id) if (expected_msg_id is not None and str(expected_msg_id).isdigit()) else None
+    if expected_msg_id is not None and str(expected_msg_id).strip() != "":
+        msg_id_int, mid_err = _safe_int(expected_msg_id, default=0, min_val=0, field="message_id")
+        if mid_err:
+            return jsonify({"success": False, "error": mid_err}), 400
+    else:
+        msg_id_int = None
     err = str(data.get("error") or "")[:300]
     task_id = str(data.get("task_id") or "").strip()
     conversation_id = str(data.get("conversation_id") or "").strip()
@@ -1757,6 +2406,11 @@ def api_message_render_ack():
 
     all_ok = bool(rendered) and not failed_components and not err
     has_partial = (not all_ok) and rendered_count > 0 and component_count > rendered_count
+
+    if msg_id_int is not None and conversation_id:
+        existing_conv_id = db.get_message_conversation_id(msg_id_int)
+        if existing_conv_id is not None and str(existing_conv_id) != conversation_id:
+            return jsonify({"success": False, "error": "Mismatched conversation_id for message render acknowledgment."}), 409
 
     updated_ver: dict[str, Any] | None = None
     if task_id:
@@ -1879,19 +2533,63 @@ def api_message_render_ack():
 
 @app.route("/api/code/save", methods=["POST"])
 def api_code_save():
-    data = request.json or {}
+    data = _json_body()
     code = str(data.get("code") or "")
     lang = str(data.get("language") or "txt").lower().strip()
-    ext_map = {"python": ".py", "py": ".py", "c": ".c", "cpp": ".cpp", "c++": ".cpp", "java": ".java", "javascript": ".js", "js": ".js", "json": ".json", "bash": ".sh", "html": ".html", "css": ".css"}
+    ext_map = {
+        "python": ".py", "py": ".py",
+        "c": ".c",
+        "cpp": ".cpp", "c++": ".cpp", "cc": ".cpp", "cxx": ".cpp",
+        "java": ".java",
+        "javascript": ".js", "js": ".js", "mjs": ".mjs",
+        "typescript": ".ts", "ts": ".ts", "tsx": ".tsx", "jsx": ".jsx",
+        "json": ".json",
+        "bash": ".sh", "sh": ".sh", "shell": ".sh",
+        "powershell": ".ps1", "ps1": ".ps1", "pwsh": ".ps1",
+        "sql": ".sql",
+        "markdown": ".md", "md": ".md",
+        "xml": ".xml",
+        "yaml": ".yaml", "yml": ".yml",
+        "go": ".go", "golang": ".go",
+        "rust": ".rs", "rs": ".rs",
+        "html": ".html", "htm": ".html",
+        "css": ".css",
+        "toml": ".toml",
+        "ini": ".ini",
+        "txt": ".txt", "text": ".txt",
+    }
+    known_exts = set(ext_map.values()) | {".csv", ".log", ".bat", ".cmd", ".svg"}
     ext = ext_map.get(lang, ".txt")
     raw_name = Path(str(data.get("filename") or f"snippet_{uuid.uuid4().hex[:6]}{ext}").strip()).name
     safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", raw_name)
-    if not safe_name.lower().endswith(ext):
+    if _is_windows_reserved_name(safe_name):
+        return jsonify({"success": False, "error": f"'{safe_name}' is a reserved Windows device name."}), 400
+    cur_ext = Path(safe_name).suffix.lower()
+    if not cur_ext or (cur_ext not in known_exts and not safe_name.lower().endswith(ext)):
         safe_name += ext
     from config import WORKSPACE_DIR
     dst = backend.security.sandbox.resolve_safe_path(safe_name, default_dir=WORKSPACE_DIR)
+    existed = dst.exists() and dst.is_file()
+    bak = ""
+    if existed:
+        try:
+            from safety.rollback import make_rollback_backup
+            bak = make_rollback_backup(dst)
+        except Exception as bak_exc:
+            logger.debug(f"Rollback backup skipped for '{dst}': {bak_exc}", "SERVER")
+            bak = ""
     dst.parent.mkdir(parents=True, exist_ok=True)
     dst.write_text(code, encoding="utf-8")
+    try:
+        db.log_file_op(
+            "overwrite" if existed else "create",
+            str(dst),
+            backup_path=bak,
+            reversible=(not existed) or bool(bak),
+            detail=f"Saved code snippet {dst.name}",
+        )
+    except Exception as op_exc:
+        logger.debug(f"Could not log file op for '{dst}': {op_exc}", "SERVER")
     return jsonify({"success": True, "file_path": str(dst), "filename": dst.name})
 
 
@@ -1901,10 +2599,13 @@ def api_code_run():
     from safety.security import PermissionLevel
     from tools.code_runner import CodeRunnerTool
 
-    data = request.json or {}
+    data = _json_body()
     code = str(data.get("code") or "")
     if not code.strip():
         return jsonify({"success": False, "error": "No source code provided."}), 400
+    raw_args = data.get("args")
+    if raw_args is not None and not isinstance(raw_args, list):
+        return jsonify({"success": False, "error": "args must be a list."}), 400
     raw_lang = str(data.get("language") or "python").lower().strip()
     lang_map = {"py": "python", "python": "python", "c": "c", "c++": "cpp", "cpp": "cpp", "ps1": "powershell", "powershell": "powershell"}
     lang = lang_map.get(raw_lang, "")
@@ -1914,7 +2615,7 @@ def api_code_run():
     confirmed = bool(data.get("confirmed", False))
     vr = backend.security.validate_tool_call(
         "code_runner",
-        {"language": lang, "code": code, "stdin": data.get("stdin"), "args": data.get("args")},
+        {"language": lang, "code": code, "stdin": data.get("stdin"), "args": raw_args},
     )
     if vr.permission == PermissionLevel.BLOCK or not vr.allowed:
         return jsonify({"success": False, "blocked": True, "error": vr.reason or "Blocked by security policy."}), 403
@@ -1938,12 +2639,13 @@ def api_code_run():
         "code": code,
         "script_name": raw_name,
         "stdin": data.get("stdin"),
-        "args": data.get("args"),
+        "args": raw_args,
     })
     db.log_audit(
         "code_sandbox_run",
         f"{lang} ({raw_name})",
-        "success" if res.success else "error",
+        "medium",
+        "allowed" if res.success else "error",
         res.error or "Executed cleanly",
     )
     return jsonify({
@@ -1962,16 +2664,36 @@ def api_artifacts_prune():
     return jsonify({"success": True, "removed": removed})
 
 
+_SAFE_ARTIFACT_OPEN_EXTS = frozenset({
+    ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt",
+    ".csv", ".txt", ".md", ".rtf", ".png", ".jpg", ".jpeg",
+    ".webp", ".svg", ".gif", ".bmp", ".json",
+})
+_BLOCKED_EXEC_EXTS = frozenset({
+    ".exe", ".bat", ".cmd", ".ps1", ".psm1", ".psd1", ".vbs", ".vbe",
+    ".js", ".jse", ".mjs", ".cjs", ".msi", ".msp", ".scr", ".hta",
+    ".lnk", ".reg", ".com", ".pif", ".py", ".pyw", ".dll", ".sys",
+    ".wsf", ".wsh", ".jar", ".sh", ".html", ".htm",
+})
+
+
 @app.route("/api/artifacts/open", methods=["POST"])
 def api_artifact_open():
-    data = request.json or {}
+    data = _json_body()
     path = Path(str(data.get("file_path") or ""))
+    ext = path.suffix.lower()
+    if ext in _BLOCKED_EXEC_EXTS or ext not in _SAFE_ARTIFACT_OPEN_EXTS:
+        return jsonify({"success": False, "error": f"Opening '{ext or 'unknown'}' files is blocked for security reasons."}), 403
     if not _is_authorized_artifact_path(path):
         return jsonify({"success": False, "error": "Access denied: path is outside authorized directories."}), 403
-    if not path.exists():
+    if not path.is_file():
         return jsonify({"success": False, "error": "File no longer exists on disk."}), 404
     try:
-        os.startfile(str(path))
+        if sys.platform == "win32":
+            os.startfile(str(path))
+        else:
+            opener = "open" if sys.platform == "darwin" else "xdg-open"
+            subprocess.Popen([opener, str(path)], close_fds=True)
         return jsonify({"success": True})
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
@@ -1979,18 +2701,23 @@ def api_artifact_open():
 
 @app.route("/api/artifacts/reveal", methods=["POST"])
 def api_artifact_reveal():
-    data = request.json or {}
+    data = _json_body()
     path = Path(str(data.get("file_path") or ""))
     if not _is_authorized_artifact_path(path):
         return jsonify({"success": False, "error": "Access denied: path is outside authorized directories."}), 403
     if not path.exists():
         return jsonify({"success": False, "error": "File not found."}), 404
     try:
-        flags = lifecycle_manager.create_breakaway_flags(0)
-        try:
-            subprocess.Popen(["explorer", "/select,", str(path)], close_fds=True, creationflags=flags)
-        except OSError:
-            subprocess.Popen(["explorer", "/select,", str(path)], close_fds=True)
+        if sys.platform == "win32":
+            flags = lifecycle_manager.create_breakaway_flags(0)
+            try:
+                subprocess.Popen(["explorer", "/select,", str(path)], close_fds=True, creationflags=flags)
+            except OSError:
+                subprocess.Popen(["explorer", "/select,", str(path)], close_fds=True)
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", str(path)], close_fds=True)
+        else:
+            subprocess.Popen(["xdg-open", str(path.parent)], close_fds=True)
         return jsonify({"success": True})
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
@@ -1998,8 +2725,7 @@ def api_artifact_reveal():
 
 @app.route("/api/artifacts/download/<artifact_id>", methods=["GET"])
 def api_artifact_download(artifact_id: str):
-    items = db.list_artifacts(limit=300)
-    art = next((a for a in items if a["id"] == artifact_id), None)
+    art = _get_artifact_by_id(artifact_id)
     if not art:
         return jsonify({"success": False, "error": "Artifact not found"}), 404
     raw_fp = str(art.get("file_path") or "").strip()
@@ -2015,9 +2741,15 @@ def api_artifact_download(artifact_id: str):
 
 
 def _effective_request_port() -> int:
-    if ":" in str(request.host or ""):
+    host = str(request.host or "").strip()
+    if "]:" in host:
         try:
-            return int(str(request.host).rsplit(":", 1)[1])
+            return int(host.rsplit("]:", 1)[1])
+        except ValueError:
+            pass
+    elif ":" in host and not host.startswith("["):
+        try:
+            return int(host.rsplit(":", 1)[1])
         except ValueError:
             pass
     return int(_SERVER_CTRL.get("port") or SERVER_PORT)
@@ -2147,7 +2879,7 @@ def api_companion_pair_create():
 
     if not is_direct_loopback_request(request):
         return jsonify({"error": "Pairing codes can only be generated locally on the laptop."}), 403
-    data = dict(request.json or {})
+    data = _json_body()
     prefs = db.get_all_prefs()
     if not prefs.get("remote_access_enabled", False):
         prefs = db.update_prefs({"remote_access_enabled": True})
@@ -2162,7 +2894,29 @@ def api_companion_pair_create():
 
     req_base = str(data.get("base_url") or "").strip().rstrip("/")
     if req_base and not _is_loopback_url(req_base):
-        chosen_base = req_base
+        parsed_base = urlparse(req_base)
+        host = (parsed_base.hostname or "").strip().lower()
+        if (
+            parsed_base.scheme not in ("http", "https")
+            or not host
+            or "@" in parsed_base.netloc
+            or parsed_base.query
+            or parsed_base.fragment
+            or any(c.isspace() for c in req_base)
+        ):
+            return jsonify({"success": False, "error": "Invalid companion base_url (must be an http/https origin)."}), 400
+        ts_host = (urlparse(str(ep.get("tailscale_url") or "")).hostname or "").strip().lower()
+        lan_ip = str(ep.get("lan_ip") or "").strip().lower()
+        trusted = (host == lan_ip and bool(lan_ip)) or (host == ts_host and bool(ts_host)) or host.endswith(".ts.net")
+        if not trusted:
+            try:
+                ip_obj = ipaddress.ip_address(host)
+                trusted = bool(ip_obj.is_private or ip_obj.is_link_local)
+            except ValueError:
+                trusted = False
+        if not trusted:
+            return jsonify({"success": False, "error": "Untrusted base_url host (must match LAN IP or Tailscale DNS name)."}), 400
+        chosen_base = f"{parsed_base.scheme}://{parsed_base.netloc}"
     else:
         chosen_base = ep["preferred_base_url"] or f"http://127.0.0.1:{port}"
     ch = companion_auth.create_pairing_challenge(
@@ -2199,7 +2953,7 @@ def api_companion_pair_exchange():
     prefs = db.get_all_prefs()
     if not prefs.get("remote_access_enabled", False):
         return jsonify({"success": False, "error": "Remote companion mode is disabled in laptop Settings."}), 403
-    data = dict(request.json or {})
+    data = _json_body()
     ok, payload, status_code = companion_auth.exchange_pairing_code(
         code=str(data.get("code") or ""),
         client_ip=get_effective_client_ip(request),
@@ -2249,6 +3003,8 @@ def api_companion_devices_revoke_all():
 @app.route("/api/companion/pending", methods=["GET"])
 def api_companion_pending():
     active_task = task_manager.get_active_task()
+    with backend._perm_lock:
+        pending_items = list(backend._pending_permissions.items())
     pending = [
         {
             "id": k,
@@ -2257,7 +3013,7 @@ def api_companion_pending():
             "risk_level": v.get("risk_level", "high"),
             "task_id": v.get("task_id", ""),
         }
-        for k, v in list(backend._pending_permissions.items())
+        for k, v in pending_items
     ]
     return jsonify({
         "is_executing": backend.is_executing,
@@ -2292,27 +3048,37 @@ def api_companion_events():
     def _stream():
         q = backend.subscribe_companion()
         try:
-            yield f"data: {json.dumps({'type': 'connected', 'is_executing': backend.is_executing})}\n\n"
-            while True:
+            yield f"data: {json.dumps({'type': 'connected', 'is_executing': backend.is_executing}, default=str)}\n\n"
+            while not lifecycle_manager.is_shutting_down:
                 try:
-                    evt = q.get(timeout=15.0)
-                    yield f"data: {json.dumps(evt)}\n\n"
+                    evt = q.get(timeout=5.0)
+                    yield f"data: {json.dumps(evt, default=str)}\n\n"
                 except queue.Empty:
+                    if lifecycle_manager.is_shutting_down:
+                        return
                     yield ": keepalive\n\n"
         finally:
             backend.unsubscribe_companion(q)
 
-    return Response(_stream(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache"})
+    return Response(
+        _stream(),
+        mimetype="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.route("/api/artifacts/preview/<artifact_id>", methods=["GET"])
 def api_artifact_preview(artifact_id: str):
-    items = db.list_artifacts(limit=200)
-    art = next((a for a in items if a["id"] == artifact_id), None)
+    art = _get_artifact_by_id(artifact_id)
     if not art:
         return jsonify({"success": False, "error": "Artifact not found"}), 404
-    p = Path(art["file_path"])
-    if not p.exists():
+    raw_fp = str(art.get("file_path") or "").strip()
+    if ".." in Path(raw_fp).parts:
+        return jsonify({"success": False, "error": "Access denied: invalid artifact path"}), 403
+    p = Path(raw_fp)
+    if not _is_authorized_artifact_path(p):
+        return jsonify({"success": False, "error": "Access denied: outside authorized directories"}), 403
+    if not p.is_file():
         return jsonify({"success": False, "error": "File missing on disk"}), 404
 
     ext = p.suffix.lower()
@@ -2337,9 +3103,12 @@ def api_artifact_preview(artifact_id: str):
             return jsonify({"success": True, "kind": "text", "content": "\n\n".join(slides)})
         if ext == ".xlsx":
             import openpyxl
-            wb = openpyxl.load_workbook(str(p), data_only=False)
-            ws = wb.active
-            rows = [" | ".join(str(c if c is not None else "") for c in r) for r in ws.iter_rows(max_row=40, values_only=True)]
+            wb = openpyxl.load_workbook(str(p), read_only=True, data_only=False)
+            try:
+                ws = wb.active
+                rows = [" | ".join(str(c if c is not None else "") for c in r) for r in ws.iter_rows(max_row=40, values_only=True)] if ws is not None else []
+            finally:
+                wb.close()
             return jsonify({"success": True, "kind": "text", "content": "\n".join(rows)})
         if ext == ".pdf":
             import pypdf
@@ -2376,7 +3145,7 @@ def api_models_unload():
 
 @app.route("/api/models/pull", methods=["POST"])
 def api_models_pull():
-    data = request.json or {}
+    data = _json_body()
     model = str(data.get("model") or "").strip()
     if not model:
         return jsonify({"success": False, "error": "Model name required"}), 400
@@ -2387,10 +3156,13 @@ def api_models_pull():
 
 @app.route("/api/models/delete", methods=["POST"])
 def api_models_delete():
-    data = request.json or {}
+    data = _json_body()
     model = str(data.get("model") or "").strip()
     if not model:
         return jsonify({"success": False, "error": "Model name required"}), 400
+    with backend._exec_lock:
+        if backend.is_executing:
+            return jsonify({"success": False, "error": "Cannot delete a model while a task is actively running."}), 409
     _, active = backend.inference.get_preferred_info()
     if model == active:
         return jsonify({"success": False, "error": "Cannot delete the currently active primary model."}), 400
@@ -2403,10 +3175,10 @@ def api_models_delete():
 def api_test_connection():
     if backend.is_executing:
         return jsonify({"success": False, "error": "Inference busy with active task. Wait or stop first."}), 409
-    data = request.json or {}
+    data = _json_body()
     model = str(data.get("model") or backend.inference.get_preferred_info()[1]).strip()
     if not backend.inference.is_online(force_refresh=True):
-        backend._ensure_ollama_running()
+        backend._ensure_ollama_running(start_if_needed=True)
     client = OllamaClient("ollama", model)
     client.initialize()
     t0 = time.perf_counter()
@@ -2442,12 +3214,49 @@ def api_get_settings():
     prefs.setdefault("control_mode", "isolated")
     prefs.setdefault("in_app_control_hud", True)
     prefs.setdefault("desktop_hud_enabled", True)
+    prefs.setdefault("web_search_enabled", False)
+    prefs.setdefault("web_search_images", True)
     return jsonify(prefs)
 
 
 @app.route("/api/settings", methods=["POST"])
 def api_update_settings():
-    data = dict(request.json or {})
+    raw_bytes = request.get_data(cache=True) or b""
+    if raw_bytes.strip():
+        try:
+            parsed_body = json.loads(raw_bytes.decode("utf-8"))
+        except Exception as exc:
+            logger.debug(f"Rejected invalid JSON on /api/settings: {exc}", "SERVER")
+            return jsonify({"success": False, "error": "Invalid JSON body."}), 400
+        if not isinstance(parsed_body, dict):
+            return jsonify({"success": False, "error": "Settings payload must be a JSON object."}), 400
+        raw_data = dict(parsed_body)
+    else:
+        raw_data = dict(_json_body())
+    secret_changed = False
+    for secret_key in ("remote_token", "pexels_api_key", "unsplash_api_key"):
+        if secret_key in raw_data:
+            raw_val = raw_data.pop(secret_key)
+            val = "" if raw_val is None else str(raw_val).strip()
+            if val:
+                db.set_secret(secret_key, val)
+            else:
+                db.delete_secret(secret_key)
+            secret_changed = True
+    if raw_data.pop("clear_remote_token", False):
+        db.delete_secret("remote_token")
+        secret_changed = True
+    generated_token = ""
+    if raw_data.pop("generate_remote_token", False):
+        generated_token = secrets.token_urlsafe(24)
+        db.set_secret("remote_token", generated_token)
+        secret_changed = True
+
+    unknown_keys = sorted(k for k in raw_data.keys() if k not in _ALLOWED_PREF_KEYS)
+    data = {k: v for k, v in raw_data.items() if k in _ALLOWED_PREF_KEYS}
+    if unknown_keys and not data and not secret_changed:
+        return jsonify({"success": False, "error": f"Unsupported setting key(s): {', '.join(unknown_keys)}"}), 400
+
     if "keep_ollama_running" in data and "stop_ollama_on_exit" not in data:
         data["stop_ollama_on_exit"] = not bool(data["keep_ollama_running"])
     elif "stop_ollama_on_exit" in data and "keep_ollama_running" not in data:
@@ -2459,17 +3268,8 @@ def api_update_settings():
         if not clean_cdp:
             return jsonify({"success": False, "error": "browser_cdp_url must point strictly to localhost/127.0.0.1."}), 400
         data["browser_cdp_url"] = clean_cdp
-    for secret_key in ("remote_token", "pexels_api_key", "unsplash_api_key"):
-        if secret_key in data:
-            val = str(data.pop(secret_key) or "").strip()
-            if val:
-                db.set_secret(secret_key, val)
-    if data.pop("generate_remote_token", False):
-        new_tok = secrets.token_urlsafe(24)
-        db.set_secret("remote_token", new_tok)
-        updated = db.update_prefs(data) if data else db.get_all_prefs()
-        return jsonify({"success": True, "settings": updated, "generated_token": new_tok})
-    updated = db.update_prefs(data)
+
+    updated = db.update_prefs(data) if data else db.get_all_prefs()
     if data.get("model"):
         backend.inference.set_preferred("ollama", str(data["model"]).strip())
     if data.get("performance_profile") or "auto_adapt_profile" in data:
@@ -2478,7 +3278,6 @@ def api_update_settings():
             auto_adapt=bool(updated.get("auto_adapt_profile", True)),
         )
     if "global_hotkey_enabled" in data or "global_hotkey" in data:
-        from core.ambient_hotkey import validate_hotkey_config
         hk_res = backend.hotkey_mgr.apply_config(
             bool(updated.get("global_hotkey_enabled", False)),
             str(updated.get("global_hotkey", "Alt+Space")),
@@ -2504,7 +3303,12 @@ def api_update_settings():
             ).start()
     if "remote_access_enabled" in data or "companion_mode" in data or "companion_same_network" in data:
         _sync_server_listener_binding()
-    return jsonify({"success": True, "settings": updated})
+    resp_body: dict[str, Any] = {"success": True, "settings": updated}
+    if generated_token:
+        resp_body["generated_token"] = generated_token
+    if unknown_keys:
+        resp_body["ignored_keys"] = unknown_keys
+    return jsonify(resp_body)
 
 
 @app.route("/api/storage", methods=["GET"])
@@ -2524,11 +3328,28 @@ def api_storage():
 
 @app.route("/api/storage/cleanup", methods=["POST"])
 def api_storage_cleanup():
-    data = request.json or {}
+    data = _json_body()
     dry_run = bool(data.get("dry_run", True))
-    targets = data.get("targets") or ["temp", "cache", "screenshots", "browser_cache", "pycache"]
+    raw_targets = data.get("targets")
+    if raw_targets is not None and not isinstance(raw_targets, list):
+        return jsonify({"success": False, "error": "targets must be a list."}), 400
+    targets = raw_targets if raw_targets is not None else ["temp", "cache", "screenshots", "browser_cache", "pycache"]
+
+    skip_walk_dirs = {".venv", "dist", "build", ".git", "node_modules"}
+    pycache_dirs: list[tuple[Path, str]] = []
+    if "pycache" in targets:
+        try:
+            for root_str, dirnames, _ in os.walk(PROJECT_DIR):
+                dirnames[:] = [d for d in dirnames if d not in skip_walk_dirs]
+                if "__pycache__" in dirnames:
+                    pc_path = Path(root_str) / "__pycache__"
+                    pycache_dirs.append((pc_path, "Python compiled bytecode cache"))
+                    dirnames.remove("__pycache__")
+        except OSError:
+            pass
 
     candidates: list[dict[str, Any]] = []
+    failed_count = 0
     target_dirs: dict[str, list[tuple[Path, str]]] = {
         "temp": [(TEMP_DIR, "Temporary scratch files")],
         "screenshots": [(SCREENSHOT_TEMP_DIR, "Temporary screenshots")],
@@ -2540,47 +3361,66 @@ def api_storage_cleanup():
             (BROWSER_PROFILE_DIR / "GrShaderCache", "Chromium shader cache"),
             (BROWSER_PROFILE_DIR / "ShaderCache", "Chromium shader cache"),
         ],
-        "pycache": [
-            (pc, "Python compiled bytecode cache")
-            for pc in PROJECT_DIR.rglob("__pycache__")
-            if ".venv" not in pc.parts and "dist" not in pc.parts
-        ],
+        "pycache": pycache_dirs,
         "stale_builds": [(PROJECT_DIR / "build", "Intermediate PyInstaller build cache")],
     }
     now = time.time()
     try:
         protected_paths = db.get_referenced_attachment_paths()
-    except Exception:
+    except Exception as prot_exc:
+        logger.debug(f"Could not load protected attachment paths for cleanup: {prot_exc}", "SERVER")
         protected_paths = set()
     for t in targets:
+        if not isinstance(t, str):
+            continue
         for d, reason in target_dirs.get(t, []):
             if not d or not d.exists():
                 continue
-            for p in list(d.rglob("*")):
-                if p.is_file():
+            try:
+                walk_entries = list(os.walk(d, topdown=False))
+            except OSError:
+                continue
+            for root_str, dirnames, filenames in walk_entries:
+                root_p = Path(root_str)
+                for fname in filenames:
+                    p = root_p / fname
                     try:
                         if str(p.resolve()).lower() in protected_paths:
                             continue
-                    except Exception:
-                        pass
-                    if backend.is_executing and "uploads" in p.parts and (now - p.stat().st_mtime) < 1800:
-                        continue
-                    sz = p.stat().st_size
-                    candidates.append({"path": str(p), "size_bytes": sz, "category": t, "reason": reason})
-                    if not dry_run:
-                        p.unlink(missing_ok=True)
-            if not dry_run:
-                for sub in sorted((x for x in d.rglob("*") if x.is_dir()), reverse=True):
-                    try:
-                        sub.rmdir()
                     except OSError:
                         pass
+                    try:
+                        st = p.stat()
+                    except OSError:
+                        continue
+                    if backend.is_executing and "uploads" in p.parts and (now - st.st_mtime) < 1800:
+                        continue
+                    sz = st.st_size
+                    if dry_run:
+                        candidates.append({"path": str(p), "size_bytes": sz, "category": t, "reason": reason})
+                    else:
+                        try:
+                            p.unlink(missing_ok=True)
+                            if not p.exists():
+                                candidates.append({"path": str(p), "size_bytes": sz, "category": t, "reason": reason})
+                            else:
+                                failed_count += 1
+                        except OSError as exc:
+                            failed_count += 1
+                            logger.debug(f"Cleanup skipped locked file '{p}': {exc}", "SERVER")
+                if not dry_run:
+                    for dn in dirnames:
+                        try:
+                            (root_p / dn).rmdir()
+                        except OSError:
+                            pass
 
     total_bytes = sum(c["size_bytes"] for c in candidates)
     return jsonify({
         "success": True,
         "dry_run": dry_run,
         "files_affected": len(candidates),
+        "failed_count": failed_count,
         "reclaimed_mb": round(total_bytes / (1024 * 1024), 2),
         "preview": candidates[:50],
     })
@@ -2597,7 +3437,7 @@ def api_memory_list():
 
 @app.route("/api/memory", methods=["POST"])
 def api_memory_add():
-    data = request.json or {}
+    data = _json_body()
     key = str(data.get("key") or "").strip()
     content = str(data.get("content") or "").strip()
     cat = str(data.get("category") or "fact").strip()
@@ -2612,7 +3452,7 @@ def api_memory_item(memory_id: int):
     if request.method == "DELETE":
         ok = db.delete_memory(memory_id)
         return jsonify({"success": ok}), (200 if ok else 404)
-    data = request.json or {}
+    data = _json_body()
     key = str(data.get("key") or "").strip()
     content = str(data.get("content") or "").strip()
     cat = str(data.get("category") or "fact").strip()
@@ -2624,12 +3464,29 @@ def api_memory_item(memory_id: int):
 
 @app.route("/api/memory/export", methods=["GET"])
 def api_memory_export():
+    full = str(request.args.get("full", "")).strip().lower() in ("1", "true", "yes")
+    if full:
+        fn = getattr(db, "export_full_workspace_bundle", None)
+        if callable(fn):
+            return jsonify(fn())
+    return jsonify(db.export_memory_bundle())
+
+
+@app.route("/api/workspace/export", methods=["GET"])
+def api_workspace_export():
+    fn = getattr(db, "export_full_workspace_bundle", None)
+    if callable(fn):
+        return jsonify(fn())
     return jsonify(db.export_memory_bundle())
 
 
 @app.route("/api/memory/clear", methods=["POST"])
 def api_memory_clear():
     db.clear_all_memories()
+    try:
+        db.log_audit("MEMORY", "memory_clear", "medium", "CLEARED", "All saved memories cleared via /api/memory/clear (export backup recommended before clearing).")
+    except Exception as aud_exc:
+        logger.debug(f"Could not write memory_clear audit entry: {aud_exc}", "SERVER")
     return jsonify({"success": True})
 
 
@@ -2637,7 +3494,7 @@ def api_memory_clear():
 def api_workflows():
     if request.method == "GET":
         return jsonify({"workflows": db.list_workflows()})
-    data = request.json or {}
+    data = _json_body()
     name = str(data.get("name") or "").strip()
     desc = str(data.get("description") or "").strip()
     cmd = str(data.get("command_template") or "").strip()
@@ -2669,11 +3526,14 @@ def api_workflow_prepare_run(wf_id: str):
     wf = wfs.get(wf_id)
     if not wf:
         return jsonify({"success": False, "error": "Workflow not found"}), 404
-    data = request.json or {}
+    data = _json_body()
     params = data.get("params") if isinstance(data.get("params"), dict) else {}
     cmd = str(wf.get("command_template") or "")
-    for k, v in params.items():
-        cmd = cmd.replace("{" + str(k) + "}", str(v))
+    if params:
+        str_params = {str(k): str(v) for k, v in params.items()}
+        keys_sorted = sorted(str_params.keys(), key=len, reverse=True)
+        pattern = re.compile("|".join(re.escape("{" + k + "}") for k in keys_sorted))
+        cmd = pattern.sub(lambda m: str_params[m.group(0)[1:-1]], cmd)
     return jsonify({"success": True, "workflow": wf, "command": cmd})
 
 
@@ -2712,20 +3572,31 @@ def api_voice_status():
 
 @app.route("/api/voice/record/start", methods=["POST"])
 def api_voice_record_start():
-    data = request.json or {}
-    dev = data.get("device_index")
-    if dev is None or dev == "":
-        saved_dev = db.get_pref("voice_mic_device", "")
-        dev = int(saved_dev) if str(saved_dev).strip().lstrip("-").isdigit() else None
+    data = _json_body()
+    raw_dev = data.get("device_index")
+    if raw_dev is None or (isinstance(raw_dev, str) and not raw_dev.strip()):
+        saved_dev = str(db.get_pref("voice_mic_device", "") or "").strip()
+        if not saved_dev:
+            dev = None
+        else:
+            dev, dev_err = _safe_int(saved_dev, default=0, min_val=0, field="voice_mic_device")
+            if dev_err:
+                return jsonify({"success": False, "error": dev_err}), 400
     else:
-        dev = int(dev)
+        dev, dev_err = _safe_int(raw_dev, default=0, min_val=0, field="device_index")
+        if dev_err:
+            return jsonify({"success": False, "error": dev_err}), 400
+    if dev is not None:
+        mics = voice_manager.list_microphones()
+        if mics and not any(int(m.get("index", -1)) == dev for m in mics):
+            return jsonify({"success": False, "error": f"Microphone device index {dev} is out of range or has no input channels."}), 400
     ok, msg = voice_manager.start_recording(device_index=dev)
     return jsonify({"success": ok, "message": msg}), (200 if ok else 400)
 
 
 @app.route("/api/voice/record/stop", methods=["POST"])
 def api_voice_record_stop():
-    data = request.json or {}
+    data = _json_body()
     ok, text = voice_manager.stop_and_transcribe(language=str(data.get("language") or "auto"))
     return jsonify({"success": ok, "text": text if ok else "", "error": "" if ok else text}), (200 if ok else 400)
 
@@ -2735,14 +3606,17 @@ def api_voice_transcribe():
     audio = request.files.get("audio")
     if not audio:
         return jsonify({"success": False, "error": "No audio file provided."}), 400
+    raw_audio = audio.read(_MAX_VOICE_UPLOAD_BYTES + 1)
+    if len(raw_audio) > _MAX_VOICE_UPLOAD_BYTES:
+        return jsonify({"success": False, "error": "Audio upload exceeds 25 MB limit."}), 413
     suffix = Path(audio.filename or "audio.webm").suffix or ".webm"
-    ok, text = voice_manager.transcribe_audio_bytes(audio.read(), suffix=suffix, language=request.form.get("language", "auto"))
+    ok, text = voice_manager.transcribe_audio_bytes(raw_audio, suffix=suffix, language=request.form.get("language", "auto"))
     return jsonify({"success": ok, "text": text if ok else "", "error": "" if ok else text}), (200 if ok else 400)
 
 
 @app.route("/api/voice/speak", methods=["POST"])
 def api_voice_speak():
-    data = request.json or {}
+    data = _json_body()
     voice_manager.speak(str(data.get("text") or ""), rate=data.get("rate"))
     return jsonify({"success": True})
 
@@ -2779,7 +3653,7 @@ def api_packs():
 
 @app.route("/api/packs/install", methods=["POST"])
 def api_pack_install():
-    data = request.json or {}
+    data = _json_body()
     pack_id = str(data.get("id") or "")
     try:
         if pack_id == "voice-stt-base":
@@ -2790,6 +3664,21 @@ def api_pack_install():
         if pack_id == "voice-tts-piper":
             if lifecycle_manager.is_shutting_down:
                 return jsonify({"success": False, "error": "ARIA is shutting down."}), 503
+            if IS_FROZEN:
+                try:
+                    import piper.download_voices as _piper_dl
+                    if hasattr(_piper_dl, "download_voice"):
+                        _piper_dl.download_voice("en_US-lessac-medium", VOICE_MODELS_DIR)
+                        return jsonify({"success": True, "message": "Piper voice pack installed."})
+                except Exception:
+                    pass
+                return jsonify({
+                    "success": False,
+                    "error": (
+                        "Automatic Piper voice download is unavailable in the packaged desktop app. "
+                        f"Place the voice .onnx and .onnx.json files directly inside {VOICE_MODELS_DIR} to enable neural voice playback, or use Windows built-in speech."
+                    ),
+                }), 400
             flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
             proc = subprocess.Popen(
                 [sys.executable, "-m", "piper.download_voices", "en_US-lessac-medium", "--data-dir", str(VOICE_MODELS_DIR)],
@@ -2803,6 +3692,14 @@ def api_pack_install():
                 stdout, stderr = proc.communicate(timeout=180)
                 if proc.returncode != 0:
                     raise RuntimeError(stderr or stdout or f"Piper install exited with {proc.returncode}")
+            except subprocess.TimeoutExpired:
+                logger.warning("Piper pack installation timed out; killing pip/downloader process.", "SERVER")
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+                except Exception as kill_exc:
+                    logger.debug(f"Failed killing timed-out Piper installer: {kill_exc}", "SERVER")
+                return jsonify({"success": False, "error": "Piper voice pack installation timed out."}), 504
             finally:
                 lifecycle_manager.unregister_process(proc)
             return jsonify({"success": True, "message": "Piper voice pack installed."})
@@ -2813,7 +3710,7 @@ def api_pack_install():
 
 @app.route("/api/packs/remove", methods=["POST"])
 def api_pack_remove():
-    data = request.json or {}
+    data = _json_body()
     pack_id = str(data.get("id") or "")
     if pack_id == "voice-stt-base":
         voice_manager.shutdown()
@@ -2898,13 +3795,10 @@ def _index_vault_folder(folder_id: str, folder_path: str) -> dict[str, Any]:
 
 def _atelier_file_backup(p: Path) -> str:
     try:
+        from safety.rollback import make_rollback_backup
         if not p.exists() or not p.is_file() or p.stat().st_size > 2 * 1024 * 1024:
             return ""
-        bak_dir = APP_DATA_DIR / "undo_backups"
-        bak_dir.mkdir(parents=True, exist_ok=True)
-        bak = bak_dir / f"{uuid.uuid4().hex[:12]}_{p.name}"
-        shutil.copy2(p, bak)
-        return str(bak)
+        return make_rollback_backup(p)
     except Exception:
         return ""
 
@@ -2914,7 +3808,7 @@ def api_conversation_meta(conv_id: str):
     conv = db.get_conversation(conv_id)
     if not conv:
         return jsonify({"success": False, "error": "Conversation not found"}), 404
-    data = request.json or {}
+    data = _json_body()
     updates: dict[str, Any] = {}
     if "pinned" in data:
         updates["pinned"] = bool(data.get("pinned"))
@@ -2939,10 +3833,9 @@ def api_conversation_branch(conv_id: str):
     conv = db.get_conversation(conv_id)
     if not conv:
         return jsonify({"success": False, "error": "Conversation not found"}), 404
-    data = request.json or {}
-    try:
-        message_id = int(data.get("message_id") or 0)
-    except (TypeError, ValueError):
+    data = _json_body()
+    message_id, mid_err = _safe_int(data.get("message_id", 0), default=0, min_val=0, field="message_id")
+    if mid_err:
         return jsonify({"success": False, "error": "Valid message_id is required."}), 400
     confirmed = bool(data.get("confirmed", False))
 
@@ -2981,7 +3874,7 @@ def api_projects():
             "projects": db.list_projects(include_archived=include_archived),
             "active_project_id": db.get_pref("active_project_id", ""),
         })
-    data = request.json or {}
+    data = _json_body()
     name = str(data.get("name") or "").strip()
     if not name:
         return jsonify({"success": False, "error": "Project name is required."}), 400
@@ -2999,11 +3892,15 @@ def api_projects():
 @app.route("/api/projects/<project_id>", methods=["PATCH", "DELETE"])
 def api_project_detail(project_id: str):
     if request.method == "DELETE":
+        ok = db.delete_project(project_id)
+        if not ok:
+            return jsonify({"success": False, "error": "Project not found."}), 404
         if db.get_pref("active_project_id", "") == project_id:
             db.set_pref("active_project_id", "")
-        ok = db.delete_project(project_id)
-        return jsonify({"success": ok})
-    data = request.json or {}
+        return jsonify({"success": True})
+    if not db.get_project(project_id):
+        return jsonify({"success": False, "error": "Project not found."}), 404
+    data = _json_body()
     if data.get("activate") is True:
         db.set_pref("active_project_id", project_id)
     elif data.get("activate") is False and db.get_pref("active_project_id", "") == project_id:
@@ -3019,7 +3916,7 @@ def api_project_detail(project_id: str):
 
 @app.route("/api/projects/active", methods=["POST"])
 def api_project_active():
-    data = request.json or {}
+    data = _json_body()
     pid = str(data.get("project_id") or "").strip()
     if pid and not db.get_project(pid):
         return jsonify({"success": False, "error": "Project not found."}), 404
@@ -3034,16 +3931,19 @@ def api_bookmarks():
         kind = request.args.get("kind", "").strip()
         project_id = request.args.get("project_id", "").strip()
         return jsonify({"bookmarks": db.list_bookmarks(query=q, kind=kind, project_id=project_id)})
-    data = request.json or {}
+    data = _json_body()
     title = str(data.get("title") or "").strip() or "Saved Item"
     content = str(data.get("content") or "")
+    msg_id, mid_err = _safe_int(data.get("message_id", 0), default=0, min_val=0, field="message_id")
+    if mid_err:
+        return jsonify({"success": False, "error": mid_err}), 400
     bm = db.add_bookmark(
         title=title,
         content=content,
         kind=str(data.get("kind") or "answer"),
-        payload=data.get("payload") or {},
+        payload=data.get("payload") if isinstance(data.get("payload"), dict) else {},
         conversation_id=str(data.get("conversation_id") or ""),
-        message_id=int(data.get("message_id") or 0),
+        message_id=msg_id,
         project_id=str(data.get("project_id") or ""),
         tags=str(data.get("tags") or ""),
     )
@@ -3052,7 +3952,8 @@ def api_bookmarks():
 
 @app.route("/api/bookmarks/<bookmark_id>", methods=["DELETE"])
 def api_bookmark_delete(bookmark_id: str):
-    return jsonify({"success": db.delete_bookmark(bookmark_id)})
+    ok = db.delete_bookmark(bookmark_id)
+    return jsonify({"success": ok}), (200 if ok else 404)
 
 
 def _resolve_studio_path(raw_path: str) -> Path:
@@ -3087,7 +3988,7 @@ def api_artifact_read_text():
 
 @app.route("/api/artifacts/save_text", methods=["POST"])
 def api_artifact_save_text():
-    data = request.json or {}
+    data = _json_body()
     raw_path = str(data.get("path") or "").strip()
     content = str(data.get("content") or "")
     if not raw_path:
@@ -3116,14 +4017,22 @@ def api_artifact_save_text():
 @app.route("/api/studio/revise_selection", methods=["POST"])
 def api_studio_revise_selection():
     """Surgically revise ONLY a selected excerpt in Studio or a targeted slide/section on disk."""
-    data = request.json or {}
+    from safety.security import PermissionLevel
+
+    data = _json_body()
     selection = str(data.get("selection") or "")
     instruction = str(data.get("instruction") or "").strip()
     before_ctx = str(data.get("before_context") or "")[-600:]
     after_ctx = str(data.get("after_context") or "")[:600]
     raw_path = str(data.get("file_path") or "").strip()
-    slide_num = data.get("slide_number")
+    raw_slide_num = data.get("slide_number")
+    slide_num: int | None = None
+    if raw_slide_num is not None and str(raw_slide_num).strip() != "":
+        slide_num, sn_err = _safe_int(raw_slide_num, default=1, min_val=1, field="slide_number")
+        if sn_err:
+            return jsonify({"success": False, "error": sn_err}), 400
     section_title = str(data.get("section_title") or "").strip()
+    confirmed = bool(data.get("confirmed", False))
 
     if not instruction:
         return jsonify({"success": False, "error": "Revision instruction is required."}), 400
@@ -3132,48 +4041,91 @@ def api_studio_revise_selection():
 
     # Targeted binary Office surgical edits when slide_number or section_title specified
     if raw_path and raw_path.lower().endswith(".pptx") and slide_num:
-        from tools.office_suite import OfficeSuiteTool
-        suite = OfficeSuiteTool(backend.security.sandbox)
-        r = suite.execute({
+        tool_params = {
             "doc_type": "pptx",
             "filename": raw_path,
             "mode": "modify_slide",
-            "slide_number": int(slide_num),
+            "slide_number": slide_num,
             "title": str(data.get("title") or f"Slide {slide_num}"),
             "content": selection.strip() or instruction,
-        })
-        return jsonify({"success": bool(r.success), "output": r.output, "error": r.error, "data": r.data or {}})
-
-    if raw_path and raw_path.lower().endswith(".docx") and section_title:
+        }
+        vr = backend.security.validate_tool_call("office_suite", tool_params)
+        if vr.permission == PermissionLevel.BLOCK or not vr.allowed:
+            return jsonify({"success": False, "blocked": True, "error": vr.reason or "Blocked by security policy."}), 403
+        if vr.permission == PermissionLevel.ASK and not confirmed:
+            if task_manager.get_active_task() is not None or backend._companion_subs:
+                approved = backend._ask_permission_web("Modify Presentation Slide", vr.reason or f"Modify slide {slide_num} in {Path(raw_path).name}?", vr.risk_level)
+                if not approved:
+                    return jsonify({"success": False, "error": "Slide modification denied by user."}), 403
+            else:
+                return jsonify({
+                    "success": False,
+                    "requires_approval": True,
+                    "reason": vr.reason or f"Confirm modifying slide {slide_num} in {Path(raw_path).name}.",
+                    "risk_level": vr.risk_level,
+                }), 403
         from tools.office_suite import OfficeSuiteTool
         suite = OfficeSuiteTool(backend.security.sandbox)
-        r = suite.execute({
+        r = suite.execute(tool_params)
+        out_text = str(r.output or "")
+        return jsonify({"success": bool(r.success), "output": out_text, "revised_text": out_text, "error": r.error, "data": r.data or {}}), (200 if r.success else 500)
+
+    if raw_path and raw_path.lower().endswith(".docx") and section_title:
+        tool_params = {
             "doc_type": "docx",
             "filename": raw_path,
             "mode": "modify_section",
             "section_title": section_title,
             "content": selection.strip() or instruction,
-        })
-        return jsonify({"success": bool(r.success), "output": r.output, "error": r.error, "data": r.data or {}})
+        }
+        vr = backend.security.validate_tool_call("office_suite", tool_params)
+        if vr.permission == PermissionLevel.BLOCK or not vr.allowed:
+            return jsonify({"success": False, "blocked": True, "error": vr.reason or "Blocked by security policy."}), 403
+        if vr.permission == PermissionLevel.ASK and not confirmed:
+            if task_manager.get_active_task() is not None or backend._companion_subs:
+                approved = backend._ask_permission_web("Modify Document Section", vr.reason or f"Modify section '{section_title}' in {Path(raw_path).name}?", vr.risk_level)
+                if not approved:
+                    return jsonify({"success": False, "error": "Document modification denied by user."}), 403
+            else:
+                return jsonify({
+                    "success": False,
+                    "requires_approval": True,
+                    "reason": vr.reason or f"Confirm modifying section '{section_title}' in {Path(raw_path).name}.",
+                    "risk_level": vr.risk_level,
+                }), 403
+        from tools.office_suite import OfficeSuiteTool
+        suite = OfficeSuiteTool(backend.security.sandbox)
+        r = suite.execute(tool_params)
+        out_text = str(r.output or "")
+        return jsonify({"success": bool(r.success), "output": out_text, "revised_text": out_text, "error": r.error, "data": r.data or {}}), (200 if r.success else 500)
 
-    sys_p = (
-        "You perform surgical in-place text/code/equation edits. Return ONLY the replacement text for the highlighted selection, "
-        "preserving indentation, Markdown/LaTeX delimiters, and surrounding voice cleanly without repeating context or adding preambles."
-    )
-    prompt = (
-        f"INSTRUCTION: {instruction}\n\n"
-        + (f"PRECEDING CONTEXT (do not output):\n{before_ctx}\n\n" if before_ctx else "")
-        + f"HIGHLIGHTED SELECTION TO REPLACE:\n<<<\n{selection}\n>>>\n\n"
-        + (f"FOLLOWING CONTEXT (do not output):\n{after_ctx}\n\n" if after_ctx else "")
-        + "Return ONLY the revised replacement for HIGHLIGHTED SELECTION."
-    )
-    resp = backend.inference.chat(
-        messages=[{"role": "user", "content": prompt}],
-        system_prompt=sys_p,
-        max_tokens=max(250, min(1400, len(selection) // 2 + 400)),
-        think=False,
-        requested_mode="quick",
-    )
+    with backend._exec_lock:
+        if backend.is_executing:
+            return jsonify({"success": False, "error": "Inference busy with active task. Wait or stop it first."}), 409
+        backend.is_executing = True
+
+    try:
+        sys_p = (
+            "You perform surgical in-place text/code/equation edits. Return ONLY the replacement text for the highlighted selection, "
+            "preserving indentation, Markdown/LaTeX delimiters, and surrounding voice cleanly without repeating context or adding preambles."
+        )
+        prompt = (
+            f"INSTRUCTION: {instruction}\n\n"
+            + (f"PRECEDING CONTEXT (do not output):\n{before_ctx}\n\n" if before_ctx else "")
+            + f"HIGHLIGHTED SELECTION TO REPLACE:\n<<<\n{selection}\n>>>\n\n"
+            + (f"FOLLOWING CONTEXT (do not output):\n{after_ctx}\n\n" if after_ctx else "")
+            + "Return ONLY the revised replacement for HIGHLIGHTED SELECTION."
+        )
+        resp = backend.inference.chat(
+            messages=[{"role": "user", "content": prompt}],
+            system_prompt=sys_p,
+            max_tokens=max(250, min(1400, len(selection) // 2 + 400)),
+            think=False,
+            requested_mode="quick",
+        )
+    finally:
+        with backend._exec_lock:
+            backend.is_executing = False
     if not resp.success:
         return jsonify({"success": False, "error": resp.error or "Surgical revision inference failed."}), 502
     revised = str(resp.text or "")
@@ -3193,7 +4145,7 @@ def api_vault_folders():
     if request.method == "GET":
         pid = request.args.get("project_id", "").strip()
         return jsonify({"folders": db.list_vault_folders(project_id=pid)})
-    data = request.json or {}
+    data = _json_body()
     raw_path = str(data.get("folder_path") or "").strip()
     label = str(data.get("label") or "").strip()
     pid = str(data.get("project_id") or "").strip()
@@ -3207,6 +4159,8 @@ def api_vault_folders():
     stats = index_workspace_folder(folder["id"], str(p), db)
     folders = db.list_vault_folders(project_id=pid)
     updated = next((f for f in folders if f["id"] == folder["id"]), folder)
+    if stats.get("error"):
+        return jsonify({"success": False, "error": stats["error"], "folder": updated, "stats": stats}), 400
     return jsonify({"success": True, "folder": updated, "stats": stats})
 
 
@@ -3219,22 +4173,33 @@ def api_vault_reindex(folder_id: str):
     if not f:
         return jsonify({"success": False, "error": "Vault folder not found."}), 404
     stats = index_workspace_folder(folder_id, f["folder_path"], db)
-    return jsonify({"success": not stats.get("error"), "stats": stats})
+    if stats.get("error"):
+        return jsonify({"success": False, "error": stats["error"], "stats": stats}), 400
+    return jsonify({"success": True, "stats": stats})
 
 
 @app.route("/api/vault/folders/<folder_id>", methods=["DELETE"])
 def api_vault_delete(folder_id: str):
-    return jsonify({"success": db.remove_vault_folder(folder_id)})
+    ok = db.remove_vault_folder(folder_id)
+    return jsonify({"success": ok}), (200 if ok else 404)
 
 
 @app.route("/api/vault/search", methods=["GET"])
 def api_vault_search():
     from core.workspace_rag import retrieve_workspace_passages
+    from safety.companion_auth import is_direct_loopback_request
 
     q = request.args.get("q", "").strip()
     pid = request.args.get("project_id", "").strip()
     fid = request.args.get("folder_id", "").strip()
-    rag = retrieve_workspace_passages(q, db, project_id=pid, folder_id=fid, top_k=10)
+    rag = retrieve_workspace_passages(
+        q,
+        db,
+        project_id=pid,
+        folder_id=fid,
+        top_k=10,
+        allow_global=is_direct_loopback_request(request),
+    )
     return jsonify({"results": rag["hits"], "citations": rag["citations"]})
 
 
@@ -3244,7 +4209,7 @@ def api_vault_search():
 def api_chat_dry_run():
     from core.task_queue import build_dry_run_preview
 
-    data = request.json or {}
+    data = _json_body()
     cmd = str(data.get("command") or "").strip()
     if not cmd:
         return jsonify({"success": False, "error": "command is required"}), 400
@@ -3256,15 +4221,37 @@ def api_chat_dry_run():
 def api_queue():
     if request.method == "GET":
         return jsonify({"items": db.list_queued_tasks()})
-    data = request.json or {}
+    data = _json_body()
     cmd = str(data.get("command") or "").strip()
     if not cmd:
         return jsonify({"success": False, "error": "command is required"}), 400
+    raw_atts = data.get("attachments")
+    if raw_atts is not None and not isinstance(raw_atts, list):
+        return jsonify({"success": False, "error": "attachments must be a list."}), 400
+    raw_vids = data.get("vault_doc_ids")
+    if raw_vids is not None and not isinstance(raw_vids, list):
+        return jsonify({"success": False, "error": "vault_doc_ids must be a list."}), 400
+    companion_info = getattr(g, "companion_auth", None)
+    origin_info = (
+        {
+            "origin": "companion",
+            "device_id": str((companion_info or {}).get("device_id") or (companion_info or {}).get("device", {}).get("id") or ""),
+        }
+        if companion_info
+        else {"origin": "laptop", "device_id": ""}
+    )
+    q_payload = {
+        "attachments": raw_atts or [],
+        "vault_doc_ids": [str(x).strip() for x in (raw_vids or []) if str(x).strip()],
+        "include_project_context": bool(data.get("include_project_context", False)),
+        "origin_info": origin_info,
+    }
     rec = db.enqueue_task(
         cmd,
         conversation_id=str(data.get("conversation_id") or ""),
         project_id=str(data.get("project_id") or ""),
         response_mode=str(data.get("response_mode") or "auto"),
+        payload=q_payload,
     )
     backend.task_queue.wake()
     return jsonify({"success": True, "item": rec}), 201
@@ -3273,6 +4260,9 @@ def api_queue():
 @app.route("/api/queue/<qid>/cancel", methods=["POST"])
 def api_queue_cancel(qid: str):
     ok = db.cancel_queued_task(qid)
+    if ok:
+        with backend._queue_extras_lock:
+            backend._queued_job_extras.pop(qid, None)
     return jsonify({"success": ok}), (200 if ok else 404)
 
 
@@ -3280,15 +4270,20 @@ def api_queue_cancel(qid: str):
 def api_schedules():
     if request.method == "GET":
         return jsonify({"schedules": db.list_schedules()})
-    data = request.json or {}
+    data = _json_body()
     rid = str(data.get("routine_id") or "").strip()
     name = str(data.get("name") or "").strip() or "Scheduled Routine"
     if not rid:
         return jsonify({"success": False, "error": "routine_id is required"}), 400
+    if not any(w.get("id") == rid for w in db.list_workflows()):
+        return jsonify({"success": False, "error": f"Routine/workflow '{rid}' not found."}), 404
+    iv, iv_err = _safe_int(data.get("interval_minutes", 60), default=60, min_val=1, field="interval_minutes")
+    if iv_err:
+        return jsonify({"success": False, "error": iv_err}), 400
     sch = db.create_schedule(
         routine_id=rid,
         name=name,
-        interval_minutes=int(data.get("interval_minutes") or 60),
+        interval_minutes=iv,
         run_on_battery=bool(data.get("run_on_battery", False)),
         require_idle=bool(data.get("require_idle", True)),
         enabled=bool(data.get("enabled", True)),
@@ -3301,7 +4296,9 @@ def api_schedule_detail(sid: str):
     if request.method == "DELETE":
         ok = db.delete_schedule(sid)
         return jsonify({"success": ok}), (200 if ok else 404)
-    data = request.json or {}
+    if not any(s.get("id") == sid for s in db.list_schedules()):
+        return jsonify({"success": False, "error": "Schedule not found."}), 404
+    data = _json_body()
     db.update_schedule_state(
         sid,
         last_status=str(data.get("last_status") or ""),
@@ -3318,16 +4315,22 @@ def api_mcp_servers():
             "servers": db.list_mcp_servers(),
             "registered_tools": backend.mcp_mgr.list_registered_tools(),
         })
-    data = request.json or {}
+    data = _json_body()
     name = str(data.get("name") or "").strip()
     cmd = str(data.get("command") or "").strip()
     if not name or not cmd:
         return jsonify({"success": False, "error": "name and command are required"}), 400
+    raw_args = data.get("args")
+    if raw_args is not None and not isinstance(raw_args, list):
+        return jsonify({"success": False, "error": "args must be a list."}), 400
+    raw_env = data.get("env")
+    if raw_env is not None and not isinstance(raw_env, dict):
+        return jsonify({"success": False, "error": "env must be an object."}), 400
     srv = db.save_mcp_server(
         name=name,
         command=cmd,
-        args=list(data.get("args") or []),
-        env=dict(data.get("env") or {}),
+        args=[str(a) for a in (raw_args or [])],
+        env={str(k): str(v) for k, v in (raw_env or {}).items()},
         enabled=bool(data.get("enabled", False)),
         trust_level=str(data.get("trust_level") or "ask"),
     )
@@ -3357,13 +4360,16 @@ def api_todos():
         pid = request.args.get("project_id", "").strip()
         inc = request.args.get("include_completed", "1").lower() in ("1", "true", "yes")
         return jsonify({"todos": db.list_todos(project_id=pid, include_completed=inc)})
-    data = request.json or {}
+    data = _json_body()
     title = str(data.get("title") or "").strip()
     if not title:
         return jsonify({"success": False, "error": "Task title is required."}), 400
+    due_at, due_err = _safe_float(data.get("due_at", 0.0), default=0.0, min_val=0.0, field="due_at")
+    if due_err:
+        return jsonify({"success": False, "error": due_err}), 400
     todo = db.add_todo(
         title=title,
-        due_at=float(data.get("due_at") or 0.0),
+        due_at=due_at,
         project_id=str(data.get("project_id") or ""),
         conversation_id=str(data.get("conversation_id") or ""),
     )
@@ -3373,10 +4379,11 @@ def api_todos():
 @app.route("/api/todos/<todo_id>", methods=["PATCH", "DELETE"])
 def api_todo_detail(todo_id: str):
     if request.method == "DELETE":
-        return jsonify({"success": db.delete_todo(todo_id)})
-    data = request.json or {}
+        ok = db.delete_todo(todo_id)
+        return jsonify({"success": ok}), (200 if ok else 404)
+    data = _json_body()
     ok = db.toggle_todo(todo_id, bool(data.get("completed", True)))
-    return jsonify({"success": ok})
+    return jsonify({"success": ok}), (200 if ok else 404)
 
 
 @app.route("/api/undo", methods=["GET"])
@@ -3423,7 +4430,7 @@ def api_undo_revert(op_id: str):
                 return jsonify({"success": False, "error": reason}), 403
 
     from safety.rollback import revert_rollback_op
-    ok, msg = revert_rollback_op(rec)
+    ok, msg = revert_rollback_op(rec, db_obj=db, sandbox=backend.security.sandbox)
     if not ok:
         return jsonify({"success": False, "error": msg}), 400
     return jsonify({"success": True, "message": msg, "op_id": op_id})
@@ -3441,12 +4448,14 @@ def api_stream_logs():
     def gen():
         try:
             for item in logger.get_recent(30):
-                yield f"data: {json.dumps(item)}\n\n"
-            while True:
+                yield f"data: {json.dumps(item, default=str)}\n\n"
+            while not lifecycle_manager.is_shutting_down:
                 try:
-                    entry = log_q.get(timeout=10.0)
-                    yield f"data: {json.dumps(entry)}\n\n"
+                    entry = log_q.get(timeout=5.0)
+                    yield f"data: {json.dumps(entry, default=str)}\n\n"
                 except queue.Empty:
+                    if lifecycle_manager.is_shutting_down:
+                        return
                     yield ": keep-alive\n\n"
         finally:
             unsubscribe()
@@ -3455,19 +4464,29 @@ def api_stream_logs():
 
 
 def find_available_port(preferred: int = SERVER_PORT) -> int:
-    for port in (preferred, *range(5051, 5070)):
+    pref = int(preferred) if (1 <= int(preferred) <= 65535) else SERVER_PORT
+    upper = min(pref + 50, 65536)
+    for port in (pref, *range(pref + 1, upper)):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            if s.connect_ex(("127.0.0.1", port)) != 0:
+            try:
+                s.bind(("127.0.0.1", port))
                 return port
-    return preferred
+            except OSError:
+                continue
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
 
 
 def start_server(port: int | None = None) -> None:
     chosen = port or find_available_port(SERVER_PORT)
     host = resolve_desired_bind_host()
-    from werkzeug.serving import make_server
-    srv = make_server(host, chosen, app, threaded=True)
-    srv.allow_reuse_address = True
+    from werkzeug.serving import ThreadedWSGIServer
+
+    class _ReusableThreadedWSGIServer(ThreadedWSGIServer):
+        allow_reuse_address = True
+
+    srv = _ReusableThreadedWSGIServer(host, chosen, app)
     register_server_controller(lambda: host, None, chosen, shutdown_fn=srv.shutdown)
     lifecycle_manager.register_shutdown_hook(
         f"http_server:{id(srv)}",

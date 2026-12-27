@@ -70,9 +70,17 @@ _SIMPLE_APP_OPEN_RE = re.compile(
 )
 
 _KNOWN_SIMPLE_APPS = {
-    "calculator", "calc", "notepad", "paint", "mspaint",
+    "calculator", "calc", "notepad", "wordpad", "paint", "mspaint",
     "file explorer", "explorer", "task manager", "terminal", "windows terminal",
-    "chrome", "google chrome", "edge", "microsoft edge", "firefox",
+    "control panel", "control", "settings", "windows settings", "system settings",
+    "personalization", "personalizer", "wallpaper settings", "display settings",
+    "wifi settings", "bluetooth settings", "sound settings",
+    "windows security", "defender", "store", "microsoft store", "photos",
+    "clock", "alarms", "timer", "camera", "snipping tool", "device manager",
+    "recycle bin", "sticky notes", "onenote", "outlook", "teams", "zoom",
+    "obs", "postman", "figma", "steam", "7-zip", "winrar", "spotify", "vlc",
+    "discord", "slack", "telegram", "whatsapp",
+    "chrome", "google chrome", "edge", "microsoft edge", "firefox", "brave", "opera",
     "word", "microsoft word", "excel", "microsoft excel",
     "powerpoint", "microsoft powerpoint", "vs code", "vscode", "code", "python",
 }
@@ -144,7 +152,9 @@ _CONSEQUENTIAL_FILE_OR_SYSTEM_RE = re.compile(
     r"(?:\b(?:organize|rename|delete|remove|move|copy|zip|unzip|archive|clean\s+(?:\w+\s+)?up|list\s+files|read\s+file|"
     r"save\s+(?:it\s+|this\s+|that\s+|the\s+file\s+)?(?:to|in|on|onto|into|inside|as|at|locally)|write\s+to\s+file|export\s+(?:to|as)|take\s+(?:a\s+)?screenshot)\b"
     r"|\b(?:downloads|documents|desktop|workspace)\s+(?:folder|stuff|files?|directory)\b"
-    r"|\b(?:in|on|to|into|onto|inside)\s+(?:the\s+|my\s+)?(?:desktop|downloads|documents|workspace)\b"
+    r"|\b(?:in|on|to|into|onto|inside)\s+(?:the\s+|my\s+)?(?:downloads|documents|workspace)\b"
+    r"|\b(?:in|on|to|into|onto|inside)\s+my\s+desktop\b"
+    r"|\b(?:put|place|store|drop|write|create|save|move|copy|keep|export|dump|generate|output)\b[^.!?\n]{0,40}\b(?:in|on|to|into|onto|inside)\s+(?:the\s+|my\s+)?desktop\b"
     r"|\b(?:check|clean|sort|organize|inspect|manage|open)\s+.{0,25}\b(?:downloads|documents|desktop|files?|folder|directory)\b"
     r"|[A-Za-z]:\\[^\s\"']+)",
     re.IGNORECASE,
@@ -165,52 +175,58 @@ _EXPLANATORY_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_NEG_IDIOM_LOOKAHEAD = r"(?!\s*(?:problem|worries|doubt|issue|issues|trouble|matter|wonder|kidding|sweat|big\s+deal)\b)"
 _NEGATION_LEAD_RE = re.compile(
-    r"(?:^|\b)(?:don'?t|do\s+not|doesn'?t|never|avoid|skip|stop|without|no\s+|not\s+|instead\s+of|rather\s+than)\b",
+    rf"(?:^|\b)(?:don'?t|do\s+not|doesn'?t|never|avoid|skip|stop|without|no\s+{_NEG_IDIOM_LOOKAHEAD}|not\s+|instead\s+of|rather\s+than)\b",
     re.IGNORECASE,
 )
+_EXCL_NEG_PREFIX = rf"\b(?:don'?t|do\s+not|never|avoid|skip|no\b{_NEG_IDIOM_LOOKAHEAD}|not|without|instead\s+of)\b"
 
 
 def _extract_clause_exclusions(clause_low: str) -> list[str]:
     """Identify negated actions or excluded artifact formats in a negated clause."""
     excl: list[str] = []
-    if re.search(r"\b(?:don'?t|do\s+not|never|avoid|skip|no|not|without|instead\s+of)\b.{0,35}\b(?:pdf|\.pdf)\b", clause_low):
+    if re.search(rf"{_EXCL_NEG_PREFIX}[^,;\n]{{0,35}}\b(?:pdf|\.pdf)\b", clause_low):
         excl.append("create_pdf")
-    if re.search(r"\b(?:don'?t|do\s+not|never|avoid|skip|no|not|without|instead\s+of)\b.{0,35}\b(?:word|docx|\.docx)\b", clause_low):
+    if re.search(rf"{_EXCL_NEG_PREFIX}[^,;\n]{{0,35}}\b(?:word|docx|\.docx)\b", clause_low):
         excl.append("create_docx")
-    if re.search(r"\b(?:don'?t|do\s+not|never|avoid|skip|no|not|without|instead\s+of)\b.{0,35}(?:\b(?:powerpoint|pptx?|slides?|presentation)\b|\.(?:pptx?|ppt)\b)", clause_low):
+    if re.search(rf"{_EXCL_NEG_PREFIX}[^,;\n]{{0,35}}(?:\b(?:powerpoint|pptx?|slides?|presentation)\b|\.(?:pptx?|ppt)\b)", clause_low):
         excl.append("create_pptx")
-    if re.search(r"\b(?:don'?t|do\s+not|never|avoid|skip|no|not|without|instead\s+of)\b.{0,35}\b(?:excel|xlsx|\.xlsx|spreadsheet|workbook)\b", clause_low):
+    if re.search(rf"{_EXCL_NEG_PREFIX}[^,;\n]{{0,35}}\b(?:excel|xlsx|\.xlsx|spreadsheet|workbook)\b", clause_low):
         excl.append("create_xlsx")
-    if re.search(r"\b(?:don'?t|do\s+not|never|avoid|skip|no|not|without|instead\s+of)\b.{0,35}\b(?:create|make|generate|save|export|write)\s+(?:a\s+|an\s+|the\s+)?(?:document|file|doc|report)\b", clause_low):
+    if re.search(rf"{_EXCL_NEG_PREFIX}[^,;\n]{{0,35}}\b(?:create|make|generate|save|export|write)\s+(?:a\s+|an\s+|the\s+)?(?:document|file|doc|report)\b", clause_low):
         excl.append("create_document")
-    if re.search(r"\b(?:don'?t|do\s+not|never|avoid|skip|no|not|without|instead\s+of)\b.{0,35}\b(?:run|execute|compile|test)\b", clause_low):
+    if re.search(rf"{_EXCL_NEG_PREFIX}[^,;\n]{{0,35}}\b(?:run|execute|compile|test)\b", clause_low):
         excl.append("execute_code")
-    if re.search(r"\b(?:don'?t|do\s+not|never|avoid|skip|no|not|without|instead\s+of)\b.{0,35}\b(?:python(?:\s+code)?|matplotlib|code|scripts?)\b", clause_low):
+    if re.search(rf"{_EXCL_NEG_PREFIX}[^,;\n]{{0,35}}\b(?:python(?:\s+code)?|matplotlib|code|scripts?)\b", clause_low):
         excl.append("source_code")
-    if re.search(r"\b(?:don'?t|do\s+not|never|avoid|skip|no|not|without|instead\s+of)\b.{0,35}\b(?:chrome|edge|firefox|browser|open\s+(?:the\s+)?(?:web|site|url))\b", clause_low):
+    if re.search(rf"{_EXCL_NEG_PREFIX}[^,;\n]{{0,35}}\b(?:chrome|edge|firefox|browser|open\s+(?:the\s+)?(?:web|site|url))\b", clause_low):
         excl.append("open_browser")
-    if re.search(r"\b(?:don'?t|do\s+not|never|avoid|skip|no|not|without|instead\s+of)\b.{0,35}\b(?:open|launch|start)\b", clause_low):
-        excl.append("open_app")
+    if re.search(rf"{_EXCL_NEG_PREFIX}[^,;\n]{{0,35}}\b(?:open|launch|start)\b", clause_low):
+        if "open_browser" not in excl or not re.fullmatch(
+            r"\s*(?:don'?t|do\s+not|never|avoid|skip|without)\s+(?:open|launch|start)\s+(?:the\s+|my\s+)?(?:google\s+)?(?:chrome|microsoft\s+edge|msedge|edge|firefox|brave|opera|browser)\s*",
+            clause_low,
+        ):
+            excl.append("open_app")
     if re.search(
-        r"\b(?:don'?t|do\s+not|never|avoid|skip|without|not|no)\b.{0,35}\b(?:send(?:ing)?|transmit|dispatch|post(?:ing)?|publish(?:ing)?|hit\s+send|press\s+send)\b"
+        rf"{_EXCL_NEG_PREFIX}[^,;\n]{{0,35}}\b(?:send(?:ing)?|transmit|dispatch|post(?:ing)?|publish(?:ing)?|hit\s+send|press\s+send)\b"
         r"|\bwithout\s+sending\b|\bbefore\s+sending\b",
         clause_low,
     ):
         excl.append("send_message")
     if re.search(
-        r"\b(?:don'?t|do\s+not|never|avoid|skip|without|not|no)\b.{0,35}\b(?:submit(?:ting)?|confirm(?:ing)?|checkout|pay)\b"
+        rf"{_EXCL_NEG_PREFIX}[^,;\n]{{0,35}}\b(?:submit(?:ting)?|confirm(?:ing)?|checkout|pay)\b"
         r"|\bwithout\s+submitting\b",
         clause_low,
     ):
         excl.append("submit_form")
     if re.search(
-        r"\b(?:don'?t|do\s+not|never|avoid|without|not)\b.{0,35}\b(?:overwrite|replace\s+existing)\b",
+        rf"{_EXCL_NEG_PREFIX}[^,;\n]{{0,35}}\b(?:overwrite|replace\s+existing)\b",
         clause_low,
     ):
         excl.append("do_not_overwrite")
     if re.search(
-        r"\b(?:don'?t|do\s+not|never|avoid|without|not)\b.{0,35}\b(?:delete|remove|erase)\b",
+        rf"{_EXCL_NEG_PREFIX}[^,;\n]{{0,35}}\b(?:delete|remove|erase)\b",
         clause_low,
     ):
         excl.append("do_not_delete")
@@ -245,24 +261,44 @@ _TYPO_NORMALIZATIONS = [
 
 def _apply_typo_replacements(masked_text: str) -> str:
     out = masked_text
+    # Sync clipped sentence/clause-initial 'pen <site/app>' -> 'open <site/app>' safely
+    out = re.sub(
+        r"(?:(?<=^)|(?<=\band\s)|(?<=\bthen\s)|(?<=,\s))pen(?=\s+(?:https?://|[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b|__ARIASPAN[X]*_\d+__|chrome\b|edge\b|firefox\b|brave\b|opera\b|youtube\b|spotify\b|notepad\b|calculator\b|word\b|excel\b|powerpoint\b|settings\b|explorer\b|terminal\b))",
+        "open",
+        out,
+        flags=re.IGNORECASE,
+    )
     for pat, repl in _TYPO_NORMALIZATIONS:
         out = re.sub(rf"(?<!\.){pat}(?!\.)", repl, out, flags=re.IGNORECASE)
     return normalize_visual_terms(out)
 
 
 _COMM_ACTION_RE = re.compile(
-    r"\b(?:message|dm|direct\s+message|text|reply|respond|chat\s+with|"
+    r"\b(?:message|dm|direct\s+message|reply|respond|chat\s+with|"
+    r"(?<!the\s)(?<!raw\s)text\s+(?:to\s+|me\b|him\b|her\b|them\b|us\b)|"
     r"send\s+(?:a\s+|an\s+|the\s+)?(?:message|text|dm|email|reply)|"
     r"email\s+(?!address\b|field\b|input\b|box\b|id\b|['\"][^'\"]*@)(?:to\s+)?[a-z0-9_.\-]{2,}|"
     r"type\s+(?:the\s+|a\s+)?(?:message|text|reply))\b",
     re.IGNORECASE,
 )
 _COMM_ACTION_NON_EMAIL_RE = re.compile(
-    r"\b(?:message|dm|direct\s+message|text|reply|respond|chat\s+with|"
+    r"\b(?:message|dm|direct\s+message|reply|respond|chat\s+with|"
     r"send\s+(?:a\s+|an\s+|the\s+)?(?:message|text|dm|email|reply)|"
     r"type\s+(?:the\s+|a\s+)?(?:message|text|reply))\b",
     re.IGNORECASE,
 )
+_TEXT_NOUN_PREV_WORDS = frozenset({
+    "the", "this", "that", "a", "an", "my", "your", "our", "their", "selected",
+    "highlighted", "copied", "body", "plain", "raw", "full", "some", "any",
+    "read", "copy", "paste", "highlight", "select", "edit", "replace", "format",
+    "clear", "search", "find", "extracted", "visible", "input", "button", "link",
+})
+_TEXT_NOUN_NEXT_WORDS = frozenset({
+    "and", "or", "then", "but", "on", "in", "at", "from", "with", "into",
+    "box", "field", "area", "editor", "file", "content", "here", "above",
+    "below", "is", "are", "was", "were", "color", "size", "style", "font",
+    "align", "alignment", "bold", "italic", "message", "layer", "block",
+})
 _FORM_EMAIL_PREFIX_RE = re.compile(
     r"(?:,\s*|:\s*|\b(?:fill|enter|type|set|with|input|put|field|labeled)\s+(?:[a-z]+\s+){0,2})$",
     re.IGNORECASE,
@@ -277,6 +313,14 @@ def _has_comm_action(scan_aff: str, spans: list[dict[str, Any]]) -> bool:
     if not scan_aff:
         return False
     if _COMM_ACTION_NON_EMAIL_RE.search(scan_aff):
+        return True
+    for m in re.finditer(r"\btext\s+(?:to\s+)?([A-Za-z0-9_@.\-]+)", scan_aff, re.IGNORECASE):
+        before_words = re.findall(r"[A-Za-z]+", scan_aff[max(0, m.start() - 28):m.start()].lower())
+        if before_words and before_words[-1] in _TEXT_NOUN_PREV_WORDS:
+            continue
+        nxt = m.group(1).lower()
+        if nxt in _TEXT_NOUN_NEXT_WORDS:
+            continue
         return True
     span_by_tok = {str(sp.get("token") or ""): sp for sp in (spans or []) if sp.get("token")}
     for m in re.finditer(r"\bemail\s+(?:to\s+)?([a-z0-9_.\-]{2,})", scan_aff, re.IGNORECASE):
@@ -318,6 +362,61 @@ _CONCEPTUAL_IDIOM_RE = re.compile(
 )
 
 
+_INLINE_CONTRASTIVE_NOT_RE = re.compile(
+    r"(?:,\s*|\s+)not\s+(?:the\s+|a\s+|an\s+)?([A-Za-z0-9_.\-]+(?:\s+[A-Za-z0-9_.\-]+){0,2}?)"
+    r"(?=\s+(?:and|then|but|or|to|with|for|on|in|from|about|so|while)\b|\s*[,.;:!?]|$)",
+    re.IGNORECASE,
+)
+_PRE_NOT_AUX_TOKENS = frozenset({
+    "do", "does", "did", "don", "doesn", "didn", "will", "would", "should", "could",
+    "can", "must", "may", "might", "is", "are", "was", "were", "has", "have", "had",
+    "be", "been", "being", "but", "and", "or", "if", "when", "that", "why", "to", "just",
+})
+_CONTRASTIVE_VERB_HEADS = frozenset({
+    "open", "launch", "start", "run", "execute", "compile", "create", "make", "generate",
+    "write", "send", "submit", "post", "publish", "delete", "remove", "erase", "overwrite",
+    "replace", "save", "export", "click", "fill", "type", "play", "close", "kill", "touch",
+    "modify", "edit", "change", "use", "go", "visit", "browse", "navigate", "press", "select",
+})
+_EXPLICIT_BROWSER_TOKEN_RE = re.compile(
+    r"\b(?:google\s+chrome|chrome|microsoft\s+edge|msedge|edge|firefox|brave|opera)\b",
+    re.IGNORECASE,
+)
+
+
+def _split_inline_contrastive_phrases(masked_clause: str) -> tuple[str, list[str]]:
+    """
+    Separate inline contrastive noun exclusions (e.g. 'in google chrome not edge and play ...',
+    'the normal one not the chromnium and write ...') from affirmative action clauses
+    without altering verb negations ('do not send', 'not open chrome').
+    """
+    keep_parts: list[str] = []
+    contrastive: list[str] = []
+    cursor = 0
+    for m in _INLINE_CONTRASTIVE_NOT_RE.finditer(masked_clause):
+        prefix = masked_clause[:m.start()].rstrip()
+        if not prefix:
+            continue
+        prev_m = re.search(r"([A-Za-z0-9_']+)\s*$", prefix)
+        prev_tok = prev_m.group(1).lower().strip("'") if prev_m else ""
+        if prev_tok in _PRE_NOT_AUX_TOKENS:
+            continue
+        target_phrase = m.group(1).strip()
+        first_tgt = re.split(r"\s+", target_phrase, maxsplit=1)[0].lower()
+        if first_tgt in _CONTRASTIVE_VERB_HEADS or first_tgt.startswith("__ariaspan"):
+            # Keep verb negations ('... not open chrome') and protected spans untouched
+            if first_tgt in _CONTRASTIVE_VERB_HEADS:
+                continue
+        keep_parts.append(masked_clause[cursor:m.start()])
+        contrastive.append(m.group(0).lstrip(" ,"))
+        cursor = m.end()
+    if not contrastive:
+        return masked_clause, []
+    keep_parts.append(masked_clause[cursor:])
+    cleaned = re.sub(r"\s+", " ", "".join(keep_parts)).strip(" ,")
+    return cleaned, contrastive
+
+
 def analyze_command_semantics(command: str, has_attachments: bool = False) -> dict[str, Any]:
     """
     Span-aware clause analyzer: protects URLs, domains, paths, filenames, decimals, versions,
@@ -350,7 +449,7 @@ def analyze_command_semantics(command: str, has_attachments: bool = False) -> di
     masked_clauses = [
         c.strip()
         for c in re.split(
-            r"(?:[.!?;\n]+|(?:,\s*|\s+)(?=(?:but(?:\s+(?:don'?t|do\s+not|never|avoid|skip|not|without|only|just))?|without\s+(?:sending|submitting|running|executing|overwriting|deleting|saving|opening|closing)|instead\s+of|rather\s+than|and\s+(?:don'?t|do\s+not|explain|never|avoid|skip|without))\b)|,\s*(?=(?:just|while)\b))",
+            r"(?:[.!?;\n]+|(?:,\s*|\s+)(?=(?:but(?:\s+(?:don'?t|do\s+not|never|avoid|skip|not|without|only|just))?|without\s+(?:sending|submitting|running|executing|overwriting|deleting|saving|opening|closing)|instead\s+of|rather\s+than|and\s+(?:don'?t|do\s+not|explain|never|avoid|skip|without))\b)|,\s*(?=(?:just|while|never|avoid|skip)\b|(?:don'?t|do\s+not)\s+(?:send|submit|post|publish|hit\s+send|press\s+send|overwrite|delete|remove|erase|open|launch|close|run|execute|compile|create|make|generate|save|export|add|use|include)\b|(?:create|make|build|generate|prepare|draft|write|export|save)\s+(?:a|an|the|my)?\s*(?:pdf|word|docx?|pptx?|powerpoint|presentation|slides?|excel|xlsx|spreadsheet|workbook|doc(?:ument)?)\b))",
             masked_norm,
             flags=re.IGNORECASE,
         )
@@ -367,8 +466,18 @@ def analyze_command_semantics(command: str, has_attachments: bool = False) -> di
     affirmative_parts: list[str] = []
     explanatory_parts: list[str] = []
     exclusions: list[str] = []
+    contrastive_browser_excl = False
+    non_contrastive_browser_excl = False
 
+    expanded_clauses: list[tuple[str, bool]] = []
     for m_cl in masked_clauses:
+        main_cl, cont_list = _split_inline_contrastive_phrases(m_cl)
+        if main_cl:
+            expanded_clauses.append((main_cl, False))
+        for c_ph in cont_list:
+            expanded_clauses.append((c_ph, True))
+
+    for m_cl, is_contrastive in expanded_clauses:
         # Keep quoted strings & code blocks masked when scanning for negations/explanations,
         # while restoring URLs, domains, filenames, paths, emails, decimals, versions, handles.
         scan_cl = restore_protected_spans(m_cl, transparent_spans)
@@ -376,27 +485,55 @@ def analyze_command_semantics(command: str, has_attachments: bool = False) -> di
         restored_cl = restore_protected_spans(m_cl, spans)
         cl_low = restored_cl.lower()
 
-        cl_excl = _extract_clause_exclusions(scan_low)
+        # Mask unquoted communication message bodies (e.g. "saying Hi there, don't forget lunch") before negation scanning
+        scan_neg_low = re.sub(
+            r"\b(?:saying|with\s+(?:the\s+)?(?:message|text)|message\s*:|the\s+message\s+(?:is|should\s+be|will\s+be))\s+[^\n.;!?]+$",
+            "",
+            scan_low,
+        ).strip() or scan_low
+        cl_excl = _extract_clause_exclusions(scan_neg_low)
         for ex in cl_excl:
+            if ex == "open_browser":
+                if is_contrastive:
+                    contrastive_browser_excl = True
+                    continue
+                non_contrastive_browser_excl = True
             if ex not in exclusions:
                 exclusions.append(ex)
 
-        is_neg = bool(cl_excl) or bool(
-            _NEGATION_LEAD_RE.search(scan_low)
+        is_neg = is_contrastive or bool(cl_excl) or bool(
+            _NEGATION_LEAD_RE.search(scan_neg_low)
             and re.search(
                 r"\b(?:create|make|open|launch|run|execute|compile|save|export|write|delete|remove|build|generate|send|submit|post|publish|overwrite|replace)\b",
-                scan_low,
+                scan_neg_low,
             )
         )
         has_explicit_exec_suffix = bool(
             re.search(r"\b(?:and\s+(?:run|compile|execute|test)\s+it|compile\s+and\s+(?:run|execute|test))\b", scan_low)
         )
-        is_expl = bool(_EXPLANATORY_CLAUSE_RE.search(scan_low)) and not has_explicit_exec_suffix
+        has_explicit_doc_or_media_action = bool(
+            re.search(
+                r"\b(?:create|make|build|generate|prepare|draft|export|save|produce)\s+(?:a|an|the|my|me\s+a)?\s*(?:\w+\s+){0,3}"
+                r"(?:pdf|powerpoint|pptx?|slides?|slide\s*deck|presentation|word(?:\s+doc(?:ument)?)?|docx?|excel|xlsx|spreadsheet|workbook|document|report|notes|study\s+guide)\b"
+                r"|\b(?:open|launch|start)\s+(?:the\s+|my\s+)?(?:chrome|google\s+chrome|edge|microsoft\s+edge|firefox|brave|opera|browser|youtube|spotify|notepad|calculator|word|excel|powerpoint)\b"
+                r"|\b(?:play|watch|stream)\s+(?:a\s+|the\s+|some\s+)?(?:video|song|music|track|podcast|audio)\b",
+                scan_low,
+            )
+        )
+        is_expl = (
+            bool(_EXPLANATORY_CLAUSE_RE.search(scan_low))
+            and not has_explicit_exec_suffix
+            and not has_explicit_doc_or_media_action
+        )
 
         # Data-structure concepts mentioning "delete/insert/remove" are educational unless targeting files/folders
-        if re.search(r"\b(?:linked[\s\-]?list|binary\s+tree|bst|avl|heap|node|array|stack|queue)\b", scan_low) and not re.search(
-            r"\b(?:downloads|documents|desktop|folder|directory|\.[a-z0-9]{1,5}\b|[A-Za-z]:\\)\b",
-            scan_low,
+        if (
+            not has_explicit_doc_or_media_action
+            and re.search(r"\b(?:linked[\s\-]?list|binary\s+tree|bst|avl|heap|node|array|stack|queue)\b", scan_low)
+            and not re.search(
+                r"\b(?:downloads|documents|desktop|folder|directory|\.[a-z0-9]{1,5}\b|[A-Za-z]:\\)\b",
+                scan_low,
+            )
         ):
             is_expl = True
 
@@ -411,6 +548,7 @@ def analyze_command_semantics(command: str, has_attachments: bool = False) -> di
             "text": restored_cl,
             "scan_text": scan_cl,
             "negated": is_neg,
+            "contrastive": is_contrastive,
             "explanatory": is_expl,
             "exclusions": cl_excl,
         })
@@ -420,6 +558,12 @@ def analyze_command_semantics(command: str, has_attachments: bool = False) -> di
             affirmative_parts.append(restored_cl)
 
     affirmative_text = ". ".join(affirmative_parts).strip()
+    if contrastive_browser_excl and not non_contrastive_browser_excl:
+        has_aff_browser_or_url = bool(_EXPLICIT_BROWSER_TOKEN_RE.search(affirmative_text)) or any(
+            sp["kind"] in ("url", "domain") and sp["raw"] in affirmative_text for sp in spans
+        )
+        if not has_aff_browser_or_url and "open_browser" not in exclusions:
+            exclusions.append("open_browser")
     explanatory_text = ". ".join(explanatory_parts).strip()
     is_pure_explanatory = bool(explanatory_parts) and not affirmative_parts and not has_attachments
     prep_only = bool(set(exclusions) & {"send_message", "submit_form"}) and bool(affirmative_parts)
@@ -652,14 +796,19 @@ def classify_intent(command: str, has_attachments: bool = False) -> IntentDecisi
     ).rstrip("?=. ")
     val = safe_eval_math(math_candidate)
     if val is not None and any(op in math_candidate for op in ("+", "-", "*", "/", "%", "^")):
-        return IntentDecision(
-            kind="deterministic_math",
-            payload={
-                "expression": math_candidate,
-                "answer": f"`{math_candidate}` = **{val}**",
-                "route_confidence": RouteConfidence.HIGH_DETERMINISTIC,
-            },
-        )
+        try:
+            val_str = str(val)
+        except ValueError:
+            val_str = ""
+        if val_str:
+            return IntentDecision(
+                kind="deterministic_math",
+                payload={
+                    "expression": math_candidate,
+                    "answer": f"`{math_candidate}` = **{val_str}**",
+                    "route_confidence": RouteConfidence.HIGH_DETERMINISTIC,
+                },
+            )
     if (
         not has_attachments
         and not sem["explanatory_text"]
@@ -757,7 +906,117 @@ def classify_intent(command: str, has_attachments: bool = False) -> IntentDecisi
             payload={"url": target_u, "route_confidence": RouteConfidence.HIGH_DETERMINISTIC},
         )
 
-    # 4c. Deterministic Single-Step Desktop Window/App Control (zero AI)
+    # 4c. Deterministic Single-Step Desktop Window/App/OS-Settings Control (zero AI)
+    if (
+        not has_attachments
+        and aff
+        and not sem["explanatory_text"]
+        and not sem["literal_payloads"]
+        and not any(sp["kind"] in ("url", "domain", "email") for sp in (sem.get("protected_spans") or []))
+    ):
+        aff_core = _strip_polite_openers(aff).strip(" .!?")
+        aff_low = aff_core.lower()
+
+        # List available wallpapers / themes
+        if re.search(r"\b(?:list|show|what(?:\s+are)?|get|available)\b.{0,20}\b(?:wallpapers?|desktop\s+backgrounds?|windows\s+themes?)\b", aff_low):
+            return IntentDecision(
+                kind="deterministic_desktop_action",
+                payload={"action": "list_wallpapers", "route_confidence": RouteConfidence.HIGH_DETERMINISTIC},
+            )
+
+        # Set desktop wallpaper (handles natural phrasing like "...change the wallpaper ... name is glow apply it")
+        if (
+            re.search(r"\b(?:wallpaper|desktop\s+background)\b", aff_low)
+            and re.search(r"\b(?:change|set|apply|switch|use|update|make|put)\b", aff_low)
+            and not re.search(r"\b(?:settings?\s+page|open\s+(?:wallpaper|background)\s+settings?)\b", aff_low)
+        ):
+            wp_target = ""
+            m_path = re.search(r"([A-Za-z]:\\[^\s\"']+\.(?:jpg|jpeg|png|bmp|webp))", aff_core, re.IGNORECASE)
+            if m_path:
+                wp_target = m_path.group(1)
+            else:
+                # 1) Explicit "name is X" / "named X" / "called X" (strictest)
+                m_wp = (
+                    re.search(
+                        r"\b(?:name\s+is|named|called|titled)\s+[\"']?([A-Za-z0-9 _\-.]{2,80}?)[\"']?(?:\s+(?:and\s+)?(?:apply|set|please|now|on\s+the\s+desktop|to\s+desktop)\b|[.,!?]|$)",
+                        aff_core,
+                        re.IGNORECASE,
+                    )
+                    # 2) "set/change wallpaper to/as X"
+                    or re.search(
+                        r"\b(?:wallpaper|background)\b[^,.!?]{0,45}?\b(?:to|as|:)\s+[\"']?([A-Za-z0-9 _\-.]{2,80}?)[\"']?(?:\s+(?:and\s+)?(?:apply|wallpaper|background|please|now|on\s+the\s+desktop)\b|[.,!?]|$)",
+                        aff_core,
+                        re.IGNORECASE,
+                    )
+                    # 3) "apply/use/set <X> wallpaper"
+                    or re.search(
+                        r"\b(?:apply|use|set)\s+(?:the\s+|my\s+)?[\"']?([A-Za-z0-9 _\-.]{2,60}?)[\"']?\s+(?:as\s+)?(?:my\s+|the\s+)?(?:desktop\s+)?(?:wallpaper|background)\b",
+                        aff_core,
+                        re.IGNORECASE,
+                    )
+                )
+                if m_wp:
+                    cand_wp = m_wp.group(1).strip(" .,:;\"'")
+                    cand_wp = re.sub(
+                        r"^(?:(?:the|my|a|an|desktop|wallpaper|background|theme|named|called|name|is|to|as|of|for|user)\s+)+",
+                        "",
+                        cand_wp,
+                        flags=re.IGNORECASE,
+                    ).strip()
+                    cand_wp = re.sub(
+                        r"(?:\s+(?:the|wallpaper|background|apply|it|please|now))+$",
+                        "",
+                        cand_wp,
+                        flags=re.IGNORECASE,
+                    ).strip()
+                    if cand_wp and cand_wp.lower() not in ("desktop", "user", "it", "settings", "a", "new"):
+                        wp_target = cand_wp
+            if wp_target:
+                return IntentDecision(
+                    kind="deterministic_desktop_action",
+                    payload={"action": "set_wallpaper", "wallpaper": wp_target, "route_confidence": RouteConfidence.HIGH_DETERMINISTIC},
+                )
+
+        # Windows dark/light theme switching
+        m_theme = re.search(
+            r"\b(?:switch|change|set|turn\s+on|enable|activate|use|make\s+(?:windows|system))\b.{0,28}\b(?P<mode>dark|light)\s+(?:mode|theme)\b",
+            aff_low,
+        )
+        if m_theme and not re.search(r"\b(?:aria|discord|slack|spotify|word|excel|notepad|terminal|vscode|vs\s+code|code|chrome|edge|firefox|browser|app|website|site|page)\b", aff_low):
+            return IntentDecision(
+                kind="deterministic_desktop_action",
+                payload={"action": "set_theme", "mode": m_theme.group("mode").lower(), "route_confidence": RouteConfidence.HIGH_DETERMINISTIC},
+            )
+
+        # Volume / mute controls
+        if re.fullmatch(r"(?:mute|unmute|toggle\s+mute)(?:\s+(?:the\s+)?(?:system\s+|pc\s+|laptop\s+|computer\s+)?(?:volume|sound|audio))?", aff_low):
+            return IntentDecision(
+                kind="deterministic_desktop_action",
+                payload={"action": "volume", "mode": "toggle_mute", "route_confidence": RouteConfidence.HIGH_DETERMINISTIC},
+            )
+        m_vol = re.fullmatch(r"(?:turn\s+)?(?P<dir>increase|raise|turn\s+up|volume\s+up|louder|decrease|lower|turn\s+down|volume\s+down|quieter)(?:\s+(?:the\s+)?(?:system\s+|pc\s+|laptop\s+)?(?:volume|sound|audio))?", aff_low)
+        if m_vol:
+            dir_tok = m_vol.group("dir")
+            v_mode = "up" if any(w in dir_tok for w in ("increase", "raise", "up", "louder")) else "down"
+            return IntentDecision(
+                kind="deterministic_desktop_action",
+                payload={"action": "volume", "mode": v_mode, "amount": 5, "route_confidence": RouteConfidence.HIGH_DETERMINISTIC},
+            )
+
+        # Open Windows Settings deep links (e.g. "open wifi settings", "open bluetooth settings", "open personalization")
+        m_set = re.fullmatch(
+            r"(?:open|launch|go\s+to|show)\s+(?:the\s+)?(?:windows\s+)?(?P<page>[a-z0-9\- ]{2,32}?)\s+settings?",
+            aff_low,
+        )
+        if m_set:
+            page_name = m_set.group("page").strip()
+            from tools.windows_system import WINDOWS_SETTINGS_URIS
+            if page_name in WINDOWS_SETTINGS_URIS or any(k in page_name for k in ("wifi", "wi-fi", "bluetooth", "display", "sound", "audio", "update", "battery", "power", "storage", "privacy", "network", "wallpaper", "background", "personaliz", "theme", "color", "lock", "taskbar", "apps", "mouse", "keyboard", "touchpad", "time", "language", "accessibility", "notification", "gaming", "about", "account", "defender", "security")):
+                return IntentDecision(
+                    kind="deterministic_desktop_action",
+                    payload={"action": "open_settings", "app_name": page_name, "route_confidence": RouteConfidence.HIGH_DETERMINISTIC},
+                )
+
     if (
         not has_attachments
         and aff
@@ -846,7 +1105,7 @@ def classify_intent(command: str, has_attachments: bool = False) -> IntentDecisi
 
     # 4e. Deterministic Sandboxed Code Block Execution (Run in Sandbox button / explicit inline code block)
     m_run_blk = re.match(
-        r"^(?:please\s+)?run\s+(?:this\s+)?(?P<lang>python|py|c\+\+|cpp|c)\s+(?:code|snippet|program)[^`\n]*:?\s*\n+```[a-zA-Z0-9_+#-]*\n(?P<code>[\s\S]+?)\n```\s*$",
+        r"^(?:please\s+)?run\s+(?:this\s+)?(?P<lang>python|py|c\+\+|cpp|c)\s+(?:code|snippet|program)[^`\n]*:?\s*\n+```[a-zA-Z0-9_+#-]*\n(?P<code>[\s\S]+?)\r?\n?```\s*$",
         raw,
         re.IGNORECASE,
     )
@@ -968,14 +1227,18 @@ def extract_requested_save_dir(command: str) -> str:
     if re.search(r"[a-z]:\\", raw):
         return ""
     m = re.search(
-        r"(?:\b(?:save|put|write|store|export|keep|place|output|create|make)\b[^.!?\n]{0,48}\b(?:to|in|into|on|onto|inside|at)\s+(?:the\s+|my\s+)?(?P<f1>desktop|downloads|documents|workspace)(?:\s+(?:folder|directory))?\b"
-        r"|\b(?:on|in|onto|to)\s+(?:the\s+|my\s+)?(?P<f2>desktop|downloads)\b)",
+        r"(?:\b(?:save|put|write|store|export|keep|place|output|create|make)\b[^.!?\n]{0,48}\b(?:to|in|into|on|onto|inside|at)\s+(?:the\s+|my\s+)?(?<!remote\s)(?P<f1>desktop|downloads|documents|workspace)(?:\s+(?:folder|directory))?\b"
+        r"(?!\s+(?:protocol|app|application|environment|shortcut|ui|computer|pc|version)\b)"
+        r"|\b(?:on|in|onto|to)\s+(?:the\s+|my\s+)(?<!remote\s)(?P<f2>desktop|downloads)\b"
+        r"(?!\s+(?:protocol|app|application|environment|shortcut|ui|computer|pc|version)\b)"
+        r"|\b(?:save|put|write|store|export|keep|place|output)\b[^.!?\n]{0,36}\b(?:to|in|into|on|onto)\s+(?<!remote\s)(?P<f3>desktop|downloads)\b"
+        r"(?!\s+(?:protocol|app|application|environment|shortcut|ui|computer|pc|version)\b))",
         raw,
         re.IGNORECASE,
     )
     if not m:
         return ""
-    folder = str(m.group("f1") or m.group("f2") or "").strip().lower()
+    folder = str(m.group("f1") or m.group("f2") or m.group("f3") or "").strip().lower()
     return {
         "desktop": "Desktop",
         "downloads": "Downloads",
@@ -1002,7 +1265,7 @@ def _has_explicit_office_creation_intent(
         return False
 
     create_or_edit_verb = bool(re.search(
-        r"\b(?:create|make|build|generate|prepare|draft|write|export|save|produce|convert|add|edit|append|update|insert|format)\b",
+        r"\b(?:create|make|build|generate|prepare|draft|write|export|save|produce|convert|render|compile|typeset|add|edit|append|update|insert|format)\b",
         eff_l,
     ))
     analysis_only_cue = bool(re.search(
@@ -1010,7 +1273,7 @@ def _has_explicit_office_creation_intent(
         eff_l,
     ))
     explicit_output_phrase = bool(re.search(
-        r"(?:\b(?:create|make|build|generate|prepare|draft|export|save|produce|convert)\b[^.!?\n]{0,40}"
+        r"(?:\b(?:create|make|build|generate|prepare|draft|export|save|produce|convert|render|compile|typeset)\b[^.!?\n]{0,40}"
         r"\b(?:word|docx|powerpoint|presentation|pptx?|excel|xlsx|pdf|slides|slide\s*deck|workbook|spreadsheet|report|document)\b"
         r"|\b(?:save|export|write|output)\s+(?:it\s+|the\s+\w+\s+)?(?:as|to|in|on|into)\s+(?:a\s+)?(?:new\s+)?(?:pdf|word|docx|pptx?|xlsx|powerpoint|spreadsheet)\b"
         r"|\b(?:blank\s+word|revision\s+pdf|expense\s+tracker|pdf\s+document|word\s+document)\b)",
@@ -1054,7 +1317,12 @@ def _has_explicit_office_creation_intent(
         "create_pdf" not in excl
         and "create_document" not in excl
         and bool(
-            re.search(r"\b(?:pdf\s+doc(?:ument)?|create\s+(?:a\s+)?pdf|revision\s+pdf|save\s+as\s+pdf|export\s+(?:to|as)\s+pdf|generate\s+(?:a\s+)?pdf)\b", eff_l)
+            re.search(
+                r"\b(?:pdf\s+doc(?:ument)?|revision\s+pdf|save\s+as\s+pdf|export\s+(?:to|as)\s+pdf|"
+                r"as\s+(?:a\s+)?pdf|in\s+pdf(?:\s+format)?|"
+                r"(?:create|make|build|generate|prepare|draft|write|produce|render|compile|typeset)\s+(?:me\s+)?(?:a\s+|an\s+|the\s+)?(?:[\w\-]+\s+){0,4}pdf)\b",
+                eff_l,
+            )
             or (".pdf" in eff_l and create_or_edit_verb and not has_attachments)
         )
     )
@@ -1076,18 +1344,29 @@ def detect_document_request(command: str, has_attachments: bool = False) -> Docu
         return None
     cmd_l = aff.lower()
 
-    # Multi-tool / non-prose workflows stay on the full ReAct orchestrator
+    # Multi-tool / non-prose workflows stay on the full ReAct orchestrator (avoid rejecting topic words like HTTP, browser caching, Linux directory structure, python script security)
     if re.search(
-        r"\b(?:search|research|online|web|browser|youtube|url|http|organize|folder|directory|"
-        r"compile|gcc|g\+\+|test\s+case|c\s+program|c\+\+\s+program|python\s+script|screenshot|whatsapp|"
-        r"excel|spreadsheet|read|summarize\s+the\s+file|from\s+my|attached)\b"
+        r"\b(?:search\s+(?:the\s+web|online|google|youtube|files?|folders?|my\b|for\s+files?)|"
+        r"research\s+(?:online|the\s+web|and\s+(?:create|make|write|prepare|build|generate))|"
+        r"(?:search|browse|scrape|open)\s+(?:the\s+)?web\b|\bweb\s+(?:search|scraping)\b|"
+        r"(?:search|research|look\s+up|find|browse)\s+online\b|"
+        r"(?:open|launch|in|via|using)\s+(?:the\s+|a\s+)?browser\b|"
+        r"(?:open|launch|play|watch|check)\s+youtube\b|"
+        r"https?://|"
+        r"organize\s+(?:my\s+|the\s+)?(?:files?|folders?|downloads|desktop|documents|directory)\b|"
+        r"(?:clean|sort|move|rename|delete|list|scan|check|from|in)\s+(?:my\s+|the\s+|this\s+|that\s+)?(?:folder|directory)\b|"
+        r"\b(?:compile|gcc|g\+\+)\s+(?:and\s+run|it|the|my|a)\b|\b(?:run|execute)\s+(?:this|the|a|my)\s+(?:python\s+script|c\s+program|c\+\+\s+program|code|script)\b|"
+        r"\btest\s+case(?:s)?\s+(?:on|in|for\s+my)\b|"
+        r"take\s+(?:a\s+)?screenshot|send\s+(?:a\s+)?whatsapp|open\s+whatsapp|"
+        r"excel|spreadsheet|read\s+(?:the\s+|my\s+|this\s+|that\s+)?(?:file|pdf|doc(?:ument)?|docx|xlsx|csv|txt)\b|"
+        r"summarize\s+the\s+file|from\s+my|attached)\b"
         r"|\.(?:xlsx)\b",
         cmd_l,
     ):
         return None
 
     create_or_edit_verb = bool(re.search(
-        r"\b(?:create|make|build|prepare|generate|draft|write|export|save|produce|convert|add|edit|append|update|insert|format|open)\b",
+        r"\b(?:create|make|build|prepare|generate|draft|write|export|save|produce|convert|render|compile|typeset|add|edit|append|update|insert|format|open)\b",
         cmd_l,
     ))
     wants_ppt = (
@@ -1103,7 +1382,15 @@ def detect_document_request(command: str, has_attachments: bool = False) -> Docu
     wants_pdf = (
         "create_pdf" not in exclusions
         and "create_document" not in exclusions
-        and bool(re.search(r"\b(?:pdf\s+doc(?:ument)?|create\s+(?:a\s+)?pdf|save\s+as\s+pdf|export\s+(?:to|as)\s+pdf|generate\s+(?:a\s+)?pdf)\b", cmd_l) or (".pdf" in cmd_l and create_or_edit_verb))
+        and bool(
+            re.search(
+                r"\b(?:pdf\s+doc(?:ument)?|revision\s+pdf|save\s+as\s+pdf|export\s+(?:to|as)\s+pdf|"
+                r"as\s+(?:a\s+)?pdf|in\s+pdf(?:\s+format)?|"
+                r"(?:create|make|build|generate|prepare|draft|write|produce|render|compile|typeset)\s+(?:me\s+)?(?:a\s+|an\s+|the\s+)?(?:[\w\-]+\s+){0,4}pdf)\b",
+                cmd_l,
+            )
+            or (".pdf" in cmd_l and create_or_edit_verb)
+        )
     )
     wants_word = (
         "create_docx" not in exclusions
@@ -1116,7 +1403,7 @@ def detect_document_request(command: str, has_attachments: bool = False) -> Docu
                 )
                 and create_or_edit_verb
             )
-            or re.search(r"\b(?:create|make|prepare|generate|draft|write)\s+(?:a|an|me)?\s*(?:[\w\-]+\s+){0,3}(?:study\s+notes|notes)\b", cmd_l)
+            or (not wants_pdf and not wants_ppt and bool(re.search(r"\b(?:create|make|prepare|generate|draft|write)\s+(?:a|an|me)?\s*(?:[\w\-]+\s+){0,3}(?:study\s+notes|notes)\b", cmd_l)))
             or (
                 not wants_ppt
                 and not wants_pdf
@@ -1147,7 +1434,16 @@ def detect_document_request(command: str, has_attachments: bool = False) -> Docu
     if doc_type == "pptx" and re.search(r"\b(?:modify|edit|update|change|revise|replace)\s+slide\s+#?\d+\b", cmd_l):
         return None
 
-    open_app = bool(re.search(r"\b(?:open|launch|show|display)\b", cmd_l))
+    # Mask topic noun idioms (e.g. 'open source', 'product launch', 'display technologies') before checking open_app
+    _open_app_scan = re.sub(
+        r"\b(?:open[\s\-]+source|open[\s\-]+ended|open[\s\-]+question|open[\s\-]+access|open[\s\-]+standard|"
+        r"(?:product|market|brand|project|campaign|rocket|satellite|soft)\s+launch|launch\s+(?:event|strategy|plan|phase|date)|"
+        r"display\s+(?:technologies|technology|tech|panel|screen|port|driver|adapter|resolution|settings?)|"
+        r"(?:slide|talk|tv|trade|fashion|road)\s+show)\b",
+        " ",
+        cmd_l,
+    )
+    open_app = bool(re.search(r"\b(?:open|launch|show|display)\b", _open_app_scan))
 
     from core.doc_formatting import build_validated_document_metadata, extract_document_numerics
 
@@ -1201,7 +1497,12 @@ def detect_document_request(command: str, has_attachments: bool = False) -> Docu
     topic = meta.clean_title
 
     wants_visuals = (doc_type == "pptx") or bool(
-        re.search(r"\b(?:with|including|include|add)\s+(?:\w+\s+){0,2}(?:diagrams?|charts?|graphs?|plots?|visuals?|figures?|images?|photos?|pictures?)\b", cmd_l)
+        re.search(
+            r"\b(?:with|including|include|add|using|containing|show(?:ing)?)\s+(?:\w+\s+){0,5}(?:diagrams?|charts?|graphs?|plots?|visuals?|figures?|illustrations?|images?|photos?|pictures?)\b"
+            r"|\b(?:diagrams?|charts?|graphs?|plots?|figures?|illustrations?|visuals?)\s+(?:are\s+|should\s+be\s+)?(?:shown|included|added|embedded|drawn|displayed)\b"
+            r"|\band\s+(?:diagrams?|charts?|graphs?|plots?|figures?|illustrations?)\b",
+            cmd_l,
+        )
     )
 
     return DocumentRequestSpec(
@@ -1273,6 +1574,8 @@ _KNOWN_BROWSER_NAMES = {
     "microsoft edge": "Microsoft Edge",
     "edge": "Microsoft Edge",
     "firefox": "Mozilla Firefox",
+    "brave": "Brave",
+    "opera": "Opera",
 }
 _KNOWN_SERVICE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\b(?:youtube\.com|youtube|yt)\b", re.IGNORECASE), "YouTube"),
@@ -1368,11 +1671,26 @@ def extract_named_entities(command: str) -> list[NamedEntity]:
             if any(dom_stem == ks or dom_stem in ks for ks in known_svcs):
                 continue
             _add(sp["raw"], "service", "target domain service")
+    # Also extract arbitrary .com/.org/.in/.edu/.io domains (e.g., .in which span stopword guard may skip)
+    for m_dom in re.finditer(r"(?<![A-Za-z0-9_@/\-])([A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?)*\.(?:com|org|in|edu|io))(?![A-Za-z0-9_])", cmd, re.IGNORECASE):
+        dom_raw = m_dom.group(1)
+        dom_low = dom_raw.lower()
+        dom_stem = dom_low.split(".", 1)[0]
+        if dom_stem in ("java", "javax", "self", "cls", "app", "file", "config", "input", "output", "std"):
+            continue
+        if any(dom_stem == ks or dom_stem in ks for ks in known_svcs):
+            continue
+        _add(dom_raw, "domain", "target domain")
+        _add(dom_raw, "service", "target domain service")
 
-    # 4. Applications with disambiguation
+    # 4. Applications with disambiguation (ignore browsers strictly negated e.g. 'not edge', 'do not open chrome')
     for key, canon in _KNOWN_BROWSER_NAMES.items():
-        if re.search(rf"\b{re.escape(key)}\b", cmd_l):
+        for m_br in re.finditer(rf"\b{re.escape(key)}\b", cmd_l):
+            before_br = cmd_l[max(0, m_br.start() - 28):m_br.start()]
+            if re.search(r"\b(?:not|except|instead\s+of|rather\s+than|don'?t\s+(?:use|open)|do\s+not\s+(?:use|open)|never\s+(?:use|open))\s+(?:the\s+)?$", before_br):
+                continue
             _add(canon, "application", "browser application")
+            break
 
     # Contextual disambiguation for polysemous nouns (Apple, Python, Java, Rust, Word)
     if re.search(r"\bpython\b", cmd_l):
@@ -1426,14 +1744,21 @@ def _extract_recipient_candidate(raw: str, masked_norm: str, spans: list[dict[st
             re.IGNORECASE,
         ),
     ]
-    noise = {"a", "an", "the", "chat", "message", "msg", "text", "someone", "user", "contact", "it", "this", "that"}
+    noise = {
+        "a", "an", "the", "chat", "message", "msg", "text", "someone", "user", "contact", "it", "this", "that",
+        "whatsapp", "telegram", "discord", "slack", "teams", "instagram", "youtube", "gmail", "outlook", "email",
+        "browser", "chrome", "edge", "firefox",
+    }
     for pat in pats:
         m = pat.search(scan)
         if m:
             cand = restore_protected_spans(m.group(1).strip(" ,.;:!?\"'"), spans)
-            if cand and cand.lower() not in noise and "__ARIASPAN" not in cand:
+            if cand and "__ARIASPAN" not in cand:
+                cl = cand.lower()
+                if cl in noise or re.match(r"^(?:on|via|in|using|from|about|with|for|at)\b", cl):
+                    continue
                 # Reject if candidate is purely the domain itself
-                if not any(sp["kind"] in ("domain", "url") and sp["raw"].lower() == cand.lower() for sp in spans):
+                if not any(sp["kind"] in ("domain", "url") and sp["raw"].lower() == cl for sp in spans):
                     return cand[:80]
     for sp in spans:
         if sp["kind"] in ("handle", "email"):
@@ -1461,16 +1786,19 @@ def _extract_operation_details(
         msg_payload = quoted_vals[0] if quoted_vals else ""
         if not msg_payload:
             m_say = re.search(
-                r"\b(?:the\s+message\s+(?:will\s+be|should\s+be|is)|saying|with\s+(?:message|text)|message\s*:)\s+([^\n.;!?]+?)(?=\s*(?:\bbut\b|\band\s+don'?t\b|$))",
+                r"\b(?:the\s+message\s+(?:will\s+be|should\s+be|is)|saying|with\s+(?:message|text)|message\s*:)\s+([^\n.;!?]+?)(?=\s*(?:,\s*(?:but\b|and\s+(?:don'?t|do\s+not)\b|(?:don'?t|do\s+not)\s+(?:send|submit|post|publish|hit\s+send|press\s+send)\b)|\bbut\b|\band\s+(?:don'?t|do\s+not)\b|$))",
                 sem.get("affirmative_text") or raw,
                 re.IGNORECASE,
             )
             if m_say:
                 msg_payload = m_say.group(1).strip(" \"'")
         transmit = not bool(exclusions & {"send_message", "submit_form"})
+        _dom_scheme = "http" if re.match(r"^(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(?::|/|$)", dom_ent or "", re.IGNORECASE) else "https"
         return {
             "kind": "communication",
             "service": url_ent or dom_ent or svc_ent or app_ent,
+            "target_url": url_ent or (f"{_dom_scheme}://{dom_ent}" if dom_ent and not dom_ent.startswith("http") else dom_ent),
+            "target_app": app_ent,
             "recipient": rec_ent,
             "message_payload": msg_payload,
             "transmit_requested": transmit,
@@ -1486,9 +1814,10 @@ def _extract_operation_details(
             "delete_allowed": "do_not_delete" not in exclusions,
         }
 
+    _dom_scheme = "http" if re.match(r"^(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(?::|/|$)", dom_ent or "", re.IGNORECASE) else "https"
     return {
         "kind": "general_operation",
-        "target_url": url_ent or (f"https://{dom_ent}" if dom_ent and not dom_ent.startswith("http") else dom_ent),
+        "target_url": url_ent or (f"{_dom_scheme}://{dom_ent}" if dom_ent and not dom_ent.startswith("http") else dom_ent),
         "target_service": dom_ent or svc_ent,
         "target_app": app_ent,
         "payloads": quoted_vals,
@@ -1515,8 +1844,8 @@ _UNDERSPECIFIED_VISUAL_RE = re.compile(
     r"(?:(?:give|show|make|create|draw|plot|graph|visuali[sz]e|render)\s+(?:me\s+)?)?"
     r"(?:a|an|the)?\s*(?:example\s+)?(?:graph|chart|plot|curve|diagram|waveform|figure|visual)?\s*"
     r"(?:representation|visual(?:ization)?|graph|chart|plot|curve|diagram|waveform|figure)\s*"
-    r"(?:(?:of|for|about|showing|depicting)\s+(?:this|that|it|the)(?:\s+(?:stuff|topic|concept|one|distribution|function|equation|formula|relation(?:ship)?|dataset|data))?)?"
-    r"(?:\s+(?:in\s+(?:the\s+)?chat|here|please|now))?(?:\s*,?\s*(?:i\s+don'?t\s+want\s+code|no\s+code))?[?!. ]*$",
+    r"(?:(?:of|for|about|showing|depicting)\s+(?:this|that|it|the)(?:\s+(?:[a-z]+)){0,2})?"
+    r"(?:\s+(?:in\s+(?:the\s+)?chat|here|please|now))?(?:\s*,?\s*(?:(?:i\s+)?(?:don'?t|do\s+not)\s+(?:want|need)\s+(?:any\s+)?code|no\s+code|without\s+code))?[?!. ]*$",
     re.IGNORECASE,
 )
 

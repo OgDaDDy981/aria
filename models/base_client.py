@@ -114,47 +114,62 @@ def parse_llm_json_response(resp: LLMResponse) -> StructuredJSONResponse:
             success=False,
         )
 
-    cleaned = raw
+    def _scan_json_value(text: str) -> Any | None:
+        for opener, closer in (("{", "}"), ("[", "]")):
+            start = text.find(opener)
+            if start == -1:
+                continue
+            depth = 0
+            in_str = False
+            esc = False
+            for idx in range(start, len(text)):
+                ch = text[idx]
+                if in_str:
+                    if esc:
+                        esc = False
+                    elif ch == "\\":
+                        esc = True
+                    elif ch == '"':
+                        in_str = False
+                else:
+                    if ch == '"':
+                        in_str = True
+                    elif ch == opener:
+                        depth += 1
+                    elif ch == closer:
+                        depth -= 1
+                        if depth == 0:
+                            try:
+                                return json.loads(text[start : idx + 1])
+                            except Exception:
+                                break
+        return None
+
+    candidates: list[str] = []
+    if raw.startswith(("{", "[")):
+        candidates.append(raw)
+    outer_fence = re.match(r"^```(?:json)?\s*([\s\S]*?)\s*```$", raw, re.IGNORECASE)
+    if outer_fence:
+        candidates.append(outer_fence.group(1).strip())
     fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", raw, re.IGNORECASE)
     if fence_match:
-        cleaned = fence_match.group(1).strip()
+        cand = fence_match.group(1).strip()
+        if cand not in candidates:
+            candidates.append(cand)
+    if raw not in candidates:
+        candidates.append(raw)
 
-    try:
-        parsed = json.loads(cleaned)
-        return StructuredJSONResponse(parsed=parsed, tokens_used=tokens_used, success=True)
-    except Exception:
-        pass
+    for cand in candidates:
+        try:
+            parsed = json.loads(cand)
+            return StructuredJSONResponse(parsed=parsed, tokens_used=tokens_used, success=True)
+        except Exception:
+            pass
 
-    for opener, closer in (("{", "}"), ("[", "]")):
-        start = cleaned.find(opener)
-        if start == -1:
-            continue
-        depth = 0
-        in_str = False
-        esc = False
-        for idx in range(start, len(cleaned)):
-            ch = cleaned[idx]
-            if in_str:
-                if esc:
-                    esc = False
-                elif ch == "\\":
-                    esc = True
-                elif ch == '"':
-                    in_str = False
-            else:
-                if ch == '"':
-                    in_str = True
-                elif ch == opener:
-                    depth += 1
-                elif ch == closer:
-                    depth -= 1
-                    if depth == 0:
-                        try:
-                            parsed = json.loads(cleaned[start : idx + 1])
-                            return StructuredJSONResponse(parsed=parsed, tokens_used=tokens_used, success=True)
-                        except Exception:
-                            break
-                        break
+    for cand in candidates:
+        parsed = _scan_json_value(cand)
+        if parsed is not None:
+            return StructuredJSONResponse(parsed=parsed, tokens_used=tokens_used, success=True)
 
     return StructuredJSONResponse(
         parsed=None,

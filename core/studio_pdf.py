@@ -18,17 +18,45 @@ from core.template_intel import get_designer_theme, scrub_placeholder_text
 from memory.logger import logger
 
 
+def _looks_like_inline_math(expr: str) -> bool:
+    t = str(expr or "").strip()
+    if not t:
+        return False
+    if re.match(r"^\d[\d,.\s]*(?:and|or|to|for|per|usd|inr|eur|[-–]|$)", t, re.IGNORECASE) and not re.search(r"[\\^_{}=<>]", t):
+        return False
+    if expr != t:
+        return bool(re.search(r"[\\^_{}=<>+\-*/]|^[a-zA-Z]$", t))
+    if re.fullmatch(r"\d+(?:[.,]\d+)?%?", t):
+        return False
+    return True
+
+
+_BARE_LATEX_CMD_NAMES = (
+    r"frac|dfrac|tfrac|sqrt|langle|rangle|text|mathrm|mathbf|mathbb|mathcal|operatorname|"
+    r"sum|prod|int|oint|partial|nabla|infty|hbar|alpha|beta|gamma|delta|epsilon|varepsilon|"
+    r"zeta|eta|theta|vartheta|iota|kappa|lambda|mu|nu|xi|pi|rho|sigma|tau|upsilon|phi|varphi|"
+    r"chi|psi|omega|Gamma|Delta|Theta|Lambda|Xi|Pi|Sigma|Upsilon|Phi|Psi|Omega|"
+    r"approx|neq|leq|geq|ll|gg|equiv|propto|sim|simeq|times|cdot|div|pm|mp|otimes|oplus|"
+    r"rightarrow|leftarrow|Rightarrow|Leftarrow|leftrightarrow|Leftrightarrow|to|mapsto|"
+    r"forall|exists|in|notin|subset|subseteq|supset|cup|cap|emptyset|varnothing|"
+    r"uparrow|downarrow|ket|bra|exp|log|ln|sin|cos|tan"
+)
+_BARE_LATEX_SPAN_RE = re.compile(
+    rf"\\(?:{_BARE_LATEX_CMD_NAMES})\b(?:\s*(?:\{{[^{{}}\n]{{0,48}}\}}|_\{{\S{{1,16}}\}}|\^\{{\S{{1,16}}\}}))*"
+)
+
+
 def _markdown_inline_to_html(text: str) -> str:
     """
-    Convert safe inline Markdown + LaTeX delimiters ($...$, $$...$$) to HTML while protecting
-    math spans so HTML escaping doesn't break math tokens before KaTeX renders them in Chromium.
+    Convert safe inline Markdown + LaTeX delimiters ($...$, $$...$$, \\[...\\], \\(...\\), equation/aligned/cases,
+    and bare math commands like \\Delta) to HTML while protecting math spans before KaTeX renders in Chromium.
     """
     raw = str(text or "")
     placeholders: list[tuple[str, str]] = []
 
-    def _stash(m: re.Match[str], display: bool) -> str:
+    def _stash(m: re.Match[str], display: bool, full_match: bool = False) -> str:
         tok = f"@@MATH_{len(placeholders)}@@"
-        expr = m.group(1).strip()
+        expr = (m.group(0) if full_match else m.group(1)).strip()
         cls = "katex-math-display" if display else "katex-math-inline"
         escaped_expr = html.escape(expr, quote=True)
         placeholders.append((
@@ -39,8 +67,23 @@ def _markdown_inline_to_html(text: str) -> str:
 
     work = re.sub(r"\$\$(.+?)\$\$", lambda m: _stash(m, True), raw, flags=re.DOTALL)
     work = re.sub(r"\\\[(.+?)\\\]", lambda m: _stash(m, True), work, flags=re.DOTALL)
-    work = re.sub(r"(?<!\$)\$([^$\n]{1,220}?)\$(?!\$)", lambda m: _stash(m, False), work)
-    work = re.sub(r"\\\(([^\n]{1,220}?)\\\)", lambda m: _stash(m, False), work)
+    work = re.sub(
+        r"\\begin\{(aligned|align\*?|equation\*?|cases|pmatrix|bmatrix)\}([\s\S]{1,1800}?)\\end\{\1\}",
+        lambda m: _stash(m, True, full_match=True),
+        work,
+    )
+    work = re.sub(r"(?<!\$)\$([^$\n]{1,420}?)\$(?!\d|\$)", lambda m: _stash(m, False) if _looks_like_inline_math(m.group(1)) else m.group(0), work)
+    work = re.sub(r"\\\(([^\n]{1,420}?)\\\)", lambda m: _stash(m, False), work)
+    # Also stash bare LaTeX commands outside math delimiters/code spans (e.g. "*\Delta*" or "\approx")
+    code_stash: list[tuple[str, str]] = []
+    def _stash_code(m: re.Match[str]) -> str:
+        tok = f"@@CODE_{len(code_stash)}@@"
+        code_stash.append((tok, m.group(0)))
+        return tok
+    work = re.sub(r"`[^`\n]+`", _stash_code, work)
+    work = _BARE_LATEX_SPAN_RE.sub(lambda m: _stash(m, False, full_match=True), work)
+    for tok, orig in code_stash:
+        work = work.replace(tok, orig)
 
     esc = html.escape(work)
     esc = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", esc)
@@ -49,6 +92,61 @@ def _markdown_inline_to_html(text: str) -> str:
     for tok, rep in placeholders:
         esc = esc.replace(tok, rep)
     return esc
+
+
+_SAFE_HEX_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+_SAFE_FONT_RE = re.compile(r"[^A-Za-z0-9 _\-]")
+
+
+def _safe_css_hex(val: Any, fallback: str) -> str:
+    s = str(val or "").strip()
+    return s if _SAFE_HEX_RE.match(s) else fallback
+
+
+def _safe_css_font(val: Any, fallback: str = "Segoe UI") -> str:
+    cleaned = _SAFE_FONT_RE.sub("", str(val or "")).strip()[:64]
+    return cleaned or fallback
+
+
+def _safe_css_margin(val: Any, fallback: float = 0.85) -> float:
+    try:
+        fv = float(val)
+        if 0.2 <= fv <= 2.5:
+            return round(fv, 3)
+    except Exception:
+        pass
+    return fallback
+
+
+def _safe_local_image_path(raw_path: str) -> Path | None:
+    if not raw_path or raw_path.lower().startswith(("http://", "https://", "data:", "javascript:", "file://")):
+        return None
+    try:
+        from config import ALLOWED_USER_ROOTS, APP_DATA_DIR, TEMP_DIR, WEB_DIR
+        resolved = Path(raw_path).resolve()
+        if not resolved.is_file():
+            return None
+        allowed = [Path(r).resolve() for r in (*ALLOWED_USER_ROOTS, APP_DATA_DIR, TEMP_DIR, WEB_DIR)]
+        if any(resolved == root or root in resolved.parents for root in allowed):
+            return resolved
+    except Exception:
+        return None
+    return None
+
+
+_VALID_PAGE_SIZES = {
+    "a3": "A3",
+    "a4": "A4",
+    "a5": "A5",
+    "letter": "Letter",
+    "legal": "Legal",
+    "tabloid": "Tabloid",
+}
+
+
+def _safe_page_size(val: Any, fallback: str = "A4") -> str:
+    key = str(val or "").strip().lower()
+    return _VALID_PAGE_SIZES.get(key, fallback)
 
 
 def build_studio_pdf_html(
@@ -60,23 +158,33 @@ def build_studio_pdf_html(
     font_size_pt: float = 10.5,
     images: list[dict[str, Any]] | None = None,
     transparent_bg: bool = False,
+    page_size: str = "A4",
 ) -> str:
     """Build self-contained HTML5 + offline KaTeX/Prism document ready for Chromium PDF printing."""
     th = get_designer_theme(theme)
     dna = design_dna or {}
 
-    bg_hex = "transparent" if transparent_bg else str(dna.get("pdf_bg_hex") or th.get("pdf_bg_hex") or "#FAF8F4")
-    surf_hex = "rgba(244,241,234,0.75)" if transparent_bg else str(dna.get("pdf_surface_hex") or th.get("pdf_surface_hex") or "#F1EDE4")
-    txt_hex = str(dna.get("pdf_text_hex") or dna.get("text_hex") if (dna.get("polarity") == "light") else th.get("pdf_text_hex") or "#181A18")
-    if dna.get("bg_hex") and str(dna.get("polarity", "")).lower() == "light" and not transparent_bg:
-        bg_hex = str(dna["bg_hex"])
-        txt_hex = str(dna.get("text_hex") or "#181A18")
-    accent_hex = str(dna.get("accent_hex") or th.get("pdf_accent_hex") or "#2F5D46")
-    muted_hex = str(dna.get("muted_hex") or th.get("muted_hex") or "#66625A")
+    bg_hex = "transparent" if transparent_bg else _safe_css_hex(dna.get("pdf_bg_hex") or th.get("pdf_bg_hex"), "#FAF8F4")
+    surf_hex = "rgba(244,241,234,0.75)" if transparent_bg else _safe_css_hex(dna.get("pdf_surface_hex") or th.get("pdf_surface_hex"), "#F1EDE4")
+    if str(dna.get("polarity") or "").lower() == "light":
+        txt_hex = _safe_css_hex(dna.get("pdf_text_hex") or dna.get("text_hex") or th.get("pdf_text_hex"), "#181A18")
+    else:
+        txt_hex = _safe_css_hex(dna.get("pdf_text_hex") or th.get("pdf_text_hex"), "#181A18")
+    if dna.get("bg_hex") and str(dna.get("polarity") or "").lower() == "light" and not transparent_bg:
+        bg_hex = _safe_css_hex(dna.get("bg_hex"), bg_hex)
+        txt_hex = _safe_css_hex(dna.get("text_hex"), "#181A18")
+    accent_hex = _safe_css_hex(dna.get("accent_hex") or th.get("pdf_accent_hex"), "#2F5D46")
+    muted_hex = _safe_css_hex(dna.get("muted_hex") or th.get("muted_hex"), "#66625A")
 
-    margins = dna.get("margins_in") or th.get("margins_in") or {"top": 0.85, "bottom": 0.85, "left": 0.9, "right": 0.9}
-    h_font = font_family or str(dna.get("heading_font") or th.get("heading_font") or "Segoe UI")
-    b_font = font_family or str(dna.get("body_font") or th.get("body_font") or "Segoe UI")
+    raw_margins = dna.get("margins_in") or th.get("margins_in") or {}
+    margins = {
+        "top": _safe_css_margin(raw_margins.get("top") if isinstance(raw_margins, dict) else None, 0.85),
+        "bottom": _safe_css_margin(raw_margins.get("bottom") if isinstance(raw_margins, dict) else None, 0.85),
+        "left": _safe_css_margin(raw_margins.get("left") if isinstance(raw_margins, dict) else None, 0.9),
+        "right": _safe_css_margin(raw_margins.get("right") if isinstance(raw_margins, dict) else None, 0.9),
+    }
+    h_font = _safe_css_font(font_family or dna.get("heading_font") or th.get("heading_font"), "Segoe UI")
+    b_font = _safe_css_font(font_family or dna.get("body_font") or th.get("body_font"), "Segoe UI")
     f_pt = max(8.5, min(14.0, float(font_size_pt or dna.get("body_size_pt") or 10.5)))
 
     katex_css = (WEB_DIR / "vendor" / "katex" / "katex.min.css").resolve().as_uri()
@@ -84,7 +192,13 @@ def build_studio_pdf_html(
     from core.doc_formatting import make_short_header, rich_text_to_plain_unicode
 
     title_clean = rich_text_to_plain_unicode(scrub_placeholder_text(sdoc.title or "Document")) or "Document"
-    safe_running_title = make_short_header(title_clean, max_chars=45).replace('"', "'")
+    safe_running_title = (
+        make_short_header(title_clean, max_chars=45)
+        .replace("\\", "\\\\")
+        .replace('"', "'")
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
 
     parts: list[str] = [
         f"""<header class="doc-header">
@@ -119,7 +233,17 @@ def build_studio_pdf_html(
                 sec_html.append(f'<pre class="code-box"><code>{html.escape(blk.text)}</code></pre>')
             elif blk.kind == "math_block":
                 expr = str(blk.text or "").strip().strip("$").strip()
-                sec_html.append(f'<div class="math-block"><span class="katex-math-display" data-expr="{html.escape(expr, quote=True)}"></span></div>')
+                # If an unclosed/mixed block slipped prose or Markdown headers into math_block, parse inline instead
+                if re.search(r"(?:^|\n)\s*#{1,6}\s+\S|\$[^$\n]+\$", expr):
+                    for para_ln in [ln.strip() for ln in expr.split("\n\n") if ln.strip()]:
+                        m_h_in = re.match(r"^(#{1,6})\s+(.+)$", para_ln)
+                        if m_h_in:
+                            h_l = max(2, min(4, len(m_h_in.group(1))))
+                            sec_html.append(f"<h{h_l}>{_markdown_inline_to_html(m_h_in.group(2))}</h{h_l}>")
+                        else:
+                            sec_html.append(f"<p>{_markdown_inline_to_html(para_ln)}</p>")
+                else:
+                    sec_html.append(f'<div class="math-block"><span class="katex-math-display" data-expr="{html.escape(expr, quote=True)}"></span></div>')
             elif blk.kind == "divider":
                 sec_html.append("<hr />")
             elif blk.kind == "table" and blk.rows:
@@ -142,19 +266,21 @@ def build_studio_pdf_html(
         figs: list[str] = ["<h2>Figures &amp; Diagrams</h2>"]
         for im in images:
             p_raw = str(im.get("path") or "").strip()
-            if not p_raw or not Path(p_raw).is_file():
+            safe_p = _safe_local_image_path(p_raw)
+            if safe_p is None:
                 continue
-            uri = Path(p_raw).resolve().as_uri()
+            uri = safe_p.as_uri()
             cap = str(im.get("caption") or im.get("title") or "").strip()
             figs.append(
                 f'<figure class="studio-figure">'
-                f'<img src="{uri}" alt="{html.escape(cap or "Figure")}" />'
+                f'<img src="{html.escape(uri, quote=True)}" alt="{html.escape(cap or "Figure")}" />'
                 + (f"<figcaption>{html.escape(cap)}</figcaption>" if cap else "")
                 + "</figure>"
             )
         if len(figs) > 1:
             parts.append(f'<section class="doc-section">{"".join(figs)}</section>')
 
+    safe_page_sz = _safe_page_size(page_size, "A4")
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -163,7 +289,7 @@ def build_studio_pdf_html(
 <link rel="stylesheet" href="{katex_css}" />
 <style>
   @page {{
-    size: letter;
+    size: {safe_page_sz};
     margin: {margins['top']}in {margins['right']}in {margins['bottom']}in {margins['left']}in;
     @top-left {{
       content: "{safe_running_title}";
@@ -332,6 +458,23 @@ def build_studio_pdf_html(
 </html>"""
 
 
+def launch_headless_chromium(playwright: Any):
+    """
+    Launch headless Chromium preferring installed system Chrome/Edge so ARIA never depends
+    on downloading Playwright's bundled chromium_headless_shell binary.
+    """
+    last_err: Exception | None = None
+    for kw in ({"headless": True, "channel": "chrome"}, {"headless": True, "channel": "msedge"}, {"headless": True}):
+        try:
+            return playwright.chromium.launch(**kw)
+        except Exception as e:
+            last_err = e
+            continue
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError("No Chromium/Chrome/Edge browser executable available for headless PDF rendering.")
+
+
 def render_studio_pdf(
     sdoc: StructuredDocument,
     out_path: str | Path,
@@ -342,6 +485,7 @@ def render_studio_pdf(
     font_size_pt: float = 10.5,
     images: list[dict[str, Any]] | None = None,
     stationery_pdf: str | Path | None = None,
+    page_size: str = "A4",
 ) -> tuple[bool, str]:
     """
     Render a publication-grade PDF via Playwright headless Chromium using offline KaTeX/CSS.
@@ -360,6 +504,7 @@ def render_studio_pdf(
         if lifecycle_manager.is_shutting_down or not lifecycle_manager.auto_start_dependencies:
             return False, "Browser rendering skipped (shutdown or auto-start disabled)."
 
+        safe_page_sz = _safe_page_size(page_size, "A4")
         html_doc = build_studio_pdf_html(
             sdoc,
             theme=theme,
@@ -368,44 +513,42 @@ def render_studio_pdf(
             font_size_pt=font_size_pt,
             images=images,
             transparent_bg=bool(stationery_pdf),
+            page_size=safe_page_sz,
         )
         html_file.write_text(html_doc, encoding="utf-8")
 
-        before_pids = lifecycle_manager.snapshot_child_pids()
-        try:
-            with lifecycle_manager.dependency_lease("browser", owner="studio_pdf"):
-                with sync_playwright() as p:
-                    browser = p.chromium.launch(headless=True)
-                    for npid in lifecycle_manager.snapshot_child_pids() - before_pids:
-                        lifecycle_manager.register_process(npid, "playwright-pdf", category="browser", owned=True, dependency_key="browser")
-                    try:
-                        page = browser.new_page(viewport={"width": 960, "height": 1240})
-                        page.goto(html_file.as_uri(), wait_until="load")
-                        page.wait_for_function("() => window.__ARIA_PDF_READY__ === true", timeout=5000)
-                        page.pdf(
-                            path=str(raw_pdf),
-                            format="Letter",
-                            print_background=not bool(stationery_pdf),
-                            prefer_css_page_size=True,
-                        )
-                    finally:
-                        browser.close()
-        finally:
-            for leftover in lifecycle_manager.snapshot_child_pids() - before_pids:
-                lifecycle_manager.stop_process(leftover, wait_s=1.0, respect_lease=False)
+        with lifecycle_manager.dependency_lease("browser", owner="studio_pdf"):
+            with sync_playwright() as p:
+                browser = launch_headless_chromium(p)
+                try:
+                    page = browser.new_page(viewport={"width": 960, "height": 1240})
+                    page.goto(html_file.as_uri(), wait_until="load")
+                    page.wait_for_function("() => window.__ARIA_PDF_READY__ === true", timeout=5000)
+                    page.pdf(
+                        path=str(raw_pdf),
+                        format=safe_page_sz,
+                        print_background=not bool(stationery_pdf),
+                        prefer_css_page_size=True,
+                    )
+                finally:
+                    browser.close()
 
         if stationery_pdf and Path(stationery_pdf).is_file():
             import pypdf
             bg_reader = pypdf.PdfReader(str(stationery_pdf))
             fg_reader = pypdf.PdfReader(str(raw_pdf))
+            if not bg_reader.pages:
+                return False, "Stationery PDF template contains 0 pages."
+            if not fg_reader.pages:
+                return False, "Rendered content PDF contains 0 pages."
             writer = pypdf.PdfWriter()
-            base_bg_page = bg_reader.pages[0]
-            for fg_page in fg_reader.pages:
+            for idx, fg_page in enumerate(fg_reader.pages):
+                bg_page = bg_reader.pages[min(idx, len(bg_reader.pages) - 1)]
                 merged = pypdf.PageObject.create_blank_page(
-                    width=base_bg_page.mediabox.width,
-                    height=base_bg_page.mediabox.height,
+                    width=max(float(bg_page.mediabox.width), float(fg_page.mediabox.width)),
+                    height=max(float(bg_page.mediabox.height), float(fg_page.mediabox.height)),
                 )
-                merged.merge_page(base_bg_page)
+                merged.merge_page(bg_page)
                 merged.merge_page(fg_page)
                 writer.add_page(merged)
             with open(out, "wb") as f:
@@ -440,6 +583,16 @@ def fill_pdf_acroform(template_path: str | Path, out_path: str | Path, field_val
     for page in writer.pages:
         if clean_vals:
             writer.update_page_form_field_values(page, clean_vals, auto_regenerate=False)
+    try:
+        writer.set_need_appearances_writer(True)
+    except Exception:
+        try:
+            from pypdf.generic import BooleanObject, NameObject
+            root = writer._root_object
+            if "/AcroForm" in root:
+                root["/AcroForm"].get_object()[NameObject("/NeedAppearances")] = BooleanObject(True)
+        except Exception:
+            pass
     with open(dst, "wb") as f:
         writer.write(f)
     return dst.exists() and dst.stat().st_size > 0, f"Filled {len(clean_vals)} AcroForm field(s)"

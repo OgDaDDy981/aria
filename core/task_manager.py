@@ -71,8 +71,11 @@ class AriaTask:
     model_used: str = ""
     profile: str = "balanced"
     created_at: float = field(default_factory=time.time)
+    created_mono: float = field(default_factory=time.monotonic)
     started_at: Optional[float] = None
+    started_mono: Optional[float] = None
     completed_at: Optional[float] = None
+    completed_mono: Optional[float] = None
     events: list[dict[str, Any]] = field(default_factory=list)
     plan: list[dict[str, Any]] = field(default_factory=list)
     steps: dict[int, dict[str, Any]] = field(default_factory=dict)
@@ -95,32 +98,36 @@ class AriaTask:
 
     @property
     def is_active(self) -> bool:
-        return self.state in ACTIVE_TASK_STATES
+        with self._lock:
+            return self.state in ACTIVE_TASK_STATES
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "task_id": self.task_id,
-            "conversation_id": self.conversation_id,
-            "command": self.command,
-            "state": self.state,
-            "current_operation": self.current_operation,
-            "model_used": self.model_used,
-            "profile": self.profile,
-            "is_paused": self.pause_event.is_set(),
-            "takeover": self.takeover_mode,
-            "created_at": self.created_at,
-            "started_at": self.started_at,
-            "completed_at": self.completed_at,
-            "event_count": len(self.events),
-            "last_seq": self.seq,
-            "final_output": self.final_output[:300] if self.final_output else "",
-            "error": self.error,
-        }
+        with self._lock:
+            return {
+                "task_id": self.task_id,
+                "conversation_id": self.conversation_id,
+                "command": self.command,
+                "state": self.state,
+                "current_operation": self.current_operation,
+                "model_used": self.model_used,
+                "profile": self.profile,
+                "is_paused": self.pause_event.is_set(),
+                "takeover": self.takeover_mode,
+                "created_at": self.created_at,
+                "started_at": self.started_at,
+                "completed_at": self.completed_at,
+                "event_count": len(self.events),
+                "last_seq": self.seq,
+                "final_output": self.final_output[:300] if self.final_output else "",
+                "error": self.error,
+            }
 
     def to_snapshot(self) -> dict[str, Any]:
         """Full authoritative task snapshot for page navigation & SSE reconnection."""
         with self._lock:
             ordered_steps = [self.steps[k] for k in sorted(self.steps)]
+            end_mono = self.completed_mono if self.completed_mono is not None else time.monotonic()
+            start_mono = self.started_mono if self.started_mono is not None else self.created_mono
             return {
                 "task_id": self.task_id,
                 "conversation_id": self.conversation_id,
@@ -135,7 +142,7 @@ class AriaTask:
                 "created_at": self.created_at,
                 "started_at": self.started_at,
                 "completed_at": self.completed_at,
-                "elapsed_ms": int(((self.completed_at or time.time()) - (self.started_at or self.created_at)) * 1000),
+                "elapsed_ms": max(0, int((end_mono - start_mono) * 1000)),
                 "last_seq": self.seq,
                 "plan": list(self.plan),
                 "steps": ordered_steps,
@@ -161,8 +168,14 @@ class AriaTask:
         """Emit a sequenced event to task history and live SSE subscribers."""
         with self._lock:
             if new_state:
-                self.state = new_state
-            if current_operation:
+                # Terminal-state guard: never revert a terminal task (e.g., CANCELLED) back to active or another terminal state
+                if self.state not in TERMINAL_TASK_STATES:
+                    if new_state == TaskState.EXECUTING and self.started_mono is None:
+                        self.started_mono = time.monotonic()
+                    if new_state in TERMINAL_TASK_STATES and self.completed_mono is None:
+                        self.completed_mono = time.monotonic()
+                    self.state = new_state
+            if current_operation and (self.state not in TERMINAL_TASK_STATES or new_state in TERMINAL_TASK_STATES):
                 self.current_operation = current_operation
 
             # Maintain authoritative snapshot fields from key events
@@ -398,6 +411,7 @@ class TaskManager:
             task.pause_event.clear()
             task.cancel_event.set()
             task.completed_at = time.time()
+            task.completed_mono = time.monotonic()
             task.error = reason
             task.final_output = task.final_output or "Task stopped by user. No further operations will execute."
             task.emit_event(

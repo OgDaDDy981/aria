@@ -92,6 +92,8 @@ class ExecutionResult:
     response_mode: str = ""
     task_graph: list[dict[str, Any]] = field(default_factory=list)
     action_chips: list[dict[str, Any]] = field(default_factory=list)
+    web_sources: list[dict[str, Any]] = field(default_factory=list)
+    web_search_status: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -134,6 +136,10 @@ class _ExecutionContext:
     locked_num_ctx: Optional[int] = None
     task_graph: list[dict[str, Any]] = field(default_factory=list)
     action_chips: list[dict[str, Any]] = field(default_factory=list)
+    web_search_enabled: bool = False
+    web_search_images: bool = True
+    web_sources: list[dict[str, Any]] = field(default_factory=list)
+    web_search_status: dict[str, Any] = field(default_factory=dict)
 
 
 def _friendly_error_summary(raw_error: str, doc_type: str = "document") -> str:
@@ -146,9 +152,9 @@ def _friendly_error_summary(raw_error: str, doc_type: str = "document") -> str:
         return "Task stopped by user. No further operations were executed."
     if "connect" in low and "11434" in low:
         return "Local AI engine (Ollama) is unreachable. Please verify Ollama is running and retry."
-    if "timed out" in low or "timeout" in low or "budget" in low:
+    if "timed out" in low or "timeout" in low or "time budget" in low or "execution budget" in low or "exceeded budget" in low:
         return "The operation exceeded its execution time budget. You can retry or switch to a shorter/sectioned prompt."
-    if "unresolved template" in low or "quality validation" in low or "rejected" in low:
+    if "unresolved template" in low or "quality validation" in low or "quality verification" in low or "failed quality" in low:
         return (
             f"I couldn't finish creating the {doc_type} because some generated content failed quality verification. "
             "Your file has not been marked as completed. You can retry or review the details in the Execution Inspector."

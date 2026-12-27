@@ -56,6 +56,8 @@ def _replace_paragraph_tags(
     if runs:
         runs[0].text = new_text
         for extra in runs[1:]:
+            if extra._element.xpath(".//w:drawing"):
+                continue
             extra.text = ""
     else:
         para.text = new_text
@@ -463,11 +465,11 @@ def populate_docx_from_template(
                     if _replace_paragraph_tags(p, tmap, clear_unmatched=True):
                         replaced_any = True
 
-    # For untagged sample reports or templates without {{body}} tag, clear non-image sample body
-    # paragraphs while keeping cover crest images & first title intact, then write structured content
-    # inheriting the template's named Word styles!
+    # For untagged sample reports clear non-image sample body paragraphs/tables and inherit named
+    # Word styles. For jinja_tags templates without {{body}}/{{content}}, KEEP all populated
+    # paragraphs, tables, and headers intact and append any structured sections afterwards.
     has_body_tag = "body" in [t.lower() for t in (bp.get("tags") or [])] or "content" in [t.lower() for t in (bp.get("tags") or [])]
-    if bp.get("template_mode") == "untagged_styles" or not has_body_tag:
+    if bp.get("template_mode") == "untagged_styles":
         keep_first_heading = False
         for p in list(doc.paragraphs):
             has_img = bool(p._element.xpath(".//w:drawing"))
@@ -478,9 +480,19 @@ def populate_docx_from_template(
                 p.text = title
                 keep_first_heading = True
                 continue
-            if not replaced_any:
-                p._element.getparent().remove(p._element)
+            parent_p = p._element.getparent()
+            if parent_p is not None:
+                parent_p.remove(p._element)
+        for tbl in list(doc.tables):
+            tbl_el = tbl._element
+            if tbl_el.xpath(".//w:drawing"):
+                continue
+            parent = tbl_el.getparent()
+            if parent is not None:
+                parent.remove(tbl_el)
         render_structured_fn(doc, sdoc, include_title=not keep_first_heading)
+    elif not has_body_tag and sdoc is not None and sdoc.sections:
+        render_structured_fn(doc, sdoc, include_title=False)
 
     if images:
         for im in images:
@@ -513,13 +525,17 @@ def modify_docx_section(
     start_level = 99
     for idx, para in enumerate(paras):
         style_nm = str(getattr(para.style, "name", "") or "")
+        style_low = style_nm.lower()
+        if "heading" not in style_low and "title" not in style_low:
+            continue
         txt_low = re.sub(r"\s+", " ", (para.text or "").strip().lower())
-        if target_low and (target_low == txt_low or target_low in txt_low):
-            if "heading" in style_nm.lower() or len(txt_low.split()) <= 14:
-                start_idx = idx
-                m_lvl = re.search(r"(\d+)", style_nm)
-                start_level = int(m_lvl.group(1)) if m_lvl else 2
-                break
+        txt_norm = re.sub(r"^\d+(?:\.\d+)*[\.\):\-]?\s+", "", txt_low).strip()
+        target_norm = re.sub(r"^\d+(?:\.\d+)*[\.\):\-]?\s+", "", target_low).strip()
+        if target_low and (txt_low == target_low or txt_norm == target_norm):
+            start_idx = idx
+            m_lvl = re.search(r"(\d+)", style_nm)
+            start_level = int(m_lvl.group(1)) if m_lvl else 2
+            break
 
     if start_idx < 0:
         return False, f"Section '{section_title}' not found in '{p.name}'."
@@ -540,13 +556,26 @@ def modify_docx_section(
     if new_heading.strip():
         paras[start_idx].text = rich_text_to_plain_unicode(new_heading.strip())
 
-    # Remove old body paragraphs strictly inside [start_idx + 1, end_idx)
+    # Remove old body paragraphs AND tables strictly between start_el and end_el
     anchor_el = paras[start_idx]._element
-    for idx in range(end_idx - 1, start_idx, -1):
-        el = paras[idx]._element
-        if el.xpath(".//w:drawing"):
-            continue
-        el.getparent().remove(el)
+    end_el = paras[end_idx]._element if end_idx < len(paras) else None
+    body_el = anchor_el.getparent()
+    if body_el is not None:
+        children = list(body_el)
+        try:
+            pos_s = children.index(anchor_el)
+            pos_e = children.index(end_el) if end_el is not None else len(children)
+        except ValueError:
+            pos_s, pos_e = -1, -1
+        if pos_s >= 0:
+            for el in children[pos_s + 1 : pos_e]:
+                tag = el.tag.rsplit("}", 1)[-1]
+                if tag == "sectPr":
+                    continue
+                if el.xpath(".//w:drawing"):
+                    continue
+                if tag in ("p", "tbl"):
+                    body_el.remove(el)
 
     # Insert replacement paragraphs immediately after heading
     clean_lines = [scrub_placeholder_text(ln) for ln in new_content.splitlines() if scrub_placeholder_text(ln)]

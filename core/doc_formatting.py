@@ -147,7 +147,7 @@ _PROMPT_LEAKAGE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:totaling|lasting)\s+\d+\s*(?:minutes?|mins?|hours?)\b", re.I),
     re.compile(r"\bfor\s+\d+\s+(?:speakers?|presenters?|panelists?|people)\b", re.I),
     re.compile(r"\b(?:create|make|prepare|build|generate|draft)\s+(?:a|an|the)?\s*(?:powerpoint|pptx?|ppt|presentation|slide\s*deck|word\s+doc|pdf\s+doc)\b", re.I),
-    re.compile(r"\b(?:make\s+it\s+(?:attractive|professional|clean|simple|concise|detailed)|explaining\s+me|do\s+this\s+on\s+my\s+laptop|please\s+include)\b", re.I),
+    re.compile(r"\b(?:make\s+it\s+(?:attractive|professional|clean|simple|concise|detailed)|make\s+sure\b|teaches?\s+well\b|which\s+is\s+(?:visually|a\s+detailed|detailed)|looks?\s+like\s+an?\b|the\s+topic\s+will\s+be\b|explaining\s+me|do\s+this\s+on\s+my\s+laptop|please\s+include)\b", re.I),
 )
 
 _WINDOWS_RESERVED_NAMES = {
@@ -281,7 +281,7 @@ def extract_clean_document_topic(raw_command: str, explicit_title: str = "") -> 
     work = re.sub(rf"\b(?:totaling|lasting|for|of|in)?\s*{_NUM_PAT}\s*[-\s]?\s*(?:minutes?|mins?|min|hours?|hrs?)(?:\s+long|\s+total|\s+talk)?\b", " ", work, flags=re.I)
     work = re.sub(rf"\b{_NUM_PAT}\s*[-\s]?\s*(?:slides?|pages?)(?:\s+long|\s+total)?\b", " ", work, flags=re.I)
     work = re.sub(
-        rf"(?:,\s*|\band\s+|\bwith\s+|\bincluding\s+)?\b(?:(?:please\s+)?(?:include|add|use|show|provide|incorporate)\s+)?(?:{_NUM_PAT}\s+)?(?:real[\-\s]?world|practical|worked|concrete|clear|relevant|detailed)?\s*"
+        rf"(?:,\s*|\band\s+|\bwith\s+|\bincluding\s+)?\b(?:(?:please\s+)?(?:include|add|use|show|provide|incorporate)\s+(?:[a-zA-Z\-]+\s+)?|(?:{_NUM_PAT}\s+)?)(?:real[\-\s]?world|practical|worked|concrete|clear|relevant|detailed)?\s*"
         r"(?:examples?|case\s+studies|equations?|formulas?|diagrams?|illustrations?|charts?|graphs?|plots?|visuals?|images?|photos?|pictures?|speaker\s+notes?)\b(?:\s+and\s+(?:real[\-\s]?world\s+)?(?:examples?|equations?|diagrams?|charts?|visuals?|speaker\s+notes?|notes))*",
         " ",
         work,
@@ -312,8 +312,22 @@ def extract_clean_document_topic(raw_command: str, explicit_title: str = "") -> 
 
     # Locate topic pivot after creation/format header: "... presentation/report/notes (on|about|regarding|explaining|covering|for) <SUBJECT>"
     work_clean = re.sub(r"\s+", " ", work).strip(" ,.;:!?-")
+    _clause_cut = (
+        r"(?:\s+(?:make\s+sure|ensure\s+that|ensure|so\s+that|which\s+(?:is|teaches?|explains?|includes?|covers?|looks?|should)|"
+        r"that\s+(?:teaches?|explains?|includes?|covers?|looks?|is\s+detailed|is\s+attractive|must)|"
+        r"with\s+(?:the\s+help\s+of|figures?|diagrams?|charts?|graphs?|plots?|images?|photos?|pictures?|step[\s\-]?by[\s\-]?step|solved\s+examples?|examples?)|"
+        r"add\s+(?:[a-z]+\s+){0,2}(?:images?|photos?|pictures?|figures?|diagrams?|examples?|charts?)|"
+        r"include\s+(?:[a-z]+\s+){0,2}(?:images?|photos?|pictures?|figures?|diagrams?|examples?|charts?)|"
+        r"the\s+(?:pdf|ppt|pptx|doc|docx|document|file|notes|deck)\s+(?:must|should|will)|"
+        r"must\s+(?:be\s+)?save|save\s+it|looks?\s+like|and\s+(?:make\s+sure|save|include|add|keep|put|export|ensure)|"
+        r"for\s+the\s+problem|with\s+(?:an?\s+)?[a-z]+\s+name)\b)"
+    )
     m_topic_marker = re.search(
-        r"\b(?:on|about|regarding|covering|discussing|exploring)\s+(?:the\s+)?(?:topic|subject)\s+(?:of\s+)?(.+)$",
+        r"\b(?:the\s+)?(?:topic|subject)\s+(?:is|will\s+be|of|:)\s*(.+)$",
+        work_clean,
+        flags=re.I,
+    ) or re.search(
+        r"\b(?:for|on|about|regarding|covering|discussing|exploring)\s+(?:the\s+)?(?:topic|subject)\s+(?:of\s+)?(.+)$",
         work_clean,
         flags=re.I,
     )
@@ -337,6 +351,9 @@ def extract_clean_document_topic(raw_command: str, explicit_title: str = "") -> 
             work_clean,
             flags=re.I,
         ).strip(" ,.;:!?-")
+    # Strip trailing instructional clauses after the topic phrase
+    cand = re.split(_clause_cut, cand, maxsplit=1, flags=re.I)[0].strip(" ,.;:!?-")
+    cand = re.sub(r"\s+(?:as\s+(?:a\s+)?(?:pdf|word|docx|pptx?|powerpoint)|in\s+(?:pdf|word|docx|pptx?)(?:\s+format)?|also|too)\s*$", "", cand, flags=re.I).strip(" ,.;:!?-")
 
     # Remove dangling leading prepositions / action wrappers
     cand = re.sub(
@@ -589,11 +606,31 @@ def _read_brace_group(s: str, pos: int) -> tuple[str, int]:
     return s[start:], n
 
 
-def _needs_frac_parens(expr_txt: str) -> bool:
-    t = expr_txt.strip()
-    if len(t) <= 2 or (t.startswith("(") and t.endswith(")")):
+def _is_fully_wrapped_in_parens(t: str) -> bool:
+    if not (t.startswith("(") and t.endswith(")")):
         return False
-    return bool(re.search(r"[\s+\-*/]", t))
+    depth = 0
+    for idx, ch in enumerate(t):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0 and idx < len(t) - 1:
+                return False
+    return depth == 0
+
+
+def _needs_frac_parens(expr_txt: str, *, is_denom: bool = False) -> bool:
+    t = expr_txt.strip()
+    if len(t) <= 1 or _is_fully_wrapped_in_parens(t):
+        return False
+    if re.search(r"[\s+\-*/]", t):
+        return True
+    if is_denom and re.match(r"^(?:\d+[A-Za-z]|[A-Za-z]{2,}\b)", t):
+        # Wrap implicit products like `2x` in denominator `1/(2x)` (skip plain function calls like sin(x))
+        if "(" not in t:
+            return True
+    return False
 
 
 def latex_to_segments(expr: str, *, bold: bool = False, italic: bool = False) -> list[RichRun]:
@@ -656,8 +693,8 @@ def latex_to_segments(expr: str, *, bold: bool = False, italic: bool = False) ->
                 if (num_plain, den_plain) in vulgar:
                     _emit(vulgar[(num_plain, den_plain)])
                 else:
-                    wrap_n = _needs_frac_parens(num_plain)
-                    wrap_d = _needs_frac_parens(den_plain)
+                    wrap_n = _needs_frac_parens(num_plain, is_denom=False)
+                    wrap_d = _needs_frac_parens(den_plain, is_denom=True)
                     if wrap_n:
                         _emit("(")
                     for seg in num_segs:
@@ -776,7 +813,10 @@ def latex_to_segments(expr: str, *, bold: bool = False, italic: bool = False) ->
 
 def _is_currency_dollar_span(inner: str) -> bool:
     t = inner.strip()
-    return bool(re.match(r"^\d[\d,.]*(?:\s*(?:to|and|-|[kmbKMB])\b|\s|$)", t) and not re.search(r"[\\^_{}=*<>|]", t))
+    return bool(
+        re.match(r"^\d[\d,.]*(?:\s*(?:to|and)\s+\d[\d,.]*|\s*[kmbKMB]\b)?$", t)
+        and not re.search(r"[\\^_{}=*+\-/<>|]", t)
+    )
 
 
 _BARE_LATEX_RE = re.compile(
@@ -803,11 +843,19 @@ def tokenize_rich_text_and_math(
     if not raw:
         return []
 
-    # Clean structural markdown prefixes/links while preserving **, *, `, $...$
+    # Clean structural markdown prefixes/links while preserving **, *, `, $...$, and Python __dunder__ names
     s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", raw)
     s = re.sub(r"^\s*>\s*", "", s)
     s = re.sub(r"^\s*#{1,6}\s+", "", s)
-    s = re.sub(r"__\s*([^_\n]+?)\s*__", r"**\1**", s)
+
+    _PY_DUNDERS = {
+        "init", "new", "del", "repr", "str", "bytes", "format", "eq", "ne", "lt", "le", "gt", "ge",
+        "hash", "bool", "call", "len", "iter", "next", "enter", "exit", "aenter", "aexit", "aiter", "anext",
+        "getitem", "setitem", "delitem", "contains", "add", "sub", "mul", "truediv", "floordiv", "mod", "pow",
+        "main", "name", "file", "doc", "dict", "slots", "all", "version", "class", "bases", "mro",
+        "path", "package", "spec", "loader", "annotations", "post_init", "copy", "deepcopy",
+        "getstate", "setstate", "reduce", "getattr", "setattr", "delattr", "getattribute", "dir",
+    }
 
     token_re = re.compile(
         r"(?P<code_span>`[^`\n]+?`)"
@@ -816,7 +864,8 @@ def tokenize_rich_text_and_math(
         r"|(?P<inline_paren>\\\([\s\S]+?\\\))"
         r"|(?P<inline_dollar>(?<!\\)\$[^$\n]{1,220}?(?<!\\)\$)"
         r"|(?P<bold>\*\*[^*\n]+?\*\*)"
-        r"|(?P<italic>(?<!\*)\*[^*\n]+?\*(?!\*))"
+        r"|(?P<dunder_bold>(?<![A-Za-z0-9_])__(?!\s)([^_\n]+?)(?<!\s)__(?![A-Za-z0-9_]))"
+        r"|(?P<italic>(?<!\*)\*(?!\s)[^*\n]*?(?<!\s)\*(?!\*))"
     )
 
     runs: list[RichRun] = []
@@ -892,6 +941,14 @@ def tokenize_rich_text_and_math(
             inner_runs = tokenize_rich_text_and_math(tok[2:-2], bold_default=True, italic_default=italic_default)
             for ir in inner_runs:
                 _append_run(ir)
+        elif kind == "dunder_bold":
+            inner_txt = tok[2:-2]
+            if inner_txt.lower() in _PY_DUNDERS:
+                _append_run(RichRun(text=tok, bold=bold_default, italic=italic_default))
+            else:
+                inner_runs = tokenize_rich_text_and_math(inner_txt, bold_default=True, italic_default=italic_default)
+                for ir in inner_runs:
+                    _append_run(ir)
         elif kind == "italic":
             inner_runs = tokenize_rich_text_and_math(tok[1:-1], bold_default=bold_default, italic_default=True)
             for ir in inner_runs:
@@ -1079,41 +1136,35 @@ def render_display_equations_katex(
             return [None for _ in cleaned]
 
         html_file.write_text(html_src, encoding="utf-8")
-        before_pids = lifecycle_manager.snapshot_child_pids()
-        try:
-            with lifecycle_manager.dependency_lease("browser", owner="katex_render"):
-                with sync_playwright() as p:
-                    browser = p.chromium.launch(headless=True)
-                    for npid in lifecycle_manager.snapshot_child_pids() - before_pids:
-                        lifecycle_manager.register_process(npid, "playwright-katex", category="browser", owned=True, dependency_key="browser")
-                    try:
-                        page = browser.new_page(viewport={"width": 1400, "height": 900}, device_scale_factor=2)
-                        page.goto(html_file.as_uri(), wait_until="load")
-                        page.wait_for_function("() => window.__ARIA_EQ_READY__ === true", timeout=4000)
-                        for idx, expr in enumerate(cleaned):
-                            if not expr or lifecycle_manager.is_shutting_down:
-                                continue
-                            loc = page.locator(f"#eq-{idx}")
-                            if loc.count() <= 0:
-                                continue
-                            png_p = dst_dir / f"eq_{uuid.uuid4().hex[:10]}.png"
-                            loc.screenshot(path=str(png_p), omit_background=True)
-                            if png_p.is_file() and png_p.stat().st_size > 0:
-                                with Image.open(png_p) as im:
-                                    pw, ph = im.size
-                                results[idx] = {
-                                    "path": str(png_p),
-                                    "width": pw,
-                                    "height": ph,
-                                    "aspect": float(pw) / float(max(1, ph)),
-                                    "expr": expr,
-                                    "_temp_eq_path": str(png_p),
-                                }
-                    finally:
-                        browser.close()
-        finally:
-            for leftover in lifecycle_manager.snapshot_child_pids() - before_pids:
-                lifecycle_manager.stop_process(leftover, wait_s=1.0, respect_lease=False)
+        with lifecycle_manager.dependency_lease("browser", owner="katex_render"):
+            with sync_playwright() as p:
+                from core.studio_pdf import launch_headless_chromium
+                browser = launch_headless_chromium(p)
+                try:
+                    page = browser.new_page(viewport={"width": 1400, "height": 900}, device_scale_factor=2)
+                    page.goto(html_file.as_uri(), wait_until="load")
+                    page.wait_for_function("() => window.__ARIA_EQ_READY__ === true", timeout=4000)
+                    for idx, expr in enumerate(cleaned):
+                        if not expr or lifecycle_manager.is_shutting_down:
+                            continue
+                        loc = page.locator(f"#eq-{idx}")
+                        if loc.count() <= 0:
+                            continue
+                        png_p = dst_dir / f"eq_{uuid.uuid4().hex[:10]}.png"
+                        loc.screenshot(path=str(png_p), omit_background=True)
+                        if png_p.is_file() and png_p.stat().st_size > 0:
+                            with Image.open(png_p) as im:
+                                pw, ph = im.size
+                            results[idx] = {
+                                "path": str(png_p),
+                                "width": pw,
+                                "height": ph,
+                                "aspect": float(pw) / float(max(1, ph)),
+                                "expr": expr,
+                                "_temp_eq_path": str(png_p),
+                            }
+                finally:
+                    browser.close()
     except Exception as e:
         logger.debug(f"Offline KaTeX Chromium render skipped (using Unicode equation card fallback): {e}", "OFFICE")
         return [None for _ in cleaned]
@@ -1559,7 +1610,7 @@ def inspect_pptx_slide_geometry(slide: Any, slide_w_in: float, slide_h_in: float
                         f_names[p_name] = f_names.get(p_name, 0) + pt_len
 
             max_f_pt = max(sizes) if sizes else (10.0 if h <= 0.48 else 14.0)
-            first_f_pt = sizes[0] if sizes else max_f_pt
+            first_f_pt = max(sizes) if sizes else max_f_pt
             first_f_name = max(f_names.items(), key=lambda kv: kv[1])[0] if f_names else "Segoe UI"
             dom_bold = (bold_chars > total_chars * 0.6) if total_chars > 0 else False
 

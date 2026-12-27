@@ -2,7 +2,7 @@
 "use strict";
 
 (() => {
-  const SAFE_HREF_RE = /^(?:https?:\/\/|mailto:|\/|#)/i;
+  const SAFE_HREF_RE = /^(?:https?:\/\/|mailto:|\/(?!\/)|#)/i;
   const loadedLangs = new Map();
   let markedConfigured = false;
 
@@ -24,6 +24,32 @@
     sql: ["sql"],
   };
 
+  async function copyText(text) {
+    const val = String(text ?? "");
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function" && window.isSecureContext !== false) {
+        await navigator.clipboard.writeText(val);
+        return true;
+      }
+    } catch (_) {}
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = val;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "-9999px";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      return Boolean(ok);
+    } catch (_) {
+      return false;
+    }
+  }
+
   function escapeHtml(str) {
     return String(str ?? "")
       .replace(/&/g, "&amp;")
@@ -35,7 +61,7 @@
 
   function sanitizeHref(raw) {
     const s = String(raw ?? "").trim();
-    if (!s || /[\x00-\x1f]/.test(s)) return "";
+    if (!s || /[\x00-\x1f]/.test(s) || s.startsWith("//")) return "";
     if (/^\s*(?:javascript|vbscript|data):/i.test(s)) return "";
     return SAFE_HREF_RE.test(s) ? s : "";
   }
@@ -47,7 +73,10 @@
       sc.src = src;
       sc.async = true;
       sc.onload = () => resolve(true);
-      sc.onerror = () => resolve(false);
+      sc.onerror = () => {
+        loadedLangs.delete(src);
+        resolve(false);
+      };
       document.head.appendChild(sc);
     });
     loadedLangs.set(src, p);
@@ -234,7 +263,7 @@
 
     renderer.image = (tok) => {
       const href = sanitizeHref(tok.href);
-      if (!href || !href.startsWith("/")) {
+      if (!href || !href.startsWith("/") || href.startsWith("//")) {
         return `<span class="img-alt-fallback">[Image: ${escapeHtml(tok.text || "external image blocked")}]</span>`;
       }
       return `<img src="${escapeHtml(href)}" alt="${escapeHtml(tok.text || "")}" style="max-width:100%" />`;
@@ -392,10 +421,11 @@
       const rawCode = codeEl?.textContent || "";
       const lang = wrap.dataset.lang || "text";
 
-      wrap.querySelector(".copy-code-btn")?.addEventListener("click", (ev) => {
-        navigator.clipboard?.writeText(rawCode);
+      wrap.querySelector(".copy-code-btn")?.addEventListener("click", async (ev) => {
         const b = ev.currentTarget;
-        b.textContent = "Copied";
+        const ok = await copyText(rawCode);
+        b.textContent = ok ? "Copied" : "Copy failed";
+        if (!ok) window.ariaToast?.("Clipboard unavailable — select text and copy manually.", "warn");
         setTimeout(() => (b.textContent = "Copy"), 1400);
       });
 
@@ -423,6 +453,7 @@
   window.AriaMarkdown = {
     escapeHtml,
     sanitizeHref,
+    copyText,
     renderInto: renderRichMarkdownInto,
     highlightCodeElement,
   };

@@ -55,6 +55,81 @@ def _extract_undeclared_math_symbols(exprs: list[str], known: set[str], max_syms
             if len(found) >= max_syms:
                 return found
     return found
+
+
+class _AriaCanvasStreamFilter:
+    """Buffer potential ```aria-canvas fenced blocks during token streaming so raw JSON never flashes in chat UI."""
+
+    _OPEN_MARKER = "```aria-canvas"
+
+    def __init__(self) -> None:
+        self._pending = ""
+        self._in_canvas_fence = False
+
+    def feed(self, delta: str) -> str:
+        if not delta:
+            return ""
+        self._pending += delta
+        out_parts: list[str] = []
+        while self._pending:
+            if self._in_canvas_fence:
+                close_idx = self._pending.find("```")
+                if close_idx == -1:
+                    if len(self._pending) > 3:
+                        self._pending = self._pending[-3:]
+                    break
+                after = close_idx + 3
+                if after < len(self._pending) and self._pending[after] == "\r":
+                    after += 1
+                if after < len(self._pending) and self._pending[after] == "\n":
+                    after += 1
+                self._pending = self._pending[after:]
+                self._in_canvas_fence = False
+                continue
+
+            tick_idx = self._pending.find("```")
+            if tick_idx == -1:
+                hold = 2 if self._pending.endswith("``") else (1 if self._pending.endswith("`") else 0)
+                if hold:
+                    if len(self._pending) > hold:
+                        out_parts.append(self._pending[:-hold])
+                    self._pending = self._pending[-hold:]
+                else:
+                    out_parts.append(self._pending)
+                    self._pending = ""
+                break
+
+            if tick_idx > 0:
+                out_parts.append(self._pending[:tick_idx])
+                self._pending = self._pending[tick_idx:]
+
+            low_head = self._pending.lower()
+            if len(low_head) < len(self._OPEN_MARKER) and self._OPEN_MARKER.startswith(low_head):
+                break
+            if low_head.startswith(self._OPEN_MARKER):
+                if len(low_head) == len(self._OPEN_MARKER):
+                    break
+                if low_head[len(self._OPEN_MARKER)] in (" ", "\t", "\r", "\n"):
+                    self._in_canvas_fence = True
+                    self._pending = self._pending[len(self._OPEN_MARKER):]
+                    continue
+            out_parts.append(self._pending[:3])
+            self._pending = self._pending[3:]
+        return "".join(out_parts)
+
+    def flush(self) -> str:
+        if self._in_canvas_fence:
+            self._pending = ""
+            return ""
+        # Only swallow an incomplete ```aria-canvas opener (length > 3), never trailing closing ``` fences
+        if len(self._pending) > 3 and self._OPEN_MARKER.startswith(self._pending.lower()):
+            self._pending = ""
+            return ""
+        rem = self._pending
+        self._pending = ""
+        return rem
+
+
 from core.content_validator import ContentValidator, sanitize_model_output
 from core.contracts import (
     DeliverableType,
@@ -175,14 +250,39 @@ class OrchestratorVisualsMixin:
         )
         # Handle truncated trailing aria-canvas fence if unclosed
         cleaned = re.sub(r"(?:^|\n)```aria-canvas[ \t]*\n[\s\S]*\Z", "\n", cleaned, flags=re.IGNORECASE)
-        # Strip raw inline fake widget HTML/range controls accidentally emitted in prose
-        cleaned = re.sub(
-            r"(?:^|\n)<div[^>]*class=[\"'][^\"']*(?:aria-interactive-widget|control-group|widget-container)[^\"']*[\"'][\s\S]*?(?:</div>\s*$|\Z)",
-            "\n",
-            cleaned,
-            flags=re.IGNORECASE,
-        )
+        # Strip raw inline fake widget HTML/range controls using balanced <div> nesting so following prose is preserved
+        cleaned = cls._strip_fake_widget_divs(cleaned)
         return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+    @staticmethod
+    def _strip_fake_widget_divs(text: str) -> str:
+        opener_re = re.compile(
+            r"(?:^|\n)[ \t]*<div[^>]*class=[\"'][^\"']*(?:aria-interactive-widget|control-group|widget-container)[^\"']*[\"'][^>]*>",
+            re.IGNORECASE,
+        )
+        tag_re = re.compile(r"<(/?)div\b[^>]*>", re.IGNORECASE)
+        out: list[str] = []
+        pos = 0
+        while True:
+            m = opener_re.search(text, pos)
+            if not m:
+                out.append(text[pos:])
+                break
+            out.append(text[pos:m.start()])
+            depth = 1
+            scan_pos = m.end()
+            end_pos = len(text)
+            for tm in tag_re.finditer(text, scan_pos):
+                if tm.group(1) == "/":
+                    depth -= 1
+                    if depth == 0:
+                        end_pos = tm.end()
+                        break
+                elif not tm.group(0).rstrip().endswith("/>"):
+                    depth += 1
+            out.append("\n")
+            pos = end_pos
+        return "".join(out)
 
 
     @staticmethod
@@ -739,7 +839,8 @@ class OrchestratorVisualsMixin:
                 d["variable"] = var_sym
                 if expr_txt and not d.get("parameters"):
                     known = known_builtins | {var_sym} | const_keys
-                    syms = [s for s in expr_syms if s not in known and len(s) <= 6][:6]
+                    # Only auto-synthesize sliders for concise 1-2 char math parameter identifiers (never multi-char typos)
+                    syms = [s for s in expr_syms if s not in known and len(s) <= 2 and s.isalpha()][:6]
                     if syms:
                         d["parameters"] = [
                             {"id": s, "label": f"Parameter {s}", "default": 1.0 if s != "c" else 0.0, "min": -5.0, "max": 5.0, "step": 0.1}
@@ -757,19 +858,13 @@ class OrchestratorVisualsMixin:
                     d["x_max"] = dom["max"]
             cleaned_consts: dict[str, Any] = {}
             if isinstance(d.get("constants"), dict):
+                # Case-sensitive check: drop lowercase Euler 'e'/'pi'/'tau' only; preserve uppercase physics symbol 'E'
                 cleaned_consts = {
                     k: v
                     for k, v in d["constants"].items()
-                    if str(k).strip().lower() not in _SAFE_CONSTS
+                    if str(k).strip() not in _SAFE_CONSTS
                 }
-            var_name = str(d.get("variable") or "x").strip() or "x"
-            expr_strs = [
-                str(item.get("expr") if isinstance(item, dict) else item or "")
-                for item in (d.get("expressions") if isinstance(d.get("expressions"), list) else [])
-            ]
-            known_syms = {var_name} | {str(k).strip() for k in cleaned_consts}
-            for sym in _extract_undeclared_math_symbols(expr_strs, known_syms):
-                cleaned_consts[sym] = 1.0
+            # Do NOT silently fabricate const=1.0 for undeclared/typo symbols; let validation report them honestly.
             if cleaned_consts or isinstance(d.get("constants"), dict):
                 d["constants"] = cleaned_consts
         elif cand_type in ("bar_chart", "line_chart", "pie_chart", "donut_chart", "histogram"):
@@ -1198,12 +1293,15 @@ class OrchestratorVisualsMixin:
 
         buf: list[str] = []
         last_flush = time.perf_counter()
+        canvas_filter_p2 = _AriaCanvasStreamFilter()
 
         def on_tok(delta: str, count: int) -> None:
             nonlocal last_flush
-            buf.append(delta)
+            filtered = canvas_filter_p2.feed(delta)
+            if filtered:
+                buf.append(filtered)
             now = time.perf_counter()
-            if len(buf) >= 6 or (now - last_flush) >= 0.075:
+            if buf and (len(buf) >= 6 or (now - last_flush) >= 0.075):
                 chunk = "".join(buf)
                 buf.clear()
                 last_flush = now
@@ -1237,6 +1335,9 @@ class OrchestratorVisualsMixin:
             complex_reasoning=is_complex_math,
             requested_mode=req_m_hint,
         )
+        tail_p2 = canvas_filter_p2.flush()
+        if tail_p2:
+            buf.append(tail_p2)
         if buf:
             emit({"type": "answer_delta", "message_id": msg_id, "delta": "".join(buf)})
             buf.clear()
@@ -1608,50 +1709,154 @@ class OrchestratorVisualsMixin:
         ])
         msg_id = f"msg-{ctx.task_id}"
         step_records: list[dict[str, Any]] = []
+        quick_mode = bool((contract.constraints or {}).get("concise_quick_mode"))
+        req_mode_h = str((contract.constraints or {}).get("requested_mode") or ("quick" if quick_mode else "auto")).lower()
+        _c_cfg = self._inference_profile_dict(ctx.task_demand, ctx.locked_num_ctx)
+        _eff_ctx = max(2048, int(_c_cfg.get("num_ctx") or 4096))
 
-        # Validate/prepare visual Canvas component BEFORE or alongside text generation
-        if has_canvas:
-            raw_comp = dict(contract.canvas_hint.get("component") or {})
-            ok_c, clean_comp, err_c = validate_visual_component(raw_comp)
-            if ok_c:
-                ok_a, err_a = self._component_matches_contract(clean_comp, contract)
-                if ok_a:
-                    self._attach_and_emit_component(ctx, clean_comp, msg_id, emit)
+        # ── Optional Keyless Deep Web Grounding + Relevant Website Images ───────
+        web_pack = None
+        if ctx.web_search_enabled:
+            from core.web_research import run_deep_web_research, should_use_web_grounding
+            if should_use_web_grounding(
+                command,
+                contract,
+                web_search_enabled=ctx.web_search_enabled,
+                has_attachments=False,
+            ):
+                web_pack = run_deep_web_research(
+                    command,
+                    mode=req_mode_h,
+                    num_ctx=_eff_ctx,
+                    include_images=bool(ctx.web_search_images),
+                    max_images=(2 if quick_mode else 4),
+                    cancel_event=ctx.cancel_event,
+                    emit=emit,
+                )
+                if ctx.cancel_event.is_set():
+                    dur_c = int((time.perf_counter() - t0) * 1000)
+                    emit({"type": "answer_completed", "message_id": msg_id, "cancelled": True, "content": ""})
+                    return ExecutionResult(
+                        command=command,
+                        success=False,
+                        cancelled=True,
+                        summary="Cancelled by user",
+                        final_output="Response stopped by user.",
+                        error="Cancelled by user",
+                        total_duration_ms=dur_c,
+                        components=list(ctx.components),
+                        contract=contract.to_dict(),
+                        response_mode=contract.response_mode,
+                        web_search_status=web_pack.to_status_dict(),
+                    )
+                ctx.web_search_status = web_pack.to_status_dict()
+                if web_pack.ok:
+                    ctx.web_sources = list(web_pack.sources)
+                    n_src = len(web_pack.sources)
+                    n_img = len(web_pack.images)
+                    act_lbl = f"Searched web ({n_src} source{'s' if n_src != 1 else ''}" + (
+                        f", {n_img} visual{'s' if n_img != 1 else ''}" if n_img else ""
+                    ) + ")"
+                    self._push_activity(ctx, emit, act_lbl, "completed")
+                    # Attach curated website images gallery (placed cleanly BELOW answer prose by UI)
+                    if web_pack.gallery_component:
+                        ok_g, clean_g, err_g = validate_visual_component(web_pack.gallery_component)
+                        if ok_g:
+                            clean_g["component_id"] = web_pack.gallery_component.get("component_id") or f"webimg-{ctx.task_id}"
+                            self._attach_and_emit_component(ctx, clean_g, msg_id, emit)
+                        else:
+                            logger.debug(f"Skipped invalid web image gallery: {err_g}", "WEB_RESEARCH")
+                    synth_note = (
+                        "Write a concise, well-cited answer grounded in the web sources below. "
+                        if quick_mode
+                        else (
+                            "Write a thorough, well-structured, in-depth response synthesized from the verified web sources below. "
+                            "Include concrete facts, mechanisms, comparisons/trade-offs, and cite claims inline with [1], [2], etc. "
+                            "Explicitly note anything sources disagree on or do not cover. "
+                            "Do NOT output markdown image links (`![]()`) or fabricate URLs — verified website images render separately in the UI."
+                        )
+                    )
+                    chat_msgs[-1]["content"] = (
+                        f"{chat_msgs[-1]['content']}\n\n{synth_note}\n\n{web_pack.context_block}"
+                    )
+                    emit({
+                        "type": "web_sources",
+                        "message_id": msg_id,
+                        "sources": ctx.web_sources,
+                        "status": ctx.web_search_status,
+                    })
                 else:
-                    logger.warning(f"Skipped misaligned visual component: {err_a}", "CANVAS")
+                    self._push_activity(
+                        ctx,
+                        emit,
+                        "Web search unavailable — answered offline from local model",
+                        "completed",
+                        web_pack.error,
+                    )
+                    emit({
+                        "type": "web_sources",
+                        "message_id": msg_id,
+                        "sources": [],
+                        "status": ctx.web_search_status,
+                    })
+
+        # Validate/prepare visual Canvas component(s) BEFORE or alongside text generation
+        if has_canvas:
+            hint_comps = contract.canvas_hint.get("components")
+            if isinstance(hint_comps, list) and hint_comps:
+                raw_comps = [dict(c) for c in hint_comps if isinstance(c, dict)]
+            elif contract.canvas_hint.get("component"):
+                raw_comps = [dict(contract.canvas_hint["component"])]
             else:
-                logger.warning(f"Skipped invalid visual component: {err_c}", "CANVAS")
+                raw_comps = []
+            for raw_comp in raw_comps:
+                ok_c, clean_comp, err_c = validate_visual_component(raw_comp)
+                if ok_c:
+                    ok_a, err_a = self._component_matches_contract(clean_comp, contract)
+                    if ok_a:
+                        self._attach_and_emit_component(ctx, clean_comp, msg_id, emit)
+                    else:
+                        logger.warning(f"Skipped misaligned visual component: {err_a}", "CANVAS")
+                else:
+                    logger.warning(f"Skipped invalid visual component: {err_c}", "CANVAS")
 
         emit({"type": "task_stage", "stage": "generating", "message": "Thinking about your request..."})
         emit({"type": "answer_started", "message_id": msg_id, "response_mode": contract.response_mode})
 
         buf: list[str] = []
         last_flush = time.perf_counter()
+        canvas_filter_chat = _AriaCanvasStreamFilter()
 
         def on_tok(delta: str, count: int) -> None:
             nonlocal last_flush
-            buf.append(delta)
+            filtered = canvas_filter_chat.feed(delta)
+            if filtered:
+                buf.append(filtered)
             now = time.perf_counter()
-            if len(buf) >= 6 or (now - last_flush) >= 0.075:
+            if buf and (len(buf) >= 6 or (now - last_flush) >= 0.075):
                 chunk = "".join(buf)
                 buf.clear()
                 last_flush = now
                 emit({"type": "answer_delta", "message_id": msg_id, "delta": chunk})
 
         ctx.inference_calls += 1
-        quick_mode = bool((contract.constraints or {}).get("concise_quick_mode"))
-        req_mode_h = str((contract.constraints or {}).get("requested_mode") or ("quick" if quick_mode else "auto")).lower()
+        has_web_evidence = bool(ctx.web_sources)
         chat_max_tokens = (
-            420 if quick_mode
+            480 if quick_mode
             else (
-                2800 if contract.response_mode == ResponseMode.PROGRAMMING
-                else (1800 if contract.response_mode in (ResponseMode.DETAILED_EXPLANATION, ResponseMode.TUTORIAL, ResponseMode.COMPARISON, ResponseMode.MATH_SOLUTION) else 1024)
+                3072 if contract.response_mode == ResponseMode.PROGRAMMING
+                else (
+                    2900
+                    if (
+                        has_web_evidence
+                        or contract.response_mode in (ResponseMode.DETAILED_EXPLANATION, ResponseMode.TUTORIAL, ResponseMode.COMPARISON, ResponseMode.MATH_SOLUTION, ResponseMode.RESEARCH_REPORT)
+                    )
+                    else 1024
+                )
             )
         )
-        _c_cfg = self._inference_profile_dict(ctx.task_demand, ctx.locked_num_ctx)
-        _eff_ctx = max(2048, int(_c_cfg.get("num_ctx") or 4096))
         _sys_toks = max(80, (len(sys_prompt or "") + 3) // 4)
-        _min_chat_in = 520 if _eff_ctx <= 2500 else 720
+        _min_chat_in = (520 if _eff_ctx <= 2500 else 720) + (600 if has_web_evidence else 0)
         chat_max_tokens = min(
             chat_max_tokens,
             max(400 if quick_mode else 520, _eff_ctx - _sys_toks - _min_chat_in - 96),
@@ -1663,10 +1868,18 @@ class OrchestratorVisualsMixin:
             m_ver = verify_math_or_logic_query(command)
             if m_ver and m_ver.get("verification_block"):
                 chat_msgs[-1]["content"] = (
-                    f"{command}\n\n[VERIFIED COMPUTATION ANCHOR — KEEP EVERY NUMBER EXACT]:\n"
+                    f"{chat_msgs[-1]['content']}\n\n[VERIFIED COMPUTATION ANCHOR — KEEP EVERY NUMBER EXACT]:\n"
                     f"{m_ver['verification_block']}"
                 )
                 is_complex_math = m_ver.get("kind") in ("linear_algebra", "calculus_integral", "calculus_derivative", "quadratic")
+            try:
+                if hasattr(db, "format_lessons_block"):
+                    _lx_dom = "latex" if re.search(r"\b(?:latex|tex|overleaf|tikz|pgfplots|beamer)\b", command, re.I) else ""
+                    _c_lessons = db.format_lessons_block(query=command, domain=_lx_dom, limit=3, max_chars=360)
+                    if _c_lessons:
+                        chat_msgs[-1]["content"] = f"{chat_msgs[-1]['content']}\n\n{_c_lessons}"
+            except Exception:
+                pass
         _chat_budget = max(480, _eff_ctx - chat_max_tokens - _sys_toks - 96)
         trimmed_chat_msgs = self._trim_messages(chat_msgs, token_budget=_chat_budget)
         resp = self._call_structured_chat(
@@ -1679,13 +1892,16 @@ class OrchestratorVisualsMixin:
             complex_reasoning=is_complex_math or (contract.response_mode == ResponseMode.MATH_SOLUTION),
             requested_mode=req_mode_h,
         )
+        tail_chat = canvas_filter_chat.flush()
+        if tail_chat:
+            buf.append(tail_chat)
         if buf:
             emit({"type": "answer_delta", "message_id": msg_id, "delta": "".join(buf)})
             buf.clear()
 
         dur = int((time.perf_counter() - t0) * 1000)
         if resp.user_cancelled or ctx.cancel_event.is_set():
-            partial_txt = resp.text.strip()
+            partial_txt = (resp.text or "").strip()
             emit({"type": "answer_completed", "message_id": msg_id, "cancelled": True, "content": partial_txt})
             return ExecutionResult(
                 command=command,
@@ -1734,6 +1950,51 @@ class OrchestratorVisualsMixin:
 
         ans = sanitize_model_output(resp.text)
         was_truncated = bool(getattr(resp, "truncated", False) or getattr(resp, "done_reason", "") == "length")
+        # Bounded 1-pass LaTeX static lint + repair for direct chat LaTeX output (0 overhead when absent)
+        if ans and not quick_mode and not ctx.cancel_event.is_set() and (
+            r"\documentclass" in ans or re.search(r"```(?:latex|tex)\s*\n", ans, re.IGNORECASE)
+        ):
+            lx_errs, lx_warns, lx_lessons = ContentValidator.lint_latex_blocks(ans)
+            if lx_errs and not was_truncated:
+                repair_issues = "; ".join((lx_errs + lx_warns)[:5])
+                repair_prompt = (
+                    "Fix ONLY these LaTeX compilation/structural defects in the draft below and return the complete corrected answer "
+                    f"with zero commentary about the repair:\nDefects: {repair_issues}\n\nDraft:\n{ans[:6000]}"
+                )
+                ctx.inference_calls += 1
+                rep_resp = self._call_structured_chat(
+                    messages=[{"role": "user", "content": repair_prompt, "_protected": True}],
+                    system_prompt=sys_prompt,
+                    max_tokens=chat_max_tokens,
+                    cancel_event=ctx.cancel_event,
+                    ctx=ctx,
+                    requested_mode=req_mode_h,
+                )
+                if rep_resp.success and not rep_resp.user_cancelled and (rep_resp.text or "").strip():
+                    rep_ans = sanitize_model_output(rep_resp.text)
+                    rem_errs, _, _ = ContentValidator.lint_latex_blocks(rep_ans)
+                    if not rem_errs and rep_ans:
+                        ans = rep_ans
+                        try:
+                            if hasattr(db, "record_lesson"):
+                                for ls in lx_lessons[:4]:
+                                    db.record_lesson(
+                                        "latex",
+                                        ls["error_pattern"],
+                                        ls["fix_rule"],
+                                        error_sig=ls["error_sig"],
+                                        example_context=command[:100],
+                                    )
+                        except Exception:
+                            pass
+                    elif len(rem_errs) < len(lx_errs):
+                        ans = f"{rep_ans}\n\n> **LaTeX Check Notice:** Remaining issue(s): {'; '.join(rem_errs[:3])}".strip()
+                    else:
+                        ans = f"{ans}\n\n> **LaTeX Check Notice:** Static check flagged: {'; '.join(lx_errs[:3])}".strip()
+                else:
+                    ans = f"{ans}\n\n> **LaTeX Check Notice:** Static check flagged: {'; '.join(lx_errs[:3])}".strip()
+            elif lx_errs:
+                ans = f"{ans}\n\n> **LaTeX Check Notice:** Static check flagged: {'; '.join(lx_errs[:3])}".strip()
         if was_truncated and ans and "token limit" not in ans.lower():
             ans = (
                 f"{ans}\n\n> **Response Length Notice:** Generation reached the local token limit "
@@ -1786,14 +2047,14 @@ class OrchestratorVisualsMixin:
                 pass
         chips = self._build_contextual_action_chips(ans, contract, [], list(ctx.components))
         ctx.action_chips = chips
-        emit({"type": "answer_completed", "message_id": msg_id, "content": ans, "components": list(ctx.components), "action_chips": chips})
-        emit({"type": "final_answer", "content": ans, "verified": ok_final, "verification": v_dict, "components": list(ctx.components), "action_chips": chips})
+        emit({"type": "answer_completed", "message_id": msg_id, "content": ans, "components": list(ctx.components), "action_chips": chips, "web_sources": list(ctx.web_sources), "web_search_status": dict(ctx.web_search_status)})
+        emit({"type": "final_answer", "content": ans, "verified": ok_final, "verification": v_dict, "components": list(ctx.components), "action_chips": chips, "web_sources": list(ctx.web_sources), "web_search_status": dict(ctx.web_search_status)})
         return ExecutionResult(
             command=command,
             success=ok_final,
             partial_success=bool(was_truncated and ans),
             steps=step_records,
-            summary=vrep.summary if not ok_final else "Responded via local model.",
+            summary=vrep.summary if not ok_final else ("Responded using web-grounded local model." if ctx.web_sources else "Responded via local model."),
             final_output=ans,
             error="" if ok_final else ("; ".join(vrep.failures) or ("Response reached local output token limit" if was_truncated else "Response contract verification incomplete")),
             verification=v_dict,
@@ -1814,6 +2075,8 @@ class OrchestratorVisualsMixin:
             contract=contract.to_dict(),
             response_mode=contract.response_mode,
             action_chips=chips,
+            web_sources=list(ctx.web_sources),
+            web_search_status=dict(ctx.web_search_status),
         )
 
 
@@ -1825,15 +2088,22 @@ class OrchestratorVisualsMixin:
     ) -> list[dict[str, Any]]:
         """Synthesize verified Canvas diagrams/charts strictly relevant to document topic."""
         from core.canvas_schema import (
+            ALLOWED_COMPONENT_TYPES,
             COMPONENT_SCHEMA_VERSION,
             compute_fourier_series,
             sample_math_graph,
             validate_visual_component,
         )
 
+        _VISUAL_JSON_TYPES = {
+            "educational_diagram", "flowchart", "math_graph",
+            "line_chart", "bar_chart", "pie_chart", "donut_chart",
+            "scatter_plot", "histogram", "timeline", "comparison",
+        } & ALLOWED_COMPONENT_TYPES
+
         candidates: list[dict[str, Any]] = []
-        # 1. Reuse any valid fenced mermaid/aria-canvas blocks produced by ContentGeneratorTool
-        for lang, blk in re.findall(r"```(mermaid|flowchart|aria-canvas)\s*\n([\s\S]*?)```", doc_markdown or "", re.IGNORECASE):
+        # 1. Reuse any valid fenced mermaid/aria-canvas/Canvas-JSON blocks produced by ContentGeneratorTool
+        for lang, blk in re.findall(r"```(mermaid|flowchart|aria-canvas|json)\s*\n([\s\S]*?)```", doc_markdown or "", re.IGNORECASE):
             low_l = lang.lower()
             if low_l in ("mermaid", "flowchart"):
                 fc = parse_mermaid_to_flowchart_spec(blk)
@@ -1844,10 +2114,31 @@ class OrchestratorVisualsMixin:
                         "title": fc.get("title") or spec.topic.title(),
                         "data": fc,
                     })
+            elif low_l == "json":
+                try:
+                    parsed = json.loads(blk)
+                    if isinstance(parsed, dict) and isinstance(parsed.get("blocks"), list):
+                        canvas_blks = [
+                            b for b in parsed["blocks"]
+                            if isinstance(b, dict)
+                            and str(b.get("type") or "").lower() in _VISUAL_JSON_TYPES
+                            and isinstance(b.get("data"), dict)
+                        ]
+                        candidates.extend(canvas_blks)
+                    elif (
+                        isinstance(parsed, dict)
+                        and str(parsed.get("type") or "").lower() in _VISUAL_JSON_TYPES
+                        and isinstance(parsed.get("data"), dict)
+                    ):
+                        candidates.append(parsed)
+                except Exception:
+                    pass
             else:
                 try:
                     parsed = json.loads(blk)
-                    if isinstance(parsed, dict):
+                    if isinstance(parsed, dict) and isinstance(parsed.get("blocks"), list):
+                        candidates.extend(b for b in parsed["blocks"] if isinstance(b, dict))
+                    elif isinstance(parsed, dict):
                         candidates.append(parsed)
                 except Exception:
                     pass
@@ -1874,12 +2165,18 @@ class OrchestratorVisualsMixin:
                     "title": "Standard Normal Distribution N(0, 1)",
                     "data": {**mg, "title": "Standard Normal Distribution", "x_label": "x", "y_label": "f(x)"},
                 })
-            elif re.search(r"\b(?:sine|cosine|harmonic|oscillat|wave|signal|derivative|calculus|parabola)\b", combined_q):
+            elif re.search(r"\b(?:parabola|quadratic)\b", combined_q):
+                mg = sample_math_graph([{"expr": "x^2", "label": "f(x) = x^2"}], x_min=-5.0, x_max=5.0)
+                candidates.append({
+                    "version": COMPONENT_SCHEMA_VERSION,
+                    "type": "math_graph",
+                    "title": f"{spec.topic[:50]} — Quadratic Curve",
+                    "data": {**mg, "title": spec.topic[:50], "x_label": "x", "y_label": "f(x)"},
+                })
+            elif re.search(r"\b(?:sine|cosine|derivative)\b", combined_q):
                 expr_specs = [
                     {"expr": "sin(x)", "label": "f(x) = sin(x)"},
                     {"expr": "cos(x)", "label": "f'(x) = cos(x)"},
-                ] if "sin" in combined_q or "cosine" in combined_q or "derivative" in combined_q else [
-                    {"expr": "exp(-0.35 * x) * sin(2 * x)", "label": "Damped Response"},
                 ]
                 mg = sample_math_graph(expr_specs, x_min=-6.283, x_max=6.283)
                 candidates.append({
@@ -1889,24 +2186,14 @@ class OrchestratorVisualsMixin:
                     "data": {**mg, "title": spec.topic[:50], "x_label": "x", "y_label": "y"},
                 })
             else:
-                headings = [
-                    re.sub(r"^[#*\d.\s]+", "", h).strip()
-                    for h in re.findall(r"^#{1,3}\s+(.+)$", doc_markdown or "", re.MULTILINE)
-                ]
-                steps_clean = [h[:48] for h in headings if h and h.lower() != spec.topic.lower()][:6]
-                if len(steps_clean) >= 2:
-                    nodes = [{"id": f"s{i + 1}", "label": lbl, "shape": "rect"} for i, lbl in enumerate(steps_clean)]
-                    edges = [{"from": f"s{i + 1}", "to": f"s{i + 2}", "label": ""} for i in range(len(nodes) - 1)]
-                    candidates.append({
-                        "version": COMPONENT_SCHEMA_VERSION,
-                        "type": "flowchart",
-                        "title": f"{spec.topic[:48]} — Architecture & Flow",
-                        "data": {"direction": "LR" if len(nodes) <= 4 else "TD", "nodes": nodes, "edges": edges},
-                    })
+                logger.debug(f"Skipping inline document diagram fallback for '{spec.topic[:48]}': no structured visual block generated.", "CANVAS")
 
         out: list[dict[str, Any]] = []
         for rc in candidates[:2]:
             ok, clean_c, _ = validate_visual_component(rc)
+            if not ok:
+                norm_rc = self._normalize_visual_candidate(rc)
+                ok, clean_c, _ = validate_visual_component(norm_rc)
             if ok:
                 out.append(clean_c)
         return out

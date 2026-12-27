@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -35,6 +36,82 @@ from memory.logger import logger
 from models.base_client import BaseLLMClient, LLMResponse
 
 
+class _ThinkStreamFilter:
+    """Stateful streaming filter that strips <think>...</think> across arbitrary chunk boundaries."""
+
+    _OPEN_TAG = "<think>"
+    _CLOSE_TAG = "</think>"
+
+    def __init__(self) -> None:
+        self._pending = ""
+        self._in_think = False
+
+    def feed(self, delta: str) -> tuple[str, str]:
+        """Return (visible_text, thinking_text) extracted from streaming delta."""
+        if not delta:
+            return "", ""
+        self._pending += delta
+        vis_parts: list[str] = []
+        think_parts: list[str] = []
+
+        while self._pending:
+            low = self._pending.lower()
+            if self._in_think:
+                close_idx = low.find(self._CLOSE_TAG)
+                if close_idx != -1:
+                    if close_idx > 0:
+                        think_parts.append(self._pending[:close_idx])
+                    self._pending = self._pending[close_idx + len(self._CLOSE_TAG):]
+                    self._in_think = False
+                    continue
+                hold = self._partial_suffix_len(low, self._CLOSE_TAG)
+                if hold:
+                    if len(self._pending) > hold:
+                        think_parts.append(self._pending[:-hold])
+                    self._pending = self._pending[-hold:]
+                else:
+                    think_parts.append(self._pending)
+                    self._pending = ""
+                break
+
+            open_idx = low.find(self._OPEN_TAG)
+            if open_idx != -1:
+                if open_idx > 0:
+                    vis_parts.append(self._pending[:open_idx])
+                self._pending = self._pending[open_idx + len(self._OPEN_TAG):]
+                self._in_think = True
+                continue
+            hold = self._partial_suffix_len(low, self._OPEN_TAG)
+            if hold:
+                if len(self._pending) > hold:
+                    vis_parts.append(self._pending[:-hold])
+                self._pending = self._pending[-hold:]
+            else:
+                vis_parts.append(self._pending)
+                self._pending = ""
+            break
+
+        return "".join(vis_parts), "".join(think_parts)
+
+    def flush(self) -> tuple[str, str]:
+        """Flush buffered text cleanly at EOF (never emitting unclosed <think> content)."""
+        rem = self._pending
+        self._pending = ""
+        if not rem:
+            return "", ""
+        if self._in_think:
+            return "", rem
+        return rem, ""
+
+    @staticmethod
+    def _partial_suffix_len(text_low: str, tag: str) -> int:
+        max_len = min(len(text_low), len(tag) - 1)
+        for k in range(max_len, 0, -1):
+            if text_low.endswith(tag[:k]):
+                return k
+        return 0
+
+
 class OllamaClient(BaseLLMClient):
     """Lightweight native Ollama client using httpx without redundant OpenAI SDK overhead."""
 
@@ -51,6 +128,7 @@ class OllamaClient(BaseLLMClient):
                     base_url=self._base_url,
                     timeout=httpx.Timeout(connect=3.0, read=180.0, write=30.0, pool=5.0),
                     headers={"User-Agent": "ARIA-Desktop/3.0"},
+                    trust_env=False,
                 )
             self._initialized = True
             return True
@@ -73,7 +151,7 @@ class OllamaClient(BaseLLMClient):
             if host in ("127.0.0.1", "localhost", "::1"):
                 if not OllamaClient.is_port_in_use(host, port, timeout=0.25):
                     return False
-            with httpx.Client(timeout=1.5) as client:
+            with httpx.Client(timeout=1.5, trust_env=False) as client:
                 r = client.get(f"{base_url.rstrip('/')}/api/tags")
                 return r.status_code == 200
         except Exception:
@@ -83,7 +161,7 @@ class OllamaClient(BaseLLMClient):
     def get_installed_models(base_url: str = OLLAMA_BASE_URL) -> list[dict[str, Any]]:
         """Return detailed installed model metadata from /api/tags."""
         try:
-            with httpx.Client(timeout=2.5) as client:
+            with httpx.Client(timeout=2.5, trust_env=False) as client:
                 r = client.get(f"{base_url.rstrip('/')}/api/tags")
                 if r.status_code != 200:
                     return []
@@ -112,7 +190,7 @@ class OllamaClient(BaseLLMClient):
     def get_loaded_models(base_url: str = OLLAMA_BASE_URL) -> list[dict[str, Any]]:
         """Inspect currently VRAM/RAM-resident models via /api/ps."""
         try:
-            with httpx.Client(timeout=2.0) as client:
+            with httpx.Client(timeout=2.0, trust_env=False) as client:
                 r = client.get(f"{base_url.rstrip('/')}/api/ps")
                 if r.status_code != 200:
                     return []
@@ -137,26 +215,46 @@ class OllamaClient(BaseLLMClient):
         if not model_name:
             return False
         try:
-            with httpx.Client(timeout=3.0) as client:
+            with httpx.Client(timeout=3.0, trust_env=False) as client:
                 r = client.post(
                     f"{base_url.rstrip('/')}/api/generate",
                     json={"model": model_name, "keep_alive": 0},
                 )
                 if r.status_code == 200:
                     return True
-        except Exception:
-            pass
+                logger.warning(
+                    f"Ollama HTTP unload failed for '{model_name}' (HTTP {r.status_code}): {(getattr(r, 'text', '') or '')[:160]}",
+                    "OLLAMA",
+                )
+        except Exception as e:
+            logger.warning(f"Ollama HTTP unload error for '{model_name}': {e}", "OLLAMA")
         try:
+            exe = OllamaClient.find_ollama_executable()
+            if not exe:
+                logger.warning(f"Ollama executable not found when stopping '{model_name}'", "OLLAMA")
+                return False
+            host, port = OllamaClient.parse_host_port(base_url)
+            env = os.environ.copy()
+            env["OLLAMA_HOST"] = f"{host}:{port}"
             proc = subprocess.run(
-                ["ollama", "stop", str(model_name)],
+                [exe, "stop", str(model_name)],
+                env=env,
                 capture_output=True,
                 text=True,
-                timeout=3.0,
+                timeout=5.0,
                 creationflags=CREATE_NO_WINDOW,
                 shell=False,
             )
+            if proc.returncode != 0:
+                stderr_snip = (getattr(proc, "stderr", "") or "").strip()[:240]
+                logger.warning(
+                    f"ollama stop '{model_name}' failed (exit {proc.returncode})"
+                    + (f": {stderr_snip}" if stderr_snip else ""),
+                    "OLLAMA",
+                )
             return proc.returncode == 0
-        except Exception:
+        except Exception as e:
+            logger.warning(f"ollama stop '{model_name}' subprocess failed: {e}", "OLLAMA")
             return False
 
     @staticmethod
@@ -215,14 +313,25 @@ class OllamaClient(BaseLLMClient):
                         pass
         except Exception:
             pass
-        # Fallback: inspect process table for `ollama serve`
+        # Fallback: inspect process table ONLY for `ollama serve` bound to the requested port (or default 11434)
         try:
             for proc in psutil.process_iter(["pid", "name", "cmdline"]):
                 name = (proc.info.get("name") or "").lower()
                 if "ollama" not in name:
                     continue
-                cmd = " ".join(proc.info.get("cmdline") or []).lower()
-                if "serve" in cmd or name in ("ollama.exe", "ollama"):
+                cmd_tokens = [str(x).lower() for x in (proc.info.get("cmdline") or [])]
+                if "serve" in cmd_tokens:
+                    try:
+                        p_host = str((proc.environ() or {}).get("OLLAMA_HOST") or "")
+                        if p_host:
+                            _, p_port = OllamaClient.parse_host_port(p_host if "://" in p_host else f"http://{p_host}")
+                            if p_port != port:
+                                continue
+                        elif port != 11434:
+                            continue
+                    except Exception:
+                        if port != 11434:
+                            continue
                     return int(proc.info["pid"])
         except Exception:
             pass
@@ -259,7 +368,8 @@ class OllamaClient(BaseLLMClient):
     ) -> tuple[bool, str]:
         """Pull a model on demand from Ollama with streaming progress."""
         try:
-            with httpx.Client(timeout=httpx.Timeout(connect=5.0, read=600.0, write=10.0, pool=5.0)) as client:
+            saw_success = False
+            with httpx.Client(timeout=httpx.Timeout(connect=5.0, read=600.0, write=10.0, pool=5.0), trust_env=False) as client:
                 with client.stream("POST", f"{base_url.rstrip('/')}/api/pull", json={"model": model_name, "stream": True}) as resp:
                     if resp.status_code != 200:
                         return False, f"HTTP {resp.status_code}: {resp.read().decode(errors='ignore')}"
@@ -277,7 +387,10 @@ class OllamaClient(BaseLLMClient):
                         if on_progress:
                             on_progress(evt)
                         if evt.get("status") == "success":
+                            saw_success = True
                             return True, f"Model '{model_name}' downloaded successfully."
+            if not saw_success:
+                return False, f"Model '{model_name}' pull stream ended prematurely before success confirmation."
             return True, f"Model '{model_name}' ready."
         except Exception as e:
             return False, str(e)
@@ -286,7 +399,7 @@ class OllamaClient(BaseLLMClient):
     def delete_model(model_name: str, base_url: str = OLLAMA_BASE_URL) -> tuple[bool, str]:
         """Remove a model via Ollama's native delete API (preserves shared layers cleanly)."""
         try:
-            with httpx.Client(timeout=10.0) as client:
+            with httpx.Client(timeout=10.0, trust_env=False) as client:
                 r = client.request("DELETE", f"{base_url.rstrip('/')}/api/delete", json={"model": model_name})
                 if r.status_code == 200:
                     return True, f"Removed model '{model_name}'."
@@ -308,6 +421,7 @@ class OllamaClient(BaseLLMClient):
         keep_alive: str | int = "5m",
         on_token: Optional[Callable[[str, int], None]] = None,
         cancel_event: Optional[threading.Event] = None,
+        num_gpu: Optional[int] = None,
     ) -> LLMResponse:
         """Execute a native Ollama /api/chat request with streaming, tools, vision, and cancel."""
         t0 = time.perf_counter()
@@ -329,6 +443,7 @@ class OllamaClient(BaseLLMClient):
                 "num_ctx": int(num_ctx),
                 "num_predict": int(max_tokens),
                 "temperature": float(temperature),
+                **({"num_gpu": int(num_gpu)} if num_gpu is not None else {}),
             },
         }
         if tools:
@@ -341,6 +456,7 @@ class OllamaClient(BaseLLMClient):
         collected_text: list[str] = []
         collected_thinking: list[str] = []
         collected_tool_calls: list[dict[str, Any]] = []
+        think_filter = _ThinkStreamFilter()
         tokens = 0
         prompt_tokens = 0
         completion_tokens = 0
@@ -350,26 +466,35 @@ class OllamaClient(BaseLLMClient):
         done_reason = ""
         t_first: float | None = None
         stop_watch = threading.Event()
-        req_client: Optional[httpx.Client] = None
-        owns_client = False
-
-        req_client = self._http
-        if req_client is None or getattr(req_client, "is_closed", False):
-            self.initialize()
+        with self._lock:
+            if self._http is None or getattr(self._http, "is_closed", False):
+                self._http = httpx.Client(
+                    base_url=self._base_url,
+                    timeout=httpx.Timeout(connect=3.0, read=180.0, write=30.0, pool=5.0),
+                    headers={"User-Agent": "ARIA-Desktop/3.0"},
+                    trust_env=False,
+                )
+                self._initialized = True
             req_client = self._http
         active_resp: list[Any] = [None]
+        saw_done = False
 
         if cancel_event is not None:
             def _watch_cancel() -> None:
+                triggered = False
                 while not stop_watch.is_set():
-                    if cancel_event.wait(0.05):
+                    if not triggered and cancel_event.wait(0.05):
+                        triggered = True
+                    if triggered:
                         r0 = active_resp[0]
                         if r0 is not None:
                             try:
                                 r0.close()
                             except Exception:
                                 pass
-                        break
+                            break
+                        if stop_watch.wait(0.02):
+                            break
 
             threading.Thread(target=_watch_cancel, daemon=True).start()
 
@@ -425,17 +550,21 @@ class OllamaClient(BaseLLMClient):
 
                     delta = msg.get("content") or ""
                     if delta:
-                        if t_first is None:
-                            t_first = time.perf_counter()
-                        # Scrub chat-template control tokens and accidental standalone role echoes live
-                        clean_delta = _PROTOCOL_TOKEN_RE.sub("", delta)
-                        if not collected_text and clean_delta.strip().lower() in ("assistant", "model", "user", "system"):
-                            collected_text.append(delta)
-                            continue
-                        collected_text.append(delta)
-                        tokens += 1
-                        if on_token and clean_delta:
-                            on_token(clean_delta, tokens)
+                        vis_delta, inline_think = think_filter.feed(delta)
+                        if inline_think:
+                            collected_thinking.append(inline_think)
+                        if vis_delta:
+                            if t_first is None:
+                                t_first = time.perf_counter()
+                            # Scrub chat-template control tokens and accidental standalone role echoes live
+                            clean_delta = _PROTOCOL_TOKEN_RE.sub("", vis_delta)
+                            if not collected_text and clean_delta.strip().lower() in ("assistant", "model", "user", "system"):
+                                continue
+                            if clean_delta:
+                                collected_text.append(vis_delta)
+                                tokens += 1
+                                if on_token:
+                                    on_token(clean_delta, tokens)
 
                     tcs = msg.get("tool_calls") or []
                     if tcs:
@@ -444,6 +573,7 @@ class OllamaClient(BaseLLMClient):
                         collected_tool_calls.extend(tcs)
 
                     if chunk.get("done"):
+                        saw_done = True
                         prompt_tokens = int(chunk.get("prompt_eval_count", 0) or 0)
                         completion_tokens = int(chunk.get("eval_count", 0) or 0)
                         eval_duration_ns = int(chunk.get("eval_duration", 0) or 0)
@@ -451,6 +581,17 @@ class OllamaClient(BaseLLMClient):
                         prompt_eval_duration_ns = int(chunk.get("prompt_eval_duration", 0) or 0)
                         done_reason = str(chunk.get("done_reason") or "").strip().lower()
                         break
+
+            tail_vis, tail_think = think_filter.flush()
+            if tail_think:
+                collected_thinking.append(tail_think)
+            if tail_vis:
+                clean_tail = _PROTOCOL_TOKEN_RE.sub("", tail_vis)
+                if clean_tail and not (not collected_text and clean_tail.strip().lower() in ("assistant", "model", "user", "system")):
+                    collected_text.append(tail_vis)
+                    if on_token:
+                        tokens += 1
+                        on_token(clean_tail, tokens)
 
             total_s = max(time.perf_counter() - t0, 0.001)
             ttft_ms = int(((t_first or time.perf_counter()) - t0) * 1000)
@@ -460,6 +601,24 @@ class OllamaClient(BaseLLMClient):
                 tps = round(eff_tokens / (eval_duration_ns / 1e9), 2)
             else:
                 tps = round(eff_tokens / total_s, 2)
+
+            if not saw_done:
+                return LLMResponse(
+                    text=sanitize_model_output("".join(collected_text)),
+                    thinking="".join(collected_thinking),
+                    tool_calls=collected_tool_calls,
+                    model=self.model,
+                    provider="ollama",
+                    tokens_used=eff_tokens,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=eff_tokens,
+                    ttft_ms=ttft_ms,
+                    total_ms=total_ms,
+                    tokens_per_sec=tps,
+                    success=False,
+                    error="Ollama response stream ended prematurely (missing completion marker).",
+                    user_cancelled=bool(cancel_event and cancel_event.is_set()),
+                )
 
             return LLMResponse(
                 text=sanitize_model_output("".join(collected_text)),
@@ -484,7 +643,7 @@ class OllamaClient(BaseLLMClient):
         except httpx.ConnectError:
             return LLMResponse(
                 text="", model=self.model, provider="ollama", success=False,
-                error="Could not connect to Ollama on http://127.0.0.1:11434. Ensure Ollama is running.",
+                error=f"Could not connect to Ollama on {self._base_url}. Ensure Ollama is running.",
             )
         except httpx.ReadTimeout:
             return LLMResponse(
@@ -522,9 +681,10 @@ class OllamaClient(BaseLLMClient):
         on_token: Optional[Callable[[str, int], None]] = None,
         cancel_event: Optional[threading.Event] = None,
         num_ctx: int = 4096,
-        think: bool = False,
+        think: Optional[bool] = False,
         keep_alive: str | int = "5m",
         temperature: float = 0.3,
+        num_gpu: Optional[int] = None,
     ) -> LLMResponse:
         messages: list[dict[str, Any]] = []
         if system_prompt:
@@ -539,6 +699,7 @@ class OllamaClient(BaseLLMClient):
             keep_alive=keep_alive,
             on_token=on_token,
             cancel_event=cancel_event,
+            num_gpu=num_gpu,
         )
 
     def generate_json(
@@ -548,9 +709,10 @@ class OllamaClient(BaseLLMClient):
         max_tokens: int = 1500,
         cancel_event: Optional[threading.Event] = None,
         num_ctx: int = 4096,
-        think: bool = False,
+        think: Optional[bool] = False,
         keep_alive: str | int = "5m",
         json_schema: Optional[dict[str, Any]] = None,
+        num_gpu: Optional[int] = None,
     ) -> LLMResponse:
         full_system = (system_prompt or "") + (
             "\n\nRespond STRICTLY with a valid JSON object matching the required schema. No prose outside JSON."
@@ -569,6 +731,7 @@ class OllamaClient(BaseLLMClient):
             think=think,
             keep_alive=keep_alive,
             cancel_event=cancel_event,
+            num_gpu=num_gpu,
         )
         if resp.success:
             resp.text = self._strip_fences(resp.text)
@@ -585,7 +748,20 @@ class OllamaClient(BaseLLMClient):
         cancel_event: Optional[threading.Event] = None,
         response_format: Optional[str | dict[str, Any]] = None,
         temperature: float = 0.15,
+        num_gpu: Optional[int] = None,
+        think: Optional[bool] = False,
     ) -> LLMResponse:
+        max_image_bytes = 20 * 1024 * 1024
+        if not image_bytes:
+            return LLMResponse(
+                text="", model=self.model, provider="ollama",
+                success=False, error="Empty image payload provided to vision model.",
+            )
+        if len(image_bytes) > max_image_bytes:
+            return LLMResponse(
+                text="", model=self.model, provider="ollama",
+                success=False, error=f"Image payload exceeds 20 MB limit ({len(image_bytes):,} bytes).",
+            )
         b64 = base64.b64encode(image_bytes).decode("utf-8")
         messages: list[dict[str, Any]] = []
         if system_prompt:
@@ -597,9 +773,10 @@ class OllamaClient(BaseLLMClient):
             num_ctx=num_ctx,
             max_tokens=max_tokens,
             temperature=temperature,
-            think=False,
+            think=think,
             keep_alive=keep_alive,
             cancel_event=cancel_event,
+            num_gpu=num_gpu,
         )
 
     @staticmethod

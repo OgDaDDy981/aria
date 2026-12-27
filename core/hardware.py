@@ -59,6 +59,8 @@ class HardwareMonitor:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._gpu_probe_lock = threading.Lock()
+        self._es_probe_lock = threading.Lock()
         self._static_info: dict[str, Any] | None = None
         self._last_gpu_snapshot: dict[str, Any] = {}
         self._last_gpu_ts: float = 0.0
@@ -159,45 +161,51 @@ class HardwareMonitor:
             if self._last_gpu_snapshot and (now - self._last_gpu_ts < min_interval_s):
                 return dict(self._last_gpu_snapshot)
 
-        data: dict[str, Any] = {
-            "available": False,
-            "name": "Integrated / Standard Display",
-            "vram_used_mb": 0,
-            "vram_free_mb": 0,
-            "vram_total_mb": 0,
-            "gpu_util_pct": 0,
-        }
-        try:
-            creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-            res = subprocess.run(
-                [
-                    "nvidia-smi",
-                    "--query-gpu=name,memory.used,memory.free,memory.total,utilization.gpu",
-                    "--format=csv,noheader,nounits",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=3.5,
-                creationflags=creationflags,
-            )
-            if res.returncode == 0 and res.stdout.strip():
-                parts = [p.strip() for p in res.stdout.strip().splitlines()[0].split(",")]
-                if len(parts) >= 5:
-                    data = {
-                        "available": True,
-                        "name": parts[0],
-                        "vram_used_mb": int(float(parts[1])),
-                        "vram_free_mb": int(float(parts[2])),
-                        "vram_total_mb": int(float(parts[3])),
-                        "gpu_util_pct": int(float(parts[4])),
-                    }
-        except Exception:
-            pass
+        with self._gpu_probe_lock:
+            now = time.time()
+            with self._lock:
+                if self._last_gpu_snapshot and (now - self._last_gpu_ts < min_interval_s):
+                    return dict(self._last_gpu_snapshot)
 
-        with self._lock:
-            self._last_gpu_snapshot = dict(data)
-            self._last_gpu_ts = now
-        return data
+            data: dict[str, Any] = {
+                "available": False,
+                "name": "Integrated / Standard Display",
+                "vram_used_mb": 0,
+                "vram_free_mb": 0,
+                "vram_total_mb": 0,
+                "gpu_util_pct": 0,
+            }
+            try:
+                creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                res = subprocess.run(
+                    [
+                        "nvidia-smi",
+                        "--query-gpu=name,memory.used,memory.free,memory.total,utilization.gpu",
+                        "--format=csv,noheader,nounits",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=3.5,
+                    creationflags=creationflags,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    parts = [p.strip() for p in res.stdout.strip().splitlines()[0].split(",")]
+                    if len(parts) >= 5:
+                        data = {
+                            "available": True,
+                            "name": parts[0],
+                            "vram_used_mb": int(float(parts[1])),
+                            "vram_free_mb": int(float(parts[2])),
+                            "vram_total_mb": int(float(parts[3])),
+                            "gpu_util_pct": int(float(parts[4])),
+                        }
+            except Exception:
+                pass
+
+            with self._lock:
+                self._last_gpu_snapshot = dict(data)
+                self._last_gpu_ts = now
+            return data
 
     def get_live_metrics(self, gpu_poll_interval_s: float = 8.0) -> dict[str, Any]:
         """Collect current system, ARIA process, power, and GPU metrics cleanly."""
@@ -220,7 +228,14 @@ class HardwareMonitor:
             pass
 
         drive_root = str(PROJECT_DIR.drive + "\\") if PROJECT_DIR.drive else "C:\\"
-        disk = psutil.disk_usage(drive_root)
+        disk_free_gb = 0.0
+        disk_total_gb = 0.0
+        try:
+            disk = psutil.disk_usage(drive_root)
+            disk_free_gb = round(disk.free / (1024**3), 2)
+            disk_total_gb = round(disk.total / (1024**3), 2)
+        except Exception:
+            pass
         gpu = self.get_gpu_metrics(min_interval_s=gpu_poll_interval_s)
 
         return {
@@ -230,8 +245,8 @@ class HardwareMonitor:
             "ram_free_gb": round(mem.available / (1024**3), 2),
             "ram_percent": round(mem.percent, 1),
             "aria_rss_mb": proc_rss_mb,
-            "disk_free_gb": round(disk.free / (1024**3), 2),
-            "disk_total_gb": round(disk.total / (1024**3), 2),
+            "disk_free_gb": disk_free_gb,
+            "disk_total_gb": disk_total_gb,
             "on_battery": on_battery,
             "battery_percent": battery_pct,
             "gpu": gpu,
@@ -306,6 +321,7 @@ class HardwareMonitor:
             "rollback": os.path.normcase(os.path.normpath(str(ROLLBACK_DIR))),
             "browser": os.path.normcase(os.path.normpath(str(BROWSER_PROFILE_DIR))),
         }
+        sorted_targets = sorted(norm_targets.items(), key=lambda kv: len(kv[1]), reverse=True)
         app_sub_bytes = {k: 0 for k in norm_targets}
         browser_cache_bytes = 0
         app_data_bytes = 0
@@ -324,7 +340,7 @@ class HardwareMonitor:
                 )
                 bucket = forced_bucket
                 if bucket is None:
-                    for b_name, b_root in norm_targets.items():
+                    for b_name, b_root in sorted_targets:
                         if cur_norm == b_root or cur_norm.startswith(b_root + os.sep):
                             bucket = b_name
                             break
@@ -371,9 +387,11 @@ class HardwareMonitor:
         workspace_bytes = app_sub_bytes["workspace"]
         rollback_bytes = app_sub_bytes["rollback"]
         browser_profile_bytes = app_sub_bytes["browser"]
-        ollama_bytes = _dir_size_bytes(Path.home() / ".ollama")
+        ollama_env_dir = os.environ.get("OLLAMA_MODELS", "").strip()
+        ollama_dir = Path(ollama_env_dir) if ollama_env_dir else (Path.home() / ".ollama")
+        ollama_bytes = _dir_size_bytes(ollama_dir)
 
-        reclaimable_bytes = cache_bytes + temp_bytes + browser_cache_bytes + pycache_bytes
+        reclaimable_bytes = cache_bytes + temp_bytes + screenshots_bytes + browser_cache_bytes + pycache_bytes
 
         def _mb(b: int) -> float:
             return round(b / (1024 * 1024), 2)
@@ -456,32 +474,36 @@ class HardwareMonitor:
         if not lifecycle_manager.everything_enabled:
             es_note = "Disabled by user setting (pure Python os.scandir active; zero extra RAM)"
         else:
-            now_es = time.monotonic()
-            if (not force_refresh) and self._last_es_snapshot and (now_es - self._last_es_ts) < 15.0:
-                es_bin, es_reachable, es_note = self._last_es_snapshot
-            else:
-                es_note = "Not installed (Python os.scandir fallback active)"
-                if es_bin:
-                    try:
-                        proc = subprocess.run(
-                            [es_bin, "-n", "1", "*.ini"],
-                            capture_output=True,
-                            text=True,
-                            timeout=2.0,
-                            shell=False,
-                            creationflags=(0x08000000 if os.name == "nt" else 0),
-                        )
-                        es_reachable = proc.returncode == 0
-                        if es_reachable:
-                            es_note = f"Ready ({es_bin})"
-                        elif lifecycle_manager.manage_everything_lifecycle and FileManagerTool._find_everything_gui_binary(es_bin):
-                            es_note = f"Idle / On-Demand ({es_bin}; starts lazily on search)"
-                        else:
-                            es_note = f"Installed at {es_bin}, Everything service not reachable (os.scandir fallback active)"
-                    except Exception as exc:
-                        es_note = f"Installed at {es_bin}, IPC check error ({exc}); using os.scandir"
-                self._last_es_snapshot = (es_bin or "", es_reachable, es_note)
-                self._last_es_ts = now_es
+            with self._es_probe_lock:
+                now_es = time.monotonic()
+                with self._lock:
+                    cached_es = self._last_es_snapshot if ((not force_refresh) and self._last_es_snapshot and (now_es - self._last_es_ts) < 15.0) else None
+                if cached_es is not None:
+                    es_bin, es_reachable, es_note = cached_es
+                else:
+                    es_note = "Not installed (Python os.scandir fallback active)"
+                    if es_bin:
+                        try:
+                            proc = subprocess.run(
+                                [es_bin, "-n", "1", "*.ini"],
+                                capture_output=True,
+                                text=True,
+                                timeout=2.0,
+                                shell=False,
+                                creationflags=(0x08000000 if os.name == "nt" else 0),
+                            )
+                            es_reachable = proc.returncode == 0
+                            if es_reachable:
+                                es_note = f"Ready ({es_bin})"
+                            elif lifecycle_manager.manage_everything_lifecycle and FileManagerTool._find_everything_gui_binary(es_bin):
+                                es_note = f"Idle / On-Demand ({es_bin}; starts lazily on search)"
+                            else:
+                                es_note = f"Installed at {es_bin}, Everything service not reachable (os.scandir fallback active)"
+                        except Exception as exc:
+                            es_note = f"Installed at {es_bin}, IPC check error ({exc}); using os.scandir"
+                    with self._lock:
+                        self._last_es_snapshot = (es_bin or "", es_reachable, es_note)
+                        self._last_es_ts = now_es
 
         # 5. On-demand 2B Visual GUI Grounding (`MAI-UI-2B`, keep_alive=0 -> Set-of-Mark fallback)
         mai_info = (inference_diagnostics or {}).get("mai_ui_2b") if isinstance(inference_diagnostics, dict) else None

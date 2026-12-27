@@ -12,12 +12,14 @@ without inventing unreadable scan contents.
 
 from __future__ import annotations
 
+import copy
 import csv
 import hashlib
 import json
 import re
 import shutil
 import tempfile
+import threading
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
@@ -52,7 +54,44 @@ _SECTION_KEYWORD_PAT = r"(?:tutorial|chapter|section|part|unit|module|worksheet|
 
 # File-stat-validated bounded extraction cache: (resolved_path, mtime_ns, size, sig) -> extracted descriptor
 _DOC_EXTRACT_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+_DOC_CACHE_LOCK = threading.Lock()
 _DOC_CACHE_LIMIT = 24
+
+_BINARY_EXTS = frozenset({
+    ".exe", ".dll", ".so", ".dylib", ".pyd", ".pyc", ".pyo", ".bin", ".obj", ".o", ".a", ".lib",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".tiff", ".tif", ".psd",
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".jar", ".whl",
+    ".db", ".sqlite", ".sqlite3", ".mdb", ".parquet", ".pickle", ".pkl", ".wasm",
+    ".mp3", ".mp4", ".wav", ".flac", ".avi", ".mov", ".mkv", ".woff", ".woff2", ".ttf", ".otf",
+})
+_BINARY_MAGIC_PREFIXES = (
+    b"MZ",
+    b"\x89PNG\r\n\x1a\n",
+    b"\xff\xd8\xff",
+    b"GIF87a",
+    b"GIF89a",
+    b"PK\x03\x04",
+    b"SQLite format 3\x00",
+    b"\x7fELF",
+    b"Rar!\x1a\x07",
+    b"7z\xbc\xaf\x27\x1c",
+    b"\x1f\x8b",
+)
+
+
+def _looks_binary_file(file_path: Path) -> bool:
+    if file_path.suffix.lower() in _BINARY_EXTS:
+        return True
+    try:
+        with open(file_path, "rb") as fh:
+            head = fh.read(4096)
+    except Exception:
+        return False
+    if not head:
+        return False
+    if b"\x00" in head:
+        return True
+    return any(head.startswith(sig) for sig in _BINARY_MAGIC_PREFIXES)
 
 
 def _normalize_text(txt: str) -> str:
@@ -81,8 +120,8 @@ def _is_safe_attachment_path(p: Path) -> tuple[bool, str]:
     try:
         from config import ALLOWED_USER_ROOTS, BLOCKED_PATHS, BLOCKED_PATH_PATTERNS
         from memory.database import db
-    except Exception:
-        return True, "OK"
+    except Exception as exc:
+        return False, f"Security configuration unavailable for attachment check: {exc}"
 
     upper = str(resolved).upper()
     for blocked in BLOCKED_PATHS:
@@ -339,9 +378,10 @@ def extract_document_structure(
     st = resolved_p.stat()
     scope_sig = re.sub(r"\s+", " ", (command or "").lower().strip())[:120]
     cache_key = (str(resolved_p), int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))), int(st.st_size), max_pages, max_chars, scope_sig)
-    if cache_key in _DOC_EXTRACT_CACHE:
-        _DOC_EXTRACT_CACHE.move_to_end(cache_key)
-        return dict(_DOC_EXTRACT_CACHE[cache_key])
+    with _DOC_CACHE_LOCK:
+        if cache_key in _DOC_EXTRACT_CACHE:
+            _DOC_EXTRACT_CACHE.move_to_end(cache_key)
+            return copy.deepcopy(_DOC_EXTRACT_CACHE[cache_key])
 
     ext = p.suffix.lower()
     doc_id = _doc_slug(resolved_p)
@@ -457,8 +497,14 @@ def extract_document_structure(
                     lines.append(f"### {txt}")
                 else:
                     lines.append(txt)
+            if len(doc.tables) > 20:
+                truncated = True
+                warnings.append(f"DOCX contains {len(doc.tables)} tables; extracted first 20.")
             for t_idx, tbl in enumerate(doc.tables[:20], start=1):
                 tbl_rows: list[list[str]] = []
+                if len(tbl.rows) > 80:
+                    truncated = True
+                    warnings.append(f"DOCX table {t_idx} has {len(tbl.rows)} rows; extracted first 80.")
                 for row in tbl.rows[:80]:
                     tbl_rows.append([re.sub(r"\s+", " ", c.text or "").strip() for c in row.cells])
                 if tbl_rows:
@@ -467,6 +513,9 @@ def extract_document_structure(
                     lines.append("")
                     lines.append("| " + " | ".join(hdr) + " |")
                     lines.append("| " + " | ".join("---" for _ in hdr) + " |")
+                    if len(tbl_rows) > 40:
+                        truncated = True
+                        warnings.append(f"DOCX table {t_idx} markdown preview capped at 40 rows.")
                     for r in tbl_rows[1:40]:
                         lines.append("| " + " | ".join(r) + " |")
             full_doc = _normalize_text("\n".join(lines))
@@ -524,6 +573,10 @@ def extract_document_structure(
                 truncated = True
                 truncation_note = f"CSV contains {total_data_rows} rows; extracted first {len(rows) - 1} rows."
                 warnings.append(truncation_note)
+            elif len(rows) > 80:
+                truncated = True
+                truncation_note = f"CSV contains {total_data_rows} rows; markdown preview shows first 79 data rows."
+                warnings.append(truncation_note)
             if rows:
                 headers = [str(h).strip() for h in rows[0]]
                 sheets.append({"name": p.stem, "headers": headers, "row_count": total_data_rows, "rows": rows[:150]})
@@ -549,12 +602,15 @@ def extract_document_structure(
                 for idx, sname in enumerate(ordered_names[:24], start=1):
                     examined_pages.append(idx)
                     ws = wb[sname]
-                    all_s_rows = [
-                        [("" if c is None else str(c).strip()) for c in r]
-                        for r_idx, r in enumerate(ws.iter_rows(values_only=True))
-                        if r_idx < 220 and any(c is not None and str(c).strip() for c in r)
-                    ]
-                    if len(all_s_rows) >= 219:
+                    all_s_rows: list[list[str]] = []
+                    hit_row_cap = False
+                    for r in ws.iter_rows(values_only=True):
+                        if any(c is not None and str(c).strip() for c in r):
+                            if len(all_s_rows) >= 220:
+                                hit_row_cap = True
+                                break
+                            all_s_rows.append([("" if c is None else str(c).strip()) for c in r])
+                    if hit_row_cap:
                         truncated = True
                         truncation_note = f"Sheet '{sname}' exceeded row extraction window (first 220 non-empty rows)."
                         warnings.append(truncation_note)
@@ -591,7 +647,7 @@ def extract_document_structure(
             examined_pages = [1]
             pages.append({"page_num": 1, "label": "JSON", "text": pretty[:max_chars]})
 
-        elif ext in TEXT_DOC_EXTS or resolved_p.stat().st_size <= 2 * 1024 * 1024:
+        elif (ext in TEXT_DOC_EXTS or (ext == "" and resolved_p.stat().st_size <= 2 * 1024 * 1024)) and not _looks_binary_file(resolved_p):
             raw_txt = _normalize_text(resolved_p.read_text(encoding="utf-8", errors="replace"))
             page_count = 1
             examined_pages = [1]
@@ -683,9 +739,10 @@ def extract_document_structure(
         "error": "" if full_text.strip() else f"No readable text found in '{p.name}'.",
         "full_text": full_text,
     }
-    _DOC_EXTRACT_CACHE[cache_key] = dict(res)
-    if len(_DOC_EXTRACT_CACHE) > _DOC_CACHE_LIMIT:
-        _DOC_EXTRACT_CACHE.popitem(last=False)
+    with _DOC_CACHE_LOCK:
+        _DOC_EXTRACT_CACHE[cache_key] = copy.deepcopy(res)
+        if len(_DOC_EXTRACT_CACHE) > _DOC_CACHE_LIMIT:
+            _DOC_EXTRACT_CACHE.popitem(last=False)
     return res
 
 

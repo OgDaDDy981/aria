@@ -101,7 +101,8 @@ class TestInteractiveMathAudit14(unittest.TestCase):
         return cid
 
     def _launch_playwright_page(self, pw: Any, offline_only: bool = True):
-        browser = pw.chromium.launch(headless=True)
+        from core.studio_pdf import launch_headless_chromium
+        browser = launch_headless_chromium(pw)
         ctx = browser.new_context(viewport={"width": 1366, "height": 840})
         page = ctx.new_page()
         page_errs: list[str] = []

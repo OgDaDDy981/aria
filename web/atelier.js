@@ -6,16 +6,81 @@
   const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
   const MODE_PLACEHOLDERS = {
-    auto: "Ask a question, draft notes, plot curves, or request an action...",
-    quick: "Ask for a concise, direct answer...",
-    explain: "Ask for a structured walkthrough with examples and diagrams...",
-    create: "Describe a document, spreadsheet, deck, chart, or program to build...",
-    operate: "Describe a local file, folder, app, or browser action (approval-gated)...",
+    auto: "Ask ARIA anything…",
+    quick: "Ask for a concise answer…",
+    explain: "Ask for a visual walkthrough…",
+    create: "Describe a doc, chart, or code…",
+    operate: "Describe an action (approved first)…",
   };
+
+  async function withBusy(btn, fn, busyLabel = "") {
+    if (!btn || btn.disabled) return;
+    const prevText = btn.textContent;
+    btn.disabled = true;
+    if (busyLabel) btn.textContent = busyLabel;
+    try {
+      return await fn();
+    } finally {
+      if (btn.isConnected) {
+        btn.disabled = false;
+        if (busyLabel) btn.textContent = prevText;
+      }
+    }
+  }
+
+  async function copyTextSafe(text, okMsg = "") {
+    const ok = window.AriaMarkdown?.copyText
+      ? await window.AriaMarkdown.copyText(text)
+      : false;
+    if (ok) {
+      if (okMsg) ctx?.toast?.(okMsg, "ok");
+    } else {
+      ctx?.toast?.("Clipboard unavailable — select text and copy manually.", "warn");
+    }
+    return ok;
+  }
+
+  function promptWorkspacePicker(projs, currentProjId = "") {
+    return new Promise((resolve) => {
+      document.querySelector(".workspace-picker-backdrop")?.remove();
+      const ov = document.createElement("div");
+      ov.className = "modal-backdrop workspace-picker-backdrop";
+      ov.style.zIndex = "115";
+      ov.setAttribute("role", "dialog");
+      ov.setAttribute("aria-modal", "true");
+      ov.setAttribute("aria-label", "Assign to Workspace");
+      ov.innerHTML =
+        `<div class="modal-card">` +
+        `<div class="modal-head"><h3>Assign to Workspace</h3><button type="button" class="tiny-btn wp-close" aria-label="Close">✕</button></div>` +
+        `<label class="stack-form" style="gap:6px"><span>Choose workspace</span>` +
+        `<select class="input-field wp-select">` +
+        `<option value="">None (All Workspaces)</option>` +
+        projs.map((p) => `<option value="${esc(p.id)}"${p.id === currentProjId ? " selected" : ""}>${esc(p.name)}</option>`).join("") +
+        `</select></label>` +
+        `<div class="modal-actions"><button type="button" class="btn-ghost wp-cancel">Cancel</button><button type="button" class="btn-primary wp-save">Assign</button></div>` +
+        `</div>`;
+      const done = (val) => {
+        document.removeEventListener("keydown", onKey);
+        ov.remove();
+        resolve(val);
+      };
+      const onKey = (e) => {
+        if (e.key === "Escape") { e.preventDefault(); done(null); }
+      };
+      document.addEventListener("keydown", onKey);
+      ov.querySelector(".wp-close").onclick = () => done(null);
+      ov.querySelector(".wp-cancel").onclick = () => done(null);
+      ov.querySelector(".wp-save").onclick = () => done(ov.querySelector(".wp-select").value);
+      ov.onclick = (e) => { if (e.target === ov) done(null); };
+      document.body.appendChild(ov);
+      ov.querySelector(".wp-select")?.focus();
+    });
+  }
 
   let ctx = null;
   let draftSaveTimer = null;
   let activeMenuEl = null;
+  let studioDirty = false;
   let studioState = {
     open: false,
     mode: "empty", // empty | text | preview | visual | markdown
@@ -68,14 +133,18 @@
     if (sel) sel.value = clean;
   }
 
-  function toggleFocusMode(forceVal = null) {
+  function toggleFocusMode(forceVal = null, persist = false) {
     const next = forceVal === null ? !document.body.classList.contains("focus-mode") : Boolean(forceVal);
     document.body.classList.toggle("focus-mode", next);
     if (ctx) ctx.state.focusMode = next;
+    try { localStorage.setItem("aria_focus_mode", next ? "1" : "0"); } catch (_) {}
     const btn = $("#btn-focus-mode");
     if (btn) {
       btn.classList.toggle("active-toggle", next);
       btn.setAttribute("aria-pressed", String(next));
+    }
+    if (persist && ctx?.saveSettingsPatch) {
+      ctx.saveSettingsPatch({ focus_mode: next });
     }
     return next;
   }
@@ -176,6 +245,7 @@
             ${p.folder_path ? `<small class="attach-meta-sub">${esc(p.folder_path)}</small>` : ""}
             <div class="lib-card-actions">
               <button type="button" class="tiny-btn accent act-proj-use" data-id="${esc(p.id)}">${active ? "Active" : "Switch"}</button>
+              <button type="button" class="tiny-btn act-proj-edit" data-id="${esc(p.id)}">Edit</button>
               <button type="button" class="tiny-btn danger act-proj-del" data-id="${esc(p.id)}">Delete</button>
             </div>
           </div>
@@ -188,14 +258,45 @@
         $("#modal-project").classList.add("hidden");
       };
     });
+    box.querySelectorAll(".act-proj-edit").forEach((b) => {
+      b.onclick = async () => {
+        const proj = projs.find((x) => x.id === b.dataset.id);
+        if (!proj) return;
+        const dlg = await ctx.promptInputDialog({
+          title: "Edit Project Workspace",
+          label1: "Workspace Name",
+          val1: proj.name || "",
+          label2: "Short Goal / Description",
+          val2: proj.description || "",
+        });
+        if (!dlg || !dlg.val1.trim()) return;
+        try {
+          await ctx.api(`/api/projects/${encodeURIComponent(proj.id)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ name: dlg.val1.trim(), description: (dlg.val2 || "").trim() }),
+          });
+          await loadProjects();
+          ctx.loadConversations();
+          ctx.toast(`Updated "${dlg.val1.trim()}".`, "ok");
+        } catch (e) {
+          ctx.toast(e.message || "Could not update workspace.", "err");
+        }
+      };
+    });
     box.querySelectorAll(".act-proj-del").forEach((b) => {
       b.onclick = async () => {
         const ok = await ctx.confirmDialog("Delete Project Workspace?", "Conversations remain intact but unlinked from this workspace.");
         if (!ok) return;
-        await ctx.api(`/api/projects/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
-        if (ctx.state.activeProjectId === b.dataset.id) ctx.state.activeProjectId = "";
-        await loadProjects();
-        ctx.loadConversations();
+        try {
+          await ctx.api(`/api/projects/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
+          if (ctx.state.activeProjectId === b.dataset.id) ctx.state.activeProjectId = "";
+          await loadProjects();
+          ctx.loadConversations();
+          ctx.toast("Workspace deleted.", "ok");
+        } catch (e) {
+          ctx.toast(e.message || "Could not delete workspace.", "err");
+        }
       };
     });
   }
@@ -531,69 +632,73 @@
     const rect = anchorEl.getBoundingClientRect();
     const menu = document.createElement("div");
     menu.className = "conv-context-menu";
+    menu.setAttribute("role", "menu");
     menu.style.top = `${Math.min(window.innerHeight - 210, rect.bottom + 4)}px`;
     menu.style.left = `${Math.min(window.innerWidth - 190, Math.max(8, rect.left - 130))}px`;
 
     const isRun = Boolean(conv.is_running) || ctx.ACTIVE_STATES.has(String(conv.latest_task_status || conv.status || "").toUpperCase());
     const projs = ctx.state.projects || [];
     menu.innerHTML =
-      `<button type="button" class="menu-row-btn m-pin">${conv.pinned ? "Unpin conversation" : "Pin to top"}</button>` +
-      `<button type="button" class="menu-row-btn m-ren">Rename</button>` +
+      `<button type="button" role="menuitem" class="menu-row-btn m-pin">${conv.pinned ? "Unpin conversation" : "Pin to top"}</button>` +
+      `<button type="button" role="menuitem" class="menu-row-btn m-ren">Rename</button>` +
       (projs.length
-        ? `<button type="button" class="menu-row-btn m-proj">${conv.project_id ? "Change workspace…" : "Assign to workspace…"}</button>`
+        ? `<button type="button" role="menuitem" class="menu-row-btn m-proj">${conv.project_id ? "Change workspace…" : "Assign to workspace…"}</button>`
         : "") +
-      `<button type="button" class="menu-row-btn m-arch">${conv.archived ? "Unarchive" : "Archive"}</button>` +
-      `<button type="button" class="menu-row-btn danger m-del">Delete</button>`;
+      `<button type="button" role="menuitem" class="menu-row-btn m-arch">${conv.archived ? "Unarchive" : "Archive"}</button>` +
+      `<button type="button" role="menuitem" class="menu-row-btn danger m-del">Delete</button>`;
 
     menu.querySelector(".m-pin").onclick = async () => {
       closeFloatingMenus();
-      await ctx.api(`/api/conversations/${encodeURIComponent(conv.id)}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ pinned: !conv.pinned }),
-      });
-      ctx.loadConversations();
+      try {
+        await ctx.api(`/api/conversations/${encodeURIComponent(conv.id)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pinned: !conv.pinned }),
+        });
+        ctx.loadConversations();
+      } catch (e) { ctx.toast(e.message || "Could not update conversation.", "err"); }
     };
     menu.querySelector(".m-ren").onclick = async () => {
       closeFloatingMenus();
       const res = await ctx.promptInputDialog({ title: "Rename Conversation", label1: "Title", val1: conv.title || "" });
       if (!res || !res.val1.trim()) return;
-      await ctx.api(`/api/conversations/${encodeURIComponent(conv.id)}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title: res.val1.trim() }),
-      });
-      ctx.loadConversations();
+      try {
+        await ctx.api(`/api/conversations/${encodeURIComponent(conv.id)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ title: res.val1.trim() }),
+        });
+        ctx.loadConversations();
+      } catch (e) { ctx.toast(e.message || "Rename failed.", "err"); }
     };
     const projBtn = menu.querySelector(".m-proj");
     if (projBtn) {
       projBtn.onclick = async () => {
         closeFloatingMenus();
-        const names = projs.map((p, i) => `${i + 1}. ${p.name}`).join("  |  ");
-        const dlg = await ctx.promptInputDialog({
-          title: "Assign to Workspace",
-          label1: `Enter number (${names}) or empty for none`,
-          val1: "",
-        });
-        if (!dlg) return;
-        const idx = parseInt(dlg.val1.trim(), 10);
-        const pid = idx >= 1 && idx <= projs.length ? projs[idx - 1].id : "";
-        await ctx.api(`/api/conversations/${encodeURIComponent(conv.id)}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ project_id: pid }),
-        });
-        ctx.loadConversations();
+        const picked = await promptWorkspacePicker(projs, conv.project_id || "");
+        if (picked === null) return;
+        const pid = String(picked || "");
+        try {
+          await ctx.api(`/api/conversations/${encodeURIComponent(conv.id)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ project_id: pid }),
+          });
+          ctx.loadConversations();
+          ctx.toast(pid ? "Conversation assigned to workspace." : "Removed from workspace.", "ok");
+        } catch (e) { ctx.toast(e.message || "Could not assign workspace.", "err"); }
       };
     }
     menu.querySelector(".m-arch").onclick = async () => {
       closeFloatingMenus();
-      await ctx.api(`/api/conversations/${encodeURIComponent(conv.id)}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ archived: !conv.archived }),
-      });
-      ctx.loadConversations();
+      try {
+        await ctx.api(`/api/conversations/${encodeURIComponent(conv.id)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ archived: !conv.archived }),
+        });
+        ctx.loadConversations();
+      } catch (e) { ctx.toast(e.message || "Could not archive conversation.", "err"); }
     };
     menu.querySelector(".m-del").onclick = async () => {
       closeFloatingMenus();
@@ -604,23 +709,55 @@
           : "Remove this conversation and its message history?"
       );
       if (!ok) return;
-      const delRes = await ctx.api(`/api/conversations/${encodeURIComponent(conv.id)}?force=true`, { method: "DELETE" });
-      if (ctx.state.activeConversationId === conv.id) {
-        ctx.state.activeConversationId = delRes.active_conversation_id || "";
-        localStorage.setItem("aria_active_conv_id", ctx.state.activeConversationId);
-        if (ctx.state.activeConversationId) {
-          await ctx.selectConversation(ctx.state.activeConversationId, false);
-        } else {
-          $("#messages-list").innerHTML = "";
-          $("#empty-welcome").classList.remove("hidden");
-          refreshWelcome();
+      try {
+        const delRes = await ctx.api(`/api/conversations/${encodeURIComponent(conv.id)}?force=true`, { method: "DELETE" });
+        if (ctx.state.activeConversationId === conv.id) {
+          ctx.state.activeConversationId = delRes.active_conversation_id || "";
+          localStorage.setItem("aria_active_conv_id", ctx.state.activeConversationId);
+          if (ctx.state.activeConversationId) {
+            await ctx.selectConversation(ctx.state.activeConversationId, false);
+          } else {
+            $("#messages-list").innerHTML = "";
+            $("#empty-welcome").classList.remove("hidden");
+            refreshWelcome();
+          }
         }
-      }
-      ctx.loadConversations();
+        ctx.loadConversations();
+      } catch (e) { ctx.toast(e.message || "Could not delete conversation.", "err"); }
     };
 
     document.body.appendChild(menu);
     activeMenuEl = menu;
+    const menuItems = Array.from(menu.querySelectorAll('[role="menuitem"]'));
+    menuItems[0]?.focus();
+    const closeOnScrollOrResize = () => {
+      if (activeMenuEl === menu) closeFloatingMenus();
+      window.removeEventListener("resize", closeOnScrollOrResize);
+      $("#tasks-history-list")?.removeEventListener("scroll", closeOnScrollOrResize);
+    };
+    window.addEventListener("resize", closeOnScrollOrResize, { once: true });
+    $("#tasks-history-list")?.addEventListener("scroll", closeOnScrollOrResize, { once: true });
+    menu.addEventListener("keydown", (ev) => {
+      if (!menuItems.length) return;
+      const curIdx = menuItems.indexOf(document.activeElement);
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        menuItems[(curIdx + 1) % menuItems.length]?.focus();
+      } else if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        menuItems[(curIdx - 1 + menuItems.length) % menuItems.length]?.focus();
+      } else if (ev.key === "Home") {
+        ev.preventDefault();
+        menuItems[0]?.focus();
+      } else if (ev.key === "End") {
+        ev.preventDefault();
+        menuItems[menuItems.length - 1]?.focus();
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        closeFloatingMenus();
+        anchorEl.focus?.();
+      }
+    });
   }
 
   // ── Timeline Outline & Scroll Memory ───────────────────────────────────────
@@ -706,18 +843,27 @@
   }
 
   // ── Non-Destructive Edit & Branch on User Messages ─────────────────────────
-  function attachUserMessageUI(card, content, messageId) {
+  function attachUserMessageUI(card, content, messageId, attachments = []) {
     if (!card || !messageId) return;
     card.dataset.msgId = String(messageId);
+    if (Array.isArray(attachments) && attachments.length) {
+      try { card.dataset.attachmentsJson = JSON.stringify(attachments); } catch (_) {}
+    }
     if (card.querySelector(".user-msg-actions")) return;
     const bar = document.createElement("div");
     bar.className = "user-msg-actions";
     bar.innerHTML = `<button type="button" class="tiny-btn btn-edit-branch" title="Edit and branch into a new conversation">Edit &amp; Branch</button>`;
-    bar.querySelector(".btn-edit-branch").onclick = () => startEditBranch(card, content, messageId);
+    bar.querySelector(".btn-edit-branch").onclick = () => {
+      let savedAtts = Array.isArray(attachments) && attachments.length ? attachments : [];
+      if (!savedAtts.length && card.dataset.attachmentsJson) {
+        try { savedAtts = JSON.parse(card.dataset.attachmentsJson) || []; } catch (_) {}
+      }
+      startEditBranch(card, content, messageId, savedAtts);
+    };
     card.appendChild(bar);
   }
 
-  function startEditBranch(card, origText, messageId) {
+  function startEditBranch(card, origText, messageId, origAttachments = []) {
     if (!ctx || ctx.state.isExecuting) {
       ctx?.toast("Finish or stop the running task before branching.", "err");
       return;
@@ -741,9 +887,13 @@
       editWrap.remove();
       body.classList.remove("hidden");
     };
-    editWrap.querySelector(".act-run-branch").onclick = async () => {
+    editWrap.querySelector(".act-run-branch").onclick = (ev) => withBusy(ev.currentTarget, async () => {
       const nextCmd = ta.value.trim();
-      if (!nextCmd) return;
+      if (!nextCmd) {
+        ctx.toast("Enter a non-empty message before branching.", "warn");
+        ta.focus();
+        return;
+      }
       const cid = ctx.state.activeConversationId;
       try {
         let br = await ctx.api(`/api/conversations/${encodeURIComponent(cid)}/branch`, {
@@ -763,12 +913,12 @@
         if (br.success && br.conversation) {
           ctx.toast(`Branched safely into "${br.conversation.title}". Original thread kept intact.`);
           await ctx.selectConversation(br.conversation.id, true);
-          await ctx.executeCommand(nextCmd);
+          await ctx.executeCommand(nextCmd, { attachments: Array.isArray(origAttachments) ? origAttachments : [] });
         }
       } catch (e) {
         ctx.toast(e.message, "err");
       }
-    };
+    }, "Branching…");
   }
 
   // ── Assistant Adaptive Summary + Bookmarks ─────────────────────────────────
@@ -869,28 +1019,29 @@
     const tps = Number(timings.tokens_per_sec || 0);
     const kvReuse = Number(timings.prefix_reused_turns || 0);
     const routineName = String(timings.routine_replayed || "");
-    const hasTraceData = actList.length > 0 || totalMs > 0 || tps > 0 || kvReuse > 0 || Boolean(routineName);
+    const hasTraceData = (actList.length > 0 && !card.querySelector(".activity-accordion")) || totalMs > 0 || tps > 0 || kvReuse > 0 || Boolean(routineName);
     if (hasTraceData) {
+      const hasActAcc = Boolean(card.querySelector(".activity-accordion"));
       const pills = [];
-      if (actList.length > 0) pills.push(`${actList.length} step${actList.length > 1 ? "s" : ""}`);
+      if (actList.length > 0 && !hasActAcc) pills.push(`${actList.length} step${actList.length > 1 ? "s" : ""}`);
       if (totalMs > 0) pills.push(`${totalMs < 1000 ? `${totalMs} ms` : `${(totalMs / 1000).toFixed(2)} s`}`);
       if (tps > 0) pills.push(`${tps.toFixed(1)} tok/s`);
-      if (kvReuse > 0) pills.push(`KV cache ×${kvReuse}`);
+      if (kvReuse > 0) pills.push(`Cache ×${kvReuse}`);
       if (routineName) pills.push(`Routine: ${routineName}`);
       if (timings.resumed_from_takeover) pills.push("Resumed after takeover");
 
       const traceEl = document.createElement("details");
       traceEl.className = "exec-trace-drawer";
       const pillHtml = pills.map((p) => `<span class="trace-pill">${esc(p)}</span>`).join("");
-      const stepsHtml = actList.map((a) => {
+      const stepsHtml = hasActAcc ? "" : actList.map((a) => {
         const st = String(a?.status || "completed").toLowerCase();
         const mark = st === "failed" ? "✕" : (st === "running" ? "…" : "✓");
         const det = a?.detail ? ` — ${a.detail}` : "";
         return `<li class="trace-step status-${esc(st)}"><span class="trace-mark">${mark}</span><span>${esc(a?.label || "Step")}${esc(det)}</span></li>`;
       }).join("");
       const verSummaryHtml = ver?.summary ? `<div class="trace-verdict"><strong>Verdict:</strong> ${esc(ver.summary)}</div>` : "";
-      traceEl.innerHTML = `<summary><span>Execution Trace</span><span class="trace-pills-row">${pillHtml}</span></summary>` +
-        `<div class="trace-body">${stepsHtml ? `<ul class="trace-step-list">${stepsHtml}</ul>` : ""}${verSummaryHtml}</div>`;
+      traceEl.innerHTML = `<summary><span>Execution Details</span><span class="trace-pills-row">${pillHtml}</span></summary>` +
+        `<div class="trace-body">${stepsHtml ? `<ul class="trace-step-list">${stepsHtml}</ul>` : ""}${verSummaryHtml || (hasActAcc ? `<div class="muted">Step details shown in Execution Activity above.</div>` : "")}</div>`;
       const body = card.querySelector(".msg-body");
       if (body && body.nextSibling) card.insertBefore(traceEl, body.nextSibling);
       else card.appendChild(traceEl);
@@ -993,7 +1144,9 @@
       if (failCat || traceId) {
         const diag = document.createElement("span");
         diag.className = "diag-trace-meta";
-        diag.textContent = [failCat ? `stage: ${failCat}` : "", traceId ? `trace: ${traceId}` : ""].filter(Boolean).join(" • ");
+        const friendlyStage = failCat ? String(failCat).replace(/_/g, " ") : "";
+        diag.textContent = [friendlyStage ? `Step: ${friendlyStage}` : "", traceId ? `Ref: ${String(traceId).slice(0, 8)}` : ""].filter(Boolean).join(" • ");
+        if (traceId || failCat) diag.title = [failCat ? `stage: ${failCat}` : "", traceId ? `trace: ${traceId}` : ""].filter(Boolean).join(" • ");
         rBar.appendChild(diag);
       }
       if (rBar.children.length > 0) card.appendChild(rBar);
@@ -1006,7 +1159,7 @@
       btn.type = "button";
       btn.className = "tiny-btn act-bookmark-msg";
       btn.textContent = "Bookmark";
-      btn.onclick = async () => {
+      btn.onclick = () => withBusy(btn, async () => {
         const firstH = card.querySelector(".msg-body h1, .msg-body h2, .canvas-card-head strong")?.textContent?.trim();
         const title = firstH || String(rawMarkdown || "").split(/\r?\n/)[0].replace(/^#+\s*/, "").slice(0, 60) || "Saved Response";
         try {
@@ -1028,17 +1181,31 @@
         } catch (e) {
           ctx.toast(e.message, "err");
         }
-      };
+      });
       bar.appendChild(btn);
     }
   }
 
   // ── ARIA Studio Side-by-Side Split Workspace ───────────────────────────────
-  function toggleStudio(forceOpen = null) {
+  async function confirmDiscardStudioIfDirty() {
+    if (!studioDirty) return true;
+    if (!ctx?.confirmDialog) return true;
+    const ok = await ctx.confirmDialog("Discard Unsaved Changes?", "You have unsaved edits in ARIA Studio. Discard them and continue?");
+    if (ok) studioDirty = false;
+    return ok;
+  }
+
+  function toggleStudio(forceOpen = null, { skipDirtyCheck = false } = {}) {
     const drawer = $("#studio-drawer");
     const btn = $("#btn-studio-toggle");
     if (!drawer) return;
     const next = forceOpen === null ? drawer.classList.contains("hidden") : Boolean(forceOpen);
+    if (!next && studioState.open && !skipDirtyCheck && studioDirty) {
+      confirmDiscardStudioIfDirty().then((ok) => {
+        if (ok) toggleStudio(false, { skipDirtyCheck: true });
+      });
+      return;
+    }
     studioState.open = next;
     drawer.classList.toggle("hidden", !next);
     if (btn) {
@@ -1052,13 +1219,40 @@
     $("#studio-title").textContent = title;
     $("#btn-studio-save")?.classList.toggle("hidden", !canSave);
     $("#btn-studio-bookmark")?.classList.toggle("hidden", !canBookmark);
+    const bm = $("#btn-studio-bookmark");
+    if (bm) bm.onclick = null;
+    const sv = $("#btn-studio-save");
+    if (sv) sv.onclick = null;
   }
 
-  function openComponentInStudio(comp) {
+  async function saveBookmark({ title, content, kind = "answer", payload = null }) {
+    if (!ctx) return;
+    try {
+      await ctx.api("/api/bookmarks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: title || "Saved Item",
+          content: content || "",
+          kind,
+          ...(payload ? { payload } : {}),
+          conversation_id: ctx?.state?.activeConversationId || "",
+          project_id: ctx?.state?.activeProjectId || "",
+        }),
+      });
+      ctx?.toast("Saved to Library Bookmarks.", "ok");
+    } catch (e) {
+      ctx?.toast(e.message || "Could not save bookmark.", "err");
+    }
+  }
+
+  async function openComponentInStudio(comp) {
     if (!comp) return;
+    if (!(await confirmDiscardStudioIfDirty())) return;
+    studioDirty = false;
     studioState = { open: true, mode: "visual", title: comp.title || comp.type || "Visual", path: "", artifactId: "", component: comp, code: "", lang: "" };
     if (ctx && ctx.state.view !== "command") ctx.switchView("command");
-    toggleStudio(true);
+    toggleStudio(true, { skipDirtyCheck: true });
     _resetStudioHeader({ badge: String(comp.type || "VISUAL").toUpperCase(), title: studioState.title, canSave: false, canBookmark: true });
     const body = $("#studio-body");
     body.innerHTML = `<div class="studio-canvas-host"></div>`;
@@ -1066,63 +1260,58 @@
     if (window.AriaCanvas) window.AriaCanvas.renderComponent(host, comp, {});
     const bmBtn = $("#btn-studio-bookmark");
     if (bmBtn) {
-      bmBtn.onclick = async () => {
-        await ctx?.api("/api/bookmarks", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            title: studioState.title,
-            content: `${comp.type}: ${studioState.title}`,
-            kind: "visual",
-            payload: { components: [comp] },
-            conversation_id: ctx?.state?.activeConversationId || "",
-            project_id: ctx?.state?.activeProjectId || "",
-          }),
-        });
-        ctx?.toast("Visual bookmarked.", "ok");
-      };
+      bmBtn.onclick = () => saveBookmark({
+        title: studioState.title,
+        content: `${comp.type}: ${studioState.title}`,
+        kind: "visual",
+        payload: { components: [comp] },
+      });
     }
   }
 
-  function openCodeInStudio(code, lang = "text", title = "") {
+  async function openCodeInStudio(code, lang = "text", title = "") {
+    if (!(await confirmDiscardStudioIfDirty())) return;
+    studioDirty = false;
     const cleanTitle = title || `${lang.toUpperCase()} Snippet`;
     studioState = { open: true, mode: "code", title: cleanTitle, path: "", artifactId: "", component: null, code: String(code || ""), lang };
     if (ctx && ctx.state.view !== "command") ctx.switchView("command");
-    toggleStudio(true);
+    toggleStudio(true, { skipDirtyCheck: true });
     _resetStudioHeader({ badge: lang.toUpperCase(), title: cleanTitle, canSave: false, canBookmark: true });
     const body = $("#studio-body");
     const lines = studioState.code.split("\n").length;
     body.innerHTML =
-      `<textarea id="studio-editor" class="studio-editor" spellcheck="false">${esc(studioState.code)}</textarea>` +
-      `<div class="studio-meta-bar"><span>Scratch buffer (${lines} lines) • Copy or save to disk</span><button type="button" class="tiny-btn act-studio-copy">Copy</button></div>`;
+      `<textarea id="studio-editor" class="studio-editor" spellcheck="false" aria-label="Studio code editor">${esc(studioState.code)}</textarea>` +
+      `<div class="studio-meta-bar"><span>Scratch buffer (${lines} lines) • Copy or bookmark</span><span id="studio-char-count">${studioState.code.length} chars</span><button type="button" class="tiny-btn act-studio-copy">Copy</button></div>`;
+    const ta = $("#studio-editor");
+    if (ta) {
+      ta.oninput = () => {
+        studioDirty = ta.value !== studioState.code;
+        const cc = $("#studio-char-count");
+        if (cc) cc.textContent = `${ta.value.length} chars`;
+      };
+    }
     body.querySelector(".act-studio-copy").onclick = () => {
-      navigator.clipboard?.writeText($("#studio-editor").value || "");
-      ctx?.toast("Copied code from Studio.");
+      copyTextSafe($("#studio-editor").value || "", "Copied code from Studio.");
     };
     const bmBtn = $("#btn-studio-bookmark");
     if (bmBtn) {
-      bmBtn.onclick = async () => {
+      bmBtn.onclick = () => {
         const val = $("#studio-editor")?.value || studioState.code;
-        await ctx?.api("/api/bookmarks", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            title: cleanTitle,
-            content: "```" + lang + "\n" + val + "\n```",
-            kind: "code",
-            conversation_id: ctx?.state?.activeConversationId || "",
-            project_id: ctx?.state?.activeProjectId || "",
-          }),
+        return saveBookmark({
+          title: cleanTitle,
+          content: "```" + lang + "\n" + val + "\n```",
+          kind: "code",
         });
-        ctx?.toast("Code snippet bookmarked.", "ok");
       };
     }
   }
 
   async function openPathInStudio(filePath, name = "", artifactId = "") {
     if (!filePath || !ctx) return;
+    if (!(await confirmDiscardStudioIfDirty())) return;
+    studioDirty = false;
     if (ctx.state.view !== "command") ctx.switchView("command");
-    toggleStudio(true);
+    toggleStudio(true, { skipDirtyCheck: true });
     const body = $("#studio-body");
     body.innerHTML = `<div class="empty-hint">Loading ${esc(name || filePath)}...</div>`;
     try {
@@ -1130,13 +1319,14 @@
       studioState = { open: true, mode: "text", title: res.name, path: res.path, artifactId, component: null, code: res.content, lang: res.ext };
       _resetStudioHeader({ badge: (res.ext || "FILE").replace(".", "").toUpperCase(), title: res.name, canSave: true, canBookmark: false });
       body.innerHTML =
-        `<textarea id="studio-editor" class="studio-editor" spellcheck="false"></textarea>` +
+        `<textarea id="studio-editor" class="studio-editor" spellcheck="false" aria-label="Studio file editor"></textarea>` +
         `<div class="studio-meta-bar"><span id="studio-file-meta">${esc(res.path)}</span><span id="studio-char-count">${res.content.length} chars</span></div>`;
       const ta = $("#studio-editor");
       ta.value = res.content;
       ta.oninput = () => {
+        studioDirty = ta.value !== studioState.code;
         const cc = $("#studio-char-count");
-        if (cc) cc.textContent = `${ta.value.length} chars`;
+        if (cc) cc.textContent = `${ta.value.length} chars${studioDirty ? " • Unsaved" : ""}`;
       };
       $("#btn-studio-save").onclick = async () => {
         try {
@@ -1145,6 +1335,10 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ path: studioState.path, content: ta.value }),
           });
+          studioState.code = ta.value;
+          studioDirty = false;
+          const cc = $("#studio-char-count");
+          if (cc) cc.textContent = `${ta.value.length} chars`;
           ctx.toast(`Saved ${res.name} (${sv.size} bytes). Backup logged in Undo Journal.`, "ok");
         } catch (e) {
           ctx.toast(e.message, "err");
@@ -1187,15 +1381,21 @@
   function switchLibraryTab(tabName) {
     const clean = ["memories", "bookmarks", "vault", "todos", "undo"].includes(tabName) ? tabName : "memories";
     if (ctx) ctx.state.libraryTab = clean;
-    $$(".lib-tab").forEach((b) => b.classList.toggle("active", b.dataset.lib === clean));
+    $$(".lib-tab").forEach((b) => {
+      const on = b.dataset.lib === clean;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", String(on));
+    });
     $$(".lib-panel").forEach((p) => p.classList.toggle("active", p.id === `lib-panel-${clean}`));
     if (clean === "memories") ctx?.loadMemories();
     else if (clean === "bookmarks") loadBookmarks();
     else if (clean === "vault") {
       loadVaultFolders();
       searchVault();
-    } else if (clean === "todos") loadTodos();
-    else if (clean === "undo") loadUndoJournal();
+    } else if (clean === "todos") {
+      loadTodos();
+      loadQueue();
+    } else if (clean === "undo") loadUndoJournal();
   }
 
   async function loadBookmarks() {
@@ -1250,15 +1450,16 @@
       box.querySelectorAll(".bm-copy").forEach((btn) => {
         btn.onclick = () => {
           const item = items.find((x) => x.id === btn.dataset.id);
-          navigator.clipboard?.writeText(item?.content || "");
-          ctx.toast("Copied bookmark content.");
+          copyTextSafe(item?.content || "", "Copied bookmark content.");
         };
       });
       box.querySelectorAll(".bm-del").forEach((btn) => {
-        btn.onclick = async () => {
-          await ctx.api(`/api/bookmarks/${encodeURIComponent(btn.dataset.id)}`, { method: "DELETE" });
-          loadBookmarks();
-        };
+        btn.onclick = () => withBusy(btn, async () => {
+          try {
+            await ctx.api(`/api/bookmarks/${encodeURIComponent(btn.dataset.id)}`, { method: "DELETE" });
+            loadBookmarks();
+          } catch (e) { ctx.toast(e.message || "Could not delete bookmark.", "err"); }
+        });
       });
     } catch (_) {}
   }
@@ -1282,28 +1483,38 @@
               <div class="attach-meta-sub">${esc(f.folder_path)} • ${Number(f.doc_count || 0)} indexed chunk(s)</div>
             </div>
             <div class="row-actions">
-              <button type="button" class="tiny-btn v-reidx" data-id="${esc(f.id)}">Reindex</button>
-              <button type="button" class="tiny-btn danger v-del" data-id="${esc(f.id)}">Remove</button>
+              <button type="button" class="tiny-btn host-only-btn v-reidx" data-id="${esc(f.id)}">Reindex</button>
+              <button type="button" class="tiny-btn danger host-only-btn v-del" data-id="${esc(f.id)}">Remove</button>
             </div>
           </div>
         `)
         .join("");
       box.querySelectorAll(".v-reidx").forEach((b) => {
-        b.onclick = async () => {
+        b.onclick = () => withBusy(b, async () => {
           ctx.toast("Reindexing local folder...");
-          const r = await ctx.api(`/api/vault/folders/${encodeURIComponent(b.dataset.id)}/reindex`, { method: "POST" });
-          ctx.toast(`Indexed ${r.stats?.indexed_files || 0} updated file(s).`, "ok");
-          loadVaultFolders();
-          searchVault();
-        };
+          try {
+            const r = await ctx.api(`/api/vault/folders/${encodeURIComponent(b.dataset.id)}/reindex`, { method: "POST" });
+            const st = r.stats || {};
+            const parts = [`Indexed ${Number(st.indexed_files || 0)} updated file(s)`];
+            if (st.removed_files) parts.push(`removed ${Number(st.removed_files)}`);
+            const failed = Array.isArray(st.failed_files) ? st.failed_files.length : Number(st.failed_files || 0);
+            if (failed) parts.push(`${failed} failed`);
+            ctx.toast(`${parts.join(", ")}.`, failed ? "warn" : "ok");
+            loadVaultFolders();
+            searchVault();
+          } catch (e) { ctx.toast(e.message || "Reindex failed.", "err"); }
+        }, "Indexing…");
       });
       box.querySelectorAll(".v-del").forEach((b) => {
-        b.onclick = async () => {
-          await ctx.api(`/api/vault/folders/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
-          loadVaultFolders();
-          searchVault();
-        };
+        b.onclick = () => withBusy(b, async () => {
+          try {
+            await ctx.api(`/api/vault/folders/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
+            loadVaultFolders();
+            searchVault();
+          } catch (e) { ctx.toast(e.message || "Could not remove folder.", "err"); }
+        });
       });
+      box.dataset.folderCount = String(folders.length);
     } catch (_) {}
   }
 
@@ -1312,8 +1523,11 @@
     const q = ($("#vault-search")?.value || "").trim();
     const box = $("#vault-results-list");
     if (!box) return;
+    const folderCount = Number($("#vault-folders-list")?.dataset?.folderCount || 0);
     if (!q) {
-      box.innerHTML = `<div class="empty-hint">Enter search keywords to query indexed local notes and PDFs via SQLite FTS5.</div>`;
+      box.innerHTML = folderCount === 0
+        ? `<div class="empty-hint">No folders indexed yet. Click <strong>+ Add Local Folder</strong> to search your PDFs, notes, and code offline.</div>`
+        : `<div class="empty-hint">Enter search keywords above to query your ${folderCount} indexed folder(s) offline.</div>`;
       return;
     }
     try {
@@ -1412,21 +1626,67 @@
         .join("");
       box.querySelectorAll(".todo-chk").forEach((c) => {
         c.onchange = async () => {
-          await ctx.api(`/api/todos/${encodeURIComponent(c.dataset.id)}`, {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ completed: c.checked }),
-          });
-          loadTodos();
+          try {
+            await ctx.api(`/api/todos/${encodeURIComponent(c.dataset.id)}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ completed: c.checked }),
+            });
+            loadTodos();
+          } catch (e) { ctx.toast(e.message || "Could not update task.", "err"); c.checked = !c.checked; }
         };
       });
       box.querySelectorAll(".todo-del").forEach((b) => {
-        b.onclick = async () => {
-          await ctx.api(`/api/todos/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
-          loadTodos();
-        };
+        b.onclick = () => withBusy(b, async () => {
+          try {
+            await ctx.api(`/api/todos/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
+            loadTodos();
+          } catch (e) { ctx.toast(e.message || "Could not delete task.", "err"); }
+        });
       });
     } catch (_) {}
+  }
+
+  async function loadQueue() {
+    if (!ctx) return;
+    const box = $("#queue-list");
+    if (!box) return;
+    try {
+      const res = await ctx.api("/api/queue");
+      const items = res.items || [];
+      if (!items.length) {
+        box.innerHTML = `<div class="empty-hint">No queued commands right now.</div>`;
+        return;
+      }
+      box.innerHTML = items
+        .map((q) => {
+          const st = String(q.status || "queued").toLowerCase();
+          const canCancel = st === "queued" || st === "pending" || st === "waiting";
+          return `
+            <div class="todo-row">
+              <div style="min-width:0;flex:1;">
+                <strong style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(q.command || "")}</strong>
+                <div class="attach-meta-sub">${esc(st.toUpperCase())}${q.response_mode ? ` • ${esc(q.response_mode)}` : ""}</div>
+              </div>
+              <div class="row-actions">
+                ${canCancel ? `<button type="button" class="tiny-btn danger q-cancel-btn" data-id="${esc(q.id)}">Cancel</button>` : `<span class="canvas-badge">${esc(st)}</span>`}
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+      box.querySelectorAll(".q-cancel-btn").forEach((b) => {
+        b.onclick = () => withBusy(b, async () => {
+          try {
+            await ctx.api(`/api/queue/${encodeURIComponent(b.dataset.id)}/cancel`, { method: "POST" });
+            ctx.toast("Queued command cancelled.", "ok");
+            loadQueue();
+          } catch (e) { ctx.toast(e.message || "Could not cancel queued command.", "err"); }
+        });
+      });
+    } catch (e) {
+      box.innerHTML = `<div class="empty-hint">${esc(e.message || "Could not load queue.")}</div>`;
+    }
   }
 
   async function loadUndoJournal() {
@@ -1452,22 +1712,22 @@
               </div>
               <div class="row-actions">
                 <span class="canvas-badge">${esc(badge)}</span>
-                ${canRevert ? `<button type="button" class="tiny-btn accent undo-rev-btn" data-id="${esc(op.id)}">Undo</button>` : ""}
+                ${canRevert ? `<button type="button" class="tiny-btn accent host-only-btn undo-rev-btn" data-id="${esc(op.id)}">Undo</button>` : ""}
               </div>
             </div>
           `;
         })
         .join("");
       box.querySelectorAll(".undo-rev-btn").forEach((b) => {
-        b.onclick = async () => {
+        b.onclick = () => withBusy(b, async () => {
           try {
             const r = await ctx.api(`/api/undo/${encodeURIComponent(b.dataset.id)}/revert`, { method: "POST" });
-            ctx.toast(r.message || "Operation reverted.", "ok");
+            ctx.toast(r.message || "File change reverted.", "ok");
             loadUndoJournal();
           } catch (e) {
             ctx.toast(e.message, "err");
           }
-        };
+        }, "Undoing…");
       });
     } catch (_) {}
   }
@@ -1565,17 +1825,29 @@
       e.stopPropagation();
       toggleHardwarePopover();
     });
-    $("#btn-focus-mode")?.addEventListener("click", () => toggleFocusMode());
+    $("#btn-focus-mode")?.addEventListener("click", () => toggleFocusMode(null, true));
     $("#btn-studio-toggle")?.addEventListener("click", () => toggleStudio());
-    $("#btn-quick-undo")?.addEventListener("click", async () => {
+    $("#btn-quick-undo")?.addEventListener("click", (ev) => withBusy(ev.currentTarget, async () => {
+      let previewLabel = "the latest reversible file change";
+      try {
+        const journal = await ctx.api("/api/undo");
+        const latest = (journal.operations || []).find((op) => op.reversible && !op.undone);
+        if (!latest) {
+          ctx.toast("Nothing reversible to undo.", "warn");
+          return;
+        }
+        previewLabel = `${String(latest.op_type || "change").toUpperCase()}: ${latest.detail || latest.source_path}`;
+      } catch (_) {}
+      const ok = await ctx.confirmDialog("Undo Latest File Change?", `Revert ${previewLabel}?`);
+      if (!ok) return;
       try {
         const res = await ctx.api("/api/undo/latest/revert", { method: "POST" });
-        ctx.showToast(res.message || "Reverted latest file change", "success");
+        ctx.toast(res.message || `Reverted ${previewLabel}`, "ok");
         loadUndoJournal();
       } catch (err) {
-        ctx.showToast(err.message || "Nothing reversible to undo", "warning");
+        ctx.toast(err.message || "Nothing reversible to undo", "warn");
       }
-    });
+    }));
     $("#btn-studio-close")?.addEventListener("click", () => toggleStudio(false));
     $("#btn-studio-revise")?.addEventListener("click", () => reviseHighlightedStudioSelection());
     const studioBody = $("#studio-body");
@@ -1599,30 +1871,37 @@
         if (p) $("#proj-folder-input").value = p;
       } catch (_) {}
     });
-    $("#form-project-create")?.addEventListener("submit", async (e) => {
+    $("#form-project-create")?.addEventListener("submit", (e) => {
       e.preventDefault();
       const name = ($("#proj-name-input").value || "").trim();
       if (!name) return;
-      await ctx.api("/api/projects", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name,
-          description: $("#proj-desc-input").value || "",
-          context_note: $("#proj-note-input").value || "",
-          folder_path: $("#proj-folder-input").value || "",
-          activate: true,
-        }),
+      const btn = e.currentTarget.querySelector('button[type="submit"]');
+      return withBusy(btn, async () => {
+        try {
+          await ctx.api("/api/projects", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              name,
+              description: $("#proj-desc-input").value || "",
+              context_note: $("#proj-note-input").value || "",
+              folder_path: $("#proj-folder-input").value || "",
+              activate: true,
+            }),
+          });
+          $("#proj-name-input").value = "";
+          $("#proj-desc-input").value = "";
+          $("#proj-note-input").value = "";
+          $("#proj-folder-input").value = "";
+          ctx.state._projectInitialized = false;
+          await loadProjects();
+          $("#modal-project")?.classList.add("hidden");
+          ctx.loadConversations();
+          ctx.toast(`Workspace "${name}" created.`, "ok");
+        } catch (err) {
+          ctx.toast(err.message || "Could not create workspace.", "err");
+        }
       });
-      $("#proj-name-input").value = "";
-      $("#proj-desc-input").value = "";
-      $("#proj-note-input").value = "";
-      $("#proj-folder-input").value = "";
-      ctx.state._projectInitialized = false;
-      await loadProjects();
-      $("#modal-project")?.classList.add("hidden");
-      ctx.loadConversations();
-      ctx.toast(`Workspace "${name}" created.`, "ok");
     });
 
     $("#btn-toggle-archived")?.addEventListener("click", (e) => {
@@ -1673,9 +1952,20 @@
       closeFloatingMenus();
       $("#btn-cite-vault")?.click();
     });
+    $("#btn-menu-web-search")?.addEventListener("click", () => {
+      closeFloatingMenus();
+      $("#btn-web-search")?.click();
+    });
     $("#btn-menu-dry-run")?.addEventListener("click", () => {
       closeFloatingMenus();
-      $("#btn-dry-run")?.click();
+      if (!ctx) return;
+      ctx.state.dryRunMode = !ctx.state.dryRunMode;
+      const deskBtn = $("#btn-dry-run");
+      if (deskBtn) {
+        deskBtn.setAttribute("aria-pressed", String(ctx.state.dryRunMode));
+        deskBtn.classList.toggle("active", ctx.state.dryRunMode);
+      }
+      ctx.toast(ctx.state.dryRunMode ? "Dry-Run preview enabled." : "Dry-Run preview disabled.", "ok");
     });
     $("#btn-menu-paste")?.addEventListener("click", pasteClipboardIntoComposer);
     $("#btn-menu-vault")?.addEventListener("click", () => {
@@ -1710,20 +2000,28 @@
       clearTimeout(vaultSearchTimer);
       vaultSearchTimer = setTimeout(searchVault, 180);
     });
-    $("#form-add-todo")?.addEventListener("submit", async (e) => {
+    $("#form-add-todo")?.addEventListener("submit", (e) => {
       e.preventDefault();
       const inp = $("#todo-title-input");
       const title = (inp?.value || "").trim();
       if (!title) return;
-      await ctx.api("/api/todos", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title, project_id: ctx.state.activeProjectId || "" }),
+      const btn = e.currentTarget.querySelector('button[type="submit"]');
+      return withBusy(btn, async () => {
+        try {
+          await ctx.api("/api/todos", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ title, project_id: ctx.state.activeProjectId || "" }),
+          });
+          inp.value = "";
+          loadTodos();
+        } catch (err) {
+          ctx.toast(err.message || "Could not add task.", "err");
+        }
       });
-      inp.value = "";
-      loadTodos();
     });
     $("#btn-refresh-undo")?.addEventListener("click", loadUndoJournal);
+    $("#btn-refresh-queue")?.addEventListener("click", loadQueue);
     $("#set-motion")?.addEventListener("change", async (e) => {
       if (ctx) ctx.state._userSetMotion = Date.now();
       applyMotionMode(e.target.value);
@@ -1744,22 +2042,19 @@
         toggleStudio();
       } else if (e.altKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
-        toggleFocusMode();
+        toggleFocusMode(null, true);
       } else if (e.ctrlKey && e.key.toLowerCase() === "n") {
         e.preventDefault();
         ctx?.createNewChat();
-      } else if (e.key === "Escape") {
-        closeFloatingMenus();
-        toggleHardwarePopover(false);
-        $("#modal-project")?.classList.add("hidden");
-        if (studioState.open) toggleStudio(false);
       }
     });
 
     initStudioResizer();
   }
 
-  function openMarkdownInStudio(markdown, title = "Draft Response", onApply = null) {
+  async function openMarkdownInStudio(markdown, title = "Draft Response", onApply = null) {
+    if (!(await confirmDiscardStudioIfDirty())) return;
+    studioDirty = false;
     const cleanTitle = title || "Draft Response";
     studioState = {
       open: true,
@@ -1775,28 +2070,62 @@
       sectionTitle: "",
     };
     if (ctx && ctx.state.view !== "command") ctx.switchView("command");
-    toggleStudio(true);
+    toggleStudio(true, { skipDirtyCheck: true });
     _resetStudioHeader({ badge: "MARKDOWN", title: cleanTitle, canSave: false, canBookmark: true });
     const body = $("#studio-body");
     if (!body) return;
     const lines = studioState.code.split("\n").length;
     body.innerHTML =
-      `<textarea id="studio-editor" class="studio-editor" spellcheck="true">${esc(studioState.code)}</textarea>` +
-      `<div class="studio-meta-bar"><span>Highlight any paragraph &amp; click Revise Selection (${lines} lines)</span>` +
+      `<textarea id="studio-editor" class="studio-editor" spellcheck="true" aria-label="Studio markdown editor">${esc(studioState.code)}</textarea>` +
+      `<div class="studio-meta-bar"><span>Highlight any paragraph &amp; click Revise Selection (${lines} lines)</span><span id="studio-char-count">${studioState.code.length} chars</span>` +
       `<div style="display:flex;gap:6px"><button type="button" class="tiny-btn act-studio-copy">Copy</button>` +
       `${studioState.onApply ? `<button type="button" class="tiny-btn accent act-studio-apply">Apply Draft</button>` : ""}</div></div>`;
+    const ta = $("#studio-editor");
+    if (ta) {
+      ta.oninput = () => {
+        studioDirty = ta.value !== studioState.code;
+        const cc = $("#studio-char-count");
+        if (cc) cc.textContent = `${ta.value.length} chars${studioDirty ? " • Unsaved" : ""}`;
+      };
+    }
+    const bmBtn = $("#btn-studio-bookmark");
+    if (bmBtn) {
+      bmBtn.onclick = () => {
+        const val = $("#studio-editor")?.value ?? studioState.code;
+        return saveBookmark({ title: cleanTitle, content: val, kind: "answer" });
+      };
+    }
     $("#btn-studio-revise")?.classList.remove("hidden");
     body.querySelector(".act-studio-copy")?.addEventListener("click", () => {
       const val = $("#studio-editor")?.value ?? studioState.code;
-      navigator.clipboard?.writeText(val);
-      ctx?.toast?.("Copied revised text", "ok");
+      copyTextSafe(val, "Copied text from Studio.");
     });
-    body.querySelector(".act-studio-apply")?.addEventListener("click", () => {
+    body.querySelector(".act-studio-apply")?.addEventListener("click", (ev) => withBusy(ev.currentTarget, async () => {
       const val = $("#studio-editor")?.value ?? studioState.code;
       studioState.code = val;
-      studioState.onApply?.(val);
-      ctx?.toast?.("Applied revision cleanly", "ok");
-    });
+      if (studioState.path) {
+        try {
+          const sv = await ctx.api("/api/artifacts/save_text", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ path: studioState.path, content: val }),
+          });
+          studioDirty = false;
+          const cc = $("#studio-char-count");
+          if (cc) cc.textContent = `${val.length} chars`;
+          studioState.onApply?.(val);
+          ctx?.toast?.(`Saved changes (${sv.size} bytes) to disk.`, "ok");
+        } catch (e) {
+          ctx?.toast?.(e.message || "Could not save file.", "err");
+        }
+      } else {
+        studioDirty = false;
+        const cc = $("#studio-char-count");
+        if (cc) cc.textContent = `${val.length} chars • Preview only`;
+        studioState.onApply?.(val);
+        ctx?.toast?.("Updated preview only — export or bookmark to keep changes.", "warn");
+      }
+    }));
   }
 
   async function reviseHighlightedStudioSelection() {
@@ -1857,20 +2186,30 @@
           title: studioState.title || "",
         }),
       });
-      const revised = typeof res.revised_text === "string" ? res.revised_text : "";
+      const revised = typeof res.revised_text === "string" && res.revised_text
+        ? res.revised_text
+        : (typeof res.output === "string" ? res.output : "");
       if (!revised) {
         ctx.toast(res.error || "Could not revise selection.", "err");
         return;
       }
       ta.value = fullText.slice(0, start) + revised + fullText.slice(end);
       studioState.code = ta.value;
+      const cc = $("#studio-char-count");
       ta.focus();
       ta.setSelectionRange(start, start + revised.length);
       if (studioState.path) {
+        studioDirty = true;
+        if (cc) cc.textContent = `${ta.value.length} chars • Unsaved`;
         $("#btn-studio-save")?.classList.remove("hidden");
+        studioState.onApply?.(ta.value);
+        ctx.toast("Revised selected text — click Save Changes to write to disk.", "ok");
+      } else {
+        studioDirty = true;
+        if (cc) cc.textContent = `${ta.value.length} chars • Preview only`;
+        studioState.onApply?.(ta.value);
+        ctx.toast("Updated preview only — export or bookmark to keep changes.", "warn");
       }
-      studioState.onApply?.(ta.value);
-      ctx.toast("Revised selected text in place.", "ok");
     } catch (e) {
       ctx.toast(e.message || "Revision failed.", "err");
     } finally {
@@ -2075,10 +2414,54 @@
     loadBookmarks();
   }
 
+  function togglePalette(forceVal = null) {
+    const modal = $("#modal-palette");
+    if (!modal) return false;
+    const isOpen = !modal.classList.contains("hidden");
+    const next = forceVal === null ? !isOpen : Boolean(forceVal);
+    if (next) {
+      if (ctx?.openPalette) ctx.openPalette();
+      else modal.classList.remove("hidden");
+    } else {
+      modal.classList.add("hidden");
+    }
+    return next;
+  }
+
+  function handleEscapeOverlay() {
+    if (activeMenuEl) {
+      closeFloatingMenus();
+      return true;
+    }
+    const tools = $("#composer-tools-menu");
+    if (tools && !tools.classList.contains("hidden")) {
+      closeFloatingMenus();
+      return true;
+    }
+    const hwPop = $("#hardware-popover");
+    if (hwPop && !hwPop.classList.contains("hidden")) {
+      toggleHardwarePopover(false);
+      return true;
+    }
+    const projModal = $("#modal-project");
+    if (projModal && !projModal.classList.contains("hidden")) {
+      projModal.classList.add("hidden");
+      return true;
+    }
+    if (studioState.open) {
+      toggleStudio(false);
+      return true;
+    }
+    return false;
+  }
+
   window.AriaAtelier = {
     init,
     applyMotionMode,
     toggleFocusMode,
+    toggleStudio,
+    togglePalette,
+    handleEscapeOverlay,
     setResponseMode,
     loadProjects,
     refreshWelcome,
@@ -2093,6 +2476,7 @@
     decorateAssistantMessage,
     renderTaskGraphChecklist,
     switchLibraryTab,
+    loadQueue,
     openArtifactInStudio: (art) => openPathInStudio(art.file_path, art.name, art.id),
     openComponentInStudio,
     openCodeInStudio,

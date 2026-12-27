@@ -351,7 +351,33 @@ class TaskContract:
 
         # Enforce explicit exclusions & negations deterministically
         excl_set = {str(e).strip().lower() for e in (self.exclusions or []) if str(e).strip()}
-        if excl_set & {"create_pdf", "create_docx", "create_pptx", "create_xlsx", "create_document", "office_artifact"}:
+        doc_excl_map = {
+            "create_pdf": "pdf",
+            "create_docx": "docx",
+            "create_pptx": "pptx",
+            "create_xlsx": "xlsx",
+        }
+        excluded_formats = {fmt for key, fmt in doc_excl_map.items() if key in excl_set}
+        all_doc_banned = bool(excl_set & {"create_document", "office_artifact"}) or len(excluded_formats) == len(doc_excl_map)
+        if excluded_formats:
+            self.constraints["excluded_formats"] = sorted(excluded_formats)
+        ban_office_tools = all_doc_banned
+        if excluded_formats and not all_doc_banned:
+            fp_spec = self.fast_path.get("spec") if self.fast_path.get("kind") == "direct_document" else None
+            aff_doc_type = str(getattr(fp_spec, "doc_type", "") or "").lower()
+            has_alt_doc_deliverable = (
+                bool(aff_doc_type and aff_doc_type not in excluded_formats)
+                or (
+                    self.intent in (IntentCategory.DOCUMENT_CREATION, IntentCategory.DOCUMENT_MODIFICATION, IntentCategory.COMBINED_WORKFLOW)
+                    and any(d.type == DeliverableType.DOCUMENT and d.required for d in (self.deliverables or []))
+                    and not (aff_doc_type and aff_doc_type in excluded_formats)
+                )
+            )
+            if not has_alt_doc_deliverable:
+                ban_office_tools = True
+            elif aff_doc_type and aff_doc_type in excluded_formats:
+                self.fast_path = {}
+        if ban_office_tools:
             for dt in ("office_suite", "content_generator"):
                 if dt in allowed_set:
                     allowed_set.discard(dt)

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -63,6 +64,7 @@ _PRIVILEGED_FORGED_KEYS = frozenset({
     "bypass_auth",
     "admin_override",
     "force_send",
+    "headless",
 })
 
 _TRUSTED_INTERNAL_KEYS = frozenset({
@@ -130,6 +132,10 @@ class ToolRegistry:
             action_specs=action_specs,
         )
         logger.info(f"Registered tool: {name}", "TOOLS")
+
+    def unregister(self, name: str) -> None:
+        if self._tools.pop(name, None) is not None:
+            logger.info(f"Unregistered tool: {name}", "TOOLS")
 
     def get_tool(self, name: str) -> Any:
         spec = self._tools.get(name)
@@ -386,10 +392,10 @@ class ToolRegistry:
         required = schema.get("required", [])
         props = schema.get("properties", {})
 
-        # Reject model-forged privileged authorization/verification parameters
+        # Reject model-forged privileged authorization/verification parameters unconditionally
         for k in list(params.keys()):
             kl = str(k).lower().strip()
-            if kl in _PRIVILEGED_FORGED_KEYS and kl not in props:
+            if kl in _PRIVILEGED_FORGED_KEYS:
                 return False, f"Disallowed privileged parameter '{k}' for tool '{tool_name}'.", {}
             if str(k).startswith("_") and not (allow_internal_runtime and k in _TRUSTED_INTERNAL_KEYS):
                 return False, f"Disallowed internal metadata parameter '{k}' for tool '{tool_name}'.", {}
@@ -421,9 +427,12 @@ class ToolRegistry:
                 if expected == "boolean" and isinstance(val, str):
                     cleaned[key] = val.strip().lower() in ("true", "1", "yes")
                     val = cleaned[key]
-                elif expected == "integer" and isinstance(val, str) and val.strip().lstrip("-").isdigit():
-                    cleaned[key] = int(val.strip())
-                    val = cleaned[key]
+                elif expected == "integer" and isinstance(val, str):
+                    try:
+                        cleaned[key] = int(val.strip())
+                        val = cleaned[key]
+                    except ValueError:
+                        pass
                 elif expected == "number" and isinstance(val, str):
                     try:
                         cleaned[key] = float(val.strip())
@@ -440,8 +449,8 @@ class ToolRegistry:
                             pass
                 if expected in type_map:
                     py_type = type_map[expected]
-                    if expected == "integer" and isinstance(val, bool):
-                        return False, f"Parameter '{key}' must be integer, got bool.", cleaned
+                    if expected in ("integer", "number") and isinstance(val, bool):
+                        return False, f"Parameter '{key}' must be {expected}, got bool.", cleaned
                     if not isinstance(val, py_type):
                         return False, f"Parameter '{key}' for '{tool_name}' must be {expected}, got {type(val).__name__}.", cleaned
                 enum = props[key].get("enum")
@@ -464,8 +473,13 @@ class ToolRegistry:
 
         # Reject dangerous URL schemes in browser/url parameters
         if "url" in cleaned and cleaned["url"] is not None:
-            u_str = str(cleaned["url"]).strip().lower()
-            if u_str.startswith(("javascript:", "data:", "vbscript:", "file:")):
+            u_str = re.sub(r"[\x00-\x20]+", "", str(cleaned["url"])).lower()
+            is_bad_about = u_str.startswith("about:") and u_str != "about:blank"
+            if is_bad_about or u_str.startswith((
+                "javascript:", "data:", "blob:", "ftp:", "smb:",
+                "vbscript:", "file:", "ms-msdt:", "search-ms:",
+                "chrome://", "edge://", "chrome-extension://", "view-source:",
+            )):
                 return False, f"Disallowed URL scheme in parameter 'url': {cleaned['url']!r}", cleaned
 
         return True, "OK", cleaned

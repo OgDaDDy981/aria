@@ -3,3 +3,4 @@
 
 # Windows Executable Bundling (install Inno Setup 6 separately for .exe setup compilation)
 pyinstaller>=6.0.0
+pytest>=8.0.0

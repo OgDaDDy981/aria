@@ -32,6 +32,49 @@ def _load_font(size: int, bold: bool = False) -> ImageFont.ImageFont | ImageFont
     return ImageFont.load_default()
 
 
+_MATH_GLYPH_RE = __import__("re").compile(r"[⟨⟩∅∀∃∈∉⊂⊃∪∩≤≥≠≈≡∝∞∫∑∏√∂∇⊗⊕]")
+
+
+def _load_math_font(size: int, bold: bool = False) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
+    for name in ("cambria.ttc", "seguisym.ttf", "DejaVuSans.ttf"):
+        try:
+            return ImageFont.truetype(name, size)
+        except Exception:
+            continue
+    return _load_font(size, bold=bold)
+
+
+def _font_for_text(text: str, base_font: Any, size: int, bold: bool = False) -> Any:
+    if _MATH_GLYPH_RE.search(str(text or "")):
+        return _load_math_font(size, bold=bold)
+    return base_font
+
+
+_LATEX_LABEL_HINT_RE = __import__("re").compile(r"\\[A-Za-z]{2,}|\$[^$\n]+\$")
+_WIN_PATH_HINT_RE = __import__("re").compile(r"[A-Za-z]:\\")
+_BARE_LATEX_LABEL_SPAN_RE = __import__("re").compile(
+    r"(?:\|)?\\[A-Za-z]+(?:_\{?[A-Za-z0-9+\-]+\}?|\^\{?[A-Za-z0-9+\-]+\}?|\{[^{}]*\})*(?:\\[A-Za-z]+(?:_\{?[A-Za-z0-9+\-]+\}?|\^\{?[A-Za-z0-9+\-]+\}?|\{[^{}]*\})*)*(?:\|)?"
+)
+
+
+def _plain_diag_label(text: str) -> str:
+    """Convert simple LaTeX math tokens inside diagram labels into clean Unicode."""
+    s = str(text or "")
+    if not s or _WIN_PATH_HINT_RE.search(s) or not _LATEX_LABEL_HINT_RE.search(s):
+        return s
+    try:
+        from core.doc_formatting import rich_text_to_plain_unicode
+
+        if "$" not in s:
+            return _BARE_LATEX_LABEL_SPAN_RE.sub(
+                lambda mt: rich_text_to_plain_unicode(f"${mt.group(0)}$"),
+                s,
+            )
+        return rich_text_to_plain_unicode(s)
+    except Exception:
+        return s
+
+
 def _hex_rgb(hex_val: Any, fallback: tuple[int, int, int]) -> tuple[int, int, int]:
     s = str(hex_val or "").strip().lstrip("#")
     if len(s) == 3:
@@ -110,22 +153,29 @@ def _wrap_text(draw: ImageDraw.ImageDraw, text: str, font: Any, max_w: int, max_
     words = str(text or "").strip().split()
     if not words:
         return [""]
+    cap = max(1, int(max_lines))
     lines: list[str] = []
     cur = words[0]
-    for w in words[1:]:
+    overflowed = False
+    for idx, w in enumerate(words[1:], start=1):
         test = f"{cur} {w}"
         bw = draw.textbbox((0, 0), test, font=font)[2]
         if bw <= max_w:
             cur = test
-        else:
+        elif len(lines) < cap - 1:
             lines.append(cur)
             cur = w
-            if len(lines) >= max_lines - 1:
-                break
+        else:
+            overflowed = True
+            break
+    if overflowed:
+        ell = "…"
+        trimmed = cur
+        while trimmed and draw.textbbox((0, 0), trimmed + ell, font=font)[2] > max_w:
+            trimmed = trimmed[:-1].rstrip()
+        cur = (trimmed + ell) if trimmed else ell
     lines.append(cur)
-    if len(lines) > max_lines:
-        lines = lines[:max_lines]
-    return lines
+    return lines[:cap]
 
 
 def _draw_arrow_head(draw: ImageDraw.ImageDraw, x1: float, y1: float, x2: float, y2: float, color: tuple[int, int, int]) -> None:
@@ -219,7 +269,10 @@ def _draw_xy_plot(
         bar_w = max(8.0, (slot_w * 0.68) / max(1, len(series)))
         for si, s in enumerate(series):
             col = pal["series"][si % len(pal["series"])]
-            for ci, val in enumerate(s.get("values") or []):
+            raw_vals = s.get("values")
+            if not raw_vals and s.get("points"):
+                raw_vals = [p.get("y") if isinstance(p, dict) else p for p in s["points"]]
+            for ci, val in enumerate(raw_vals or []):
                 try:
                     yv = float(val)
                 except Exception:
@@ -300,7 +353,10 @@ def _draw_pie(
     draw.text((36, 22), title[:72], fill=pal["text"], font=f_title)
     labels = [str(x) for x in (data.get("labels") or [])]
     series0 = (data.get("series") or [{}])[0]
-    vals = [max(0.0, float(v or 0)) for v in (series0.get("values") or [])]
+    raw_pie_vals = series0.get("values")
+    if not raw_pie_vals and series0.get("points"):
+        raw_pie_vals = [p.get("y") if isinstance(p, dict) else p for p in series0["points"]]
+    vals = [max(0.0, float(v or 0)) for v in (raw_pie_vals or [])]
     total = sum(vals) or 1.0
     box = [80, 96, 400, 416]
     ang = -90.0
@@ -335,6 +391,37 @@ def _draw_node_diagram(
     f_lbl = _load_font(11)
     draw.text((36, 22), title[:72], fill=pal["text"], font=f_title)
     kind = str(data.get("kind") or ("flowchart" if ctype == "flowchart" else "process")).lower()
+
+    if kind in ("memory_hierarchy", "layers"):
+        levels = data.get("levels") or [{"label": str(it), "detail": ""} for it in (data.get("items") or [])]
+        if not levels:
+            levels = [
+                {"label": "Registers", "detail": "~1 KB • < 1 ns"},
+                {"label": "L1 / L2 / L3 Cache", "detail": "64 KB - 16 MB • 1-12 ns"},
+                {"label": "Main RAM", "detail": "16 GB • ~60 ns"},
+                {"label": "NVMe SSD Storage", "detail": "512 GB • ~50 µs"},
+            ]
+        lv_cnt = min(len(levels), 8)
+        tier_h = min(64, max(38, int((H - 130) / max(lv_cnt, 1)) - 10))
+        top_y = 86
+        draw.text((40, 62), "Faster & Smaller", fill=pal["accent"], font=f_lbl)
+        draw.text((40, H - 28), "Larger & Persistent", fill=pal["muted"], font=f_lbl)
+        for i, lv in enumerate(levels[:8]):
+            lbl_s = str(lv.get("label") if isinstance(lv, dict) else lv)
+            det_s = str(lv.get("detail") or "") if isinstance(lv, dict) else ""
+            w_tier = min(W - 140, max(240, 260 + i * 76))
+            x1, y1 = (W - w_tier) / 2, top_y + i * (tier_h + 10)
+            outline = pal["accent"] if i == 0 else pal["border"]
+            draw.rounded_rectangle([x1, y1, x1 + w_tier, y1 + tier_h], radius=8, fill=pal["inset"], outline=outline, width=2)
+            tw = draw.textbbox((0, 0), lbl_s[:42], font=f_node)[2]
+            if det_s:
+                draw.text((W / 2 - tw / 2, y1 + max(4, tier_h * 0.16)), lbl_s[:42], fill=pal["text"], font=f_node)
+                dw = draw.textbbox((0, 0), det_s[:52], font=f_lbl)[2]
+                draw.text((W / 2 - dw / 2, y1 + tier_h * 0.56), det_s[:52], fill=pal["muted"], font=f_lbl)
+            else:
+                tb = draw.textbbox((0, 0), lbl_s[:42], font=f_node)
+                draw.text((W / 2 - (tb[2] - tb[0]) / 2, y1 + (tier_h - (tb[3] - tb[1])) / 2), lbl_s[:42], fill=pal["text"], font=f_node)
+        return
 
     if kind in ("bst", "avl_tree", "binary_tree", "heap"):
         vals = (data.get("values") or data.get("items") or [50, 30, 70, 20, 40, 60, 80])[:15]
@@ -389,11 +476,18 @@ def _draw_node_diagram(
         _edges(top)
         for rec in nodes:
             cx, cy = rec["x"], rec["y"]
-            rad = 24
+            lbl_t = rec["val"][:16]
+            tb = draw.textbbox((0, 0), lbl_t, font=f_node)
+            tw, th = tb[2] - tb[0], tb[3] - tb[1]
             outline = pal["sage"] if rec["lvl"] == 1 else pal["accent"]
-            draw.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], fill=pal["surface"], outline=outline, width=2)
-            tb = draw.textbbox((0, 0), rec["val"][:10], font=f_node)
-            draw.text((cx - (tb[2] - tb[0]) / 2, cy - (tb[3] - tb[1]) / 2 - 2), rec["val"][:10], fill=pal["text"], font=f_node)
+            if tw <= 34:
+                rad = 24
+                draw.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], fill=pal["surface"], outline=outline, width=2)
+            else:
+                hw = max(28, int(tw / 2) + 14)
+                hh = max(20, int(th / 2) + 10)
+                draw.rounded_rectangle([cx - hw, cy - hh, cx + hw, cy + hh], radius=hh, fill=pal["surface"], outline=outline, width=2)
+            draw.text((cx - tw / 2, cy - th / 2 - 2), lbl_t, fill=pal["text"], font=f_node)
         return
 
     raw_nodes = data.get("nodes") or [{"id": f"n{i}", "label": str(it)} for i, it in enumerate(data.get("items") or [])]
@@ -405,12 +499,43 @@ def _draw_node_diagram(
     ]
 
     pos: dict[str, dict[str, Any]] = {}
-    ranks: dict[str, int] = {str(n.get("id") or f"n{i}"): 0 for i, n in enumerate(raw_nodes)}
-    for _ in range(len(raw_nodes)):
-        for e in raw_edges:
-            u, v = str(e.get("from") or ""), str(e.get("to") or "")
-            if u in ranks and v in ranks and ranks[u] < ranks[v] + 1 and u != v:
-                ranks[v] = max(ranks[v], ranks[u] + 1)
+    node_ids = [str(n.get("id") or f"n{i}") for i, n in enumerate(raw_nodes)]
+    node_set = set(node_ids)
+    ranks: dict[str, int] = {nid: 0 for nid in node_ids}
+    # Ignore cycle back-edges when computing topological ranks so cycles never distort or loop
+    adj: dict[str, list[str]] = {nid: [] for nid in node_ids}
+    for e in raw_edges:
+        u, v = str(e.get("from") or ""), str(e.get("to") or "")
+        if u in node_set and v in node_set and u != v:
+            adj[u].append(v)
+    dag_edges: list[tuple[str, str]] = []
+    color: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
+
+    def _dfs_dag(u_id: str) -> None:
+        color[u_id] = 1
+        for v_id in adj.get(u_id, ()):
+            st = color.get(v_id, 0)
+            if st == 1:
+                continue  # back-edge (cycle) skipped for rank layering
+            dag_edges.append((u_id, v_id))
+            if st == 0:
+                _dfs_dag(v_id)
+        color[u_id] = 2
+
+    for nid in node_ids:
+        if color.get(nid, 0) == 0:
+            _dfs_dag(nid)
+
+    max_rank_cap = max(0, len(node_ids) - 1)
+    for _ in range(len(node_ids)):
+        changed = False
+        for u, v in dag_edges:
+            cand = min(max_rank_cap, ranks[u] + 1)
+            if cand > ranks[v]:
+                ranks[v] = cand
+                changed = True
+        if not changed:
+            break
     max_r = max(ranks.values(), default=0)
     buckets: dict[int, list[dict[str, Any]]] = {}
     for i, n in enumerate(raw_nodes):
@@ -427,39 +552,104 @@ def _draw_node_diagram(
             bh = 56
             cx = 50 + (r + 0.5) * col_w
             cy = 88 + (ri + 0.5) * row_h
-            pos[nid] = {"cx": cx, "cy": cy, "w": bw, "h": bh, "label": str(n.get("label") or nid), "shape": str(n.get("shape") or "rect")}
+            pos[nid] = {"cx": cx, "cy": cy, "w": bw, "h": bh, "label": _plain_diag_label(str(n.get("label") or nid)), "shape": str(n.get("shape") or "rect")}
 
-    for e in raw_edges:
-        a = pos.get(str(e.get("from") or ""))
-        b = pos.get(str(e.get("to") or ""))
+    # Spread multi-edge left-side fan-in and right-side fan-out attachment ports vertically so arrowheads never stack
+    fwd_in_groups: dict[str, list[int]] = {}
+    fwd_out_groups: dict[str, list[int]] = {}
+    for ei, e in enumerate(raw_edges):
+        u_id, v_id = str(e.get("from") or ""), str(e.get("to") or "")
+        a, b = pos.get(u_id), pos.get(v_id)
+        if a and b and a is not b and abs(a["cx"] - b["cx"]) >= 14 and a["cx"] < b["cx"]:
+            fwd_out_groups.setdefault(u_id, []).append(ei)
+            fwd_in_groups.setdefault(v_id, []).append(ei)
+    for grp in fwd_out_groups.values():
+        grp.sort(key=lambda idx: (pos.get(str(raw_edges[idx].get("to") or "")) or {}).get("cy", 0))
+    for grp in fwd_in_groups.values():
+        grp.sort(key=lambda idx: (pos.get(str(raw_edges[idx].get("from") or "")) or {}).get("cy", 0))
+
+    def _port_y_offset(group: list[int], ei: int, h: float) -> float:
+        n_grp = len(group)
+        if n_grp <= 1:
+            return 0.0
+        idx = group.index(ei)
+        spread = min(h * 0.30, 16.0)
+        return -spread + (2.0 * spread) * (idx / (n_grp - 1))
+
+    for ei, e in enumerate(raw_edges):
+        u_id, v_id = str(e.get("from") or ""), str(e.get("to") or "")
+        a = pos.get(u_id)
+        b = pos.get(v_id)
         if not a or not b:
             continue
-        x1, y1, x2, y2 = a["cx"] + a["w"] / 2, a["cy"], b["cx"] - b["w"] / 2, b["cy"]
-        if a["cx"] >= b["cx"]:
-            x1, y1, x2, y2 = a["cx"], a["cy"] + a["h"] / 2, b["cx"], b["cy"] + b["h"] / 2
-            mid_y = max(y1, y2) + 28
-            draw.line([(x1, y1), (x1, mid_y), (x2, mid_y), (x2, y2)], fill=pal["border"], width=2)
-            _draw_arrow_head(draw, x2, mid_y, x2, y2, pal["accent"])
-        else:
+        elbl = _plain_diag_label(str(e.get("label") or ""))[:20]
+        if a is b:
+            lx, ly = a["cx"] + a["w"] / 2, a["cy"]
+            draw.arc([lx - 18, ly - 24, lx + 30, ly + 24], start=-110, end=110, fill=pal["border"], width=2)
+            _draw_arrow_head(draw, lx + 12, ly + 20, lx + 2, ly + 16, pal["accent"])
+            continue
+        if abs(a["cx"] - b["cx"]) < 14 and b["cy"] > a["cy"]:
+            # Same-column downward edge
+            x1, y1, x2, y2 = a["cx"], a["cy"] + a["h"] / 2, b["cx"], b["cy"] - b["h"] / 2
             draw.line([(x1, y1), (x2, y2)], fill=pal["border"], width=2)
             _draw_arrow_head(draw, x1, y1, x2, y2, pal["accent"])
-            if e.get("label"):
-                draw.text(((x1 + x2) / 2 - 20, (y1 + y2) / 2 - 16), str(e["label"])[:20], fill=pal["accent"], font=f_lbl)
+            mx, my = (x1 + x2) / 2, (y1 + y2) / 2
+        elif abs(a["cx"] - b["cx"]) < 14 and b["cy"] < a["cy"]:
+            # Same-column upward back-edge around right side
+            rx = max(a["cx"] + a["w"] / 2, b["cx"] + b["w"] / 2) + 26
+            x1, y1, x2, y2 = a["cx"] + a["w"] / 2, a["cy"], b["cx"] + b["w"] / 2, b["cy"]
+            draw.line([(x1, y1), (rx, y1), (rx, y2), (x2, y2)], fill=pal["border"], width=2)
+            _draw_arrow_head(draw, rx, y2, x2, y2, pal["accent"])
+            mx, my = rx, (y1 + y2) / 2
+        elif a["cx"] >= b["cx"]:
+            x1, y1, x2, y2 = a["cx"], a["cy"] + a["h"] / 2, b["cx"], b["cy"] + b["h"] / 2
+            mid_y = min(H - 18, max(y1, y2) + 28)
+            draw.line([(x1, y1), (x1, mid_y), (x2, mid_y), (x2, y2)], fill=pal["border"], width=2)
+            _draw_arrow_head(draw, x2, mid_y, x2, y2, pal["accent"])
+            mx, my = (x1 + x2) / 2, mid_y
+        else:
+            out_off = _port_y_offset(fwd_out_groups.get(u_id, [ei]), ei, a["h"])
+            in_off = _port_y_offset(fwd_in_groups.get(v_id, [ei]), ei, b["h"])
+            x1, y1 = a["cx"] + a["w"] / 2, a["cy"] + out_off
+            x2, y2 = b["cx"] - b["w"] / 2, b["cy"] + in_off
+            draw.line([(x1, y1), (x2, y2)], fill=pal["border"], width=2)
+            _draw_arrow_head(draw, x1, y1, x2, y2, pal["accent"])
+            mx, my = (x1 + x2) / 2, (y1 + y2) / 2
+        if elbl:
+            f_el = _font_for_text(elbl, f_lbl, 11)
+            eb = draw.textbbox((0, 0), elbl, font=f_el, anchor="mm")
+            ew = max(20, (eb[2] - eb[0]) + 12)
+            eh = max(18, (eb[3] - eb[1]) + 8)
+            draw.rounded_rectangle([mx - ew / 2, my - eh / 2, mx + ew / 2, my + eh / 2], radius=5, fill=pal["surface"], outline=pal["border"], width=1)
+            draw.text((mx, my), elbl, fill=pal["accent"], font=f_el, anchor="mm")
 
     for p in pos.values():
         x1, y1 = p["cx"] - p["w"] / 2, p["cy"] - p["h"] / 2
         x2, y2 = p["cx"] + p["w"] / 2, p["cy"] + p["h"] / 2
+        f_np = _font_for_text(p["label"], f_node, 13, bold=True)
         if p["shape"] in ("junction", "circle"):
             draw.ellipse([p["cx"] - 22, p["cy"] - 22, p["cx"] + 22, p["cy"] + 22], fill=pal["inset"], outline=pal["accent"], width=2)
-            draw.text((p["cx"] - 6, p["cy"] - 8), p["label"][:4], fill=pal["text"], font=f_node)
-        else:
-            draw.rounded_rectangle([x1, y1, x2, y2], radius=8, fill=pal["inset"], outline=pal["border"], width=2)
-            lines = _wrap_text(draw, p["label"], f_node, int(p["w"] - 14), max_lines=2)
-            sy_t = p["cy"] - (len(lines) * 15) / 2
+            draw.text((p["cx"], p["cy"]), p["label"][:4], fill=pal["text"], font=f_np, anchor="mm")
+        elif p["shape"] == "diamond":
+            cx_p, cy_p = p["cx"], p["cy"]
+            hw_p, hh_p = p["w"] / 2, max(p["h"] / 2, 34)
+            draw.polygon([(cx_p, cy_p - hh_p), (cx_p + hw_p, cy_p), (cx_p, cy_p + hh_p), (cx_p - hw_p, cy_p)], fill=pal["inset"], outline=pal["accent"], width=2)
+            lines = _wrap_text(draw, p["label"], f_np, int(p["w"] * 0.56), max_lines=2)
+            line_h = 16
+            sy_t = cy_p - (len(lines) - 1) * line_h / 2
             for ln in lines:
-                tw = draw.textbbox((0, 0), ln, font=f_node)[2]
-                draw.text((p["cx"] - tw / 2, sy_t), ln, fill=pal["text"], font=f_node)
-                sy_t += 15
+                draw.text((cx_p, sy_t), ln, fill=pal["text"], font=f_np, anchor="mm")
+                sy_t += line_h
+        else:
+            rad = int(p["h"] / 2) if p["shape"] == "pill" else (12 if p["shape"] == "rounded" else 8)
+            outline_c = pal["accent"] if p["shape"] == "pill" else pal["border"]
+            draw.rounded_rectangle([x1, y1, x2, y2], radius=rad, fill=pal["inset"], outline=outline_c, width=2)
+            lines = _wrap_text(draw, p["label"], f_np, int(p["w"] - 14), max_lines=2)
+            line_h = 16
+            sy_t = p["cy"] - (len(lines) - 1) * line_h / 2
+            for ln in lines:
+                draw.text((p["cx"], sy_t), ln, fill=pal["text"], font=f_np, anchor="mm")
+                sy_t += line_h
 
 
 def _materialize_widget_to_chart_data(data: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -478,11 +668,22 @@ def _materialize_widget_to_chart_data(data: dict[str, Any]) -> tuple[str, dict[s
     if exprs:
         expr_specs = [{"expr": e["expr"] if isinstance(e, dict) else str(e), "label": e.get("label") if isinstance(e, dict) else str(e)} for e in exprs]
         dom = data.get("domain") or {}
+        raw_consts = data.get("constants") if isinstance(data.get("constants"), dict) else {}
+        const_map: dict[str, float] = {}
+        for ck, cv in raw_consts.items():
+            rv = cv.get("value") if isinstance(cv, dict) else cv
+            try:
+                fv = float(rv)
+                if math.isfinite(fv):
+                    const_map[str(ck)] = fv
+            except Exception:
+                pass
         mg = sample_math_graph(
             expr_specs,
             x_min=float(dom.get("min", -6.28)),
             x_max=float(dom.get("max", 6.28)),
             variable=str(data.get("variable") or "x"),
+            constants=const_map or None,
         )
         return "math_graph", mg
     return "educational_diagram", {"kind": "process", "nodes": [{"id": "n1", "label": str(data.get("title") or tpl or "Interactive Visual")}], "edges": []}

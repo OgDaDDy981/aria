@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -19,8 +20,25 @@ from typing import Any
 from config import SCRIPT_TIMEOUT_SECONDS, WORKSPACE_DIR
 from core.lifecycle import lifecycle_manager
 from memory.logger import logger
-from safety.security import Sandbox, SecurityEngine, SideEffectCategory
+from safety.security import PermissionLevel, Sandbox, SecurityEngine, SideEffectCategory
 from tools.registry import ToolResult
+
+_SENSITIVE_ENV_SUBSTRS = (
+    "API_KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL",
+    "PRIVATE_KEY", "ACCESS_KEY", "OPENAI", "ANTHROPIC", "GEMINI",
+    "HUGGINGFACE", "HF_", "AWS_", "AZURE_", "GITHUB_", "GOOGLE_APPLICATION",
+)
+
+
+def _sanitized_child_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    src = env if env is not None else os.environ
+    cleaned = {
+        k: v for k, v in src.items()
+        if not any(tok in str(k).upper() for tok in _SENSITIVE_ENV_SUBSTRS)
+    }
+    cleaned.setdefault("OLLAMA_NO_CLOUD", "1")
+    cleaned["PYTHONIOENCODING"] = "utf-8"
+    return cleaned
 
 
 def _run_tracked_subprocess(
@@ -32,11 +50,10 @@ def _run_tracked_subprocess(
     input_text: str | None = None,
     name: str = "sandbox_exec",
 ) -> subprocess.CompletedProcess[str]:
-    """Run a child command via Popen registered in LifecycleManager with subtree cleanup & shutdown guard."""
+    """Run a child command via Popen + communicate() with watcher thread (zero >64KB pipe deadlock)."""
     if lifecycle_manager.is_shutting_down:
         raise RuntimeError("ARIA is shutting down.")
-    merged_env = dict(env if env is not None else os.environ)
-    merged_env.setdefault("OLLAMA_NO_CLOUD", "1")
+    merged_env = _sanitized_child_env(env)
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     proc = subprocess.Popen(
         cmd,
@@ -44,24 +61,37 @@ def _run_tracked_subprocess(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         cwd=cwd,
         env=merged_env,
         creationflags=flags,
         shell=False,
     )
     lifecycle_manager.register_process(proc, name, category="sandbox", dependency_key="code_runner")
+    done_ev = threading.Event()
+    shutdown_killed = threading.Event()
+
+    def _watch_shutdown() -> None:
+        while not done_ev.wait(0.05):
+            if lifecycle_manager.is_shutting_down:
+                shutdown_killed.set()
+                try:
+                    lifecycle_manager.stop_process(proc.pid, wait_s=1.0, respect_lease=False)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                return
+
+    watcher = threading.Thread(target=_watch_shutdown, daemon=True, name=f"watch:{name}")
+    watcher.start()
+    eff_timeout = max(0.5, float(timeout or 10.0))
     try:
-        if input_text is None:
-            deadline = time.monotonic() + max(0.2, float(timeout or 10.0))
-            while proc.poll() is None:
-                if lifecycle_manager.is_shutting_down:
-                    lifecycle_manager.stop_process(proc.pid, wait_s=1.2, respect_lease=False)
-                    raise RuntimeError("Cancelled due to ARIA shutdown.")
-                if time.monotonic() >= deadline:
-                    lifecycle_manager.stop_process(proc.pid, wait_s=1.2, respect_lease=False)
-                    raise subprocess.TimeoutExpired(cmd, timeout)
-                time.sleep(0.05)
-        stdout, stderr = proc.communicate(input=input_text, timeout=max(0.5, float(timeout or 10.0)))
+        stdout, stderr = proc.communicate(input=input_text, timeout=eff_timeout)
+        if shutdown_killed.is_set():
+            raise RuntimeError("Cancelled due to ARIA shutdown.")
         return subprocess.CompletedProcess(cmd, proc.returncode, stdout or "", stderr or "")
     except subprocess.TimeoutExpired:
         try:
@@ -74,11 +104,13 @@ def _run_tracked_subprocess(
                 pass
         raise
     finally:
+        done_ev.set()
+        watcher.join(timeout=0.5)
         lifecycle_manager.unregister_process(proc)
 
 
 class CodeRunnerTool:
-    DESCRIPTION = "Write or compile/run Python, C, C++, or PowerShell source code (`code` + optional `script_name`, or compile an existing `script_name` file). Never pass shell gcc commands."
+    DESCRIPTION = "Run Python, C, C++, or PowerShell code (`code` or `script_name`)."
     CAPABILITIES = ["write_code", "compile_c_cpp", "execute_python", "execute_powershell", "run_test_cases", "data_processing"]
     SIDE_EFFECTS = "writes_code_and_runs_local_binary"
     VERIFICATION_CAPABILITIES = ["compiler_exit_code", "test_case_stdout_assertions", "created_files_on_disk"]
@@ -126,13 +158,27 @@ class CodeRunnerTool:
         code = str(params.get("code") or "")
         lang = str(params.get("language") or "").lower().strip()
         script_name = str(params.get("script_name") or "").strip()
+        max_inspect_bytes = 1_048_576  # 1 MB hard cap to guarantee full static inspection
         if not code.strip() and script_name:
-            cand_p = self.sandbox.resolve_safe_path(script_name, default_dir=WORKSPACE_DIR)
-            ok_r, _ = self.sandbox.validate_path(str(cand_p), "read")
-            if ok_r and cand_p.exists() and cand_p.is_file():
-                code = cand_p.read_text(encoding="utf-8", errors="replace")
+            raw_cand = self.sandbox._resolve_raw_path(script_name, default_dir=WORKSPACE_DIR)
+            ok_raw, err_raw = self.sandbox.validate_path(str(raw_cand), "read")
+            if not ok_raw:
+                return ToolResult(success=False, error=err_raw, data={"sandbox_mode": "static_ast_only"})
+            if raw_cand.exists() and raw_cand.is_file():
+                try:
+                    if raw_cand.stat().st_size > max_inspect_bytes:
+                        return ToolResult(
+                            success=False,
+                            error=f"Script '{raw_cand.name}' exceeds maximum static inspection size (1 MB).",
+                            data={"sandbox_mode": "static_ast_only"},
+                        )
+                    code = raw_cand.read_text(encoding="utf-8", errors="replace")
+                except OSError as exc:
+                    return ToolResult(success=False, error=f"Unable to read script '{raw_cand.name}': {exc}", data={"sandbox_mode": "static_ast_only"})
         if not code.strip():
-            return ToolResult(success=False, error="No source code provided (pass 'code' or existing 'script_name').")
+            return ToolResult(success=False, error="No source code provided (pass 'code' or existing 'script_name').", data={"sandbox_mode": "static_ast_only"})
+        if len(code.encode("utf-8", errors="ignore")) > max_inspect_bytes:
+            return ToolResult(success=False, error="Source code exceeds maximum static inspection size (1 MB).", data={"sandbox_mode": "static_ast_only"})
         if not lang and script_name:
             ext = Path(script_name).suffix.lower()
             lang = {".c": "c", ".cpp": "cpp", ".cc": "cpp", ".py": "python", ".ps1": "powershell"}.get(ext, "python")
@@ -160,6 +206,18 @@ class CodeRunnerTool:
             sec = self.security.validate_c_code(code)
         if not sec.allowed:
             return ToolResult(success=False, error=sec.reason)
+        if sec.permission == PermissionLevel.ASK:
+            tmeta = params.get("_trusted_meta") if isinstance(params.get("_trusted_meta"), dict) else {}
+            if not (tmeta.get("approved") or tmeta.get("user_approved") or tmeta.get("permission_approved")):
+                return ToolResult(
+                    success=False,
+                    error=f"Explicit user approval required before running script: {sec.reason}",
+                    data={
+                        "requires_approval": True,
+                        "permission": PermissionLevel.ASK,
+                        "risk_level": getattr(sec, "risk_level", "medium"),
+                    },
+                )
 
         cwd_param = str(params.get("working_dir") or "").strip()
         run_cwd = self.sandbox.resolve_safe_path(cwd_param, default_dir=WORKSPACE_DIR) if cwd_param else WORKSPACE_DIR
@@ -181,6 +239,9 @@ class CodeRunnerTool:
                 snap_count += 1
 
         script_path = self.sandbox.resolve_safe_path(script_name, default_dir=WORKSPACE_DIR)
+        ok_sp, err_sp = self.sandbox.validate_path(str(script_path), "write")
+        if not ok_sp:
+            return ToolResult(success=False, error=err_sp)
         script_path.parent.mkdir(parents=True, exist_ok=True)
         script_path.write_text(code, encoding="utf-8")
 
@@ -188,7 +249,7 @@ class CodeRunnerTool:
             return self._run_powershell(script_path, params, run_cwd=run_cwd, snapshots=snap_count)
         if lang == "python":
             return self._run_python(script_path, params, run_cwd=run_cwd, snapshots=snap_count)
-        return self._compile_and_run_c(script_path, lang, params)
+        return self._compile_and_run_c(script_path, lang, params, run_cwd=run_cwd)
 
     @staticmethod
     def _parse_args(raw: Any) -> list[str]:
@@ -213,11 +274,10 @@ class CodeRunnerTool:
         before_files = {p.name: p.stat().st_mtime_ns for p in cwd.iterdir() if p.is_file()} if cwd.exists() else {}
 
         if test_cases:
-            return self._execute_test_cases([sys.executable, str(script_path)], script_path, test_cases)
+            return self._execute_test_cases([sys.executable, str(script_path)], script_path, test_cases, cwd=cwd)
 
         try:
-            env = os.environ.copy()
-            env["PYTHONIOENCODING"] = "utf-8"
+            env = _sanitized_child_env()
             res = _run_tracked_subprocess(
                 [sys.executable, str(script_path), *args],
                 input_text=stdin_val,
@@ -244,6 +304,7 @@ class CodeRunnerTool:
                         "changed_files": changed_files,
                         "rollback_snapshots": snapshots,
                         "source_role": "executed_source",
+                        "sandbox_mode": "static_ast_only",
                     },
                     verified=True,
                     verification_summary=f"Executed {script_path.name} with exit code 0.",
@@ -252,11 +313,13 @@ class CodeRunnerTool:
             return ToolResult(
                 success=False,
                 error=f"Runtime error (exit {res.returncode}): {stderr or stdout}",
-                data={"file_path": str(script_path), "stdout": stdout, "stderr": stderr, "return_code": res.returncode, "source_role": "executed_source"},
+                data={"file_path": str(script_path), "stdout": stdout, "stderr": stderr, "return_code": res.returncode, "source_role": "executed_source", "sandbox_mode": "static_ast_only"},
                 source_role="executed_source",
             )
         except subprocess.TimeoutExpired:
             return ToolResult(success=False, error=f"Script timed out after {SCRIPT_TIMEOUT_SECONDS}s")
+        except (RuntimeError, OSError) as e:
+            return ToolResult(success=False, error=f"Python execution failed: {e}")
 
     def _run_powershell(self, script_path: Path, params: dict[str, Any], *, run_cwd: Path | None = None, snapshots: int = 0) -> ToolResult:
         ps_exe = shutil.which("powershell.exe") or shutil.which("powershell") or shutil.which("pwsh")
@@ -291,6 +354,7 @@ class CodeRunnerTool:
                         "changed_files": changed_files,
                         "rollback_snapshots": snapshots,
                         "source_role": "executed_source",
+                        "sandbox_mode": "static_ast_only",
                     },
                     verified=True,
                     verification_summary=f"Executed {script_path.name} cleanly (exit 0).",
@@ -299,12 +363,14 @@ class CodeRunnerTool:
             return ToolResult(
                 success=False,
                 error=f"PowerShell failed (exit {res.returncode}): {stderr or stdout}",
-                data={"file_path": str(script_path), "stdout": stdout, "stderr": stderr, "return_code": res.returncode},
+                data={"file_path": str(script_path), "stdout": stdout, "stderr": stderr, "return_code": res.returncode, "sandbox_mode": "static_ast_only"},
             )
         except subprocess.TimeoutExpired:
             return ToolResult(success=False, error=f"PowerShell script timed out after {SCRIPT_TIMEOUT_SECONDS}s")
+        except (RuntimeError, OSError) as e:
+            return ToolResult(success=False, error=f"PowerShell execution failed: {e}")
 
-    def _compile_and_run_c(self, src_path: Path, lang: str, params: dict[str, Any]) -> ToolResult:
+    def _compile_and_run_c(self, src_path: Path, lang: str, params: dict[str, Any], *, run_cwd: Path | None = None) -> ToolResult:
         compiler = shutil.which("g++" if lang == "cpp" else "gcc")
         if not compiler:
             return ToolResult(
@@ -333,9 +399,10 @@ class CodeRunnerTool:
                 data={"file_path": str(src_path), "compiled": False, "compiler_stderr": comp.stderr.strip()},
             )
 
+        cwd = run_cwd or src_path.parent
         test_cases = params.get("test_cases") or []
         if test_cases:
-            res = self._execute_test_cases([str(exe_path)], src_path, test_cases)
+            res = self._execute_test_cases([str(exe_path)], src_path, test_cases, cwd=cwd)
             res.data["exe_path"] = str(exe_path)
             res.data["compiled"] = True
             res.data["compiler_warnings"] = comp.stderr.strip()
@@ -348,7 +415,7 @@ class CodeRunnerTool:
                 [str(exe_path), *args],
                 input_text=stdin_val,
                 timeout=SCRIPT_TIMEOUT_SECONDS,
-                cwd=str(src_path.parent),
+                cwd=str(cwd),
                 name=f"bin:{exe_path.name}",
             )
             stdout = run_res.stdout.strip()
@@ -366,6 +433,7 @@ class CodeRunnerTool:
                         "stderr": stderr,
                         "return_code": 0,
                         "source_role": "executed_source",
+                        "sandbox_mode": "static_ast_only",
                     },
                     verified=True,
                     verification_summary=f"Compiled and ran {src_path.name} (exit 0).",
@@ -374,20 +442,26 @@ class CodeRunnerTool:
             return ToolResult(
                 success=False,
                 error=f"Compiled binary exited with {run_res.returncode}: {stderr or stdout}",
-                data={"file_path": str(src_path), "exe_path": str(exe_path), "compiled": True, "return_code": run_res.returncode, "source_role": "executed_source"},
+                data={"file_path": str(src_path), "exe_path": str(exe_path), "compiled": True, "return_code": run_res.returncode, "source_role": "executed_source", "sandbox_mode": "static_ast_only"},
                 source_role="executed_source",
             )
         except subprocess.TimeoutExpired:
             return ToolResult(success=False, error=f"Execution timed out after {SCRIPT_TIMEOUT_SECONDS}s")
+        except (RuntimeError, OSError) as e:
+            return ToolResult(success=False, error=f"Binary execution failed: {e}")
 
-    def _execute_test_cases(self, cmd: list[str], src_path: Path, test_cases: Any) -> ToolResult:
-        if isinstance(test_cases, str) and test_cases.strip().startswith("["):
+    def _execute_test_cases(self, cmd: list[str], src_path: Path, test_cases: Any, *, cwd: Path | None = None) -> ToolResult:
+        if isinstance(test_cases, str):
+            stripped = test_cases.strip()
+            if not stripped.startswith("["):
+                return ToolResult(success=False, error="Invalid test_cases JSON array.")
             try:
-                test_cases = json.loads(test_cases)
-            except Exception:
-                test_cases = []
-        if not isinstance(test_cases, list):
-            test_cases = []
+                test_cases = json.loads(stripped)
+            except Exception as exc:
+                return ToolResult(success=False, error=f"Corrupt test_cases JSON: {exc}")
+        if not isinstance(test_cases, list) or not test_cases:
+            return ToolResult(success=False, error="Empty or invalid test_cases list.")
+        run_dir = cwd or src_path.parent
         results = []
         passed = 0
         for idx, raw_tc in enumerate(test_cases, 1):
@@ -400,21 +474,23 @@ class CodeRunnerTool:
                     [*cmd, *tc_args],
                     input_text=stdin_val,
                     timeout=SCRIPT_TIMEOUT_SECONDS,
-                    cwd=str(src_path.parent),
+                    cwd=str(run_dir),
                     name=f"testcase:{src_path.name}#{idx}",
                 )
                 out = res.stdout.strip()
                 err = res.stderr.strip()
                 ok = res.returncode == 0
                 if ok and expected is not None:
-                    norm_out = re.sub(r"[ \t]+(\r?\n|$)", r"\1", out).strip()
-                    norm_exp = re.sub(r"[ \t]+(\r?\n|$)", r"\1", str(expected)).strip()
-                    ok = norm_exp in norm_out
+                    norm_out = re.sub(r"[ \t]+(\r?\n|$)", r"\1", out.replace("\r\n", "\n")).strip()
+                    norm_exp = re.sub(r"[ \t]+(\r?\n|$)", r"\1", str(expected).replace("\r\n", "\n")).strip()
+                    ok = norm_out == norm_exp
                 if ok:
                     passed += 1
                 results.append({"case": idx, "passed": ok, "return_code": res.returncode, "stdout": out, "stderr": err})
             except subprocess.TimeoutExpired:
                 results.append({"case": idx, "passed": False, "error": "timeout"})
+            except (RuntimeError, OSError) as exc:
+                results.append({"case": idx, "passed": False, "error": str(exc)})
 
         all_ok = passed == len(test_cases)
         summary_lines = [f"Test suite for {src_path.name}: {passed}/{len(test_cases)} passed"]
@@ -424,7 +500,7 @@ class CodeRunnerTool:
             success=all_ok,
             output="\n".join(summary_lines),
             error="" if all_ok else f"Only {passed}/{len(test_cases)} test cases passed.",
-            data={"file_path": str(src_path), "passed": passed, "total": len(test_cases), "cases": results},
+            data={"file_path": str(src_path), "passed": passed, "total": len(test_cases), "cases": results, "sandbox_mode": "static_ast_only"},
             verified=all_ok,
             verification_summary=f"Executed {len(test_cases)} test case(s): {passed}/{len(test_cases)} passed.",
         )

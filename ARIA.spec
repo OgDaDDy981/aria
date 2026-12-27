@@ -27,19 +27,21 @@ hiddenimports = [
     'docx',
     'openpyxl',
     'pptx',
-    'xlsxwriter',
-    'reportlab',
     'pypdf',
     'ddgs',
     'bs4',
     'markdownify',
+    'requests',
+    'segno',
+    'numpy',
+    'tools.windows_system',
     'playwright',
     'flask',
     'flask_cors',
     'sounddevice',
 ]
 
-for pkg in ('webview', 'clr_loader', 'pythonnet', 'docx', 'pptx', 'openpyxl', 'reportlab'):
+for pkg in ('webview', 'clr_loader', 'pythonnet', 'docx', 'pptx', 'openpyxl', 'reportlab', 'trafilatura', 'playwright'):
     try:
         d, b, h = collect_all(pkg)
         datas += d
@@ -48,11 +50,17 @@ for pkg in ('webview', 'clr_loader', 'pythonnet', 'docx', 'pptx', 'openpyxl', 'r
     except Exception:
         pass
 
-for opt_pkg in ('faster_whisper', 'piper'):
+for opt_pkg in ('faster_whisper', 'ctranslate2', 'onnxruntime', 'piper', 'sounddevice'):
     try:
-        hiddenimports += collect_submodules(opt_pkg)
+        d, b, h = collect_all(opt_pkg)
+        datas += d
+        binaries += b
+        hiddenimports += h
     except Exception:
-        pass
+        try:
+            hiddenimports += collect_submodules(opt_pkg)
+        except Exception:
+            pass
 
 a = Analysis(
     ['main.py'],
@@ -65,7 +73,6 @@ a = Analysis(
     runtime_hooks=[],
     excludes=[
         'matplotlib',
-        'tkinter',
         'customtkinter',
         'openai',
         'google.genai',
@@ -100,7 +107,7 @@ exe = EXE(
     upx=False,
     console=False,
     disable_windowed_traceback=False,
-    icon='web/aria_icon.ico',
+    icon=str(ROOT / 'web' / 'aria_icon.ico'),
 )
 
 coll = COLLECT(

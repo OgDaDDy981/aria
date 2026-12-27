@@ -64,10 +64,25 @@ def build_dry_run_preview(
     checks: list[dict[str, Any]] = []
     for tname in tool_names:
         spec = tools_registry.get_tool_spec(tname)
+        sec_info: dict[str, Any] = {}
+        if security_engine is not None and hasattr(security_engine, "validate_tool_call"):
+            try:
+                sec_res = security_engine.validate_tool_call(tname, {})
+                sec_info = {
+                    "allowed": bool(getattr(sec_res, "allowed", True)),
+                    "permission": getattr(sec_res, "permission", PermissionLevel.ASK),
+                    "risk_level": str(getattr(sec_res, "risk_level", "unknown")),
+                    "reason": str(getattr(sec_res, "reason", "")),
+                }
+            except Exception:
+                sec_info = {}
         checks.append({
             "tool": tname,
             "side_effects": getattr(spec, "side_effects", "none") if spec else "unknown",
-            "default_permission": getattr(spec, "permission_level", PermissionLevel.ASK) if spec else PermissionLevel.ASK,
+            "default_permission": sec_info.get("permission", getattr(spec, "permission_level", PermissionLevel.ASK) if spec else PermissionLevel.ASK),
+            "risk_level": sec_info.get("risk_level", "unknown"),
+            "allowed": sec_info.get("allowed", True),
+            "security_reason": sec_info.get("reason", ""),
         })
 
     return {
@@ -135,30 +150,47 @@ class BackgroundTaskQueue:
     def process_one(self, db_obj: Any = db) -> dict[str, Any] | None:
         if self._stop.is_set() or lifecycle_manager.is_shutting_down:
             return None
-        job = db_obj.pop_next_queued_task()
+        try:
+            job = db_obj.pop_next_queued_task()
+        except Exception as exc:
+            logger.warning(f"Task queue pop failed (will retry): {exc}", "QUEUE")
+            return None
         if not job:
             return None
         qid = job["id"]
         try:
             with lifecycle_manager.dependency_lease("task_queue", owner=f"queue:{qid}"):
                 res = self._runner_fn(job)
-            ok = bool(res.get("success", True))
-            summary = str(res.get("summary") or res.get("final_output") or ("Completed cleanly" if ok else "Failed"))[:900]
-            err = str(res.get("error") or "")
+            ok = bool(res.get("success", False)) if isinstance(res, dict) else False
+            summary = str((res or {}).get("summary") or (res or {}).get("final_output") or ("Completed cleanly" if ok else "Failed"))[:900] if isinstance(res, dict) else "Failed"
+            err = str((res or {}).get("error") or "") if isinstance(res, dict) else "Invalid task result"
             db_obj.complete_queued_task(qid, status="completed" if ok else "failed", result_summary=summary, error=err)
             title = f"Queue Task {'Done' if ok else 'Failed'}"
             if self._notify_fn:
-                self._notify_fn(title, summary[:160], {"queue_id": qid, "success": ok, "summary": summary, "error": err})
+                try:
+                    self._notify_fn(title, summary[:160], {"queue_id": qid, "success": ok, "summary": summary, "error": err})
+                except Exception as n_exc:
+                    logger.warning(f"Task queue notification failed for {qid}: {n_exc}", "QUEUE")
             return {"id": qid, "success": ok, "summary": summary, "error": err}
         except Exception as e:
-            db_obj.complete_queued_task(qid, status="failed", error=str(e))
+            try:
+                db_obj.complete_queued_task(qid, status="failed", error=str(e))
+            except Exception as db_exc:
+                logger.warning(f"Task queue completion update failed for {qid}: {db_exc}", "QUEUE")
             if self._notify_fn:
-                self._notify_fn("Queue Task Failed", str(e)[:160], {"queue_id": qid, "success": False, "error": str(e)})
+                try:
+                    self._notify_fn("Queue Task Failed", str(e)[:160], {"queue_id": qid, "success": False, "error": str(e)})
+                except Exception as n_exc:
+                    logger.warning(f"Task queue failure notification error for {qid}: {n_exc}", "QUEUE")
             return {"id": qid, "success": False, "error": str(e)}
 
     def _loop(self) -> None:
         while not self._stop.is_set():
-            did = self.process_one(db)
+            try:
+                did = self.process_one(db)
+            except Exception as exc:
+                logger.warning(f"Task queue worker loop error (continuing): {exc}", "QUEUE")
+                did = None
             if did is None:
                 self._wake.wait(timeout=4.0)
                 self._wake.clear()

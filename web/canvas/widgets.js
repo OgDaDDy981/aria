@@ -60,6 +60,7 @@
         if (getIdx() >= lenFn() - 1) { setIdx(0); draw(); }
         playBtn.textContent = "Pause";
         tmr = setInterval(() => {
+          if (!root.isConnected) return stop();
           if (getIdx() < lenFn() - 1) { setIdx(getIdx() + 1); draw(); }
           else stop();
         }, ms);
@@ -73,11 +74,20 @@
     clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
     const cs = getComputedStyle(document.documentElement);
     const v = (name, fb) => (cs.getPropertyValue(name) || "").trim() || fb;
+    const varRe = /var\((--[a-zA-Z0-9_-]+)(?:,\s*([^)]+))?\)/g;
+    const replaceVars = (str) => String(str || "").replace(varRe, (_, name, fb) => v(name, (fb || "").trim()));
+    [clone, ...clone.querySelectorAll("*")].forEach((node) => {
+      ["fill", "stroke", "stop-color", "color"].forEach((attr) => {
+        const val = node.getAttribute?.(attr);
+        if (val && val.includes("var(")) node.setAttribute(attr, replaceVars(val));
+      });
+    });
     const styleEl = document.createElementNS("http://www.w3.org/2000/svg", "style");
     styleEl.textContent =
       `svg{background:${v("--bg-surface", "#141614")};font-family:Inter,system-ui,sans-serif;}` +
-      `.chart-grid{stroke:${v("--chart-grid", "rgba(255,255,255,0.08)")};stroke-width:1;}` +
-      `.chart-axis{stroke:${v("--border-strong", "#4a4e48")};stroke-width:1.4;}` +
+      `.chart-grid,.diag-grid{stroke:${v("--chart-grid", "rgba(255,255,255,0.08)")};stroke-width:1;}` +
+      `.chart-axis,.diag-axis{stroke:${v("--border-strong", "#4a4e48")};stroke-width:1.4;}` +
+      `.chart-zero-axis{stroke:${v("--text-secondary", "#9b978d")};stroke-width:1.1;stroke-dasharray:4 3;}` +
       `.chart-tick{fill:${v("--text-secondary", "#9b978d")};font-size:11px;font-family:monospace;}` +
       `.diag-box,.diag-node-circle{fill:${v("--bg-inset", "#1b1e1b")};stroke:${v("--border-strong", "#4a4e48")};stroke-width:1.6;}` +
       `.diag-node-circle.root{stroke:${v("--sage", "#7e9a81")};stroke-width:2;}` +
@@ -96,11 +106,15 @@
       setTimeout(() => URL.revokeObjectURL(url), 1800);
       return;
     }
+    const vbParts = String(svgEl.getAttribute("viewBox") || "0 0 640 240").trim().split(/\s+/).map(Number);
+    const vbW = Number.isFinite(vbParts[2]) && vbParts[2] > 0 ? vbParts[2] : 640;
+    const vbH = Number.isFinite(vbParts[3]) && vbParts[3] > 0 ? vbParts[3] : 240;
+    const scale = Math.min(2, Math.max(1, 1280 / vbW));
     const img = new Image();
     img.onload = () => {
       const c = document.createElement("canvas");
-      c.width = 1280;
-      c.height = 560;
+      c.width = Math.round(vbW * scale);
+      c.height = Math.round(vbH * scale);
       const ctx = c.getContext("2d");
       ctx.fillStyle = v("--bg-surface", "#141614");
       ctx.fillRect(0, 0, c.width, c.height);
@@ -140,6 +154,21 @@
     const y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-ax * ax);
     return sign * y;
   };
+  const _poissonPmf = (k, lam = 1) => {
+    if (!Number.isFinite(k) || !Number.isFinite(lam) || lam < 0 || Math.abs(k - Math.round(k)) > 1e-6) return NaN;
+    const ki = Math.round(k);
+    if (ki < 0 || ki > 5000) return 0;
+    if (lam === 0) return ki === 0 ? 1 : 0;
+    return Math.exp(ki * Math.log(lam) - lam - _lgamma(ki + 1));
+  };
+  const _binomialPmf = (k, n = 10, p = 0.5) => {
+    if (!Number.isFinite(k) || !Number.isFinite(n) || !Number.isFinite(p) || n < 0 || n > 5000 || p < 0 || p > 1 || Math.abs(k - Math.round(k)) > 1e-6 || Math.abs(n - Math.round(n)) > 1e-6) return NaN;
+    const ni = Math.round(n), ki = Math.round(k);
+    if (ki < 0 || ki > ni) return 0;
+    if (p === 0) return ki === 0 ? 1 : 0;
+    if (p === 1) return ki === ni ? 1 : 0;
+    return Math.exp(_lgamma(ni + 1) - _lgamma(ki + 1) - _lgamma(ni - ki + 1) + ki * Math.log(p) + (ni - ki) * Math.log(1 - p));
+  };
   const FNS = {
     sin: Math.sin, cos: Math.cos, tan: Math.tan, asin: Math.asin, acos: Math.acos, atan: Math.atan,
     sinh: Math.sinh, cosh: Math.cosh, tanh: Math.tanh, exp: Math.exp, log: Math.log, ln: Math.log,
@@ -154,10 +183,36 @@
     normal_pdf: (x, m = 0, s = 1) => s > 0 ? Math.exp(-0.5 * ((x - m) / s) ** 2) / (s * Math.sqrt(2 * Math.PI)) : NaN,
     normcdf: (x, m = 0, s = 1) => s > 0 ? 0.5 * (1 + _erf((x - m) / (s * Math.sqrt(2)))) : NaN,
     normal_cdf: (x, m = 0, s = 1) => s > 0 ? 0.5 * (1 + _erf((x - m) / (s * Math.sqrt(2)))) : NaN,
-    poisson_pmf: (k, lam = 1) => { if (!Number.isFinite(k) || !Number.isFinite(lam) || lam < 0 || Math.abs(k - Math.round(k)) > 1e-6) return NaN; const ki = Math.round(k); if (ki < 0 || ki > 5000) return 0; if (lam === 0) return ki === 0 ? 1 : 0; return Math.exp(ki * Math.log(lam) - lam - _lgamma(ki + 1)); },
-    binomial_pmf: (k, n = 10, p = 0.5) => { if (!Number.isFinite(k) || !Number.isFinite(n) || !Number.isFinite(p) || n < 0 || n > 5000 || p < 0 || p > 1 || Math.abs(k - Math.round(k)) > 1e-6 || Math.abs(n - Math.round(n)) > 1e-6) return NaN; const ni = Math.round(n), ki = Math.round(k); if (ki < 0 || ki > ni) return 0; if (p === 0) return ki === 0 ? 1 : 0; if (p === 1) return ki === ni ? 1 : 0; return Math.exp(_lgamma(ni + 1) - _lgamma(ki + 1) - _lgamma(ni - ki + 1) + ki * Math.log(p) + (ni - ki) * Math.log(1 - p)); },
+    poisson_pmf: _poissonPmf,
+    poisson_cdf: (k, lam = 1) => {
+      if (!Number.isFinite(k) || !Number.isFinite(lam) || lam < 0) return NaN;
+      const ki = Math.floor(k);
+      if (ki < 0) return 0;
+      if (ki > 2000) return 1;
+      let total = 0;
+      for (let j = 0; j <= ki; j++) { const v = _poissonPmf(j, lam); if (Number.isFinite(v)) total += v; }
+      return Math.min(1, total);
+    },
+    binomial_pmf: _binomialPmf,
+    binomial_cdf: (k, n = 10, p = 0.5) => {
+      if (!Number.isFinite(k) || !Number.isFinite(n) || !Number.isFinite(p) || Math.abs(n - Math.round(n)) > 1e-6 || n < 0 || n > 2000 || p < 0 || p > 1) return NaN;
+      const ki = Math.floor(k), ni = Math.round(n);
+      if (ki < 0) return 0;
+      if (ki >= ni) return 1;
+      let total = 0;
+      for (let j = 0; j <= ki; j++) { const v = _binomialPmf(j, ni, p); if (Number.isFinite(v)) total += v; }
+      return Math.min(1, total);
+    },
     geometric_pmf: (k, p = 0.5) => { if (!Number.isFinite(k) || !Number.isFinite(p) || p <= 0 || p > 1 || Math.abs(k - Math.round(k)) > 1e-6) return NaN; const ki = Math.round(k); if (ki < 1 || ki > 10000) return 0; return p === 1 ? (ki === 1 ? 1 : 0) : Math.exp((ki - 1) * Math.log(1 - p) + Math.log(p)); },
+    geometric_cdf: (k, p = 0.5) => {
+      if (!Number.isFinite(k) || !Number.isFinite(p) || p <= 0 || p > 1) return NaN;
+      const ki = Math.floor(k);
+      if (ki < 1) return 0;
+      if (p === 1) return 1;
+      return Math.min(1, 1 - Math.pow(1 - p, ki));
+    },
     exponential_pdf: (x, lam = 1) => (!Number.isFinite(x) || !Number.isFinite(lam) || lam <= 0) ? NaN : (x >= 0 ? lam * Math.exp(-lam * x) : 0),
+    exponential_cdf: (x, lam = 1) => (!Number.isFinite(x) || !Number.isFinite(lam) || lam <= 0) ? NaN : (x >= 0 ? 1 - Math.exp(-lam * x) : 0),
     step: (x) => x >= 0 ? 1 : 0, rect: (x) => Math.abs(x) <= 0.5 ? 1 : 0, sign: (x) => x > 0 ? 1 : x < 0 ? -1 : 0,
     square: (x) => Math.sin(x) >= 0 ? 1 : -1, sawtooth: (x) => ((((x / Math.PI) + 1) % 2 + 2) % 2) - 1,
     triangle: (x) => (2 / Math.PI) * Math.asin(Math.sin(x)),
@@ -223,24 +278,29 @@
   // ── 1. Calculators ────────────────────────────────────────────────────────
 
   function renderCompoundInterest(root, state, saveState) {
-    const s = { principal: Number(state.principal ?? 10000), rate: Number(state.rate ?? 7.5), years: Number(state.years ?? 10), compounds_per_year: Number(state.compounds_per_year ?? 12) };
+    const cur = String(state.currency || "₹");
+    const s = { principal: Number(state.principal ?? 10000), rate: Number(state.rate ?? 7.5), years: Number(state.years ?? 10), compounds_per_year: Number(state.compounds_per_year ?? 12), currency: cur };
     root.innerHTML = `<div class="widget-grid"><div class="widget-controls">` +
-      fld(`Principal: <strong class="val-p">$${fmtM(s.principal)}</strong>`, rngIn("inp-p", s.principal, 500, 200000, 500) + numIn("num-p", s.principal, 0, "", 100)) +
-      fld(`Annual Rate (%): <strong class="val-r">${s.rate}%</strong>`, rngIn("inp-r", s.rate, 0.5, 30, 0.25) + numIn("num-r", s.rate, 0, 100, 0.1)) +
+      fld(`Principal: <strong class="val-p">${esc(cur)}${fmtM(s.principal)}</strong>`, rngIn("inp-p", s.principal, 0, 200000, 500) + numIn("num-p", s.principal, 0, "", 100)) +
+      fld(`Annual Rate (%): <strong class="val-r">${s.rate}%</strong>`, rngIn("inp-r", s.rate, 0, 30, 0.25) + numIn("num-r", s.rate, 0, 100, 0.1)) +
       fld(`Duration (Years): <strong class="val-t">${s.years} yr</strong>`, rngIn("inp-t", s.years, 1, 40, 1)) +
       fld("Compounding", `<select class="inp-n">${selOpts([[1, "Annually (1x)"], [4, "Quarterly (4x)"], [12, "Monthly (12x)"], [365, "Daily (365x)"]], s.compounds_per_year)}</select>`) +
       `</div><div class="widget-output"><div class="widget-metrics">${mBox("Final Balance", "out-final", "—", ' data-testid="ci-final-balance"')}${mBox("Total Interest", "out-interest")}${mBox("Effective APY", "out-apy")}</div><svg class="widget-mini-svg" viewBox="0 0 360 120"></svg><div class="widget-formula">A = P(1 + r/n)<sup>nt</sup></div></div></div>`;
     const calc = () => {
       const r = s.rate / 100, n = Math.max(1, s.compounds_per_year), amt = s.principal * Math.pow(1 + r / n, n * s.years), apy = (Math.pow(1 + r / n, n) - 1) * 100;
-      qEl(root, ".val-p").textContent = `$${fmtM(s.principal)}`; qEl(root, ".val-r").textContent = `${s.rate.toFixed(2)}%`; qEl(root, ".val-t").textContent = `${s.years} yr`;
-      qEl(root, ".out-final").textContent = `$${fmtM(amt)}`; qEl(root, ".out-interest").textContent = `$${fmtM(amt - s.principal)}`; qEl(root, ".out-apy").textContent = `${apy.toFixed(2)}%`;
-      const bars = Math.min(20, Math.max(2, s.years)), mx = Math.max(1, amt), bw = 320 / bars;
+      qEl(root, ".val-p").textContent = `${cur}${fmtM(s.principal)}`; qEl(root, ".val-r").textContent = `${s.rate.toFixed(2)}%`; qEl(root, ".val-t").textContent = `${s.years} yr`;
+      qEl(root, ".out-final").textContent = `${cur}${fmtM(amt)}`; qEl(root, ".out-interest").textContent = `${cur}${fmtM(amt - s.principal)}`; qEl(root, ".out-apy").textContent = `${apy.toFixed(2)}%`;
+      const bars = Math.min(20, Math.max(1, Math.round(s.years))), mx = Math.max(1, amt), bw = 320 / bars;
       let g = "";
       for (let y = 1; y <= bars; y++) {
-        const yr = Math.round((y / bars) * s.years) || 1, hT = ((s.principal * Math.pow(1 + r / n, n * yr)) / mx) * 94, hP = (s.principal / mx) * 94, x = 20 + (y - 1) * bw;
+        const yr = bars === 1 ? s.years : (Math.round((y / bars) * s.years) || 1);
+        const hT = ((s.principal * Math.pow(1 + r / n, n * yr)) / mx) * 94, hP = (s.principal / mx) * 94, x = 20 + (y - 1) * bw;
         g += `<rect x="${x + 2}" y="${108 - hT}" width="${Math.max(4, bw - 4)}" height="${hT}" rx="2" fill="var(--accent)" opacity=".88"/><rect x="${x + 2}" y="${108 - hP}" width="${Math.max(4, bw - 4)}" height="${hP}" rx="2" fill="var(--sage)" opacity=".9"/>`;
       }
-      qEl(root, ".widget-mini-svg").innerHTML = g + `<text x="20" y="118" class="chart-tick">Yr 1</text><text x="340" y="118" text-anchor="end" class="chart-tick">Yr ${s.years}</text>`;
+      const xAxisTxt = bars === 1
+        ? `<text x="180" y="118" text-anchor="middle" class="chart-tick">Yr ${s.years}</text>`
+        : `<text x="20" y="118" class="chart-tick">Yr 1</text><text x="340" y="118" text-anchor="end" class="chart-tick">Yr ${s.years}</text>`;
+      qEl(root, ".widget-mini-svg").innerHTML = g + xAxisTxt;
     };
     bindNums(root, [[".inp-p", "principal", 0, null, ".num-p"], [".num-p", "principal", 0, null, ".inp-p"], [".inp-r", "rate", 0, null, ".num-r"], [".num-r", "rate", 0, null, ".inp-r"], [".inp-t", "years", 1, 40, null], [".inp-n", "compounds_per_year", 1, 365, null, "change"]], s, calc, saveState);
     calc();
@@ -249,7 +309,18 @@
   function renderPercentageCalculator(root, state, saveState) {
     const s = { value: Number(state.value ?? 250), percent: Number(state.percent ?? 15) };
     root.innerHTML = `<div class="widget-controls inline-row">${fld("Percent (%)", numIn("inp-pct", s.percent, "", "", 0.5))}${fld("Base Value", numIn("inp-val", s.value, "", "", 1))}</div><div class="widget-metrics" style="margin-top:10px">${mBox(`${s.percent}% of Value`, "out-part")}${mBox(`Value + ${s.percent}%`, "out-inc")}${mBox(`Value - ${s.percent}%`, "out-dec")}</div>`;
-    const calc = () => { const pt = (s.percent / 100) * s.value; qEl(root, ".out-part").textContent = pt.toFixed(2); qEl(root, ".out-inc").textContent = (s.value + pt).toFixed(2); qEl(root, ".out-dec").textContent = (s.value - pt).toFixed(2); };
+    const calc = () => {
+      const pt = (s.percent / 100) * s.value;
+      const pLbl = qEl(root, ".out-part")?.closest(".w-metric")?.querySelector("small");
+      const iLbl = qEl(root, ".out-inc")?.closest(".w-metric")?.querySelector("small");
+      const dLbl = qEl(root, ".out-dec")?.closest(".w-metric")?.querySelector("small");
+      if (pLbl) pLbl.textContent = `${s.percent}% of Value`;
+      if (iLbl) iLbl.textContent = `Value + ${s.percent}%`;
+      if (dLbl) dLbl.textContent = `Value - ${s.percent}%`;
+      qEl(root, ".out-part").textContent = pt.toFixed(2);
+      qEl(root, ".out-inc").textContent = (s.value + pt).toFixed(2);
+      qEl(root, ".out-dec").textContent = (s.value - pt).toFixed(2);
+    };
     bindNums(root, [[".inp-pct", "percent", null, null, null], [".inp-val", "value", null, null, null]], s, calc, saveState);
     calc();
   }
@@ -283,8 +354,14 @@
     const s = { text: String(state.text || "12, 18, 22, 25, 29, 34, 41") };
     root.innerHTML = fld("Dataset (comma-separated)", `<input type="text" class="st-inp" value="${esc(s.text)}"/>`) + `<div class="widget-metrics" style="margin-top:10px">${mBox("Mean", "st-mean")}${mBox("Median", "st-med")}${mBox("Std Dev (σ)", "st-std")}${mBox("Min / Max", "st-mm")}</div>`;
     const run = () => {
-      const nums = s.text.split(/[\s,;]+/).map(Number).filter(Number.isFinite).sort((a, b) => a - b);
-      if (!nums.length) return;
+      const nums = s.text.split(/[\s,;]+/).filter((t) => t.trim() !== "").map(Number).filter(Number.isFinite).sort((a, b) => a - b);
+      if (!nums.length) {
+        root.querySelector(".st-mean").textContent = "—";
+        root.querySelector(".st-med").textContent = "—";
+        root.querySelector(".st-std").textContent = "—";
+        root.querySelector(".st-mm").textContent = "—";
+        return;
+      }
       const mn = nums.reduce((a, b) => a + b, 0) / nums.length, mid = Math.floor(nums.length / 2);
       root.querySelector(".st-mean").textContent = mn.toFixed(3);
       root.querySelector(".st-med").textContent = (nums.length % 2 ? nums[mid] : (nums[mid - 1] + nums[mid]) / 2).toFixed(3);
@@ -385,7 +462,7 @@
     if (Math.abs(D) <= 1e-9) { rS = `x = ${fmtN(xv)} (double)`; roots.push(xv); }
     else if (D > 0) { const sD = Math.sqrt(D), r1 = (-b - sD) / (2 * a), r2 = (-b + sD) / (2 * a); roots.push(Math.min(r1, r2), Math.max(r1, r2)); rS = `x = ${fmtN(roots[0])}, ${fmtN(roots[1])}`; }
     let markers = xv >= xMin && xv <= xMax ? `<line x1="${toX(xv).toFixed(1)}" y1="${oyT}" x2="${toX(xv).toFixed(1)}" y2="${oyT + gh}" stroke="var(--sage)" stroke-dasharray="4 3"/>` + dot(toX(xv).toFixed(1), toY(yv).toFixed(1), "fe-vertex-dot", "var(--sage)", 4.5) : "";
-    roots.forEach((r) => { if (r >= xMin && r <= xMax) markers += dot(toX(r).toFixed(1), toY(0).toFixed(1), "fe-root-dot", "#6DA6B8", 3.8); });
+    roots.forEach((r) => { if (r >= xMin && r <= xMax) markers += dot(toX(r).toFixed(1), toY(0).toFixed(1), "fe-root-dot", "var(--series-3, #6DA6B8)", 3.8); });
     return {
       eq: `y = ${eq || "0"}`,
       html: mBox("Vertex", "fe-t-vertex", `(${fmtN(xv)}, ${fmtN(yv)})`) + mBox("Axis of Symmetry", "fe-t-axis", `x = ${fmtN(xv)}`) + mBox("Opening", "fe-t-open", a > 0 ? "Upwards (a > 0)" : "Downwards (a < 0)") + mBox("Discriminant", "fe-t-disc", fmtN(D)) + mBox("Real Roots", "fe-t-roots", rS) + mBox("Y-Intercept", "fe-t-yint", `(0, ${fmtN(c)})`),
@@ -404,7 +481,7 @@
     const ctrls = cfg.params.map((p, i) => fld(`${esc(p.label)}${p.unit ? ` (${esc(p.unit)})` : ""}: <strong class="fe-pval" data-p="${esc(p.id)}">${fmtN(vals[p.id])}</strong>${p.unit ? ` <small>${esc(p.unit)}</small>` : ""}`, `<div class="fe-param-inputs">${rngIn(`fe-rng${legacyMode ? " w-s" + (i + 1) : ""}`, vals[p.id], p.min, p.max, p.step, `data-param="${esc(p.id)}"`)}${numIn("fe-num", vals[p.id], p.min, p.max, p.step, `data-param="${esc(p.id)}"`)}</div>`)).join("");
     const constChips = Object.entries(cfg.constants || {}).map(([k, info]) => `<span class="chip fe-const-chip">${esc(k)} = ${fmtN(info.value)}${info.unit ? ` ${esc(info.unit)}` : ""}</span>`).join("");
     const assumpHtml = (cfg.assumptions || []).length ? `<div class="fe-assumptions">${cfg.assumptions.map((a) => `<span>• ${esc(a)}</span>`).join(" ")}</div>` : "";
-    const cols = ["var(--accent)", "var(--sage)", "#6DA6B8", "#D98A6C"];
+    const cols = ["var(--accent)", "var(--sage)", "var(--series-3, #6DA6B8)", "var(--series-4, #D98A6C)"];
     const legendHtml = fns.length > 1 ? `<div class="chart-legend fe-legend">${fns.map((f, si) => `<span class="legend-item"><i style="background:${cols[si % cols.length]}"></i>${esc(f.label)}</span>`).join("")}</div>` : "";
     root.innerHTML = `<div class="widget-controls fe-controls">${ctrls}</div>${constChips ? `<div class="fe-constants" style="display:flex;flex-wrap:wrap;gap:6px;margin:6px 0">${constChips}</div>` : ""}${legendHtml}<div class="fe-svg-wrap"><svg class="aria-svg-chart fe-svg${legacyMode ? " wave-svg" : ""}" viewBox="0 0 640 256"></svg><div class="fe-hover-readout"></div></div><div class="fe-foot"><div class="widget-formula fe-eq"></div><button type="button" class="tiny-btn fe-reset-btn">Reset</button></div><div class="fe-telemetry"></div>${assumpHtml}`;
 
@@ -501,7 +578,7 @@
         const yv = fns[0].fn(xv, evalEnv);
         if (xv >= xMin && xv <= xMax && Number.isFinite(yv)) {
           const sx = toX(xv).toFixed(1), sy = toY(yv).toFixed(1);
-          selMarkers += `<line x1="${sx}" y1="${oyT}" x2="${sx}" y2="${oyT + gh}" stroke="#D98A6C" stroke-dasharray="4 3"/><circle class="fe-sel-dot" data-idx="${si}" cx="${sx}" cy="${sy}" r="4.5" fill="#D98A6C"/>`;
+          selMarkers += `<line x1="${sx}" y1="${oyT}" x2="${sx}" y2="${oyT + gh}" stroke="var(--series-4, #D98A6C)" stroke-dasharray="4 3"/><circle class="fe-sel-dot" data-idx="${si}" cx="${sx}" cy="${sy}" r="4.5" fill="var(--series-4, #D98A6C)"/>`;
         }
         selBoxes += mBox(esc(sp.label || `${cfg.variable}=${fmtN(xv)}`), `fe-t-sel-${si}`, Number.isFinite(yv) ? `${fmtN(yv)}${cfg.yUnit ? " " + esc(cfg.yUnit) : ""}` : "Undef");
       });
@@ -567,10 +644,18 @@
       `${btn("fe-reset", "Reset")}${btn("fe-svg", "SVG")}${btn("fe-png", "PNG")}</div>` +
       `<div style="position:relative"><svg class="aria-svg-chart fourier-svg" viewBox="0 0 640 240"></svg><div class="fe-hover-tip"></div></div><div class="widget-formula fe-eq"></div>`;
 
-    const evalT = (w, u, a) => w === "sawtooth" ? a * ((((u / Math.PI) % 2 + 2) % 2) - 1) : w === "triangle" ? a * (2 / Math.PI) * Math.asin(Math.sin(u)) : w === "pulse" ? (Math.sin(u) >= 0.4 ? a : 0) : (Math.sin(u) >= 0 ? a : -a);
+    const evalT = (w, u, a) => {
+      if (w === "sawtooth") return a * ((((u / Math.PI + 1) % 2) + 2) % 2 - 1);
+      if (w === "triangle") return a * (2 / Math.PI) * Math.asin(Math.sin(u));
+      if (w === "pulse") {
+        const ph = ((((u - Math.PI / 2) / (2 * Math.PI) + 0.5) % 1) + 1) % 1 - 0.5;
+        return Math.abs(ph) <= 0.175 ? a : 0;
+      }
+      return Math.sin(u) >= 0 ? a : -a;
+    };
     const evalP = (w, u, n, a) => {
       let sum = 0;
-      if (w === "sawtooth") { for (let k = 1; k <= n; k++) sum += (2 * a / Math.PI) * ((k % 2 ? 1 : -1) * Math.sin(k * u) / k); return -sum; }
+      if (w === "sawtooth") { for (let k = 1; k <= n; k++) sum += (2 * a / Math.PI) * ((k % 2 ? 1 : -1) * Math.sin(k * u) / k); return sum; }
       if (w === "triangle") { for (let i = 0; i < n; i++) { const k = 2 * i + 1; sum += (8 * a / (Math.PI * Math.PI)) * (i % 2 ? -1 : 1) * Math.sin(k * u) / (k * k); } return sum; }
       if (w === "pulse") { sum = 0.35 * a; for (let k = 1; k <= n; k++) sum += (2 * a / (k * Math.PI)) * Math.sin(k * Math.PI * 0.35) * Math.cos(k * u - k * Math.PI * 0.5); return sum; }
       for (let i = 0; i < n; i++) { const k = 2 * i + 1; sum += (4 * a / Math.PI) * (Math.sin(k * u) / k); }
@@ -590,8 +675,14 @@
         sP.push(`${i === 0 ? "M" : "L"}${px},${toY(evalP(s.waveform, u, s.harmonics, s.amplitude)).toFixed(1)}`);
       }
       const piT = () => `<text x="${ox + 2}" y="236" class="chart-tick">-π</text><text x="${toX(0) - 4}" y="236" class="chart-tick">0</text><text x="${ox + gw - 14}" y="236" class="chart-tick">+π</text>`;
-      qEl(root, ".fourier-svg").innerHTML = svgAxesGrid(ox, oyT, gw, gh, xMin, xMax, -3, 3, toX, toY, piT) + (s.showTarget ? pth(tP, "var(--sage)", 1.8, ' stroke-dasharray="5 3" opacity=".9"') : "") + (s.showFundamental ? pth(fP, "#6DA6B8", 1.6, ' opacity=".8"') : "") + pth(sP, "var(--accent)", 2.5);
-      qEl(root, ".fe-eq").textContent = s.waveform === "sawtooth" ? `S_${s.harmonics}(x) = -(2A/π) ∑ (-1)^k sin(k·${s.frequency.toFixed(1)}x)/k` : s.waveform === "triangle" ? `S_${s.harmonics}(x) = (8A/π²) ∑ (-1)^m sin((2m+1)·${s.frequency.toFixed(1)}x)/(2m+1)²` : `S_${s.harmonics}(x) = (4A/π) ∑ sin((2m+1)·${s.frequency.toFixed(1)}x)/(2m+1)`;
+      qEl(root, ".fourier-svg").innerHTML = svgAxesGrid(ox, oyT, gw, gh, xMin, xMax, -3, 3, toX, toY, piT) + (s.showTarget ? pth(tP, "var(--sage)", 1.8, ' stroke-dasharray="5 3" opacity=".9"') : "") + (s.showFundamental ? pth(fP, "var(--series-3, #6DA6B8)", 1.6, ' opacity=".8"') : "") + pth(sP, "var(--accent)", 2.5);
+      qEl(root, ".fe-eq").textContent = s.waveform === "sawtooth"
+        ? `S_${s.harmonics}(x) = (2A/π) ∑ (-1)^(k-1) sin(k·${s.frequency.toFixed(1)}x)/k`
+        : s.waveform === "triangle"
+          ? `S_${s.harmonics}(x) = (8A/π²) ∑ (-1)^m sin((2m+1)·${s.frequency.toFixed(1)}x)/(2m+1)²`
+          : s.waveform === "pulse"
+            ? `S_${s.harmonics}(x) = 0.35A + ∑_{k=1}^{${s.harmonics}} (2A/kπ) sin(0.35kπ) cos(k·${s.frequency.toFixed(1)}x − kπ/2)`
+            : `S_${s.harmonics}(x) = (4A/π) ∑ sin((2m+1)·${s.frequency.toFixed(1)}x)/(2m+1)`;
       saveState(s);
     };
     qEl(root, ".fe-wf").onchange = (e) => { s.waveform = e.target.value; draw(); };
@@ -636,7 +727,7 @@
       if (!steps.length || !steps[steps.length - 1].found) steps.push({ lo, mid: -1, hi, found: false, note: `${target} not found.` });
       return steps;
     };
-    const cell = (v, sub, cls = "") => `<div class="algo-cell${cls ? " " + cls : ""}"><div class="algo-val">${v}</div><div class="algo-idx">${sub}</div></div>`;
+    const cell = (v, sub, cls = "") => `<div class="algo-cell${cls ? " " + cls : ""}"><div class="algo-val">${esc(v)}</div><div class="algo-idx">${sub}</div></div>`;
     let steps = compute(), idx = Math.min(Number(state.stepIdx ?? 0), steps.length - 1);
     root.innerHTML = `<div class="widget-controls inline-row">${fld("Target", numIn("bs-target", target))}${stepBtns("bs")}</div><div class="algo-cells bs-cells"></div><div class="algo-trace bs-trace"></div>`;
     const draw = () => {
@@ -692,7 +783,22 @@
     const mode = state.mode === "queue" ? "queue" : "stack", items = Array.isArray(state.items) ? [...state.items] : [10, 25, 40];
     root.innerHTML = `<div class="widget-controls inline-row"><input type="text" class="sq-inp" placeholder="Value" value="55" style="width:90px"/>${btn("primary sq-push", mode === "queue" ? "Enqueue" : "Push")}${btn("sq-pop", mode === "queue" ? "Dequeue" : "Pop")}</div><div class="algo-cells sq-cells"></div><div class="algo-trace sq-trace"></div>`;
     const draw = (msg = "") => { qEl(root, ".sq-cells").innerHTML = items.length ? items.map((v, i) => `<div class="algo-cell ${i === (mode === "queue" ? 0 : items.length - 1) ? "mid" : ""}"><div class="algo-val">${esc(v)}</div><div class="algo-idx">[${i}]</div></div>`).join("") : `<span class="canvas-sub">Empty ${mode}</span>`; qEl(root, ".sq-trace").textContent = msg || `${mode.toUpperCase()} size: ${items.length}`; saveState({ mode, items }); };
-    qEl(root, ".sq-push").onclick = () => { const v = qEl(root, ".sq-inp").value.trim() || String(Math.floor(Math.random() * 90) + 10); if (items.length < 10) items.push(v); draw(`Inserted '${v}'`); };
+    qEl(root, ".sq-push").onclick = () => {
+      const inp = qEl(root, ".sq-inp");
+      const v = inp.value.trim();
+      if (!v) {
+        draw("Enter a value first.");
+        inp.focus();
+        return;
+      }
+      if (items.length >= 10) {
+        draw("Limit reached (10 items max).");
+        return;
+      }
+      items.push(v);
+      inp.value = "";
+      draw(`Inserted '${v}'`);
+    };
     qEl(root, ".sq-pop").onclick = () => { if (!items.length) return draw("Underflow: structure empty."); draw(`Removed '${mode === "queue" ? items.shift() : items.pop()}'`); };
     draw();
   }

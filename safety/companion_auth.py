@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import io
+import ipaddress
 import json
 import os
 import re
@@ -22,8 +23,9 @@ import socket
 import subprocess
 import threading
 import time
-from collections import defaultdict
+from collections import OrderedDict
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 import segno
 
@@ -36,16 +38,66 @@ SESSION_MAX_AGE_SECONDS = 365 * 86400  # 1 year rolling persistence until explic
 _PROXY_HEADER_NAMES = (
     "X-Forwarded-For",
     "X-Forwarded-Host",
+    "X-Forwarded-Proto",
+    "X-Original-Host",
     "X-Real-Ip",
+    "True-Client-Ip",
+    "Via",
+    "X-Cluster-Client-Ip",
     "Forwarded",
     "Tailscale-User-Login",
     "Tailscale-User-Name",
     "Cf-Connecting-Ip",
 )
 
+_TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
+
 
 def _hash_token(token: str) -> str:
     return hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
+
+
+def _normalize_ip(addr: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    clean = str(addr or "").strip().strip("[]")
+    if not clean:
+        return None
+    try:
+        ip = ipaddress.ip_address(clean)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            return ip.ipv4_mapped
+        return ip
+    except ValueError:
+        return None
+
+
+def _is_loopback_addr(addr: str) -> bool:
+    clean = str(addr or "").strip().strip("[]")
+    if not clean:
+        return False
+    if clean.lower() == "localhost":
+        return True
+    ip = _normalize_ip(clean)
+    return bool(ip is not None and ip.is_loopback)
+
+
+def _is_tailscale_cgnat_addr(addr: str) -> bool:
+    ip = _normalize_ip(addr)
+    return bool(isinstance(ip, ipaddress.IPv4Address) and ip in _TAILSCALE_CGNAT)
+
+
+def _has_proxy_header(hdrs: Any) -> bool:
+    if hdrs is None:
+        return False
+    proxy_low = {h.lower() for h in _PROXY_HEADER_NAMES}
+    if hasattr(hdrs, "items"):
+        for k, v in hdrs.items():
+            if str(k).lower() in proxy_low and str(v or "").strip():
+                return True
+        return False
+    for h in _PROXY_HEADER_NAMES:
+        if hdrs.get(h):
+            return True
+    return False
 
 
 def is_direct_loopback_request(req: Any) -> bool:
@@ -54,21 +106,24 @@ def is_direct_loopback_request(req: Any) -> bool:
     or Tailscale Serve headers. Proxied HTTPS traffic arrives on 127.0.0.1 with forwarded headers
     and MUST authenticate with a paired device session.
     """
-    client_ip = str(getattr(req, "remote_addr", "") or "").strip()
-    if client_ip not in ("127.0.0.1", "localhost", "::1"):
-        return False
+    raw_ip = str(getattr(req, "remote_addr", "") or "").strip()
+    if raw_ip.lower() != "localhost":
+        ip = _normalize_ip(raw_ip)
+        if ip is None or str(ip) not in ("127.0.0.1", "::1"):
+            return False
     hdrs = getattr(req, "headers", None)
-    if hdrs is not None:
-        for h in _PROXY_HEADER_NAMES:
-            if hdrs.get(h):
-                return False
+    if _has_proxy_header(hdrs):
+        return False
     return True
 
 
 def is_https_request(req: Any) -> bool:
-    """Detect direct TLS or reverse-proxied Tailscale Serve HTTPS cleanly."""
+    """Detect direct TLS or reverse-proxied Tailscale Serve HTTPS cleanly (trust proxy headers ONLY from loopback or Tailscale CGNAT)."""
     if bool(getattr(req, "is_secure", False)):
         return True
+    client_ip = str(getattr(req, "remote_addr", "") or "").strip()
+    if not (_is_loopback_addr(client_ip) or _is_tailscale_cgnat_addr(client_ip)):
+        return False
     hdrs = getattr(req, "headers", None) or {}
     if str(hdrs.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower() == "https":
         return True
@@ -78,20 +133,104 @@ def is_https_request(req: Any) -> bool:
 
 
 def get_effective_client_ip(req: Any) -> str:
-    """Extract client IP for failed-attempt rate limiting (handles proxied Tailscale Serve)."""
+    """Extract client IP for failed-attempt rate limiting (trust rightmost non-loopback XFF hop ONLY from loopback proxy)."""
+    client_ip = str(getattr(req, "remote_addr", "") or "").strip()
+    if _is_loopback_addr(client_ip):
+        hdrs = getattr(req, "headers", None) or {}
+        xff_raw = str(hdrs.get("X-Forwarded-For") or "").strip()
+        if xff_raw:
+            hops = [h.strip() for h in xff_raw.split(",") if h.strip()]
+            for hop in reversed(hops):
+                ip = _normalize_ip(hop)
+                if ip is not None and not ip.is_loopback:
+                    return str(ip)
+            if hops:
+                return hops[-1]
+        ts_user = str(hdrs.get("Tailscale-User-Login") or "").strip()
+        if ts_user:
+            return f"ts:{ts_user}"
+    return client_ip or "unknown"
+
+
+def _parse_host_header(raw_host: str) -> tuple[str, int | None] | None:
+    s = str(raw_host or "").strip()
+    if not s or any(ch in s for ch in ("/", "\\", "@", " ", "\r", "\n", "\t")):
+        return None
+    try:
+        parsed = urlparse(f"http://{s}")
+        if not parsed.hostname or parsed.path or parsed.query or parsed.fragment:
+            return None
+        port = parsed.port
+        if port is not None and not (1 <= int(port) <= 65535):
+            return None
+        return parsed.hostname.lower(), port
+    except ValueError:
+        return None
+
+
+def is_valid_loopback_host(req: Any) -> bool:
+    """DNS-rebinding guard: validate Host header resolves strictly to loopback (127.0.0.1, localhost, [::1])."""
     hdrs = getattr(req, "headers", None) or {}
-    xff = str(hdrs.get("X-Forwarded-For") or "").split(",")[0].strip()
-    if xff:
-        return xff
-    ts_user = str(hdrs.get("Tailscale-User-Login") or "").strip()
-    if ts_user:
-        return f"ts:{ts_user}"
-    return str(getattr(req, "remote_addr", "") or "unknown").strip() or "unknown"
+    raw_host = str(hdrs.get("Host") or getattr(req, "host", "") or "").strip()
+    parsed = _parse_host_header(raw_host)
+    if parsed is None:
+        return False
+    hostname, _ = parsed
+    if hostname == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def is_same_origin_request(req: Any) -> bool:
+    """CSRF guard checking Origin/Referer matches request Host (returns True when neither header is sent)."""
+    hdrs = getattr(req, "headers", None) or {}
+    raw_origin = str(hdrs.get("Origin") or "").strip()
+    raw_ref = str(hdrs.get("Referer") or "").strip()
+    source = raw_origin or raw_ref
+    if not source:
+        return True
+    if source.lower() == "null":
+        return False
+    try:
+        sp = urlparse(source)
+        if sp.scheme.lower() not in ("http", "https") or not sp.hostname:
+            return False
+        s_host = sp.hostname.lower()
+        s_port = sp.port or (443 if sp.scheme.lower() == "https" else 80)
+    except ValueError:
+        return False
+    req_host_raw = str(hdrs.get("Host") or getattr(req, "host", "") or "").strip()
+    hp = _parse_host_header(req_host_raw)
+    if hp is None:
+        return False
+    r_host, r_port = hp
+    eff_r_port = r_port or (443 if is_https_request(req) else 80)
+    if s_host == r_host and s_port == eff_r_port:
+        return True
+    return False
 
 
 def _is_loopback_url(url: str) -> bool:
-    u = str(url or "").lower()
-    return any(h in u for h in ("127.0.0.1", "localhost", "[::1]", "0.0.0.0"))
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urlparse(raw if "://" in raw else f"http://{raw}")
+        host = (parsed.hostname or "").strip().lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_loopback or ip.is_unspecified
+    except ValueError:
+        return False
 
 
 def detect_lan_ipv4() -> str:
@@ -222,7 +361,7 @@ def detect_tailscale_companion_info(port: int = 5050) -> dict[str, Any]:
                     creationflags=flags,
                 )
                 txt = rs2.stdout.strip() if rs2.returncode == 0 else ""
-            if txt and (f":{port}" in txt or f"localhost:{port}" in txt or f"127.0.0.1:{port}" in txt):
+            if txt and re.search(rf"(?:^|[\s:/\"']){int(port)}(?:$|[\s/\"',}}\]])", txt):
                 info["serve_active"] = True
     except Exception:
         pass
@@ -258,8 +397,8 @@ def resolve_companion_endpoints(
         preferred_url = lan_url
         active_transport = "lan"
         network_note = (
-            f"Phone Hotspot or Home Wi-Fi ({lan_url}). Both phone and laptop must be on the same network; "
-            f"if your hotspot IP changes later, scan once again — or run `{ts['serve_command']}` for one permanent anywhere URL."
+            f"Phone Hotspot or Home Wi-Fi ({lan_url}) — unencrypted HTTP on local LAN; prefer Tailscale Serve HTTPS for sensitive sessions. "
+            f"Both phone and laptop must be on the same network; if your hotspot IP changes later, scan once again — or run `{ts['serve_command']}` for one permanent anywhere URL."
         )
     elif ts.get("online") and not serve_active:
         preferred_url = ""
@@ -287,6 +426,7 @@ def resolve_companion_endpoints(
         "tailscale_url": ts_url,
         "preferred_base_url": preferred_url,
         "active_transport": active_transport,
+        "is_plaintext_lan": bool(preferred_url.lower().startswith("http://")),
         "network_note": network_note,
     }
 
@@ -303,11 +443,36 @@ def _parse_windows_profile_firewall(profile_output: str) -> tuple[str, bool, boo
     return prof, fw_on, block_in
 
 
+def _localport_matches(localport_spec: str, target_port: int) -> bool:
+    spec = str(localport_spec or "").strip().lower()
+    if not spec:
+        return False
+    for token in (t.strip() for t in spec.split(",") if t.strip()):
+        if token == "any":
+            return True
+        if "-" in token:
+            parts = token.split("-", 1)
+            try:
+                lo, hi = int(parts[0].strip()), int(parts[1].strip())
+                if lo <= target_port <= hi:
+                    return True
+            except ValueError:
+                continue
+        else:
+            try:
+                if int(token) == target_port:
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
 def _rules_allow_port_or_python(rules_output: str, port: int, profile: str, exe_path: str = "") -> bool:
-    """Inspect `netsh advfirewall firewall show rule name=all dir=in` output for matching Allow rules."""
-    target_port = str(int(port))
+    """Inspect `netsh advfirewall firewall show rule name=all dir=in` output for Block overrides and exact Allow rules."""
+    target_port = int(port)
     prof_low = profile.lower()
     exe_low = str(exe_path or "").lower()
+    matched_allow = False
     for block in re.split(r"(?:\r?\n){2,}", str(rules_output or "")):
         if "Rule Name:" not in block:
             continue
@@ -316,25 +481,28 @@ def _rules_allow_port_or_python(rules_output: str, port: int, profile: str, exe_
             continue
         if not re.search(r"direction:\s*in", low):
             continue
-        if not re.search(r"action:\s*allow", low):
-            continue
         pm = re.search(r"profiles:\s*([^\r\n]+)", low)
         if pm and prof_low != "unknown":
             pvals = pm.group(1)
             if "any" not in pvals and prof_low not in pvals:
                 continue
-        port_match = re.search(rf"localport:\s*[^\r\n]*\b{re.escape(target_port)}\b", low)
-        if port_match:
-            proto_m = re.search(r"protocol:\s*([^\r\n]+)", low)
-            if not proto_m or any(x in proto_m.group(1) for x in ("tcp", "any")):
-                return True
-        if exe_low:
-            prog_m = re.search(r"program:\s*([^\r\n]+)", low)
-            if prog_m and exe_low in prog_m.group(1).strip():
-                return True
-    return False
+        proto_m = re.search(r"protocol:\s*([^\r\n]+)", low)
+        if proto_m and not any(x in proto_m.group(1) for x in ("tcp", "any")):
+            continue
+        port_m = re.search(r"localport:\s*([^\r\n]+)", low)
+        prog_m = re.search(r"program:\s*([^\r\n]+)", low)
+        matches_port = bool(port_m and _localport_matches(port_m.group(1), target_port))
+        matches_prog = bool(exe_low and prog_m and exe_low == prog_m.group(1).strip())
+        if not (matches_port or matches_prog):
+            continue
+        if re.search(r"action:\s*block", low):
+            return False
+        if re.search(r"action:\s*allow", low):
+            matched_allow = True
+    return matched_allow
 
 
+_FW_LOCK = threading.Lock()
 _FW_CACHE: dict[str, Any] = {"ts": 0.0, "port": 0, "data": None}
 
 
@@ -356,7 +524,10 @@ def check_companion_firewall_and_binding(
     """
     import sys
 
-    fix_cmd = f'netsh advfirewall firewall add rule name="ARIA Mobile Companion {int(port)}" dir=in action=allow protocol=TCP localport={int(port)}'
+    fix_cmd = (
+        f'netsh advfirewall firewall add rule name="ARIA Mobile Companion {int(port)}" '
+        f'dir=in action=allow protocol=TCP localport={int(port)} profile=private,public remoteip=localsubnet'
+    )
     listener_matches = str(listener_host) == str(expected_host)
 
     if not remote_enabled:
@@ -393,15 +564,16 @@ def check_companion_firewall_and_binding(
     prof = "Unknown"
     fw_on = False
     block_in = False
-    port_allowed = True
+    port_allowed = False
+    check_failed = False
 
     if os.name == "nt" or netsh_runner is not None:
         now = time.time()
-        cached = (
-            _FW_CACHE.get("data")
-            if (not force_refresh and netsh_runner is None and _FW_CACHE.get("port") == int(port) and (now - float(_FW_CACHE.get("ts", 0.0))) < 5.0)
-            else None
-        )
+        cached = None
+        if not force_refresh and netsh_runner is None:
+            with _FW_LOCK:
+                if _FW_CACHE.get("port") == int(port) and (now - float(_FW_CACHE.get("ts", 0.0))) < 5.0:
+                    cached = _FW_CACHE.get("data")
         if cached is not None:
             prof, fw_on, block_in, port_allowed = cached
         else:
@@ -409,20 +581,30 @@ def check_companion_firewall_and_binding(
                 def _default_run(args: list[str]) -> str:
                     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
                     r = subprocess.run(args, capture_output=True, text=True, timeout=2.5, creationflags=flags)
-                    return r.stdout if r.returncode == 0 else ""
+                    if r.returncode != 0:
+                        raise RuntimeError(f"netsh exited with code {r.returncode}")
+                    return r.stdout or ""
 
                 runner = netsh_runner or _default_run
                 prof_out = runner(["netsh", "advfirewall", "show", "currentprofile"])
+                if not str(prof_out or "").strip():
+                    raise RuntimeError("Empty netsh profile output")
                 prof, fw_on, block_in = _parse_windows_profile_firewall(prof_out)
+                if prof == "Unknown" and "state" not in str(prof_out).lower():
+                    raise RuntimeError("Unrecognized netsh profile output")
                 if fw_on and block_in:
                     rules_out = runner(["netsh", "advfirewall", "firewall", "show", "rule", "name=all", "dir=in"])
                     port_allowed = _rules_allow_port_or_python(rules_out, int(port), prof, sys.executable)
                 else:
                     port_allowed = True
                 if netsh_runner is None:
-                    _FW_CACHE.update({"ts": now, "port": int(port), "data": (prof, fw_on, block_in, port_allowed)})
+                    with _FW_LOCK:
+                        _FW_CACHE.update({"ts": now, "port": int(port), "data": (prof, fw_on, block_in, port_allowed)})
             except Exception:
-                pass
+                check_failed = True
+                port_allowed = False
+    else:
+        port_allowed = True
 
     if not listener_matches:
         return {
@@ -434,6 +616,19 @@ def check_companion_firewall_and_binding(
             "firewall_active": fw_on,
             "port_allowed": port_allowed,
             "summary": f"Server listener is on {listener_host}:{int(port)} instead of {expected_host}:{int(port)}. Rebinding...",
+            "fix_command": fix_cmd,
+        }
+
+    if check_failed:
+        return {
+            "status": "unknown",
+            "listener_host": listener_host,
+            "expected_host": expected_host,
+            "listener_matches": True,
+            "network_profile": prof,
+            "firewall_active": fw_on,
+            "port_allowed": False,
+            "summary": f"Unable to verify Windows Firewall rules for TCP port {int(port)} (failing closed).",
             "fix_command": fix_cmd,
         }
 
@@ -472,24 +667,45 @@ def check_companion_firewall_and_binding(
 class CompanionAuthManager:
     """Manages single-use pairing codes and persistent DPAPI+HMAC paired device sessions."""
 
+    _MAX_FAILURE_KEYS = 4096
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._challenges: dict[str, dict[str, Any]] = {}
-        self._failures: dict[str, list[float]] = defaultdict(list)
+        self._failures: OrderedDict[str, list[float]] = OrderedDict()
+
+    def _prune_failures_locked(self, now: float, window_s: float) -> None:
+        for k in list(self._failures.keys()):
+            hist = [ts for ts in self._failures[k] if (now - ts) < window_s]
+            if hist:
+                self._failures[k] = hist
+            else:
+                self._failures.pop(k, None)
+        while len(self._failures) > self._MAX_FAILURE_KEYS:
+            self._failures.popitem(last=False)
 
     def _check_rate_limit(self, client_key: str, *, limit: int = 12, window_s: float = 60.0) -> bool:
         now = time.time()
         with self._lock:
-            hist = [ts for ts in self._failures[client_key] if (now - ts) < window_s]
-            self._failures[client_key] = hist
+            if len(self._failures) >= self._MAX_FAILURE_KEYS // 2:
+                self._prune_failures_locked(now, window_s)
+            hist = [ts for ts in self._failures.get(client_key, []) if (now - ts) < window_s]
+            if hist:
+                self._failures[client_key] = hist
+                self._failures.move_to_end(client_key)
+            else:
+                self._failures.pop(client_key, None)
             return len(hist) < limit
 
     def _record_failure(self, client_key: str) -> None:
         now = time.time()
         with self._lock:
-            hist = [ts for ts in self._failures[client_key] if (now - ts) < 60.0]
+            hist = [ts for ts in self._failures.get(client_key, []) if (now - ts) < 60.0]
             hist.append(now)
             self._failures[client_key] = hist
+            self._failures.move_to_end(client_key)
+            if len(self._failures) > self._MAX_FAILURE_KEYS:
+                self._prune_failures_locked(now, 60.0)
 
     @staticmethod
     def get_signing_key(db_obj: Any) -> str:
@@ -520,18 +736,45 @@ class CompanionAuthManager:
         *,
         device_label: str = "Mobile Companion",
         ttl_s: int = 300,
+        port: int | None = None,
     ) -> dict[str, Any]:
         """Generate a short single-use pairing code and scannable one-tap `/pair?code=` QR URL."""
         alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
         code = "".join(secrets.choice(alphabet) for _ in range(8))
         now = time.time()
-        clean_base = str(base_url or "").strip().rstrip("/")
+        clean_base = re.sub(r"[\x00-\x1f]+", "", str(base_url or "")).strip().rstrip("/")
+        if clean_base:
+            low_base = clean_base.lower()
+            if "://" in clean_base:
+                parsed_base = urlparse(clean_base)
+                if parsed_base.scheme.lower() not in ("http", "https") or not parsed_base.hostname:
+                    raise ValueError(f"Unsupported pairing base_url scheme: {parsed_base.scheme!r}")
+                if parsed_base.username or parsed_base.password:
+                    raise ValueError("Pairing base_url must not contain embedded credentials.")
+            elif any(low_base.startswith(bad) for bad in ("javascript:", "data:", "vbscript:", "file:", "ftp:", "smb:", "blob:", "ms-msdt:", "search-ms:")):
+                raise ValueError(f"Blocked unsafe pairing base_url scheme: '{clean_base[:64]}'")
+            elif re.match(r"^[a-z][a-z0-9+.\-]*:(?!\d+(?:$|/))", low_base):
+                raise ValueError(f"Unsupported pairing base_url scheme in '{clean_base[:64]}'")
+            else:
+                clean_base = f"http://{clean_base}"
+        eff_port = int(port or 0)
+        if not eff_port and clean_base:
+            try:
+                eff_port = int(urlparse(clean_base).port or 0)
+            except Exception:
+                eff_port = 0
+        if not eff_port:
+            try:
+                from config import SERVER_PORT
+                eff_port = int(SERVER_PORT or 5050)
+            except Exception:
+                eff_port = 5050
         if not clean_base or _is_loopback_url(clean_base):
             lan_ip = detect_lan_ipv4()
             if lan_ip:
-                clean_base = f"http://{lan_ip}:5050"
+                clean_base = f"http://{lan_ip}:{eff_port}"
             elif not clean_base:
-                clean_base = "http://127.0.0.1:5050"
+                clean_base = f"http://127.0.0.1:{eff_port}"
 
         pair_url = f"{clean_base}/pair?code={code}"
         rec = {
@@ -541,6 +784,7 @@ class CompanionAuthManager:
             "expires_at": now + max(60, min(int(ttl_s), 900)),
             "used": False,
             "base_url": clean_base,
+            "is_plaintext_lan": bool(clean_base.lower().startswith("http://")),
             "reachable": not _is_loopback_url(clean_base),
             "pair_url": pair_url,
             "qr_svg": generate_pairing_qr_svg(pair_url),
@@ -613,10 +857,21 @@ class CompanionAuthManager:
             "cookie_token": cookie_token,
         }, 200
 
-    def _verify_credential(self, candidate: str, db_obj: Any) -> dict[str, Any] | None:
+    @staticmethod
+    def _is_device_expired(dev: dict[str, Any]) -> bool:
+        now = time.time()
+        exp = float(dev.get("expires_at") or 0.0)
+        if exp > 0.0:
+            return now > exp
+        created = float(dev.get("created_at") or 0.0)
+        if created > 0.0:
+            return now > (created + SESSION_MAX_AGE_SECONDS)
+        return False
+
+    def _verify_credential(self, candidate: str, db_obj: Any, *, require_signature: bool = False) -> dict[str, Any] | None:
         """
         Verify signed cookie (`<raw_token>.<mac>`) or Bearer/legacy token without IP binding.
-        Returns device/auth metadata dict if valid, else None.
+        Session cookies MUST carry an HMAC signature (`require_signature=True`).
         """
         val = str(candidate or "").strip()
         if not val:
@@ -627,7 +882,11 @@ class CompanionAuthManager:
             if not raw_token or not sig:
                 return None
             dev = db_obj.verify_paired_device_token(_hash_token(raw_token))
-            if dev is not None and self._verify_cookie_signature(dev["id"], raw_token, sig, db_obj):
+            if (
+                dev is not None
+                and not self._is_device_expired(dev)
+                and self._verify_cookie_signature(dev["id"], raw_token, sig, db_obj)
+            ):
                 return {
                     "auth": "paired_device",
                     "device": dev,
@@ -635,8 +894,11 @@ class CompanionAuthManager:
                 }
             return None
 
+        if require_signature:
+            return None
+
         dev = db_obj.verify_paired_device_token(_hash_token(val))
-        if dev is not None:
+        if dev is not None and not self._is_device_expired(dev):
             return {
                 "auth": "paired_device",
                 "device": dev,
@@ -667,21 +929,18 @@ class CompanionAuthManager:
 
         hdrs = getattr(req, "headers", None) or {}
         cookies = getattr(req, "cookies", None) or {}
-        args = getattr(req, "args", None) or {}
 
         auth_hdr = str(hdrs.get("Authorization") or "")
-        bearer_tok = auth_hdr[7:].strip() if auth_hdr.startswith("Bearer ") else ""
+        bearer_tok = auth_hdr[7:].strip() if auth_hdr[:7].lower() == "bearer " else ""
         cookie_tok = str(cookies.get(SESSION_COOKIE_NAME) or "").strip()
-        query_tok = str(args.get("token") or "").strip()
 
-        # Check cookie & header safely without letting stale client localStorage block a valid HttpOnly cookie.
+        # Check cookie & Bearer header safely without letting stale client localStorage block a valid HttpOnly cookie.
+        # Query-string ?token= auth is intentionally disallowed to prevent leakage in logs/Referers.
         candidates: list[tuple[str, str]] = []
         if cookie_tok:
             candidates.append(("cookie", cookie_tok))
         if bearer_tok:
             candidates.append(("bearer", bearer_tok))
-        if query_tok:
-            candidates.append(("query", query_tok))
 
         if not candidates:
             if record_failure:
@@ -689,7 +948,7 @@ class CompanionAuthManager:
             return False, {"error": "Unauthorized: paired device session required."}, 401
 
         for via, cand in candidates:
-            verified = self._verify_credential(cand, db_obj)
+            verified = self._verify_credential(cand, db_obj, require_signature=(via == "cookie"))
             if verified is not None:
                 return True, {**verified, "via": via}, 200
 
@@ -700,6 +959,17 @@ class CompanionAuthManager:
         except Exception:
             pass
         return False, {"error": "Unauthorized: invalid or revoked device session."}, 401
+
+    @staticmethod
+    def revoke_legacy_token(db_obj: Any) -> bool:
+        try:
+            old = db_obj.get_secret("remote_token", "")
+            deleted = bool(db_obj.delete_secret("remote_token"))
+            if old:
+                unregister_runtime_secret(old)
+            return deleted
+        except Exception:
+            return False
 
     @staticmethod
     def revoke_device(device_id: str, db_obj: Any) -> bool:
@@ -713,6 +983,7 @@ class CompanionAuthManager:
         tokens = db_obj.revoke_all_paired_devices()
         for tok in tokens:
             unregister_runtime_secret(tok)
+        CompanionAuthManager.revoke_legacy_token(db_obj)
         return len(tokens)
 
 
@@ -745,14 +1016,31 @@ def capture_remote_screen_peek_jpeg(max_width: int = 960, quality: int = 72) -> 
     """
     from PIL import Image, ImageGrab
 
-    img = ImageGrab.grab(all_screens=False)
-    w, h = img.size
-    if w > max_width and max_width > 120:
-        nh = max(1, int(h * (max_width / float(w))))
-        img = img.resize((max_width, nh), Image.Resampling.LANCZOS)
-    buf = io.BytesIO()
-    img.convert("RGB").save(buf, format="JPEG", quality=quality, optimize=True)
-    return buf.getvalue()
+    raw_img = None
+    resized_img = None
+    rgb_img = None
+    try:
+        raw_img = ImageGrab.grab(all_screens=False)
+        img = raw_img
+        w, h = img.size
+        if w > max_width and max_width > 120:
+            nh = max(1, int(h * (max_width / float(w))))
+            resized_img = img.resize((max_width, nh), Image.Resampling.LANCZOS)
+            img = resized_img
+        rgb_img = img.convert("RGB")
+        buf = io.BytesIO()
+        rgb_img.save(buf, format="JPEG", quality=quality, optimize=True)
+        return buf.getvalue()
+    except OSError as e:
+        logger.warning(f"Remote screen peek capture failed: {e}", "COMPANION")
+        raise RuntimeError(f"Screen capture unavailable: {e}") from e
+    finally:
+        for obj in (rgb_img, resized_img, raw_img):
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:
+                    pass
 
 
 companion_auth = CompanionAuthManager()

@@ -191,22 +191,31 @@ def decompose_compound_command(
                 max_tokens=450,
                 json_schema=TASK_GRAPH_JSON_SCHEMA,
             )
-            if getattr(g_res, "success", False) and (g_res.text or "").strip().startswith("{"):
-                parsed = json.loads(g_res.text)
+            if getattr(g_res, "success", False) and (g_res.text or "").strip():
+                from models.base_client import parse_llm_json_response
+                jr = parse_llm_json_response(g_res)
+                parsed = jr.parsed if jr.success and isinstance(jr.parsed, dict) else None
                 sgs = parsed.get("subgoals") if isinstance(parsed, dict) else None
                 if isinstance(sgs, list) and len(sgs) >= 2:
                     out: list[SubGoal] = []
                     prev_id = ""
+                    seen_ids: set[str] = set()
                     for idx, item in enumerate(sgs[:6], 1):
+                        if not isinstance(item, dict):
+                            continue
                         raw_sid = str(item.get("id") or f"sg_{idx}").strip()
                         sid = raw_sid if re.fullmatch(r"[A-Za-z0-9_-]{1,24}", raw_sid) else f"sg_{idx}"
+                        if sid in seen_ids:
+                            sid = f"sg_{idx}"
+                        seen_ids.add(sid)
                         dom = str(item.get("domain") or "general")
                         if dom not in _DOMAIN_TOOL_SLICES:
                             dom = "general"
-                        deps = list(item.get("depends_on") or ([prev_id] if prev_id else []))
+                        raw_deps = item.get("depends_on")
+                        deps = [str(d).strip() for d in raw_deps if str(d).strip()] if isinstance(raw_deps, list) else ([prev_id] if prev_id else [])
                         out.append(SubGoal(
                             id=sid,
-                            index=idx,
+                            index=len(out) + 1,
                             title=str(item.get("title") or f"Step {idx}")[:72],
                             objective=str(item.get("objective") or raw)[:400],
                             domain=dom,
@@ -214,7 +223,30 @@ def decompose_compound_command(
                             depends_on=deps,
                         ))
                         prev_id = sid
-                    return out
+                    if len(out) >= 2:
+                        valid_ids = {sg.id for sg in out}
+                        # Validate depends_on existence and strip dangling/self refs
+                        for sg in out:
+                            sg.depends_on = [d for d in dict.fromkeys(sg.depends_on) if d in valid_ids and d != sg.id]
+                        # Cycle detection via Kahn's algorithm; fall back to linear chain if cyclic
+                        indeg = {sg.id: len(sg.depends_on) for sg in out}
+                        adj: dict[str, list[str]] = {sg.id: [] for sg in out}
+                        for sg in out:
+                            for d in sg.depends_on:
+                                adj[d].append(sg.id)
+                        q_kahn = [sid_k for sid_k, deg in indeg.items() if deg == 0]
+                        visited = 0
+                        while q_kahn:
+                            cur = q_kahn.pop(0)
+                            visited += 1
+                            for nxt in adj.get(cur, ()):
+                                indeg[nxt] -= 1
+                                if indeg[nxt] == 0:
+                                    q_kahn.append(nxt)
+                        if visited != len(out):
+                            for idx_sg, sg in enumerate(out):
+                                sg.depends_on = [out[idx_sg - 1].id] if idx_sg > 0 else []
+                        return out
         except Exception:
             pass
 

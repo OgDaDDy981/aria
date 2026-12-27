@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from config import PROJECT_DIR
 from core.hardware import hardware_monitor
 from tools.registry import ToolResult
 
@@ -46,11 +47,13 @@ class SystemInfoTool:
             else:
                 lines.append(f"GPU: {g.get('name', 'Standard Display')}")
         if info_type in ("disk", "storage", "all"):
-            lines.append(f"Disk (C:): {live['disk_free_gb']:.2f} GB free / {live['disk_total_gb']:.2f} GB total")
+            drive_label = str(PROJECT_DIR.drive or PROJECT_DIR.anchor or "Disk").rstrip("\\/")
+            lines.append(f"Disk ({drive_label}): {live['disk_free_gb']:.2f} GB free / {live['disk_total_gb']:.2f} GB total")
             if storage:
                 lines.append(f"ARIA Footprint: code {storage['app_code_mb']} MB | .venv {storage['venv_mb']} MB | logs {storage['logs_mb']} MB | Ollama models {storage['ollama_models_gb']} GB")
         if info_type in ("capabilities", "all"):
-            power = f"Battery ({live['battery_percent']}%)" if live.get("on_battery") else "AC Power"
+            batt_pct = live.get("battery_percent")
+            power = f"Battery ({batt_pct}%)" if live.get("on_battery") and batt_pct is not None else ("Battery" if live.get("on_battery") else "AC Power")
             lines.append(f"Power: {power} | OS: {static['os']} ({static['os_version']})")
             lines.append(f"Toolchain: gcc={'yes' if static['compilers']['gcc'] else 'no'}, Word={'yes' if static['office']['word'] else 'no'}, WebView2={static['webview2_version'] or 'missing'}")
 

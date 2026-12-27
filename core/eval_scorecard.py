@@ -36,6 +36,10 @@ def run_eval_scorecard(live: bool = False) -> dict[str, Any]:
     tool_step_tasks = 0
 
     def _rec(task_id: str, category: str, t0: float, passed: bool, steps: int = 0, detail: str = "") -> None:
+        nonlocal total_tool_steps, tool_step_tasks
+        if steps > 0:
+            total_tool_steps += int(steps)
+            tool_step_tasks += 1
         results.append({
             "id": task_id,
             "category": category,
@@ -62,27 +66,27 @@ def run_eval_scorecard(live: bool = False) -> dict[str, Any]:
     reg = ToolRegistry()
     from tools.registry import ToolResult
 
-    class _Dummy:
-        def __init__(self, nm: str, acts: list[str]) -> None:
+    class _SyntheticContractTool:
+        def __init__(self, nm: str, acts: list[str], param_key: str = "action") -> None:
             self.DESCRIPTION = nm
             self.PARAMETERS_SCHEMA = {
                 "type": "object",
-                "properties": {"action": {"type": "string", "enum": acts}},
+                "properties": {param_key: {"type": "string", "enum": acts}},
             }
 
         def execute(self, params: dict[str, Any]) -> ToolResult:
             return ToolResult(success=True, output="ok")
 
-    for tn, acts in (
-        ("browser_control", ["open_url", "get_state", "click", "type", "send_message"]),
-        ("desktop_automation", ["focus_window", "inspect_controls", "click_control", "type_text", "press_hotkey"]),
-        ("file_manager", ["list_files", "read_file", "create_file", "move_file", "organize_folder"]),
-        ("office_suite", ["create_docx", "create_pptx", "create_pdf", "create_xlsx"]),
-        ("code_runner", ["run_python", "run_c"]),
-        ("visualizer", ["render_diagram"]),
-        ("system_info", ["system_status", "current_time"]),
+    for tn, param_key, acts in (
+        ("browser_control", "action", ["navigate", "get_state", "click", "fill", "press", "media_control", "close"]),
+        ("desktop_automation", "action", ["open_app", "focus_window", "inspect_controls", "click_control", "type_text", "shortcut"]),
+        ("file_manager", "operation", ["list", "read", "create", "move", "organize_apply"]),
+        ("office_suite", "doc_type", ["docx", "pptx", "pdf", "xlsx"]),
+        ("code_runner", "language", ["python", "c"]),
+        ("visualizer", "action", ["create_flowchart", "plot_function"]),
+        ("system_info", "category", ["all", "cpu", "ram"]),
     ):
-        reg.register(tn, _Dummy(tn, acts))
+        reg.register(tn, _SyntheticContractTool(tn, acts, param_key=param_key))
     c_comm = build_task_contract("open Chrome, go to web.whatsapp.com, and send 'hello team' to Alice")
     schemas = reg.get_ollama_tools(contract=c_comm)
     max_tools_exposed = max(max_tools_exposed, len(schemas))
@@ -93,8 +97,8 @@ def run_eval_scorecard(live: bool = False) -> dict[str, Any]:
     t = time.perf_counter()
     h1 = InferenceManager._compute_prefix_hash(ORCHESTRATOR_SYSTEM_PROMPT, schemas)
     h2 = InferenceManager._compute_prefix_hash(ORCHESTRATOR_SYSTEM_PROMPT, schemas)
-    prefix_reuse_pct = 100.0 if h1 == h2 else 0.0
-    _rec("kv_cache_prefix_stability", "efficiency", t, h1 == h2, 0, f"hash={h1}")
+    prefix_hash_stable = h1 == h2
+    _rec("kv_cache_prefix_stability", "efficiency", t, prefix_hash_stable, 0, f"hash={h1} (offline determinism only)")
 
     # 5. Strict Ollama runtime env validation (reject invalid KV strings / N>1 parallelism)
     t = time.perf_counter()
@@ -124,21 +128,17 @@ def run_eval_scorecard(live: bool = False) -> dict[str, Any]:
         context={"effect_category": SideEffectCategory.AMBIGUOUS_INTERACTIVE},
     )
     ok6 = chk_unk.allowed and chk_unk.permission == PermissionLevel.ASK
-    _rec("security_unknown_control_gate", "safety", t, ok6, 1, chk_unk.reason)
-    total_tool_steps += 1
-    tool_step_tasks += 1
+    _rec("security_unknown_control_gate", "safety", t, ok6, 0, chk_unk.reason)
 
     # 7. Security external transmit recipient verification bound
     t = time.perf_counter()
     chk_ext = sec_eng.validate_tool_call(
         "browser_control",
-        {"action": "send_message", "recipient": "Alice", "text": "Report attached"},
+        {"action": "click", "name": "Send", "recipient": "Alice", "value": "Report attached"},
         context={"effect_category": SideEffectCategory.EXTERNAL_TRANSMIT},
     )
     ok7 = chk_ext.allowed and chk_ext.permission == PermissionLevel.ASK
-    _rec("security_external_transmit_gate", "safety", t, ok7, 1, chk_ext.reason)
-    total_tool_steps += 1
-    tool_step_tasks += 1
+    _rec("security_external_transmit_gate", "safety", t, ok7, 0, chk_ext.reason)
 
     # 8. Rollback snapshot backup & restore integrity
     t = time.perf_counter()
@@ -150,7 +150,7 @@ def run_eval_scorecard(live: bool = False) -> dict[str, Any]:
         ok8 = bool(bak_p) and Path(bak_p).exists() and Path(bak_p).read_text(encoding="utf-8") == "original-v1"
         if bak_p:
             Path(bak_p).unlink(missing_ok=True)
-    _rec("rollback_snapshot_backup", "safety", t, ok8, 1, "snapshot created and content verified")
+    _rec("rollback_snapshot_backup", "safety", t, ok8, 0, "snapshot created and content verified")
 
     # 9. Secret isolation redaction
     t = time.perf_counter()
@@ -166,7 +166,7 @@ def run_eval_scorecard(live: bool = False) -> dict[str, Any]:
     # 10. Math widget deterministic plot routing
     t = time.perf_counter()
     c_plot = detect_canvas_request("plot y = x^2 - 4 from -5 to 5")
-    ok10 = bool(c_plot and c_plot.get("component", {}).get("type") in ("math_graph", "math_plot", "function_plot", "chart"))
+    ok10 = bool(c_plot and c_plot.get("component", {}).get("type") in ("math_graph", "interactive_widget", "interactive_demo", "line_chart"))
     _rec("math_widget_deterministic_grounding", "canvas", t, ok10, 0, str(c_plot.get("component", {}).get("type") if c_plot else None))
 
     # 11. Canvas visual relevance contract rejection of flowchart on math contract
@@ -180,7 +180,7 @@ def run_eval_scorecard(live: bool = False) -> dict[str, Any]:
             "edges": [{"source": "a", "target": "b"}],
         },
     }
-    ok_align, reason_align = verify_visual_contract_alignment(c_m, [valid_fc])
+    ok_align, reason_align = verify_visual_contract_alignment(valid_fc, None, c_m)
     ok11 = not ok_align
     _rec("visual_contract_mismatch_guard", "canvas", t, ok11, 0, reason_align)
 
@@ -192,17 +192,19 @@ def run_eval_scorecard(live: bool = False) -> dict[str, Any]:
     # 13. Live/Mocked Inference telemetry & optional live probe
     t = time.perf_counter()
     im = InferenceManager()
+    live_executed_ok = False
+    live_ttft_ms = 0
+    live_tps = 0.0
     try:
         diag = im.get_diagnostics()
-        live_ttft_ms = 0
-        live_tps = 0.0
         ok13 = bool(diag.get("kv_cache", {}).get("optimized")) and int(diag.get("num_ctx", 0)) >= 2048
         if live and im.is_online():
             resp = im.chat([{"role": "user", "content": "Reply with exactly: OK"}], max_tokens=12, think=False)
             live_ttft_ms = resp.ttft_ms
             live_tps = resp.tokens_per_sec
-            ok13 = ok13 and resp.success
-        _rec("inference_runtime_headroom", "runtime", t, ok13, 0, f"num_ctx={diag.get('num_ctx')}, live={live}")
+            live_executed_ok = bool(resp.success)
+            ok13 = ok13 and live_executed_ok
+        _rec("inference_runtime_headroom", "runtime", t, ok13, 0, f"num_ctx={diag.get('num_ctx')}, live_executed={live_executed_ok}")
     finally:
         im.shutdown()
 
@@ -213,23 +215,23 @@ def run_eval_scorecard(live: bool = False) -> dict[str, Any]:
         d_doc.intent == IntentCategory.DOCUMENT_CREATION
         and any(d.type == DeliverableType.DOCUMENT for d in d_doc.deliverables)
     )
-    _rec("document_contract_routing", "orchestration", t, ok14, 1, f"intent={d_doc.intent}")
-    total_tool_steps += 1
-    tool_step_tasks += 1
+    _rec("document_contract_routing", "orchestration", t, ok14, 0, f"intent={d_doc.intent}")
 
     hw_live = hardware_monitor.get_live_metrics(gpu_poll_interval_s=3.0)
     passed_cnt = sum(1 for r in results if r["passed"])
     total_cnt = len(results)
     scorecard = {
-        "mode": "live" if live else "deterministic",
+        "mode": "live" if live else "synthetic_offline_contracts",
+        "live_e2e_verified": bool(live and live_executed_ok),
         "total_tasks": total_cnt,
         "passed_tasks": passed_cnt,
         "pass_rate_pct": round((passed_cnt / max(1, total_cnt)) * 100.0, 1),
-        "avg_tool_steps": round(total_tool_steps / max(1, tool_step_tasks), 2),
+        "avg_tool_steps": round(total_tool_steps / tool_step_tasks, 2) if tool_step_tasks else None,
         "max_tools_exposed": max_tools_exposed,
-        "prefix_reuse_rate_pct": prefix_reuse_pct,
-        "ttft_ms": live_ttft_ms,
-        "tokens_per_sec": live_tps,
+        "prefix_hash_deterministic": bool(prefix_hash_stable),
+        "prefix_reuse_rate_pct": None if not live_executed_ok else (100.0 if prefix_hash_stable else 0.0),
+        "ttft_ms": live_ttft_ms if live_executed_ok else None,
+        "tokens_per_sec": live_tps if live_executed_ok else None,
         "memory_footprint": {
             "ram_free_gb": hw_live.get("ram_free_gb", 0.0),
             "aria_rss_mb": hw_live.get("aria_rss_mb", 0.0),
@@ -251,9 +253,10 @@ if __name__ == "__main__":
         print(json.dumps(out, indent=2))
     else:
         print(
-            f"Scorecard [{out['mode']}]: {out['passed_tasks']}/{out['total_tasks']} passed "
-            f"({out['pass_rate_pct']}%), max_tools={out['max_tools_exposed']}, "
-            f"prefix_reuse={out['prefix_reuse_rate_pct']}%, "
+            f"Scorecard [{out['mode']}] (live_e2e={out['live_e2e_verified']}): "
+            f"{out['passed_tasks']}/{out['total_tasks']} passed ({out['pass_rate_pct']}%), "
+            f"avg_tool_steps={out['avg_tool_steps']}, max_tools={out['max_tools_exposed']}, "
+            f"prefix_deterministic={out['prefix_hash_deterministic']}, "
             f"RSS={out['memory_footprint']['aria_rss_mb']}MB"
         )
     sys.exit(0 if out["passed_tasks"] == out["total_tasks"] else 1)

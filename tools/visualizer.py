@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Any
 
 from core.canvas_schema import (
+    _DIAGRAM_KIND_ALIASES,
     ALLOWED_DIAGRAM_KINDS,
     ALLOWED_WIDGET_TEMPLATES,
     COMPONENT_SCHEMA_VERSION,
@@ -22,7 +23,7 @@ from tools.registry import ToolResult
 
 
 class VisualizationTool:
-    DESCRIPTION = "Render verified math graphs, Fourier plots, charts, diagrams, flowcharts, and interactive widgets inline in Canvas."
+    DESCRIPTION = "Render math plots, charts, diagrams, flowcharts, and interactive widgets."
     CAPABILITIES = [
         "plot_function",
         "plot_signal",
@@ -58,9 +59,9 @@ class VisualizationTool:
                 ],
             },
             "title": {"type": "string"},
-            "expressions": {"type": "array", "description": "Curve list [{expr, label}].", "items": {"type": "object"}},
-            "expr": {"type": "string", "description": "Single formula in x."},
-            "expression": {"type": "string", "description": "Parameterized RHS formula."},
+            "expressions": {"type": "array", "items": {"type": "object"}},
+            "expr": {"type": "string"},
+            "expression": {"type": "string"},
             "waveform": {"type": "string", "enum": ["square", "sawtooth", "triangle", "pulse"]},
             "harmonics": {"type": "integer"},
             "x_min": {"type": "number"},
@@ -82,7 +83,7 @@ class VisualizationTool:
             "edges": {"type": "array"},
             "direction": {"type": "string", "enum": ["TD", "LR"]},
             "mermaid": {"type": "string"},
-            "widget_template": {"type": "string", "description": "Widget template (e.g. function_explorer, fourier_explorer, normal_explorer)."},
+            "widget_template": {"type": "string"},
             "widget_type": {"type": "string"},
             "variable": {"type": "string"},
             "domain": {"type": "object"},
@@ -102,6 +103,21 @@ class VisualizationTool:
             "blocks": {"type": "array"},
             "component": {"type": "object"},
             "include_interactive": {"type": "boolean"},
+            "amplitude": {"type": "number"},
+            "caption": {"type": "string"},
+            "center_label": {"type": "string"},
+            "frequency": {"type": "number"},
+            "groups": {"type": "array"},
+            "illustrative": {"type": "boolean"},
+            "kind": {"type": "string"},
+            "label": {"type": "string"},
+            "rows": {"type": "array"},
+            "samples": {"type": "integer"},
+            "source_note": {"type": "string"},
+            "summary": {"type": "string"},
+            "template": {"type": "string"},
+            "topic": {"type": "string"},
+            "unit": {"type": "string"},
         },
     }
 
@@ -114,9 +130,12 @@ class VisualizationTool:
 
             if action == "plot_fourier":
                 wf = str(params.get("waveform") or "square").strip().lower()
-                n_harm = max(1, min(15, int(params.get("harmonics") or 7)))
-                freq = float(params.get("frequency") or 1.0)
-                amp = float(params.get("amplitude") or 1.0)
+                raw_harm = params.get("harmonics")
+                n_harm = max(1, min(15, int(raw_harm) if raw_harm is not None else 7))
+                raw_freq = params.get("frequency")
+                freq = float(raw_freq) if raw_freq is not None else 1.0
+                raw_amp = params.get("amplitude")
+                amp = float(raw_amp) if raw_amp is not None else 1.0
                 x_min = float(params.get("x_min") if params.get("x_min") is not None else -6.283185)
                 x_max = float(params.get("x_max") if params.get("x_max") is not None else 6.283185)
                 fourier_data = compute_fourier_series(
@@ -178,6 +197,8 @@ class VisualizationTool:
                 x_max = float(params.get("x_max") if params.get("x_max") is not None else (15 if params.get("discrete") else 6.283185))
                 discrete = bool(params.get("discrete"))
                 default_samples = max(2, min(200, int(round(x_max - x_min)) + 1)) if discrete else 360
+                raw_samples = params.get("samples")
+                eff_samples = int(raw_samples) if raw_samples is not None else default_samples
                 raw_components.append({
                     "version": COMPONENT_SCHEMA_VERSION,
                     "type": "math_graph",
@@ -189,7 +210,7 @@ class VisualizationTool:
                         "constants": params.get("constants") or {},
                         "x_min": x_min,
                         "x_max": x_max,
-                        "samples": int(params.get("samples") or default_samples),
+                        "samples": eff_samples,
                         "discrete": discrete,
                         "x_label": str(params.get("x_label") or ("k" if discrete else "x")),
                         "y_label": str(params.get("y_label") or ("P(X = k)" if discrete else "y")),
@@ -221,6 +242,7 @@ class VisualizationTool:
 
             elif action == "create_educational_diagram":
                 kind = str(params.get("diagram_kind") or params.get("kind") or "process").strip().lower()
+                kind = _DIAGRAM_KIND_ALIASES.get(kind, kind)
                 if kind not in ALLOWED_DIAGRAM_KINDS:
                     kind = "process"
                 raw_components.append({
@@ -286,7 +308,11 @@ class VisualizationTool:
                             "y_label": str(params.get("y_label") or "y"),
                             "x_unit": str(params.get("x_unit") or ""),
                             "y_unit": str(params.get("y_unit") or ""),
-                            "sample_count": int(params.get("sample_count") or params.get("samples") or 240),
+                            "sample_count": int(
+                                params["sample_count"]
+                                if params.get("sample_count") is not None
+                                else (params["samples"] if params.get("samples") is not None else 240)
+                            ),
                             "discrete": bool(params.get("discrete", False)),
                             "analysis": str(params.get("analysis") or ""),
                             "constants": params.get("constants") or {},

@@ -7,6 +7,7 @@ and browser navigation using real on-disk / OS inspection — never trusting mod
 from __future__ import annotations
 
 import difflib
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -115,6 +116,21 @@ def _collect_component_corpus(comp: dict[str, Any]) -> str:
     return " ".join(parts).lower()
 
 
+def _is_finite_num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+
+
+def _http_status_ok(d: dict[str, Any]) -> bool:
+    raw_st = d.get("status")
+    if raw_st is None or raw_st == "":
+        return True
+    try:
+        st = int(raw_st)
+    except Exception:
+        return False
+    return 100 <= st < 400
+
+
 def _extract_numeric_series_values(comp: dict[str, Any]) -> list[float]:
     data = comp.get("data") if isinstance(comp.get("data"), dict) else {}
     vals: list[float] = []
@@ -122,7 +138,7 @@ def _extract_numeric_series_values(comp: dict[str, Any]) -> list[float]:
         if not isinstance(s, dict):
             continue
         for v in (s.get("values") or []):
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
+            if _is_finite_num(v):
                 vals.append(float(v))
     return vals
 
@@ -136,7 +152,9 @@ def _extract_scatter_points(comp: dict[str, Any]) -> list[tuple[float, float]]:
         for v in (s.get("values") or s.get("points") or []):
             if isinstance(v, dict) and "x" in v and v.get("y") is not None:
                 try:
-                    pts.append((float(v["x"]), float(v["y"])))
+                    fx, fy = float(v["x"]), float(v["y"])
+                    if math.isfinite(fx) and math.isfinite(fy):
+                        pts.append((fx, fy))
                 except Exception:
                     pass
     return pts
@@ -323,7 +341,7 @@ def verify_visual_contract_alignment(
         exp_vals: list[float | None] = [
             (None if v is None else float(v))
             for v in (eq_or_data.get("values") or [])
-            if v is None or (isinstance(v, (int, float)) and not isinstance(v, bool))
+            if v is None or _is_finite_num(v)
         ]
         exp_pts = eq_or_data.get("points") or []
         exp_series = eq_or_data.get("series") or []
@@ -354,17 +372,26 @@ def verify_visual_contract_alignment(
             got_vals_primary: list[float | None] = [
                 (None if v is None else float(v))
                 for v in (got_series[0].get("values") or [])
-                if v is None or (isinstance(v, (int, float)) and not isinstance(v, bool))
+                if v is None or _is_finite_num(v)
             ]
             if len(got_labels) != len(exp_labels) or len(got_vals_primary) != len(exp_vals):
                 return False, (
                     f"Dataset cardinality mismatch in {ctype}: expected {len(exp_labels)} categories/values, "
                     f"got {len(got_labels)} labels and {len(got_vals_primary)} values."
                 )
+            def _label_matches(expected_lbl: str, got_lbl: str) -> bool:
+                el_n = re.sub(r"\s+", " ", str(expected_lbl or "").strip()).lower()
+                gl_n = re.sub(r"\s+", " ", str(got_lbl or "").strip()).lower()
+                if not el_n or not gl_n:
+                    return False
+                if el_n == gl_n:
+                    return True
+                return len(el_n) >= 2 and bool(
+                    re.search(rf"(?<![\w\u0900-\u097F]){re.escape(el_n)}(?![\w\u0900-\u097F])", gl_n)
+                )
+
             for idx_item, (el, ev) in enumerate(zip(exp_labels, exp_vals)):
-                gl_l = got_labels[idx_item].lower()
-                el_l = el.lower()
-                if not (el_l == gl_l or el_l in gl_l or gl_l in el_l):
+                if not _label_matches(el, got_labels[idx_item]):
                     return False, f"Category order/mapping mismatch at position {idx_item + 1}: expected '{el}', got '{got_labels[idx_item]}'."
                 gv = got_vals_primary[idx_item]
                 if ev is None:
@@ -380,8 +407,8 @@ def verify_visual_contract_alignment(
                 if len(got_series) < len(exp_series):
                     return False, f"Expected {len(exp_series)} series in {ctype}, got {len(got_series)}."
                 for s_idx, es in enumerate(exp_series):
-                    es_vals = [None if v is None else float(v) for v in (es.get("values") or []) if v is None or isinstance(v, (int, float))]
-                    gs_vals = [None if v is None else float(v) for v in (got_series[s_idx].get("values") or []) if v is None or isinstance(v, (int, float))]
+                    es_vals = [None if v is None else float(v) for v in (es.get("values") or []) if v is None or _is_finite_num(v)]
+                    gs_vals = [None if v is None else float(v) for v in (got_series[s_idx].get("values") or []) if v is None or _is_finite_num(v)]
                     if len(es_vals) != len(gs_vals):
                         return False, f"Series {s_idx + 1} ('{es.get('name', '')}') length mismatch."
                     for ev, gv in zip(es_vals, gs_vals):
@@ -394,9 +421,16 @@ def verify_visual_contract_alignment(
                     return False, f"Expected {len(exp_labels)} category labels in {ctype}, got {len(got_labels_low)}."
                 used_lbl_idx: set[int] = set()
                 for el in exp_labels:
-                    el_low = el.lower()
+                    el_n = re.sub(r"\s+", " ", str(el or "").strip()).lower()
                     hit = next(
-                        (j for j, gl in enumerate(got_labels_low) if j not in used_lbl_idx and (el_low == gl or el_low in gl or gl in el_low)),
+                        (
+                            j for j, gl in enumerate(got_labels_low)
+                            if j not in used_lbl_idx
+                            and (
+                                el_n == gl
+                                or (len(el_n) >= 2 and bool(re.search(rf"(?<![\w\u0900-\u097F]){re.escape(el_n)}(?![\w\u0900-\u097F])", gl)))
+                            )
+                        ),
                         None,
                     )
                     if hit is None:
@@ -587,7 +621,7 @@ def verify_visual_contract_alignment(
                     return False, f"Explanation states {matched_k}={stated_v:g} while graph plotted {matched_k}={comp_consts[matched_k]:g}."
 
     if subj_tokens and len(corpus) > 0:
-        corpus_words = re.findall(r"[a-zA-Z0-9]{4,}", corpus)
+        corpus_words = re.findall(r"[\w\u0900-\u097F]{4,}", corpus)
         matched = False
         for tok in subj_tokens:
             if tok in corpus or (len(tok) >= 5 and tok[:4] in corpus):
@@ -735,10 +769,7 @@ def _url_host_matches(target_site: str, url: str, title: str = "") -> bool:
     if "." in clean_t or clean_t == "localhost":
         return host == clean_t or host.endswith("." + clean_t)
     host_labels = [lbl for lbl in host.split(".") if lbl]
-    if clean_t in host_labels:
-        return True
-    title_n = _normalize_match_text(title)
-    return bool(re.search(rf"\b{re.escape(clean_t)}\b", title_n)) if title_n else False
+    return clean_t in host_labels
 
 
 class VerificationEngine:
@@ -877,7 +908,7 @@ class VerificationEngine:
         if "create_pdf" in contract_exclusions and ".pdf" in exts_created:
             report.verified = False
             report.failures.append("Excluded PDF file creation occurred despite explicit user exclusion.")
-        if "create_ppt" in contract_exclusions and ".pptx" in exts_created:
+        if ("create_pptx" in contract_exclusions or "create_ppt" in contract_exclusions) and ".pptx" in exts_created:
             report.verified = False
             report.failures.append("Excluded PowerPoint creation occurred despite explicit user exclusion.")
         if "create_docx" in contract_exclusions and ".docx" in exts_created:
@@ -1048,6 +1079,8 @@ class VerificationEngine:
 
             if key == "app_open":
                 app_req = str(contract.application or "").strip().lower()
+                _browser_names = ("chrome", "google chrome", "edge", "msedge", "microsoft edge", "firefox", "brave", "browser")
+                wants_browser_app = (not app_req) or any(bn in app_req for bn in _browser_names)
                 app_ok = any(
                     s.get("success") and (
                         (
@@ -1064,11 +1097,14 @@ class VerificationEngine:
                         )
                     )
                     for s in app_steps
-                ) or any(
-                    bool((s.get("data") or {}).get("browser_channel"))
-                    and bool((s.get("data") or {}).get("url") or (s.get("data") or {}).get("origin"))
-                    and s.get("success")
-                    for s in browser_steps
+                ) or (
+                    wants_browser_app
+                    and any(
+                        bool((s.get("data") or {}).get("browser_channel"))
+                        and bool((s.get("data") or {}).get("url") or (s.get("data") or {}).get("origin"))
+                        and s.get("success")
+                        for s in browser_steps
+                    )
                 )
                 status = OutcomeStatus.VERIFIED if app_ok else OutcomeStatus.FAILED
                 detail = f"{contract.application or 'Application'} session verified active" if app_ok else f"Failed to verify active session for {contract.application or 'application'}"
@@ -1078,7 +1114,7 @@ class VerificationEngine:
                     site_ok = any(
                         s.get("success")
                         and str((s.get("data") or {}).get("url") or "").startswith(("http://", "https://", "file://"))
-                        and int((s.get("data") or {}).get("status") or 200) < 400
+                        and _http_status_ok(s.get("data") or {})
                         and (
                             bool((s.get("data") or {}).get("results"))
                             or len(str((s.get("data") or {}).get("text") or "").strip()) >= 40
@@ -1094,7 +1130,7 @@ class VerificationEngine:
                     candidates = [c for c in (svc_l, target_raw) if c]
                     site_ok = any(
                         s.get("success")
-                        and int((s.get("data") or {}).get("status") or 200) < 400
+                        and _http_status_ok(s.get("data") or {})
                         and str((s.get("data") or {}).get("url") or "").strip().lower() not in ("", "about:blank", "chrome-error://chromewebdata/")
                         and (
                             not candidates
@@ -1167,23 +1203,21 @@ class VerificationEngine:
                 play_ok = any(_step_proves_playing(s) for s in browser_steps)
                 # Also accept verified time progression across consecutive live DOM observations (e.g., video played/seeked & advanced)
                 if not play_ok:
-                    obs_times = [
-                        float((s.get("data") or {}).get("media_state", {}).get("current_time") or 0.0)
+                    obs_states = [
+                        (s.get("data") or {}).get("media_state")
                         for s in browser_steps
                         if s.get("success")
                         and isinstance((s.get("data") or {}).get("media_state"), dict)
                         and (s.get("data") or {}).get("media_state", {}).get("has_media")
                         and not (s.get("data") or {}).get("media_state", {}).get("ad_showing")
                     ]
-                    obs_unpaused = any(
-                        s.get("success")
-                        and isinstance((s.get("data") or {}).get("media_state"), dict)
-                        and (s.get("data") or {}).get("media_state", {}).get("has_media")
-                        and not (s.get("data") or {}).get("media_state", {}).get("paused", True)
-                        for s in browser_steps
-                    )
-                    if obs_unpaused and len(obs_times) >= 2 and max(obs_times) > min(obs_times) + 0.25:
+                    obs_times = [float(ms.get("current_time") or 0.0) for ms in obs_states]
+                    final_not_paused = bool(obs_states) and not bool(obs_states[-1].get("paused", True))
+                    if final_not_paused and len(obs_times) >= 2 and max(obs_times) > min(obs_times) + 0.25:
                         play_ok = True
+                    # If the final explicit media observation is paused, do not accept an earlier play step
+                    elif obs_states and bool(obs_states[-1].get("paused", False)):
+                        play_ok = False
                 live_probe: dict[str, Any] = {}
                 has_hard_fail = any(
                     not s.get("success")
@@ -1219,7 +1253,9 @@ class VerificationEngine:
 
             elif key == "media_paused":
                 p_ok = any(
-                    s.get("success") and (s.get("params") or {}).get("action") == "media_control" and bool((s.get("data") or {}).get("paused"))
+                    s.get("success")
+                    and (s.get("params") or {}).get("action") in ("media_control", "media_action")
+                    and bool((s.get("data") or {}).get("paused"))
                     for s in browser_steps
                 )
                 status = OutcomeStatus.VERIFIED if p_ok else OutcomeStatus.FAILED
@@ -1238,12 +1274,25 @@ class VerificationEngine:
                 )
                 tgt_match = True
                 if is_file_tgt and d_checks:
-                    tgt_name = Path(tgt_file).name.casefold()
-                    tgt_match = any(
-                        Path(str(c.get("path") or c.get("target") or "")).name.casefold() == tgt_name
-                        and c.get("passed")
-                        for c in d_checks
-                    )
+                    tgt_p = Path(tgt_file)
+                    tgt_name = tgt_p.name.casefold()
+                    has_explicit_dir = bool(tgt_p.parent and str(tgt_p.parent) not in (".", ""))
+                    if has_explicit_dir:
+                        tgt_resolved = str(tgt_p.resolve()).casefold() if tgt_p.is_absolute() else str(tgt_p).replace("/", "\\").casefold()
+                        tgt_match = any(
+                            bool(c.get("passed"))
+                            and (
+                                (tgt_p.is_absolute() and str(Path(str(c.get("path") or c.get("target") or "")).resolve()).casefold() == tgt_resolved)
+                                or (not tgt_p.is_absolute() and str(c.get("path") or c.get("target") or "").replace("/", "\\").casefold().endswith(tgt_resolved))
+                            )
+                            for c in d_checks
+                        )
+                    else:
+                        tgt_match = any(
+                            Path(str(c.get("path") or c.get("target") or "")).name.casefold() == tgt_name
+                            and c.get("passed")
+                            for c in d_checks
+                        )
                 f_ok = bool(exts_created) and all_disk_passed and tgt_match
                 status = OutcomeStatus.VERIFIED if f_ok else OutcomeStatus.FAILED
                 detail = "Output file verified on disk" if f_ok else "Document verification failed, mismatched, or missing"
@@ -1253,8 +1302,8 @@ class VerificationEngine:
                     if not s.get("success"):
                         return False
                     d = s.get("data") or {}
-                    rc = d.get("return_code", d.get("returncode", 0))
-                    if int(rc or 0) != 0:
+                    rc = d.get("return_code", d.get("returncode", -1))
+                    if rc is None or int(rc) != 0:
                         return False
                     cf = d.get("changed_files")
                     if isinstance(cf, list) and cf:
@@ -1557,13 +1606,14 @@ class VerificationEngine:
                     ev = str(d.get("evidence_level") or "")
                     cs = d.get("chat_state") if isinstance(d.get("chat_state"), dict) else {}
                     hdr = str(cs.get("header") or cs.get("active_header") or cs.get("selected_chat") or "").strip()
-                    step_recip = str(d.get("recipient") or hdr or last_known_recip).strip()
+                    step_recip = str(hdr or d.get("recipient") or last_known_recip).strip()
                     if hdr or d.get("recipient"):
-                        last_known_recip = str(d.get("recipient") or hdr).strip()
-                    if recip and step_recip and not _recipient_matches(recip, step_recip):
-                        continue
-                    if recip and not step_recip and len(step_records) > 1:
-                        continue
+                        last_known_recip = str(hdr or d.get("recipient")).strip()
+                    if recip:
+                        if not step_recip or not _recipient_matches(recip, step_recip):
+                            continue
+                        if hdr and not _recipient_matches(recip, hdr):
+                            continue
                     comp_txt = str(cs.get("composer_text") or "").strip()
                     draft_txt = str(d.get("draft_text") or "").strip()
                     actual_val = str(d.get("actual_value") or "").strip()
@@ -1609,7 +1659,7 @@ class VerificationEngine:
                 expected_msg = str(op.get("message_payload") or "").strip()
                 excl = set(contract.exclusions or [])
                 if "send_message" in excl or (contract.constraints or {}).get("do_not_send"):
-                    status = OutcomeStatus.VERIFIED
+                    status = OutcomeStatus.NOT_APPLICABLE
                     detail = "Transmission intentionally skipped per user restriction."
                 else:
                     sent_ok = False
@@ -1700,28 +1750,99 @@ class VerificationEngine:
                 )
 
             elif key == "desktop_action_verified":
+                cmd_low_d = str(getattr(contract, "raw_command", "") or "").lower()
+                out_low_d = str(final_output or "").lower()
+                has_post_launch_intent = bool(
+                    re.search(
+                        r"\b(?:and|then)\s+(?:write|compose|draft|send|reply|type|fill|submit|search|click|play|create|delete|sign\s+in|log\s*in)\b"
+                        r"|\b(?:compose|send|draft|write|email)\s+(?:an?\s+)?(?:email|message|mail)\s+to\s+[\w.+-]+@[\w-]+\.[\w.-]+",
+                        cmd_low_d,
+                    )
+                )
+                has_incomplete_narration = bool(
+                    re.search(
+                        r"\b(?:next,\s*i\s+(?:will|'ll)|now\s+i\s+(?:will|'ll)|i\s+will\s+now|"
+                        r"page\s+is\s+(?:now\s+)?loading|waiting\s+for\s+(?:the\s+)?page|once\s+it\s+loads)\b",
+                        out_low_d,
+                    )
+                )
+                _verified_ev = ("observed", "input_accepted", "app_state_achieved", "consequential_completed", "os_state_verified")
+                non_launch_steps = [
+                    s for s in app_steps
+                    if str((s.get("params") or {}).get("action") or "").lower() not in ("open_app", "list_windows", "focus_window", "inspect_controls", "som_inspect", "capture_and_read", "list_wallpapers")
+                ]
+                has_verified_post_launch = any(
+                    s.get("success") and (
+                        bool(s.get("verified"))
+                        or (s.get("data") or {}).get("evidence_level") in _verified_ev
+                    )
+                    for s in non_launch_steps
+                )
+                has_unverified_mut_step = any(
+                    s.get("success")
+                    and not bool(s.get("verified"))
+                    and (s.get("data") or {}).get("evidence_level") not in _verified_ev
+                    for s in non_launch_steps
+                )
                 d_ok = any(
                     s.get("success")
                     and (
-                        (s.get("data") or {}).get("evidence_level") in ("observed", "input_accepted", "app_state_achieved", "consequential_completed")
+                        (s.get("data") or {}).get("evidence_level") in _verified_ev
                         or (
                             (s.get("params") or {}).get("action") == "open_app"
                             and (bool((s.get("data") or {}).get("window_title")) or bool((s.get("data") or {}).get("process_active")))
                         )
+                        or (
+                            (s.get("params") or {}).get("action") == "list_wallpapers"
+                            and bool(s.get("verified"))
+                        )
                     )
                     for s in app_steps
                 )
-                status = OutcomeStatus.VERIFIED if d_ok else (OutcomeStatus.UNVERIFIED if any(s.get("success") for s in app_steps) else OutcomeStatus.FAILED)
+                if d_ok and (
+                    has_incomplete_narration
+                    or (has_post_launch_intent and not has_verified_post_launch)
+                    or (has_unverified_mut_step and not has_verified_post_launch)
+                ):
+                    status = OutcomeStatus.UNVERIFIED
+                    detail = "App launched, but requested follow-up action was not completed or verified via UI/vision state."
+                else:
+                    status = OutcomeStatus.VERIFIED if d_ok else (OutcomeStatus.UNVERIFIED if any(s.get("success") for s in app_steps) else OutcomeStatus.FAILED)
+                    detail = (
+                        "Desktop action verified via window/UIA observation."
+                        if status == OutcomeStatus.VERIFIED
+                        else ("Desktop input issued without full post-action verification." if status == OutcomeStatus.UNVERIFIED else "Desktop operation failed.")
+                    )
+
+            elif key == "post_launch_action_verified":
+                _verified_ev2 = ("observed", "input_accepted", "app_state_achieved", "consequential_completed", "os_state_verified")
+                out_low_p = str(final_output or "").lower()
+                incomp_p = bool(
+                    re.search(
+                        r"\b(?:next,\s*i\s+(?:will|'ll)|now\s+i\s+(?:will|'ll)|i\s+will\s+now|"
+                        r"page\s+is\s+(?:now\s+)?loading|waiting\s+for\s+(?:the\s+)?page|once\s+it\s+loads)\b",
+                        out_low_p,
+                    )
+                )
+                post_steps = [
+                    s for s in app_steps
+                    if str((s.get("params") or {}).get("action") or "").lower() not in ("open_app", "list_windows", "focus_window", "inspect_controls", "som_inspect", "capture_and_read", "list_wallpapers")
+                ]
+                post_ok = (not incomp_p) and any(
+                    s.get("success") and (bool(s.get("verified")) or (s.get("data") or {}).get("evidence_level") in _verified_ev2)
+                    for s in post_steps
+                )
+                status = OutcomeStatus.VERIFIED if post_ok else (OutcomeStatus.UNVERIFIED if any(s.get("success") for s in app_steps) else OutcomeStatus.FAILED)
                 detail = (
-                    "Desktop action verified via window/UIA observation."
+                    "Follow-up action inside target app/website verified."
                     if status == OutcomeStatus.VERIFIED
-                    else ("Desktop input issued without full post-action verification." if status == OutcomeStatus.UNVERIFIED else "Desktop operation failed.")
+                    else "Only app launch (or unverified input) occurred; follow-up action was not completed or verified."
                 )
 
             elif key == "setting_changed":
                 st_ok = any(
                     s.get("success")
-                    and (s.get("data") or {}).get("evidence_level") in ("app_state_achieved", "consequential_completed")
+                    and (s.get("data") or {}).get("evidence_level") in ("app_state_achieved", "consequential_completed", "os_state_verified")
                     and (s.get("data") or {}).get("state_changed") is not False
                     for s in step_records
                 )
@@ -1732,25 +1853,49 @@ class VerificationEngine:
                 excl = set(contract.exclusions or [])
                 cons = contract.constraints or {}
                 violated_reason = ""
+                _submit_actions = {"click", "click_ref", "click_control", "som_click", "submit_form", "click_submit"}
+                _destructive_code_re = re.compile(
+                    r"\b(?:os\.remove|os\.unlink|shutil\.rmtree|\.unlink\s*\(|Remove-Item|del\s+/|rmdir\s+/|rm\s+-[rf]+)",
+                    re.IGNORECASE,
+                )
                 if "send_message" in excl or cons.get("do_not_send"):
                     for s in step_records:
-                        if not s.get("success"):
-                            continue
                         p = s.get("params") or {}
                         d = s.get("data") or {}
+                        tname_s = str(s.get("tool_name") or "").lower()
                         act = str(p.get("action") or "").lower()
-                        btn = f"{p.get('name', '')} {p.get('selector', '')} {p.get('element_id', '')}".lower()
-                        if (act == "whatsapp_message" and p.get("send_now")) or d.get("new_outgoing_messages") or d.get("outgoing_observed") or (act == "click" and "send" in btn and d.get("evidence_level") == "consequential_completed"):
+                        ev = str(d.get("evidence_level") or "")
+                        btn = f"{p.get('name', '')} {p.get('control_name', '')} {p.get('selector', '')} {p.get('element_id', '')} {p.get('ref', '')} {p.get('label', '')}".lower()
+                        press_enter = act in ("press", "press_key") and str(p.get("key") or "").lower() in ("enter", "return")
+                        conseq_or_obs = bool(
+                            d.get("new_outgoing_messages")
+                            or d.get("outgoing_observed")
+                            or ev == "consequential_completed"
+                        )
+                        is_search_enter = bool(d.get("focused_is_search") or d.get("is_search"))
+                        is_messaging_enter = bool(d.get("page_is_messaging_or_form") or d.get("chat_state") or d.get("focused_is_composer"))
+                        if (
+                            (act == "whatsapp_message" and p.get("send_now"))
+                            or conseq_or_obs
+                            or (act in _submit_actions and ("send" in btn or "submit" in btn or p.get("submit")) and (s.get("success") or ev in ("input_issued", "consequential_completed")))
+                            or (press_enter and (p.get("submit") or "send" in btn or (d.get("state_changed") and is_messaging_enter and not is_search_enter)))
+                            or (tname_s == "code_runner" and bool(re.search(r"\b(?:smtplib|requests\.post|urllib\.request|send_message)\b", str(p.get("code") or ""), re.I)))
+                        ):
                             violated_reason = "Message was transmitted despite explicit prohibition ('do_not_send')."
                             break
                 if not violated_reason and ("do_not_overwrite" in excl or "file_overwrite" in excl or cons.get("do_not_overwrite")):
                     for s in step_records:
-                        if s.get("success") and (s.get("data") or {}).get("overwritten"):
+                        if (s.get("data") or {}).get("overwritten"):
                             violated_reason = "Existing file was overwritten despite explicit prohibition."
                             break
                 if not violated_reason and ("do_not_delete" in excl or "file_delete" in excl):
                     for s in step_records:
-                        if s.get("success") and str((s.get("params") or {}).get("operation") or "").lower() == "delete":
+                        p = s.get("params") or {}
+                        tname_s = str(s.get("tool_name") or "").lower()
+                        if (
+                            str(p.get("operation") or "").lower() == "delete"
+                            or (tname_s == "code_runner" and bool(_destructive_code_re.search(str(p.get("code") or ""))))
+                        ):
                             violated_reason = "Delete operation ran despite explicit prohibition."
                             break
                 status = OutcomeStatus.FAILED if violated_reason else OutcomeStatus.VERIFIED
@@ -1760,20 +1905,21 @@ class VerificationEngine:
                 op_tools = {"file_manager", "office_suite", "code_runner", "browser_control", "desktop_automation", "system_info", "visualizer"}
                 d_checks = list(disk_checks or [])
                 disk_ok = bool(exts_created) and bool(d_checks) and all(c.get("passed") for c in d_checks)
+                valid_visual_ok = (frontend_render_ok is not False) and any(_component_has_valid_payload(c) for c in comps)
                 op_ok = disk_ok or any(
                     s.get("tool_name") in op_tools
                     and s.get("success")
                     and (
-                        (s.get("tool_name") == "code_runner" and int((s.get("data") or {}).get("return_code", (s.get("data") or {}).get("returncode", 0)) or 0) == 0)
+                        (s.get("tool_name") == "code_runner" and (s.get("data") or {}).get("return_code", (s.get("data") or {}).get("returncode", -1)) is not None and int((s.get("data") or {}).get("return_code", (s.get("data") or {}).get("returncode", -1))) == 0)
                         or (s.get("tool_name") == "system_info" and bool(s.get("data")))
                         or (s.get("tool_name") == "file_manager" and bool(s.get("data")))
-                        or (s.get("tool_name") == "office_suite" and (bool((s.get("data") or {}).get("file_path")) or (s.get("params") or {}).get("mode") == "edit_active_word"))
-                        or (s.get("tool_name") == "visualizer" and bool(comps))
+                        or (s.get("tool_name") == "office_suite" and (s.get("params") or {}).get("mode") == "edit_active_word" and bool((s.get("data") or {}).get("verified") or (s.get("data") or {}).get("evidence_level") in ("app_state_achieved", "consequential_completed", "os_state_verified")))
+                        or (s.get("tool_name") == "visualizer" and valid_visual_ok)
                         or (
                             s.get("tool_name") == "desktop_automation"
                             and (
                                 ((s.get("params") or {}).get("action") == "open_app" and (bool((s.get("data") or {}).get("window_title")) or bool((s.get("data") or {}).get("process_active"))))
-                                or (s.get("data") or {}).get("evidence_level") in ("observed", "input_accepted", "app_state_achieved", "consequential_completed")
+                                or (s.get("data") or {}).get("evidence_level") in ("observed", "input_accepted", "app_state_achieved", "consequential_completed", "os_state_verified")
                             )
                         )
                         or (
@@ -1827,8 +1973,15 @@ class VerificationEngine:
                 doc = docx.Document(str(path))
                 texts = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
                 for t in doc.tables:
+                    seen_tcs: set[int] = set()
                     for r in t.rows:
                         for c in r.cells:
+                            tc_obj = getattr(c, "_tc", None)
+                            if tc_obj is not None:
+                                tc_id = id(tc_obj)
+                                if tc_id in seen_tcs:
+                                    continue
+                                seen_tcs.add(tc_id)
                             if c.text.strip():
                                 texts.append(c.text.strip())
                 joined = "\n".join(texts)
@@ -1849,17 +2002,53 @@ class VerificationEngine:
             if ext == ".xlsx":
                 import openpyxl
                 wb = openpyxl.load_workbook(str(path), data_only=False)
-                ws = wb.active
-                formulas = sum(1 for row in ws.iter_rows(values_only=True) for v in row if isinstance(v, str) and v.startswith("="))
-                charts = len(getattr(ws, "_charts", []))
-                if ws.max_row < 2:
-                    return {"target": path.name, "passed": False, "detail": "XLSX has fewer than 2 rows"}
-                cmd_l = command.lower()
-                if "formula" in cmd_l and formulas == 0:
-                    return {"target": path.name, "passed": False, "detail": "Requested Excel formulas, but 0 formulas found in workbook"}
-                if "chart" in cmd_l and charts == 0:
-                    return {"target": path.name, "passed": False, "detail": "Requested Excel chart, but 0 charts found in workbook"}
-                return {"target": path.name, "passed": True, "detail": f"XLSX verified ({ws.max_row} rows, {formulas} formulas, {charts} charts)"}
+                wb_val = None
+                try:
+                    if not wb.worksheets:
+                        return {"target": path.name, "passed": False, "detail": "XLSX contains no worksheets"}
+                    total_rows = 0
+                    formulas = 0
+                    charts = 0
+                    error_tokens = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!")
+                    formula_errors: list[str] = []
+                    for ws in wb.worksheets:
+                        total_rows = max(total_rows, int(ws.max_row or 0))
+                        charts += len(getattr(ws, "_charts", []))
+                        for r_i, row in enumerate(ws.iter_rows(values_only=False), start=1):
+                            for c_i, cell in enumerate(row, start=1):
+                                v = cell.value
+                                if getattr(cell, "data_type", "") == "e":
+                                    formula_errors.append(f"{ws.title}!R{r_i}C{c_i}:{str(v or '')[:20]}")
+                                elif isinstance(v, str) and v.startswith("="):
+                                    formulas += 1
+                    # Also check cached evaluated Excel error cells (data_type == 'e') when present
+                    try:
+                        wb_val = openpyxl.load_workbook(str(path), data_only=True, read_only=True)
+                        for ws_v in wb_val.worksheets:
+                            for r_i, row in enumerate(ws_v.iter_rows(values_only=False), start=1):
+                                for c_i, cell in enumerate(row, start=1):
+                                    if getattr(cell, "data_type", "") == "e":
+                                        err_tag = f"{ws_v.title}!R{r_i}C{c_i}:{str(cell.value or '')[:20]}"
+                                        if err_tag not in formula_errors:
+                                            formula_errors.append(err_tag)
+                    except Exception:
+                        pass
+                    if formula_errors:
+                        return {"target": path.name, "passed": False, "detail": f"XLSX contains formula error(s): {', '.join(formula_errors[:5])}"}
+                    if total_rows < 2:
+                        return {"target": path.name, "passed": False, "detail": "XLSX has fewer than 2 rows"}
+                    cmd_l = command.lower()
+                    neg_formula = bool(re.search(r"\b(?:no|without|avoid|skip|don'?t\s+(?:use|include|add))\s+(?:any\s+)?formulas?\b|\b(?:chemical|molecular|math(?:ematical)?|physics)\s+formulas?\b", cmd_l))
+                    neg_chart = bool(re.search(r"\b(?:no|without|avoid|skip|don'?t\s+(?:use|include|add))\s+(?:any\s+)?charts?\b", cmd_l))
+                    if "formula" in cmd_l and not neg_formula and formulas == 0:
+                        return {"target": path.name, "passed": False, "detail": "Requested Excel formulas, but 0 formulas found in workbook"}
+                    if "chart" in cmd_l and not neg_chart and charts == 0:
+                        return {"target": path.name, "passed": False, "detail": "Requested Excel chart, but 0 charts found in workbook"}
+                    return {"target": path.name, "passed": True, "detail": f"XLSX verified ({len(wb.worksheets)} sheets, max {total_rows} rows, {formulas} formulas, {charts} charts)"}
+                finally:
+                    if wb_val is not None:
+                        wb_val.close()
+                    wb.close()
 
             if ext == ".pptx":
                 import pptx

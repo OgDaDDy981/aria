@@ -359,11 +359,11 @@ class TestEfficiencyAndVerificationUnit(unittest.TestCase):
                 self.assertNotIn("screenshot_path", nav_res.data or {})
 
                 noop_res = bc.execute({"action": "click", "name": "Ping"})
-                self.assertTrue(noop_res.success, noop_res.error)
+                self.assertFalse(noop_res.success)
                 self.assertFalse((noop_res.data or {}).get("state_changed"))
                 self.assertFalse(noop_res.verified)
                 self.assertIn((noop_res.data or {}).get("evidence_level"), ("no_op_dead_click", "input_issued"))
-                self.assertLess(len(noop_res.output or ""), int(len(nav_out) * 0.7))
+                self.assertLess(len((noop_res.output or "") + (noop_res.error or "")), int(len(nav_out) * 0.7))
 
                 apply_res = bc.execute({"action": "click", "name": "Apply Theme"})
                 self.assertTrue(apply_res.success, apply_res.error)

@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import weakref
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,8 @@ from typing import Any
 from core.lifecycle import lifecycle_manager
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+_BATCH_SHELL_META_CHARS = ("&", "|", "%", "^", "\r", "\n", "<", ">", ";")
+_CACHE_TTL_S = 60.0
 
 
 def find_agent_desktop_binary() -> str | None:
@@ -70,7 +73,9 @@ class AgentDesktopDriver:
     def __init__(self, *, binary: str | None = None, session: str = "aria_dt") -> None:
         self._explicit_binary = binary
         self._binary_cache: str | None = binary
+        self._binary_fail_ts: float = 0.0
         self._health_cache: dict[str, Any] | None = None
+        self._health_cache_ts: float = 0.0
         self._session = re.sub(r"[^A-Za-z0-9_-]", "", session or "aria_dt") or "aria_dt"
         self._session_used = False
         self._snapshot_id: str = ""
@@ -102,8 +107,11 @@ class AgentDesktopDriver:
     def binary(self) -> str | None:
         if self._explicit_binary is not None:
             return self._explicit_binary or None
-        if self._binary_cache is None:
-            self._binary_cache = find_agent_desktop_binary() or ""
+        now = time.monotonic()
+        if self._binary_cache is None or (not self._binary_cache and (now - self._binary_fail_ts) >= _CACHE_TTL_S):
+            found = find_agent_desktop_binary() or ""
+            self._binary_cache = found
+            self._binary_fail_ts = 0.0 if found else now
         return self._binary_cache or None
 
     def is_available(self) -> bool:
@@ -154,10 +162,22 @@ class AgentDesktopDriver:
         cmd = [exe]
         if headed:
             cmd.append("--headed")
-        if include_session and self._session:
+        use_session = bool(include_session and self._session)
+        if use_session:
             cmd.extend(["--session", self._session])
-            self._session_used = True
         cmd.extend(str(a) for a in args)
+
+        if os.name == "nt" and Path(exe).suffix.lower() in (".cmd", ".bat"):
+            for part in cmd:
+                if any(ch in part for ch in _BATCH_SHELL_META_CHARS):
+                    return {
+                        "success": False,
+                        "fallback_needed": True,
+                        "policy_denied": False,
+                        "error": "Rejected shell metacharacters in .cmd/.bat agent-desktop invocation.",
+                        "output": "",
+                        "data": None,
+                    }
 
         before_pids = lifecycle_manager.snapshot_child_pids()
         try:
@@ -165,11 +185,15 @@ class AgentDesktopDriver:
                 cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 env=self._build_env(),
                 timeout=timeout,
                 creationflags=CREATE_NO_WINDOW,
                 shell=False,
             )
+            if use_session:
+                self._session_used = True
             out = (proc.stdout or "").strip()
             err = (proc.stderr or "").strip()
             parsed: dict[str, Any] | list[Any] | None = None
@@ -257,7 +281,12 @@ class AgentDesktopDriver:
                     )
 
     def check_health(self, force_refresh: bool = False) -> dict[str, Any]:
-        if self._health_cache is not None and not force_refresh:
+        now = time.monotonic()
+        if (
+            self._health_cache is not None
+            and not force_refresh
+            and (self._health_cache.get("healthy") or (now - self._health_cache_ts) < _CACHE_TTL_S)
+        ):
             return dict(self._health_cache)
         exe = self.binary
         if not exe:
@@ -269,6 +298,7 @@ class AgentDesktopDriver:
                 "install_cmd": "cargo install agent-desktop  # or add agent-desktop.exe to PATH",
             }
             self._health_cache = dict(info)
+            self._health_cache_ts = now
             return info
         st = self._run_cli(["status"], timeout=3.5)
         info = {
@@ -279,6 +309,7 @@ class AgentDesktopDriver:
             "install_cmd": "cargo install agent-desktop  # or add agent-desktop.exe to PATH",
         }
         self._health_cache = dict(info)
+        self._health_cache_ts = now
         return info
 
     def format_at_ref(self, ref: str) -> str:
@@ -344,7 +375,7 @@ class AgentDesktopDriver:
             score = 0
             if an in aliases or an_stem in aliases:
                 score += 10
-            elif any(a and (a in an_stem or an_stem in a) for a in aliases if len(a) >= 3):
+            elif an_stem and any(a and (a in an_stem or (len(an_stem) >= 3 and an_stem in a)) for a in aliases if len(a) >= 3):
                 score += 6
             if tt == q or any(a and a == tt for a in aliases):
                 score += 9

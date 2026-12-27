@@ -374,7 +374,7 @@ class TestPolicySecurityAndTelemetry(unittest.TestCase):
 
 
 class TestLiveWin11BrowserSection8(unittest.TestCase):
-    """Real visible Windows 11 Chromium + agent-browser verification (Section 8 checks 1-14)."""
+    """Real visible Windows 11 Chromium (Playwright) verification (Section 8 checks 1-14)."""
 
     @classmethod
     def setUpClass(cls) -> None:

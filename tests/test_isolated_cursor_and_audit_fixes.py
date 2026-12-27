@@ -34,9 +34,12 @@ def test_overlay_js_is_silent_minimal_and_strips_raw_json_params():
     )
     assert "Parameters:" not in perm_js
     assert "Place Order" in perm_js
+    assert "mode: 'closed'" in OVERLAY_BOOTSTRAP_JS
+    assert "window.__ariaPermResponses" not in OVERLAY_BOOTSTRAP_JS
     poll_js = build_poll_permission_js("abcd1234")
-    assert '"abcd1234"' in poll_js
-    assert "window.__ariaPermResponses||{}" in poll_js
+    assert "__ariaPermResponses" not in poll_js
+    assert "resolved:false" in poll_js
+    assert "approved:false" in poll_js
     mv_js = build_move_and_pulse_js(240, 180, label="Click 'Play'", bbox=[200, 160, 280, 200], pulse=True)
     assert "moveAndPulse" in mv_js
 

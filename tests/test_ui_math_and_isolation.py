@@ -251,7 +251,8 @@ def _launch_offline_page(pw: Any, port: int):
     console_errors: list[str] = []
     page_errors: list[str] = []
 
-    browser = pw.chromium.launch(headless=True)
+    from core.studio_pdf import launch_headless_chromium
+    browser = launch_headless_chromium(pw)
     ctx = browser.new_context(viewport={"width": 1440, "height": 900})
     page = ctx.new_page()
 

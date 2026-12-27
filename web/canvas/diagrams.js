@@ -14,6 +14,8 @@
 
   const MAX_FLOWCHART_NODES = 60;
   const MAX_FLOWCHART_EDGES = 120;
+  let _diagUid = 0;
+  const nextDiagUid = () => ++_diagUid;
 
   let _measureCtx = null;
   function measureTextPx(text, fontPx = 13.5, weight = "600") {
@@ -107,18 +109,31 @@
     const border = v("--border", "#313530");
     const borderStr = v("--border-strong", "#494F48");
     const sage = v("--sage", "#8DA18D");
+    const chartGrid = v("--chart-grid", "rgba(255,255,255,0.08)");
     const mono = v("--font-mono", "ui-monospace, monospace");
+
+    const varRe = /var\((--[a-zA-Z0-9_-]+)(?:,\s*([^)]+))?\)/g;
+    const replaceVars = (str) => String(str || "").replace(varRe, (_, name, fb) => v(name, (fb || "").trim()));
+    [cl, ...cl.querySelectorAll("*")].forEach((node) => {
+      ["fill", "stroke", "stop-color", "color"].forEach((attr) => {
+        const val = node.getAttribute?.(attr);
+        if (val && val.includes("var(")) node.setAttribute(attr, replaceVars(val));
+      });
+    });
 
     const style = document.createElementNS("http://www.w3.org/2000/svg", "style");
     style.textContent = [
+      `.diag-grid { stroke: ${chartGrid}; stroke-width: 1; }`,
+      `.diag-axis { stroke: ${txtSec}; stroke-width: 1.1; opacity: 0.65; }`,
       `.diag-box { fill: ${bgInset}; stroke: ${borderStr}; stroke-width: 1.5; }`,
-      `.diag-box.active { stroke: ${accent}; fill: ${accentSoft}; }`,
+      `.diag-box.active { stroke: ${accent}; fill: ${bgElev}; }`,
+      `.diag-box-hi { fill: ${bgElev}; stroke: ${accent}; stroke-width: 2.2; }`,
       `.diag-box-muted { fill: ${bgElev}; stroke: ${border}; stroke-dasharray: 4 3; }`,
       `.diag-group-box { fill: ${bgElev}; fill-opacity: 0.42; stroke: ${borderStr}; stroke-dasharray: 6 4; stroke-width: 1.3; }`,
       `.diag-group-title { fill: ${accent}; font-size: 12px; font-weight: 700; font-family: ${mono}; }`,
       `.diag-node-circle { fill: ${bgInset}; stroke: ${borderStr}; stroke-width: 1.6; }`,
       `.diag-node-circle.root { stroke: ${sage}; stroke-width: 2; }`,
-      `.diag-node-circle.active { stroke: ${accent}; fill: ${accentSoft}; stroke-width: 2.2; }`,
+      `.diag-node-circle.active { stroke: ${accent}; fill: ${bgElev}; stroke-width: 2.2; }`,
       `.diag-node-text { fill: ${txtPrim}; font-size: 13.5px; font-weight: 600; font-family: ${mono}; }`,
       `.diag-label-muted { fill: ${txtSec}; font-size: 11.5px; font-family: ${mono}; }`,
       `.diag-accent-label { fill: ${accent}; font-size: 11.5px; font-weight: 600; font-family: ${mono}; }`,
@@ -155,8 +170,11 @@
   function downloadPng(svgEl, filename) {
     if (!svgEl) return;
     const markup = buildStandaloneSvgMarkup(svgEl);
-    const origW = Math.max(320, Number(svgEl.dataset.origW || svgEl.getAttribute("width") || 800));
-    const origH = Math.max(200, Number(svgEl.dataset.origH || svgEl.getAttribute("height") || 500));
+    const vbParts = String(svgEl.getAttribute("viewBox") || "0 0 800 500").trim().split(/\s+/).map(Number);
+    const vbW = Number.isFinite(vbParts[2]) && vbParts[2] > 0 ? vbParts[2] : 800;
+    const vbH = Number.isFinite(vbParts[3]) && vbParts[3] > 0 ? vbParts[3] : 500;
+    const origW = Math.max(320, Number(svgEl.dataset.origW || svgEl.getAttribute("width") || vbW));
+    const origH = Math.max(200, Number(svgEl.dataset.origH || svgEl.getAttribute("height") || vbH));
     const scale = origW < 760 ? 2 : 1.5;
     const blob = new Blob([markup], { type: "image/svg+xml;charset=utf-8" });
     const url = URL.createObjectURL(blob);
@@ -331,34 +349,37 @@
       downloadPng(svg, `aria_${safe || "diagram"}.png`);
     };
     vp.addEventListener("wheel", (ev) => {
-      if (!ev.ctrlKey) return;
+      if (!ev.ctrlKey && !ev.metaKey) return;
       ev.preventDefault();
       setZoom(zoom + (ev.deltaY < 0 ? 0.12 : -0.12));
     }, { passive: false });
 
     // Drag-to-pan on background viewport (leaving nodes clickable)
     let panState = null;
+    const panAbort = new AbortController();
     vp.addEventListener("mousedown", (ev) => {
       if (ev.button !== 0 || ev.target.closest?.(".fc-node-hit")) return;
       panState = { sx: ev.clientX, sy: ev.clientY, sl: vp.scrollLeft, st: vp.scrollTop };
       vp.classList.add("is-panning");
     });
     window.addEventListener("mousemove", (ev) => {
+      if (!vp.isConnected) { panAbort.abort(); return; }
       if (!panState) return;
+      if (ev.buttons === 0) {
+        panState = null;
+        vp.classList.remove("is-panning");
+        return;
+      }
       vp.scrollLeft = panState.sl - (ev.clientX - panState.sx);
       vp.scrollTop = panState.st - (ev.clientY - panState.sy);
-    });
+    }, { signal: panAbort.signal });
     window.addEventListener("mouseup", () => {
+      if (!vp.isConnected) { panAbort.abort(); return; }
       if (panState) {
         panState = null;
         vp.classList.remove("is-panning");
       }
-    });
-    vp.addEventListener("wheel", (ev) => {
-      if (!ev.ctrlKey && !ev.metaKey) return;
-      ev.preventDefault();
-      setZoom(zoom + (ev.deltaY < 0 ? 0.12 : -0.12));
-    }, { passive: false });
+    }, { signal: panAbort.signal });
 
     container.appendChild(head);
     if (opts.notice) {
@@ -410,12 +431,36 @@
       container.appendChild(d);
     }
     setZoom(1.0);
-    // Auto-fit oversized wide diagrams to initial container width on mount so labels never start clipped offscreen
+    // Defensively expand viewBox if curves/self-loops/labels extend outside nominal bounds,
+    // and auto-fit oversized diagrams to container width (and reasonable height) on mount.
     requestAnimationFrame(() => {
+      try {
+        const bb = svg.getBBox();
+        if (bb && bb.width > 0 && bb.height > 0) {
+          const pad = 16;
+          const vbParts = String(svg.getAttribute("viewBox") || `0 0 ${origW} ${origH}`).trim().split(/\s+/).map(Number);
+          const minX = Math.min(vbParts[0] || 0, Math.floor(bb.x - pad));
+          const minY = Math.min(vbParts[1] || 0, Math.floor(bb.y - pad));
+          const maxX = Math.max((vbParts[0] || 0) + (vbParts[2] || origW), Math.ceil(bb.x + bb.width + pad));
+          const maxY = Math.max((vbParts[1] || 0) + (vbParts[3] || origH), Math.ceil(bb.y + bb.height + pad));
+          const nW = maxX - minX, nH = maxY - minY;
+          if (minX !== (vbParts[0] || 0) || minY !== (vbParts[1] || 0) || nW !== (vbParts[2] || origW) || nH !== (vbParts[3] || origH)) {
+            svg.setAttribute("viewBox", `${minX} ${minY} ${nW} ${nH}`);
+            svg.dataset.origW = String(nW);
+            svg.dataset.origH = String(nH);
+          }
+        }
+      } catch (_) {}
+      const effW = Number(svg.dataset.origW || origW);
+      const effH = Number(svg.dataset.origH || origH);
       const availW = Math.max(220, (vp.clientWidth || container.clientWidth || 320) - 16);
-      if (origW > availW * 1.04) {
-        const minFit = window.innerWidth <= 768 ? 0.25 : 0.55;
-        setZoom(Math.max(minFit, Math.min(1.0, availW / origW)));
+      const availH = Math.max(360, Math.min(540, window.innerHeight * 0.65) - 16);
+      const ratioW = effW > availW * 1.04 ? (availW / effW) : 1.0;
+      const ratioH = effH > availH * 1.08 && effH <= availH * 2.0 ? (availH / effH) : 1.0;
+      const target = Math.min(1.0, ratioW, ratioH);
+      if (target < 0.99) {
+        const minFit = window.innerWidth <= 768 ? 0.25 : 0.52;
+        setZoom(Math.max(minFit, target));
       }
     });
   }
@@ -471,8 +516,16 @@
     const hl = String(data.highlight || "").trim();
     const drawEdges = (r) => {
       if (!r) return;
-      if (r.leftRec) { eS += svgLn(r.x, r.y, r.leftRec.x, r.leftRec.y); drawEdges(r.leftRec); }
-      if (r.rightRec) { eS += svgLn(r.x, r.y, r.rightRec.x, r.rightRec.y); drawEdges(r.rightRec); }
+      [r.leftRec, r.rightRec].forEach((ch) => {
+        if (!ch) return;
+        const dx = ch.x - r.x, dy = ch.y - r.y, dist = Math.hypot(dx, dy) || 1;
+        const r1 = r.w <= 56 ? r.w / 2 : Math.min(r.w / 2, r.h / 2) + 2;
+        const r2 = ch.w <= 56 ? ch.w / 2 : Math.min(ch.w / 2, ch.h / 2) + 2;
+        const sx = r.x + (dx / dist) * r1, sy = r.y + (dy / dist) * r1;
+        const ex = ch.x - (dx / dist) * r2, ey = ch.y - (dy / dist) * r2;
+        eS += svgLn(sx.toFixed(1), sy.toFixed(1), ex.toFixed(1), ey.toFixed(1));
+        drawEdges(ch);
+      });
     };
     drawEdges(rootRec);
     laidOut.forEach((r) => {
@@ -495,30 +548,35 @@
 
   function renderLinkedListSvg(data, doubly) {
     const items = (data.items && data.items.length ? data.items : ["12", "25", "48"]).slice(0, 12);
-    const maxW = Math.max(106, ...items.map((x) => Math.ceil(measureTextPx(String(x), 13.5) + 52)));
-    const cellW = Math.min(200, doubly ? Math.max(134, maxW) : maxW);
-    const gap = 36, W = Math.max(560, 40 + (items.length + 1) * (cellW + gap)), svg = makeSvg(W, 160, data.title || "Linked List");
-    let out = arrowDef("diagArrowR", 7, 8) + `<defs><marker id="diagArrowL" markerWidth="8" markerHeight="8" refX="1" refY="4" orient="auto"><path d="M8,0 L0,4 L8,8 Z" class="diag-arrowhead"/></marker></defs>`;
+    const sideW = doubly ? 44 : 0;
+    const ptrW = doubly ? 0 : 34;
+    const minNeeded = Math.max(...items.map((x) => Math.ceil(measureTextPx(String(x), 13.5))));
+    const cellW = Math.min(260, doubly ? Math.max(158, minNeeded + sideW * 2 + 28) : Math.max(118, minNeeded + ptrW + 28));
+    const gap = 36, nullW = 76;
+    const W = Math.max(560, 48 + items.length * (cellW + gap) + nullW + 24);
+    const svg = makeSvg(W, 160, data.title || "Linked List");
+    const uid = nextDiagUid(), mR = `diag_${uid}_arrowR`, mL = `diag_${uid}_arrowL`;
+    let out = arrowDef(mR, 7, 8) + `<defs><marker id="${mL}" markerWidth="8" markerHeight="8" refX="1" refY="4" orient="auto"><path d="M8,0 L0,4 L8,8 Z" class="diag-arrowhead"/></marker></defs>`;
 
     items.forEach((item, i) => {
       const x = 24 + i * (cellW + gap), y = 56, h = 48;
       out += `<rect x="${x}" y="${y}" width="${cellW}" height="${h}" rx="7" class="diag-box"/><title>${esc(String(item))}</title>`;
       if (doubly) {
-        const s1 = x + 30, s2 = x + cellW - 30;
+        const s1 = x + sideW, s2 = x + cellW - sideW;
         out += svgLn(s1, y, s1, y + h, "diag-divider") + svgLn(s2, y, s2, y + h, "diag-divider");
-        out += svgTxt(x + 15, y + 28, "prev") + svgTxt(x + cellW / 2, y + 28, esc(String(item)), "diag-node-text") + svgTxt(x + cellW - 15, y + 28, "next");
+        out += svgTxt(x + sideW / 2, y + 28, "prev") + svgTxt(x + cellW / 2, y + 28, esc(String(item)), "diag-node-text") + svgTxt(x + cellW - sideW / 2, y + 28, "next");
       } else {
-        const sp = x + cellW - 32;
-        out += svgLn(sp, y, sp, y + h, "diag-divider") + svgTxt(x + (cellW - 32) / 2, y + 29, esc(String(item)), "diag-node-text") + `<circle cx="${sp + 16}" cy="${y + h / 2}" r="4" class="diag-dot"/>`;
+        const sp = x + cellW - ptrW;
+        out += svgLn(sp, y, sp, y + h, "diag-divider") + svgTxt(x + (cellW - ptrW) / 2, y + 29, esc(String(item)), "diag-node-text") + `<circle cx="${sp + ptrW / 2}" cy="${y + h / 2}" r="4" class="diag-dot"/>`;
       }
       if (i === 0) out += svgTxt(x + cellW / 2, y - 12, "HEAD", "diag-accent-label");
       const ax1 = x + cellW, ax2 = ax1 + gap - 4;
-      if (doubly && i < items.length - 1) out += svgLn(ax1, y + 16, ax2, y + 16, "diag-edge", ' marker-end="url(#diagArrowR)"') + svgLn(ax1 + 4, y + 32, ax1 + gap, y + 32, "diag-edge", ' marker-start="url(#diagArrowL)"');
-      else out += svgLn(ax1, y + h / 2, ax2, y + h / 2, "diag-edge", ' marker-end="url(#diagArrowR)"');
+      if (doubly && i < items.length - 1) out += svgLn(ax1, y + 16, ax2, y + 16, "diag-edge", ` marker-end="url(#${mR})"`) + svgLn(ax1 + 4, y + 32, ax1 + gap, y + 32, "diag-edge", ` marker-start="url(#${mL})"`);
+      else out += svgLn(ax1, y + h / 2, ax2, y + h / 2, "diag-edge", ` marker-end="url(#${mR})"`);
     });
 
     const nx = 24 + items.length * (cellW + gap);
-    out += svgBox(nx, 60, 72, 40, "NULL", "diag-box-muted", "diag-label-muted", 6);
+    out += svgBox(nx, 60, nullW, 40, "NULL", "diag-box-muted", "diag-label-muted", 6);
     svg.innerHTML = out;
     return { svg, alt: `${doubly ? "Doubly" : "Singly"} Linked List: ${items.join(" -> ")} -> NULL` };
   }
@@ -582,14 +640,28 @@
       };
     });
 
+    const rectBorderPt = (box, dx, dy, pad = 2) => {
+      const adx = Math.abs(dx), ady = Math.abs(dy);
+      if (adx < 1e-4 && ady < 1e-4) return [box.x, box.y];
+      const sx = adx > 1e-4 ? (box.w / 2 + pad) / adx : Infinity;
+      const sy = ady > 1e-4 ? (box.h / 2 + pad) / ady : Infinity;
+      const t = Math.min(sx, sy);
+      return [box.x + dx * t, box.y + dy * t];
+    };
     const nodeRects = Object.values(pos).map((p) => ({
       x1: p.x - p.w / 2 - 4, y1: p.y - p.h / 2 - 4, x2: p.x + p.w / 2 + 4, y2: p.y + p.h / 2 + 4,
     }));
     const placedPills = [];
-    const hitsObstacle = (rx, ry, rw, rh) => {
+    const edgeSamples = [];
+    const hitsObstacle = (rx, ry, rw, rh, ownEdgeIdx = -1) => {
       const ax1 = rx - rw / 2, ay1 = ry - rh / 2, ax2 = rx + rw / 2, ay2 = ry + rh / 2;
-      return nodeRects.some((r) => ax1 < r.x2 && ax2 > r.x1 && ay1 < r.y2 && ay2 > r.y1) ||
-        placedPills.some((r) => ax1 < r.x2 + 4 && ax2 > r.x1 - 4 && ay1 < r.y2 + 4 && ay2 > r.y1 - 4);
+      if (nodeRects.some((r) => ax1 < r.x2 && ax2 > r.x1 && ay1 < r.y2 && ay2 > r.y1)) return true;
+      if (placedPills.some((r) => ax1 < r.x2 + 5 && ax2 > r.x1 - 5 && ay1 < r.y2 + 5 && ay2 > r.y1 - 5)) return true;
+      for (let ei = 0; ei < edgeSamples.length; ei++) {
+        if (ei === ownEdgeIdx) continue;
+        if (edgeSamples[ei].some(([px, py]) => px > ax1 - 3 && px < ax2 + 3 && py > ay1 - 3 && py < ay2 + 3)) return true;
+      }
+      return false;
     };
 
     const edgeCounts = new Map();
@@ -598,51 +670,84 @@
       edgeCounts.set(key, (edgeCounts.get(key) || 0) + 1);
     });
     const edgeSeen = new Map();
-
-    let out = arrowDef("grArrow");
+    const mGr = `diag_${nextDiagUid()}_grArrow`;
+    let out = arrowDef(mGr);
     let labelsOut = "";
+    const edgeDrawMeta = [];
+
     edges.forEach((e) => {
       const a = pos[e.from], b = pos[e.to];
       if (!a || !b) return;
+      const dirMarker = e.directed === false ? "" : ` marker-end="url(#${mGr})"`;
+      const dash = e.dashed ? ' stroke-dasharray="5 4"' : "";
+
+      if (e.from === e.to) {
+        // Outward self-loop oriented away from graph center so it never collides with interior edges
+        const ox = a.x - cx, oy = a.y - cy;
+        const baseAng = (Math.abs(ox) < 4 && Math.abs(oy) < 4) ? -Math.PI / 2 : Math.atan2(oy, ox);
+        const startAng = baseAng - 0.35, endAng = baseAng + 0.35;
+        const [sx, sy] = rectBorderPt(a, Math.cos(startAng), Math.sin(startAng), 0);
+        const [ex, ey] = rectBorderPt(a, Math.cos(endAng), Math.sin(endAng), 4);
+        const pull = 58;
+        const c1x = sx + Math.cos(startAng - 0.25) * pull, c1y = sy + Math.sin(startAng - 0.25) * pull;
+        const c2x = ex + Math.cos(endAng + 0.25) * pull, c2y = ey + Math.sin(endAng + 0.25) * pull;
+        out += `<path d="M ${sx.toFixed(1)},${sy.toFixed(1)} C ${c1x.toFixed(1)},${c1y.toFixed(1)} ${c2x.toFixed(1)},${c2y.toFixed(1)} ${ex.toFixed(1)},${ey.toFixed(1)}" class="diag-edge"${dash}${dirMarker}/>`;
+        const apexX = (sx + c1x * 3 + c2x * 3 + ex) / 8;
+        const apexY = (sy + c1y * 3 + c2y * 3 + ey) / 8;
+        const samples = [[sx, sy], [apexX, apexY], [ex, ey]];
+        const eIdx = edgeSamples.length;
+        edgeSamples.push(samples);
+        if (e.label) {
+          edgeDrawMeta.push({ label: e.label, isLoop: true, eIdx, cx: apexX + Math.cos(baseAng) * 14, cy: apexY + Math.sin(baseAng) * 14, nx: Math.cos(baseAng), ny: Math.sin(baseAng) });
+        }
+        return;
+      }
+
       const pairKey = [e.from, e.to].sort().join("<->");
       const occ = edgeSeen.get(pairKey) || 0;
       edgeSeen.set(pairKey, occ + 1);
       const multi = (edgeCounts.get(pairKey) || 1) > 1;
-      const dirMarker = e.directed === false ? "" : ' marker-end="url(#grArrow)"';
-      const dash = e.dashed ? ' stroke-dasharray="5 4"' : "";
-
-      if (e.from === e.to) {
-        const lx = a.x + a.w / 2 - 6, ly = a.y - a.h / 2;
-        out += `<path d="M ${lx},${ly} C ${lx + 42},${ly - 44} ${lx - 42},${ly - 44} ${lx - 18},${ly}" class="diag-edge"${dash}${dirMarker}/>`;
-        return;
-      }
-
       const dx = b.x - a.x, dy = b.y - a.y, dist = Math.hypot(dx, dy) || 1;
-      const adx = Math.abs(dx), ady = Math.abs(dy);
-      const t = Math.min(adx > 1 ? (a.w / 2 + 4) / adx : 0.4, ady > 1 ? (a.h / 2 + 4) / ady : 0.4, 0.42);
-      const x1 = a.x + dx * t, y1 = a.y + dy * t, x2 = b.x - dx * t, y2 = b.y - dy * t;
       const nx = -dy / dist, ny = dx / dist;
-      const curveMag = multi ? ((occ % 2 === 0 ? 1 : -1) * (28 + Math.floor(occ / 2) * 20)) : 14;
+      const curveMag = multi ? ((occ % 2 === 0 ? 1 : -1) * (30 + Math.floor(occ / 2) * 20)) : 16;
+      const portOff = multi ? ((occ % 2 === 0 ? 1 : -1) * 10) : 0;
+      const [x1, y1] = rectBorderPt({ x: a.x + nx * portOff, y: a.y + ny * portOff, w: a.w, h: a.h }, dx, dy, 0);
+      const [x2, y2] = rectBorderPt({ x: b.x + nx * portOff, y: b.y + ny * portOff, w: b.w, h: b.h }, -dx, -dy, 5);
       const ctrlX = (x1 + x2) / 2 + nx * curveMag;
       const ctrlY = (y1 + y2) / 2 + ny * curveMag;
       out += `<path d="M ${x1.toFixed(1)},${y1.toFixed(1)} Q ${ctrlX.toFixed(1)},${ctrlY.toFixed(1)} ${x2.toFixed(1)},${y2.toFixed(1)}" class="diag-edge"${dash}${dirMarker}/>`;
-
-      if (e.label) {
-        const lw = Math.ceil(measureTextPx(e.label, 11.5) + 14);
-        const lh = 20;
-        const candidates = [0.5, 0.36, 0.64].flatMap((u) => {
-          const bx = (1 - u) * (1 - u) * x1 + 2 * (1 - u) * u * ctrlX + u * u * x2;
-          const by = (1 - u) * (1 - u) * y1 + 2 * (1 - u) * u * ctrlY + u * u * y2;
-          return [[bx, by], [bx + nx * 16, by + ny * 16], [bx - nx * 16, by - ny * 16]];
-        });
-        let pick = candidates[0];
-        for (const [cxp, cyp] of candidates) {
-          if (!hitsObstacle(cxp, cyp, lw, lh)) { pick = [cxp, cyp]; break; }
-        }
-        const [mx, my] = pick;
-        placedPills.push({ x1: mx - lw / 2, y1: my - lh / 2, x2: mx + lw / 2, y2: my + lh / 2 });
-        labelsOut += `<rect x="${(mx - lw / 2).toFixed(1)}" y="${(my - lh / 2).toFixed(1)}" width="${lw}" height="${lh}" rx="4" class="diag-edge-pill"/>` + svgTxt(mx, my + 3.5, esc(e.label), "diag-accent-label");
+      const samples = [];
+      for (let st = 1; st <= 9; st++) {
+        const u = st / 10;
+        samples.push([
+          (1 - u) * (1 - u) * x1 + 2 * (1 - u) * u * ctrlX + u * u * x2,
+          (1 - u) * (1 - u) * y1 + 2 * (1 - u) * u * ctrlY + u * u * y2,
+        ]);
       }
+      const eIdx = edgeSamples.length;
+      edgeSamples.push(samples);
+      if (e.label) {
+        edgeDrawMeta.push({ label: e.label, isLoop: false, eIdx, x1, y1, x2, y2, ctrlX, ctrlY, nx, ny });
+      }
+    });
+
+    edgeDrawMeta.forEach((em) => {
+      const lw = Math.ceil(measureTextPx(em.label, 11.5) + 14);
+      const lh = 20;
+      const candidates = em.isLoop
+        ? [[em.cx, em.cy], [em.cx + em.nx * 16, em.cy + em.ny * 16], [em.cx - em.ny * 24, em.cy + em.nx * 24], [em.cx + em.ny * 24, em.cy - em.nx * 24]]
+        : [0.42, 0.58, 0.30, 0.70, 0.5].flatMap((u) => {
+            const bx = (1 - u) * (1 - u) * em.x1 + 2 * (1 - u) * u * em.ctrlX + u * u * em.x2;
+            const by = (1 - u) * (1 - u) * em.y1 + 2 * (1 - u) * u * em.ctrlY + u * u * em.y2;
+            return [[bx, by], [bx + em.nx * 18, by + em.ny * 18], [bx - em.nx * 18, by - em.ny * 18]];
+          });
+      let pick = candidates[0];
+      for (const [cxp, cyp] of candidates) {
+        if (!hitsObstacle(cxp, cyp, lw, lh, em.eIdx)) { pick = [cxp, cyp]; break; }
+      }
+      const [mx, my] = pick;
+      placedPills.push({ x1: mx - lw / 2, y1: my - lh / 2, x2: mx + lw / 2, y2: my + lh / 2 });
+      labelsOut += `<rect x="${(mx - lw / 2).toFixed(1)}" y="${(my - lh / 2).toFixed(1)}" width="${lw}" height="${lh}" rx="4" class="diag-edge-pill"/>` + svgTxt(mx, my + 3.5, esc(em.label), "diag-accent-label");
     });
     Object.values(pos).forEach((p) => {
       const x = p.x - p.w / 2, y = p.y - p.h / 2;
@@ -721,23 +826,29 @@
       n.cy = baseY + n.row * 76;
     });
 
-    let out = arrowDef("bdArrow"), lblSvg = "", fbLane = 0;
+    const maxNodeBot = Math.max(...[...map.values()].map((n) => n.cy + n.h / 2));
+    const maxRowsFinal = Math.max(1, ...[...cols.values()].map((c) => c.length));
+    const fbCountFinal = backEdges.size;
+    let H_final = Math.max(H, maxNodeBot + (fbCountFinal ? 54 + fbCountFinal * 38 : 44));
+    const mBd = `diag_${nextDiagUid()}_bdArrow`;
+    let out = arrowDef(mBd), lblSvg = "", fbLane = 0;
     edges.forEach((e) => {
       const a = map.get(e.from), b = map.get(e.to);
       if (!a || !b) return;
       const isBack = backEdges.has(`${e.from}=>${e.to}`) || a.rank >= b.rank;
       const dash = e.dashed ? ' stroke-dasharray="5 4"' : "";
-      const marker = e.directed === false ? "" : ' marker-end="url(#bdArrow)"';
-      if (!isBack && a.row === b.row) {
+      const marker = e.directed === false ? "" : ` marker-end="url(#${mBd})"`;
+      if (!isBack && a.row === b.row && (b.rank - a.rank === 1 || ![...map.values()].some((m) => m.row === a.row && m.rank > a.rank && m.rank < b.rank))) {
         const x1 = a.cx + a.w / 2, x2 = b.cx - b.w / 2 - 2;
         out += `<line x1="${x1.toFixed(1)}" y1="${a.cy.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${b.cy.toFixed(1)}" class="diag-edge"${dash}${marker}/>`;
         if (e.label) {
           const mx = (x1 + x2) / 2, my = a.cy - 18, lw = Math.ceil(measureTextPx(e.label, 11) + 12);
           lblSvg += `<rect x="${(mx - lw / 2).toFixed(1)}" y="${(my - 10).toFixed(1)}" width="${lw}" height="18" rx="4" class="diag-edge-pill"/>` + svgTxt(mx, my + 2.5, esc(e.label), "diag-accent-label");
         }
-      } else if (isBack) {
-        const dropY = baseY + maxRows * 72 + 24 + fbLane * 36;
+      } else if (isBack || (!isBack && a.row === b.row && b.rank - a.rank > 1)) {
+        const dropY = maxNodeBot + 34 + fbLane * 36;
         fbLane++;
+        if (dropY + 28 > H_final) H_final = dropY + 28;
         const x1 = a.cx, y1 = a.cy + a.h / 2, x2 = b.cx, y2 = b.cy + b.h / 2 + 2;
         out += `<path d="M ${x1.toFixed(1)},${y1.toFixed(1)} L ${x1.toFixed(1)},${dropY.toFixed(1)} L ${x2.toFixed(1)},${dropY.toFixed(1)} L ${x2.toFixed(1)},${y2.toFixed(1)}" class="diag-edge"${dash}${marker}/>`;
         if (e.label) {
@@ -763,28 +874,41 @@
       }
     });
 
-    const svg = makeSvg(W, H, data.title || "Block Diagram");
+    const svg = makeSvg(W, H_final, data.title || "Block Diagram");
     svg.innerHTML = out + lblSvg;
     return { svg, alt: `Block diagram with ${nodes.length} blocks and ${edges.length} connections` };
   }
 
   function renderHashTableSvg(data) {
-    const items = (data.items && data.items.length ? data.items : ["k1→B0", "k2→B2", "k3→B2", "k4→B4"]).slice(0, 8);
-    const cellW = Math.max(120, Math.min(190, Math.max(...items.map((x) => Math.ceil(measureTextPx(String(x), 13) + 28)))));
-    const svg = makeSvg(Math.max(620, 260 + 3 * (cellW + 24)), 280, data.title || "Hash Table"), buckets = [0, 1, 2, 3, 4];
-    let out = arrowDef("htArrow") + svgTxt(95, 26, "Hash Buckets") + svgTxt(350, 26, "Mapped Entries (Chaining)");
+    const items = (data.items && data.items.length ? data.items : ["k1→B0", "k2→B2", "k3→B2", "k4→B4"]).slice(0, 16);
+    const cellW = Math.max(112, Math.min(188, Math.max(...items.map((x) => Math.ceil(measureTextPx(String(x), 13) + 28)))));
+    const buckets = [0, 1, 2, 3, 4];
+    const bucketMatches = buckets.map((b) => items.filter((it, j) => it.includes(`B${b}`) || (!/B\d/.test(it) && j % 5 === b)));
+    const maxChainCap = 6;
+    const maxShown = Math.max(1, ...bucketMatches.map((m) => Math.min(m.length, maxChainCap)));
+    const hasMore = bucketMatches.some((m) => m.length > maxChainCap);
+    const svgW = Math.max(620, 240 + maxShown * (cellW + 24) + (hasMore ? 84 : 24));
+    const svg = makeSvg(svgW, 290, data.title || "Hash Table");
+    const mHt = `diag_${nextDiagUid()}_htArrow`;
+    let out = arrowDef(mHt) + svgTxt(97, 26, "Hash Buckets") + svgTxt(216 + (maxShown * (cellW + 24) - 24) / 2, 26, "Mapped Entries (Chaining)");
     buckets.forEach((b, idx) => {
-      const y = 44 + idx * 45;
+      const y = 46 + idx * 46;
       out += svgBox(40, y, 114, 36, `Bucket ${b}`, "diag-box", "diag-node-text", 5);
-      const matched = items.filter((it, j) => it.includes(`B${b}`) || (!/B\d/.test(it) && j % 5 === b));
+      const matched = bucketMatches[idx];
+      const shown = matched.slice(0, maxChainCap);
       let curX = 216;
-      if (matched.length) {
-        out += svgLn(154, y + 18, curX - 4, y + 18, "diag-edge", ' marker-end="url(#htArrow)"');
-        matched.slice(0, 3).forEach((m, mi) => {
+      if (shown.length) {
+        out += svgLn(154, y + 18, curX - 4, y + 18, "diag-edge", ` marker-end="url(#${mHt})"`);
+        shown.forEach((m, mi) => {
           out += svgBox(curX, y + 1, cellW, 34, m, "diag-box active", "diag-node-text", 5);
-          if (mi < matched.length - 1) out += svgLn(curX + cellW, y + 18, curX + cellW + 20, y + 18, "diag-edge", ' marker-end="url(#htArrow)"');
+          if (mi < shown.length - 1) {
+            out += svgLn(curX + cellW, y + 18, curX + cellW + 20, y + 18, "diag-edge", ` marker-end="url(#${mHt})"`);
+          }
           curX += cellW + 24;
         });
+        if (matched.length > shown.length) {
+          out += svgTxt(curX, y + 22, `+${matched.length - shown.length} more`, "diag-label-muted", "start");
+        }
       } else {
         out += svgLn(154, y + 18, 210, y + 18) + svgTxt(220, y + 22, "∅", "diag-label-muted", "start");
       }
@@ -794,28 +918,42 @@
   }
 
   function renderMemoryHierarchySvg(data) {
-    const levels = Array.isArray(data.levels) && data.levels.length ? data.levels : [
-      { label: "Registers", detail: "~1 KB • < 1 ns" }, { label: "L1 / L2 / L3 Cache", detail: "64 KB - 16 MB • 1-12 ns" },
-      { label: "Main RAM", detail: "16 GB • ~60 ns" }, { label: "NVMe SSD Storage", detail: "512 GB • ~50 µs" },
-    ];
-    const W = 660, tierH = 50, H = levels.length * (tierH + 12) + 60, svg = makeSvg(W, H, data.title || "Memory Hierarchy");
-    let out = svgTxt(40, 34, "▲ Faster & Smaller", "diag-accent-label", "start") + svgTxt(40, H - 14, "▼ Larger & Persistent", "diag-label-muted", "start");
+    const rawLevels = Array.isArray(data.levels) && data.levels.length
+      ? data.levels
+      : Array.isArray(data.items) && data.items.length
+        ? data.items.map((it) => typeof it === "string" ? { label: it, detail: "" } : it)
+        : [
+            { label: "Registers", detail: "~1 KB • < 1 ns" }, { label: "L1 / L2 / L3 Cache", detail: "64 KB - 16 MB • 1-12 ns" },
+            { label: "Main RAM", detail: "16 GB • ~60 ns" }, { label: "NVMe SSD Storage", detail: "512 GB • ~50 µs" },
+          ];
+    const levels = rawLevels.slice(0, 10);
+    const tierH = 52;
+    const minWidths = levels.map((lv, i) => Math.max(210 + i * 74, Math.max(measureTextPx(lv.label || "", 13.5), measureTextPx(lv.detail || "", 11.5)) + 44));
+    const maxBoxW = Math.max(440, ...minWidths);
+    const W = Math.max(660, Math.ceil(maxBoxW + 120));
+    const topPad = 42, botPad = 42;
+    const H = topPad + levels.length * tierH + Math.max(0, levels.length - 1) * 12 + botPad;
+    const svg = makeSvg(W, H, data.title || "Memory Hierarchy");
+    let out = svgTxt(36, 26, "▲ Faster & Smaller", "diag-accent-label", "start") + svgTxt(36, H - 16, "▼ Larger & Persistent", "diag-label-muted", "start");
     levels.forEach((lv, i) => {
-      const minTextW = Math.max(measureTextPx(lv.label, 13.5), measureTextPx(lv.detail, 11.5)) + 36;
-      const w = Math.max(minTextW, 210 + i * 78), x = (W - w) / 2 + 24, y = 26 + i * (tierH + 12);
-      out += `<rect x="${x}" y="${y}" width="${w}" height="${tierH}" rx="7" class="diag-box${i === 0 ? " active" : ""}"/>` + svgTxt(x + w / 2, y + 21, esc(lv.label), "diag-node-text") + svgTxt(x + w / 2, y + 40, esc(lv.detail));
+      const w = minWidths[i], x = (W - w) / 2, y = topPad + i * (tierH + 12);
+      const hasDet = Boolean(lv.detail);
+      out += `<rect x="${x.toFixed(1)}" y="${y}" width="${w.toFixed(1)}" height="${tierH}" rx="7" class="diag-box${i === 0 ? " active" : ""}"/>` +
+        svgTxt(W / 2, hasDet ? y + 22 : y + 31, esc(lv.label || ""), "diag-node-text") +
+        (hasDet ? svgTxt(W / 2, y + 41, esc(lv.detail)) : "");
     });
     svg.innerHTML = out;
-    return { svg, alt: levels.map((l) => `${l.label} (${l.detail})`).join(" > ") };
+    return { svg, alt: levels.map((l) => `${l.label}${l.detail ? ` (${l.detail})` : ""}`).join(" > ") };
   }
 
   function renderCacheMappingSvg(data) {
     const svg = makeSvg(660, 230, data.title || "Cache Mapping");
-    const out = arrowDef("cmArr") + svgTxt(330, 24, "32-bit / 64-bit Physical Address Breakdown") +
+    const mCm = `diag_${nextDiagUid()}_cmArr`;
+    const out = arrowDef(mCm) + svgTxt(330, 24, "32-bit / 64-bit Physical Address Breakdown") +
       svgBox(60, 40, 220, 42, "Tag Bits", "diag-box active", "diag-node-text", 5) + svgBox(284, 40, 170, 42, "Set / Index Bits", "diag-box", "diag-node-text", 5) + svgBox(458, 40, 142, 42, "Block Offset", "diag-box-muted", "diag-label-muted", 5) +
       `<rect x="96" y="126" width="468" height="76" rx="7" class="diag-box"/>` + svgLn(162, 126, 162, 202, "diag-divider") + svgLn(310, 126, 310, 202, "diag-divider") +
       svgTxt(129, 152, "Valid") + svgTxt(129, 180, "1", "diag-accent-label") + svgTxt(236, 152, "Stored Tag") + svgTxt(236, 180, "Tag == Addr.Tag?", "diag-node-text") + svgTxt(437, 152, "Cache Data Line") + svgTxt(437, 180, "Hit → Return Word[Offset]", "diag-node-text") +
-      svgLn(369, 82, 369, 122, "diag-edge", ' marker-end="url(#cmArr)"') + svgLn(170, 82, 230, 122, "diag-edge", ' marker-end="url(#cmArr)"');
+      svgLn(369, 82, 369, 122, "diag-edge", ` marker-end="url(#${mCm})"`) + svgLn(170, 82, 230, 122, "diag-edge", ` marker-end="url(#${mCm})"`);
     svg.innerHTML = out;
     return { svg, alt: "Physical address split into Tag, Index, and Offset feeding Cache Valid/Tag comparator and Data Line." };
   }
@@ -826,13 +964,14 @@
       [24, 88, 76, 58, "PC", "Address", 0], [124, 88, 114, 58, "Instr Mem", "Fetch", 0], [264, 22, 122, 48, "Control Unit", "Signals", 1],
       [264, 90, 122, 58, "Registers", "Rs1, Rs2, Rd", 0], [412, 90, 96, 58, "ALU", "Execute", 1], [534, 90, 122, 58, "Data Mem", "Load / Store", 0],
     ];
-    let out = arrowDef("cpuArr");
+    const mCpu = `diag_${nextDiagUid()}_cpuArr`;
+    let out = arrowDef(mCpu);
     blocks.forEach(([x, y, w, h, t, s, a]) => {
       out += `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="7" class="diag-box${a ? " active" : ""}"/>` + svgTxt(x + w / 2, y + 25, esc(t), "diag-node-text") + svgTxt(x + w / 2, y + 44, esc(s));
     });
-    [[100, 117, 120, 117], [238, 117, 260, 117], [238, 106, 260, 46], [386, 117, 408, 117], [508, 117, 530, 117], [386, 46, 460, 86]]
-      .forEach(([x1, y1, x2, y2]) => { out += svgLn(x1, y1, x2, y2, "diag-edge", ' marker-end="url(#cpuArr)"'); });
-    out += `<path d="M 595 148 L 595 204 L 325 204 L 325 152" class="diag-edge" marker-end="url(#cpuArr)"/>` + svgTxt(460, 194, "Writeback (Rd ← Result)", "diag-accent-label");
+    [[100, 117, 120, 117], [238, 117, 260, 117], [238, 106, 260, 48], [386, 117, 408, 117], [508, 117, 530, 117], [386, 46, 458, 88]]
+      .forEach(([x1, y1, x2, y2]) => { out += svgLn(x1, y1, x2, y2, "diag-edge", ` marker-end="url(#${mCpu})"`); });
+    out += `<path d="M 595 148 L 595 204 L 325 204 L 325 152" class="diag-edge" marker-end="url(#${mCpu})"/>` + svgTxt(460, 194, "Writeback (Rd ← Result)", "diag-accent-label");
     svg.innerHTML = out;
     return { svg, alt: "CPU Datapath: PC -> Instruction Memory -> Control Unit & Register File -> ALU -> Data Memory -> Writeback." };
   }
@@ -850,14 +989,15 @@
     const maxH = Math.max(...wrapped.map((b) => b.h));
     const H = Math.max(144, maxH + 72);
     const svg = makeSvg(Math.max(560, totalW), H, data.title || kind);
-    let out = arrowDef("stArr");
+    const mSt = `diag_${nextDiagUid()}_stArr`;
+    let out = arrowDef(mSt);
     let curX = 24;
     const midY = H / 2;
     wrapped.forEach((b, i) => {
       const y = midY - b.h / 2;
       out += `<g><rect x="${curX}" y="${y.toFixed(1)}" width="${b.w}" height="${b.h}" rx="8" class="diag-box${i === 0 ? " active" : ""}"/><title>${esc(b.raw)}</title>${svgMultilineText(curX + b.w / 2, midY, b.lines, "diag-node-text", 18.5)}</g>`;
       if (i < wrapped.length - 1) {
-        out += `<line x1="${curX + b.w}" y1="${midY}" x2="${curX + b.w + gap - 5}" y2="${midY}" class="diag-edge" marker-end="url(#stArr)"/>`;
+        out += `<line x1="${curX + b.w}" y1="${midY}" x2="${curX + b.w + gap - 5}" y2="${midY}" class="diag-edge" marker-end="url(#${mSt})"/>`;
       }
       curX += b.w + gap;
     });
@@ -887,6 +1027,8 @@
     if (!container) return;
     container.innerHTML = "";
     const kind = String(data?.kind || "process").toLowerCase();
+    const hasNodes = Array.isArray(data?.nodes) && data.nodes.length > 0;
+    const hasEdges = Array.isArray(data?.edges) && data.edges.length > 0;
     const BUILT = {
       bst: () => renderTreeSvg(data, kind), avl_tree: () => renderTreeSvg(data, kind), binary_tree: () => renderTreeSvg(data, kind), heap: () => renderTreeSvg(data, kind),
       linked_list: () => renderLinkedListSvg(data, false), doubly_linked_list: () => renderLinkedListSvg(data, true),
@@ -895,11 +1037,26 @@
       cache_mapping: () => renderCacheMappingSvg(data), cpu_datapath: () => renderCpuDatapathSvg(data),
       continuous_signal: () => renderSignalSvg(data, false), discrete_signal: () => renderSignalSvg(data, true), time_shift: () => renderSignalSvg(data, false),
     };
-    const built = (kind === "block_diagram" && Array.isArray(data.nodes) && data.nodes.length)
+    const isGraphLike = hasNodes && (
+      kind === "concept_map" || kind === "workflow" || kind === "state_machine" ||
+      kind === "architecture" || kind === "schematic" || kind === "network" ||
+      kind === "registers" || kind === "convolution" ||
+      ((kind === "process" || kind === "pipeline" || kind === "timeline" || kind === "layers" || kind === "comparison") && hasEdges)
+    );
+    if (isGraphLike) {
+      const autoDir = data.direction || (kind === "architecture" || kind === "schematic" || kind === "pipeline" ? "LR" : "TD");
+      renderFlowchart(container, {
+        ...data,
+        title: data.title || kind.replace(/_/g, " "),
+        direction: autoDir,
+      });
+      return;
+    }
+    const built = (kind === "block_diagram" && hasNodes)
       ? renderBlockDiagramSvg(data)
-      : (kind === "graph" && Array.isArray(data.nodes) && data.nodes.length)
+      : (kind === "graph" && hasNodes)
         ? renderGraphSvg(data)
-        : (BUILT[kind] ? BUILT[kind]() : renderProcessOrPipelineSvg(data, kind));
+        : (BUILT[kind] && !(kind === "layers" && hasNodes && !Array.isArray(data.levels)) ? BUILT[kind]() : (hasNodes ? renderBlockDiagramSvg(data) : renderProcessOrPipelineSvg(data, kind)));
     mountDiagramViewport(container, data.title || kind.replace(/_/g, " "), data.caption, built.svg, built.alt);
   }
 
@@ -1253,6 +1410,16 @@
     }
     nodes.forEach((n, idx) => { if (!layer.has(n.id)) layer.set(n.id, idx === 0 ? 0 : 1); });
 
+    // Sink-tightening pass: pull zero-indegree sources directly above their earliest child
+    // to eliminate bogus long-range skip edges across unrelated middle ranks.
+    nodes.forEach((n) => {
+      const outs = adj.get(n.id) || [];
+      if ((revAdj.get(n.id) || []).length === 0 && outs.length > 0) {
+        const minChildRank = Math.min(...outs.map((v) => layer.get(v) ?? 1));
+        if (minChildRank > 1) layer.set(n.id, minChildRank - 1);
+      }
+    });
+
     const buckets = new Map();
     nodes.forEach((n) => {
       const r = layer.get(n.id) || 0;
@@ -1261,6 +1428,15 @@
       buckets.get(r).push(nodeMap.get(n.id));
     });
     const maxRank = Math.max(...buckets.keys());
+
+    // Ensure high fan-in hub nodes are wide enough for cleanly separated incoming arrowheads
+    nodes.forEach((n) => {
+      const nd = nodeMap.get(n.id);
+      const inCnt = edges.filter((e) => e.to === n.id && !backEdges.has(`${e.from}=>${e.to}`) && e.from !== e.to).length;
+      if (nd && nd.shape !== "diamond" && inCnt >= 3) {
+        nd.w = Math.max(nd.w, Math.min(340, inCnt * 22 + 36));
+      }
+    });
 
     // 3. Two-pass weighted barycenter ordering to minimize edge crossings within ranks
     const orderIdx = new Map();
@@ -1305,18 +1481,30 @@
       }
     });
 
-    const sibGap = dir === "LR" ? 36 : 44;
+    const sibGap = dir === "LR" ? 36 : 36;
     const baseLayerGap = dir === "LR" ? 88 : 74;
+    const rankSubRows = new Map();
     const rankExtent = [], rankSpan = [];
     let maxSpan = 0;
     for (let r = 0; r <= maxRank; r++) {
       const rn = buckets.get(r) || [];
-      rankExtent[r] = dir === "LR"
-        ? Math.max(...rn.map((n) => n.w), 160)
-        : Math.max(...rn.map((n) => n.h), 52);
-      const sp = rn.reduce((s, n) => s + (dir === "LR" ? n.h : n.w), 0) + sibGap * Math.max(0, rn.length - 1);
-      rankSpan[r] = sp;
-      if (sp > maxSpan) maxSpan = sp;
+      const rowHMax = Math.max(...rn.map((n) => n.h), 52);
+      const useTwoRows = (dir === "TD" && rn.length >= 6 && !groups.length);
+      rankSubRows.set(r, useTwoRows ? 2 : 1);
+      if (useTwoRows) {
+        const evenRow = rn.filter((_, idx) => idx % 2 === 0);
+        const oddRow = rn.filter((_, idx) => idx % 2 === 1);
+        const evenW = evenRow.reduce((s, n) => s + n.w, 0) + sibGap * Math.max(0, evenRow.length - 1);
+        const oddW = oddRow.reduce((s, n) => s + n.w, 0) + sibGap * Math.max(0, oddRow.length - 1);
+        rankSpan[r] = Math.max(evenW, oddW) + 40;
+        rankExtent[r] = rowHMax * 2 + 28;
+      } else {
+        rankExtent[r] = dir === "LR"
+          ? Math.max(...rn.map((n) => n.w), 160)
+          : rowHMax;
+        rankSpan[r] = rn.reduce((s, n) => s + (dir === "LR" ? n.h : n.w), 0) + sibGap * Math.max(0, rn.length - 1);
+      }
+      if (rankSpan[r] > maxSpan) maxSpan = rankSpan[r];
     }
 
     // Extra gap after rank r if any edges leaving rank r carry labels
@@ -1353,18 +1541,40 @@
 
     for (let r = 0; r <= maxRank; r++) {
       const rn = buckets.get(r) || [];
-      let curC = contentMidCross - rankSpan[r] / 2;
-      rn.forEach((nd) => {
-        if (dir === "LR") {
-          nd.cx = rankCenter[r];
-          nd.cy = curC + nd.h / 2;
-          curC += nd.h + sibGap;
-        } else {
-          nd.cx = curC + nd.w / 2;
-          nd.cy = rankCenter[r];
-          curC += nd.w + sibGap;
-        }
-      });
+      if (dir === "TD" && rankSubRows.get(r) === 2) {
+        const evenRow = rn.filter((_, idx) => idx % 2 === 0);
+        const oddRow = rn.filter((_, idx) => idx % 2 === 1);
+        const rowHMax = Math.max(...rn.map((n) => n.h), 52);
+        const topY = rankCenter[r] - rankExtent[r] / 2 + rowHMax / 2;
+        const botY = topY + rowHMax + 28;
+        const evenW = evenRow.reduce((s, n) => s + n.w, 0) + sibGap * Math.max(0, evenRow.length - 1);
+        const oddW = oddRow.reduce((s, n) => s + n.w, 0) + sibGap * Math.max(0, oddRow.length - 1);
+        let curE = contentMidCross - evenW / 2;
+        evenRow.forEach((nd) => {
+          nd.cx = curE + nd.w / 2;
+          nd.cy = topY;
+          curE += nd.w + sibGap;
+        });
+        let curO = contentMidCross - oddW / 2;
+        oddRow.forEach((nd) => {
+          nd.cx = curO + nd.w / 2;
+          nd.cy = botY;
+          curO += nd.w + sibGap;
+        });
+      } else {
+        let curC = contentMidCross - rankSpan[r] / 2;
+        rn.forEach((nd) => {
+          if (dir === "LR") {
+            nd.cx = rankCenter[r];
+            nd.cy = curC + nd.h / 2;
+            curC += nd.h + sibGap;
+          } else {
+            nd.cx = curC + nd.w / 2;
+            nd.cy = rankCenter[r];
+            curC += nd.w + sibGap;
+          }
+        });
+      }
     }
 
     const W = Math.max(520, dir === "LR" ? totalMain : totalCross);
@@ -1414,19 +1624,22 @@
         const a1 = nodeMap.get(e1.from), a2 = nodeMap.get(e2.from);
         return dir === "LR" ? (a1.cy - a2.cy) : (a1.cx - a2.cx);
       });
+      const inSpread = ins.length > 1 ? Math.min(0.76, 0.36 + ins.length * 0.06) : 0;
       ins.forEach((e, idx) => {
-        const span = ins.length > 1 ? ((idx / (ins.length - 1)) - 0.5) * 0.44 : 0;
+        const span = ins.length > 1 ? ((idx / (ins.length - 1)) - 0.5) * inSpread : 0;
         inPorts.set(e, span);
       });
     });
 
-    const globalMinX = Math.min(...Array.from(nodeMap.values()).map((n) => n.cx - n.w / 2));
-    const globalMaxX = Math.max(...Array.from(nodeMap.values()).map((n) => n.cx + n.w / 2));
-    const globalMaxY = Math.max(...Array.from(nodeMap.values()).map((n) => n.cy + n.h / 2));
+    const globalMinX = Math.min(...Array.from(nodeMap.values()).map((n) => n.cx - n.w / 2), ...groupRects.map((g) => g.x1));
+    const globalMaxX = Math.max(...Array.from(nodeMap.values()).map((n) => n.cx + n.w / 2), ...groupRects.map((g) => g.x2));
+    const globalMinY = Math.min(...Array.from(nodeMap.values()).map((n) => n.cy - n.h / 2), ...groupRects.map((g) => g.y1));
+    const globalMaxY = Math.max(...Array.from(nodeMap.values()).map((n) => n.cy + n.h / 2), ...groupRects.map((g) => g.y2));
 
     let skipIdx = 0;
     let backIdx = 0;
-    let edgesSvg = arrowDef("fcArr", 7, 8);
+    const mFc = `diag_${nextDiagUid()}_fcArr`;
+    let edgesSvg = arrowDef(mFc, 7, 8);
     let labelsSvg = "";
     const nodeRelMap = new Map(nodes.map((n) => [
       n.id,
@@ -1468,9 +1681,14 @@
         );
         if (isSkip) {
           skipIdx += 1;
-          const gx = globalMinX - 24 - (skipIdx - 1) * 24;
-          pathD = `M ${a.cx - a.w / 2} ${a.cy} C ${gx} ${a.cy}, ${gx} ${b.cy}, ${b.cx - b.w / 2 - 4} ${b.cy}`;
-          candX = gx + 12; candY = (a.cy + b.cy) / 2;
+          const midX = (a.cx + b.cx) / 2;
+          const useRight = (backEdgeList.length === 0) && ((globalMaxX - midX) < (midX - globalMinX));
+          const gx = useRight ? (globalMaxX + 28 + (skipIdx - 1) * 24) : (globalMinX - 24 - (skipIdx - 1) * 24);
+          const axSide = useRight ? (a.cx + a.w / 2) : (a.cx - a.w / 2);
+          const bxSide = useRight ? (b.cx + b.w / 2 + 4) : (b.cx - b.w / 2 - 4);
+          pathD = `M ${axSide} ${a.cy} C ${gx} ${a.cy}, ${gx} ${b.cy}, ${bxSide} ${b.cy}`;
+          candX = (axSide + gx * 3 + gx * 3 + bxSide) / 8;
+          candY = (a.cy + b.cy) / 2;
         } else {
           const offA = (outPorts.get(e) || 0) * a.w;
           const offB = (inPorts.get(e) || 0) * b.w;
@@ -1499,15 +1717,19 @@
         );
         if (isSkip) {
           skipIdx += 1;
-          const gy = Math.max(16, (Math.min(...Array.from(nodeMap.values()).map((n) => n.cy - n.h / 2))) - 24 - (skipIdx - 1) * 22);
+          const gy = globalMinY - 26 - (skipIdx - 1) * 24;
           pathD = `M ${a.cx} ${a.cy - a.h / 2} C ${a.cx} ${gy}, ${b.cx} ${gy}, ${b.cx} ${b.cy - b.h / 2 - 4}`;
           candX = (a.cx + b.cx) / 2; candY = gy + 8;
         } else {
           const offA = (outPorts.get(e) || 0) * a.h;
           const offB = (inPorts.get(e) || 0) * b.h;
-          const sx = a.cx + a.w / 2;
+          const sx = a.shape === "diamond"
+            ? a.cx + a.hw * (1 - Math.min(0.6, Math.abs(offA) / Math.max(1, a.hh)))
+            : a.cx + a.w / 2;
           const sy = a.cy + offA;
-          const ex = b.cx - b.w / 2 - 4;
+          const ex = (b.shape === "diamond"
+            ? b.cx - b.hw * (1 - Math.min(0.6, Math.abs(offB) / Math.max(1, b.hh)))
+            : b.cx - b.w / 2) - 4;
           const ey = b.cy + offB;
           const cX = (sx + ex) / 2;
           pathD = `M ${sx.toFixed(1)} ${sy.toFixed(1)} C ${cX.toFixed(1)} ${sy.toFixed(1)}, ${cX.toFixed(1)} ${ey.toFixed(1)}, ${ex.toFixed(1)} ${ey.toFixed(1)}`;
@@ -1517,7 +1739,7 @@
         }
       }
 
-      edgesSvg += `<path d="${pathD}" class="diag-edge" marker-end="url(#fcArr)"/>`;
+      edgesSvg += `<path d="${pathD}" class="diag-edge" marker-end="url(#${mFc})"/>`;
 
       if (e.label) {
         const lblText = String(e.label).trim();

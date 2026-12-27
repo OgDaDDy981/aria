@@ -24,6 +24,8 @@
     responseMode: "auto",
     activeProjectId: "",
     includeProjectContext: false,
+    webSearchEnabled: false,
+    webSearchImages: true,
     includeArchived: false,
     projects: [],
     bookmarks: [],
@@ -51,6 +53,15 @@
     userNavigated: false,
     cancelPendingStart: false,
     inspectorPinned: false,
+    isRemoteSession: false,
+    remoteScreenPeekEnabled: false,
+    _settingsCache: null,
+    _settingsCacheTs: 0,
+    _seenPermIds: new Set(),
+    _lastFocusEl: null,
+    _mediaRecorder: null,
+    _mediaStream: null,
+    _mediaChunks: [],
   };
 
   const $ = (sel) => document.querySelector(sel);
@@ -79,7 +90,18 @@
   }
 
   async function saveCodeSnippetToFile(codeText, lang) {
-    const extMap = { python: "py", py: "py", c: "c", cpp: "cpp", "c++": "cpp", javascript: "js", js: "js", typescript: "ts", ts: "ts", json: "json", bash: "sh", sql: "sql" };
+    const extMap = {
+      python: "py", py: "py",
+      c: "c", cpp: "cpp", "c++": "cpp", h: "h", hpp: "hpp",
+      javascript: "js", js: "js", mjs: "mjs", jsx: "jsx",
+      typescript: "ts", ts: "ts", tsx: "tsx",
+      json: "json", yaml: "yaml", yml: "yml", toml: "toml", xml: "xml",
+      bash: "sh", sh: "sh", shell: "sh", zsh: "sh",
+      powershell: "ps1", ps1: "ps1",
+      sql: "sql", java: "java", go: "go", rust: "rs", rs: "rs",
+      html: "html", css: "css", scss: "scss",
+      md: "md", markdown: "md", txt: "txt", csv: "csv",
+    };
     const ext = extMap[String(lang || "text").toLowerCase()] || "txt";
     const suggested = `aria_snippet_${Date.now().toString().slice(-5)}.${ext}`;
     const dlg = await promptInputDialog({ title: "Save Code Snippet", label1: "Filename", val1: suggested });
@@ -131,7 +153,7 @@
           });
         }
         const statusCls = res.success ? "ok" : "err";
-        const statusTxt = res.success ? "Exit 0 (Sandbox)" : "Failed";
+        const statusTxt = res.success ? "Completed" : "Failed";
         const bodyTxt = res.success ? (res.output || "(no stdout)") : (res.error || res.output || "Execution failed.");
         if (outBox) {
           outBox.innerHTML =
@@ -207,10 +229,7 @@
     let data = {};
     try { data = await res.json(); } catch (_) {}
     if (res.status === 401 && !url.includes("/api/companion/pair/") && !url.includes("/api/companion/session")) {
-      if (savedTok) localStorage.removeItem("aria_companion_token");
-      $("#btn-companion-logout")?.classList.add("hidden");
-      $("#btn-mobile-logout")?.classList.add("hidden");
-      $("#modal-pair")?.classList.remove("hidden");
+      clearSessionOnLogout(true);
     }
     if (!res.ok) {
       throw new Error(data.error || data.message || `HTTP ${res.status}`);
@@ -218,19 +237,119 @@
     return data;
   }
 
+  function clearSessionOnLogout(fromUnauthorized = false) {
+    try { localStorage.removeItem("aria_companion_token"); } catch (_) {}
+    try { localStorage.removeItem("aria_active_conv_id"); } catch (_) {}
+    if (state.activeEventSource) {
+      try { state.activeEventSource.close(); } catch (_) {}
+      state.activeEventSource = null;
+    }
+    if (state.logsEventSource) {
+      try { state.logsEventSource.close(); } catch (_) {}
+      state.logsEventSource = null;
+    }
+    if (state._companionEs) {
+      try { state._companionEs.close(); } catch (_) {}
+      state._companionEs = null;
+    }
+    state.activeConversationId = "";
+    state.activeStreamTaskId = "";
+    state.activeTask = null;
+    state.activePermId = null;
+    state.isExecuting = false;
+    state.isPaused = false;
+    state.conversations = [];
+    state.artifacts = [];
+    state.projects = [];
+    state.bookmarks = [];
+    state.workflows = [];
+    state.attachments = [];
+    state.citedVaultDocs = [];
+    state._seenPermIds?.clear?.();
+    const list = $("#messages-list");
+    if (list) list.innerHTML = "";
+    [
+      "#tasks-history-list",
+      "#artifacts-grid",
+      "#memory-list",
+      "#bookmarks-list",
+      "#vault-folders-list",
+      "#vault-results-list",
+      "#todos-list",
+      "#queue-list",
+      "#undo-list",
+      "#workflows-list",
+      "#paired-devices-list",
+    ].forEach((sel) => {
+      const el = $(sel);
+      if (el) el.innerHTML = "";
+    });
+    $("#empty-welcome")?.classList.remove("hidden");
+    $("#modal-permission")?.classList.add("hidden");
+    $("#btn-companion-logout")?.classList.add("hidden");
+    $("#btn-mobile-logout")?.classList.add("hidden");
+    if (fromUnauthorized || state.isRemoteSession) {
+      $("#modal-pair")?.classList.remove("hidden");
+    }
+  }
+
+  async function withBusy(btn, fn, busyLabel = "") {
+    if (!btn || btn.disabled) return;
+    const prevText = btn.textContent;
+    btn.disabled = true;
+    if (busyLabel) btn.textContent = busyLabel;
+    try {
+      return await fn();
+    } finally {
+      if (btn.isConnected) {
+        btn.disabled = false;
+        if (busyLabel) btn.textContent = prevText;
+      }
+    }
+  }
+
+  async function copyTextSafe(text, okMsg = "") {
+    const ok = window.AriaMarkdown?.copyText
+      ? await window.AriaMarkdown.copyText(text)
+      : false;
+    if (ok) {
+      if (okMsg) toast(okMsg, "ok");
+    } else {
+      toast("Clipboard unavailable — select text and copy manually.", "warn");
+    }
+    return ok;
+  }
+
   function toast(msg, kind = "ok") {
     const box = document.createElement("div");
     box.className = `toast ${kind}`;
+    if (kind === "err") box.setAttribute("role", "alert");
     box.textContent = msg;
     $("#toast-region").appendChild(box);
     setTimeout(() => box.remove(), 3600);
   }
+  window.ariaToast = toast;
+
+  function restoreModalFocus() {
+    const prev = state._lastFocusEl;
+    state._lastFocusEl = null;
+    if (prev && typeof prev.focus === "function" && prev.isConnected) {
+      try { prev.focus(); } catch (_) {}
+    }
+  }
 
   let _confirmResolver = null;
   function confirmDialog(title, message) {
+    if (_confirmResolver) {
+      const prev = _confirmResolver;
+      _confirmResolver = null;
+      prev(false);
+    }
+    state._lastFocusEl = document.activeElement;
     $("#confirm-title").textContent = title;
     $("#confirm-message").textContent = message;
     $("#modal-confirm").classList.remove("hidden");
+    $("#btn-confirm-ok")?.focus();
     return new Promise((resolve) => {
       _confirmResolver = resolve;
     });
@@ -239,16 +358,26 @@
   function resolveConfirm(val) {
     $("#modal-confirm").classList.add("hidden");
     if (_confirmResolver) {
-      _confirmResolver(val);
+      const r = _confirmResolver;
       _confirmResolver = null;
+      r(val);
     }
+    restoreModalFocus();
   }
 
   let _inputDlgResolver = null;
-  function promptInputDialog({ title, label1, val1 = "", label2 = null, val2 = "" }) {
+  function promptInputDialog({ title, label1, val1 = "", label2 = null, val2 = "", allowEmpty = false }) {
+    if (_inputDlgResolver) {
+      const prev = _inputDlgResolver;
+      _inputDlgResolver = null;
+      prev(null);
+    }
+    state._lastFocusEl = document.activeElement;
     $("#input-dlg-title").textContent = title;
     $("#input-dlg-label1").childNodes[0].textContent = label1 + " ";
-    $("#input-dlg-val1").value = val1;
+    const inp1 = $("#input-dlg-val1");
+    inp1.value = val1;
+    inp1.required = !allowEmpty;
     if (label2) {
       $("#input-dlg-label2").classList.remove("hidden");
       $("#input-dlg-label2").childNodes[0].textContent = label2 + " ";
@@ -258,7 +387,7 @@
       $("#input-dlg-val2").value = "";
     }
     $("#modal-input-dialog").classList.remove("hidden");
-    $("#input-dlg-val1").focus();
+    inp1.focus();
     return new Promise((resolve) => {
       _inputDlgResolver = resolve;
     });
@@ -267,20 +396,26 @@
   function closeInputDialog(result = null) {
     $("#modal-input-dialog").classList.add("hidden");
     if (_inputDlgResolver) {
-      _inputDlgResolver(result);
+      const r = _inputDlgResolver;
       _inputDlgResolver = null;
+      r(result);
     }
+    restoreModalFocus();
   }
 
   // ── Theme & Navigation ─────────────────────────────────────────────────────
   function applyTheme(theme) {
     state.theme = theme === "ivory" ? "ivory" : "obsidian";
     document.documentElement.setAttribute("data-theme", state.theme);
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) metaTheme.setAttribute("content", state.theme === "ivory" ? "#F7F4EE" : "#151411");
     const sel = $("#set-theme");
     if (sel) sel.value = state.theme;
+    document.dispatchEvent(new CustomEvent("aria:theme-changed", { detail: { theme: state.theme } }));
   }
 
   const isMobileViewport = () => Boolean(window.matchMedia && window.matchMedia("(max-width: 900px)").matches);
+  const isTabletViewport = () => Boolean(window.matchMedia && window.matchMedia("(max-width: 1180px)").matches);
 
   function syncMobileDrawers() {
     const grid = $("#workspace-grid");
@@ -289,6 +424,10 @@
     if (!isMobileViewport()) {
       backdrop.classList.add("hidden");
       return;
+    }
+    const studioDrawer = $("#studio-drawer");
+    if (studioDrawer && studioDrawer.style.width) {
+      studioDrawer.style.width = "";
     }
     const navOpen = !grid.classList.contains("nav-collapsed");
     const inspOpen = !grid.classList.contains("insp-collapsed");
@@ -308,9 +447,33 @@
     syncMobileDrawers();
   }
 
+  function closeLogsStream() {
+    if (state.logsEventSource) {
+      try { state.logsEventSource.close(); } catch (_) {}
+      state.logsEventSource = null;
+    }
+  }
+
   function switchView(view, settingsSec = null) {
     closeMobileDrawers();
+    if (view !== "settings") closeLogsStream();
+    const prevView = state.view;
     state.view = view;
+    const grid = $("#workspace-grid");
+    if (grid && !isMobileViewport()) {
+      if (prevView === "command" && view !== "command") {
+        state._inspOpenBeforeSubView = !grid.classList.contains("insp-collapsed");
+        grid.classList.add("insp-collapsed");
+      } else if (view !== "command") {
+        grid.classList.add("insp-collapsed");
+      } else if (prevView !== "command" && view === "command") {
+        if (state._inspOpenBeforeSubView && !isTabletViewport()) {
+          grid.classList.remove("insp-collapsed");
+        } else if (state.inspectorPinned && !isTabletViewport()) {
+          grid.classList.remove("insp-collapsed");
+        }
+      }
+    }
     $$(".nav-tab").forEach((b) => {
       const act = b.dataset.view === view;
       b.classList.toggle("active", act);
@@ -332,7 +495,11 @@
     } else if (view === "settings") {
       if (settingsSec) {
         state.settingsSec = settingsSec;
-        $$(".subnav-btn").forEach((b) => b.classList.toggle("active", b.dataset.sec === settingsSec));
+        $$(".subnav-btn").forEach((b) => {
+          const on = b.dataset.sec === settingsSec;
+          b.classList.toggle("active", on);
+          b.setAttribute("aria-selected", String(on));
+        });
         $$(".setting-section").forEach((s) => s.classList.toggle("active", s.id === settingsSec));
       }
       refreshCurrentSettingsTab();
@@ -340,15 +507,23 @@
   }
 
   function switchSettingsSection(secId) {
+    if (secId !== "sec-logs") closeLogsStream();
     state.settingsSec = secId;
-    $$(".subnav-btn").forEach((b) => b.classList.toggle("active", b.dataset.sec === secId));
+    $$(".subnav-btn").forEach((b) => {
+      const on = b.dataset.sec === secId;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", String(on));
+    });
     $$(".setting-section").forEach((s) => s.classList.toggle("active", s.id === secId));
     refreshCurrentSettingsTab();
   }
 
   function refreshCurrentSettingsTab() {
-    loadSettings();
-    if (state.settingsSec === "sec-storage") loadStorage();
+    loadSettings(false);
+    if (state.settingsSec === "sec-privacy") {
+      loadCompanionInfo();
+      loadMcpServers();
+    } else if (state.settingsSec === "sec-storage") loadStorage();
     else if (state.settingsSec === "sec-diagnostics") loadDiagnostics();
     else if (state.settingsSec === "sec-audit") loadAudit();
     else if (state.settingsSec === "sec-voice") loadVoiceSection();
@@ -440,11 +615,15 @@
       $("#status-model").textContent = s.current_model || "offline";
       $("#status-profile").textContent = (s.effective_profile || s.profile || "balanced").replace(/^./, (c) => c.toUpperCase());
       const tps = s.stats?.last_tokens_per_sec || s.stats?.avg_tokens_per_sec || 0;
-      $("#status-tps").textContent = tps ? `${tps} tok/s` : (s.ollama_online ? "Ready" : "Ollama Off");
+      const tpsEl = $("#status-tps");
+      if (tpsEl) {
+        tpsEl.textContent = tps ? `${tps} tok/s` : (s.ollama_online ? "Ready" : "Offline");
+        tpsEl.classList.toggle("is-offline", !s.ollama_online);
+      }
 
       const eff = s.effective_profile || s.profile || "balanced";
       $$(".prof-btn").forEach((b) => b.classList.toggle("active", b.dataset.prof === eff));
-      if (s.theme && s.theme !== state.theme) applyTheme(s.theme);
+      if (!state.isRemoteSession && s.theme && s.theme !== state.theme) applyTheme(s.theme);
 
       state.isExecuting = Boolean(s.is_executing);
       state.isPaused = Boolean(s.is_paused);
@@ -462,7 +641,11 @@
       return s;
     } catch (_) {
       $("#status-dot").className = "dot";
-      $("#status-tps").textContent = "Reconnecting…";
+      const tpsEl = $("#status-tps");
+      if (tpsEl) {
+        tpsEl.textContent = "Reconnecting…";
+        tpsEl.classList.add("is-offline");
+      }
       return null;
     }
   }
@@ -582,8 +765,9 @@
       if (body) card.insertBefore(acc, body);
       else card.appendChild(acc);
     }
-    const doneCnt = activityItems.filter((it) => it.status === "completed").length;
-    const failCnt = activityItems.filter((it) => it.status === "failed").length;
+    const isDoneStep = (it) => ["done", "completed", "ok", "verified"].includes(String(it?.status || "").toLowerCase());
+    const doneCnt = activityItems.filter(isDoneStep).length;
+    const failCnt = activityItems.filter((it) => String(it?.status || "").toLowerCase() === "failed").length;
     const latest = activityItems[activityItems.length - 1]?.label || "Execution Steps";
     const summaryLabel = failCnt
       ? `Activity (${doneCnt}/${activityItems.length} completed, ${failCnt} issue)`
@@ -592,9 +776,9 @@
       `<summary><span>${esc(summaryLabel)}</span><span class="canvas-sub">Details</span></summary>` +
       `<div class="activity-list">${activityItems
         .map((it) => {
-          const st = String(it.status || "completed");
-          const ic = st === "completed" ? "✓" : st === "failed" ? "✗" : "●";
-          return `<div class="activity-item ${esc(st)}"><span class="act-dot">${ic}</span><span>${esc(it.label || "")}</span>${it.detail ? `<span class="act-err">${esc(it.detail)}</span>` : ""}</div>`;
+          const st = String(it.status || "completed").toLowerCase();
+          const ic = isDoneStep(it) ? "✓" : st === "failed" ? "✗" : "●";
+          return `<div class="activity-item ${esc(isDoneStep(it) ? "completed" : st)}"><span class="act-dot">${ic}</span><span>${esc(it.label || "")}</span>${it.detail ? `<span class="act-err">${esc(it.detail)}</span>` : ""}</div>`;
         })
         .join("")}</div>`;
   }
@@ -634,10 +818,7 @@
     strip.querySelectorAll(".art-open-inline").forEach((b) => (b.onclick = () => openArtifactOnDisk(b.dataset.path)));
     strip.querySelectorAll(".art-reveal-inline").forEach((b) => (b.onclick = () => revealArtifactOnDisk(b.dataset.path)));
     strip.querySelectorAll(".art-copy-inline").forEach((b) => {
-      b.onclick = () => {
-        navigator.clipboard?.writeText(b.dataset.path || "");
-        toast("Copied file path", "ok");
-      };
+      b.onclick = () => copyTextSafe(b.dataset.path || "", "Copied file path");
     });
     strip.querySelectorAll(".art-rename-inline").forEach((b) => {
       b.onclick = async () => {
@@ -674,10 +855,11 @@
       `<button type="button" class="tiny-btn act-save-mem">Save Note</button>` +
       (cmdForRegen ? `<button type="button" class="tiny-btn act-regen">Regenerate</button>` : "");
 
-    bar.querySelector(".act-copy-msg").onclick = (e) => {
-      navigator.clipboard?.writeText(rawMarkdown || "");
-      e.target.textContent = "Copied";
-      setTimeout(() => (e.target.textContent = "Copy"), 1300);
+    bar.querySelector(".act-copy-msg").onclick = async (e) => {
+      const btn = e.currentTarget;
+      const ok = await copyTextSafe(rawMarkdown || "");
+      btn.textContent = ok ? "Copied" : "Copy failed";
+      setTimeout(() => (btn.textContent = "Copy"), 1300);
     };
     bar.querySelector(".act-export-md").onclick = () => {
       const blob = new Blob([rawMarkdown || ""], { type: "text/markdown;charset=utf-8" });
@@ -690,13 +872,20 @@
     bar.querySelector(".act-save-mem").onclick = async () => {
       const snippet = String(rawMarkdown || "").slice(0, 600).trim();
       if (!snippet) return;
+      const slug = snippet
+        .replace(/^#+\s*/m, "")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "_")
+        .replace(/^_+|_+$/g, "")
+        .slice(0, 40) || "note";
+      const key = `${slug}_${Date.now().toString(36).slice(-4)}`;
       try {
         await api("/api/memory", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ category: "notes", content: snippet, importance: 3 }),
+          body: JSON.stringify({ key, category: "notes", content: snippet, importance: 3 }),
         });
-        toast("Saved summary to ARIA Memory", "ok");
+        toast("Saved note to Library Memories", "ok");
       } catch (e) {
         toast(e.message, "err");
       }
@@ -773,15 +962,13 @@
         if (!rendered && res && msgCard) {
           const bodyEl = msgCard.querySelector(".msg-body");
           if (bodyEl && !msgCard.querySelector(".render-fail-banner")) {
-            const cleaned = bodyEl.innerHTML.replace(
-              /[^.!?<>]*(?:use|adjust|drag|move)\s+(?:the\s+)?(?:interactive\s+)?(?:sliders?|controls?)[^.!?<]*[.!?]?/gi,
-              ""
-            );
-            bodyEl.innerHTML =
-              `<div class="render-fail-banner"><strong>Canvas Render Failed:</strong> ${esc(
-                (Array.isArray(errors) && errors.length ? errors.join("; ") : res.verification?.summary) ||
-                  "Interactive component could not render in the viewport."
-              )}</div>` + cleaned;
+            const failBanner = document.createElement("div");
+            failBanner.className = "render-fail-banner";
+            failBanner.innerHTML = `<strong>Visual Preview Unavailable:</strong> ${esc(
+              (Array.isArray(errors) && errors.length ? errors.join("; ") : res.verification?.summary) ||
+                "Interactive component could not render in the viewport."
+            )}`;
+            bodyEl.insertBefore(failBanner, bodyEl.firstChild);
           }
           if (taskId && taskId === state.activeStreamTaskId || (res.verification && state.selectedTaskId === taskId)) {
             setExecutionUI(false, "FAILED", "failed");
@@ -792,43 +979,200 @@
       .catch(() => {});
   }
 
-  function populateCanvasComponents(card, components, messageId = null, savedWidgetState = null, taskId = "") {
+  function safeWebUrl(raw) {
+    const s = String(raw || "").trim();
+    return /^https?:\/\/[^\s<>"']+$/i.test(s) ? s : "";
+  }
+
+  function linkifyWebCitations(bodyEl, webSources) {
+    if (!bodyEl || !Array.isArray(webSources) || !webSources.length) return;
+    const byIdx = new Map();
+    webSources.forEach((s, i) => {
+      const idx = Number(s?.index || (i + 1));
+      const u = safeWebUrl(s?.url);
+      if (idx > 0 && u) byIdx.set(idx, { ...s, url: u, index: idx });
+    });
+    if (!byIdx.size) return;
+
+    const SKIP_TAGS = new Set(["CODE", "PRE", "A", "SCRIPT", "STYLE", "BUTTON", "TEXTAREA", "INPUT", "MATH", "SVG"]);
+    const walker = document.createTreeWalker(bodyEl, NodeFilter.SHOW_TEXT);
+    const textNodes = [];
+    let cur;
+    while ((cur = walker.nextNode())) {
+      const p = cur.parentElement;
+      if (!p || !cur.nodeValue || !/\[\d{1,2}\]/.test(cur.nodeValue)) continue;
+      let skip = false;
+      let el = p;
+      while (el && el !== bodyEl) {
+        if (SKIP_TAGS.has(el.tagName) || el.classList?.contains("katex") || el.classList?.contains("katex-display")) {
+          skip = true;
+          break;
+        }
+        el = el.parentElement;
+      }
+      if (!skip) textNodes.push(cur);
+    }
+    for (const node of textNodes) {
+      const txt = node.nodeValue || "";
+      const re = /\[(\d{1,2})\]/g;
+      let last = 0;
+      let m;
+      let changed = false;
+      const frag = document.createDocumentFragment();
+      while ((m = re.exec(txt)) !== null) {
+        const idx = Number(m[1]);
+        const src = byIdx.get(idx);
+        if (!src) continue;
+        changed = true;
+        if (m.index > last) frag.appendChild(document.createTextNode(txt.slice(last, m.index)));
+        const a = document.createElement("a");
+        a.className = "web-cite-pill";
+        a.href = src.url;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.textContent = String(idx);
+        a.title = `${src.title || src.domain || "Source"}${src.domain ? ` — ${src.domain}` : ""}`;
+        a.setAttribute("aria-label", `Source ${idx}: ${src.title || src.domain || src.url}`);
+        frag.appendChild(a);
+        last = re.lastIndex;
+      }
+      if (changed) {
+        if (last < txt.length) frag.appendChild(document.createTextNode(txt.slice(last)));
+        node.parentNode?.replaceChild(frag, node);
+      }
+    }
+  }
+
+  function renderWebSourcesStrip(card, webSources, webStatus = null) {
+    if (!card) return;
+    const oldStrip = card.querySelector(".web-sources-strip");
+    if (oldStrip) oldStrip.remove();
+    const oldNote = card.querySelector(".web-offline-note");
+    if (oldNote) oldNote.remove();
+
+    const validSources = Array.isArray(webSources)
+      ? webSources.filter((s) => s && safeWebUrl(s.url))
+      : [];
+
+    const insertAfterEl = card.querySelector(".web-media-slot") || card.querySelector(".canvas-slot") || card.querySelector(".msg-body");
+
+    if (!validSources.length) {
+      if (webStatus && webStatus.offline_or_failed) {
+        const note = document.createElement("div");
+        note.className = "web-offline-note";
+        note.textContent = "Web search was unavailable — this reply was generated offline from the local model.";
+        if (insertAfterEl && insertAfterEl.nextSibling) card.insertBefore(note, insertAfterEl.nextSibling);
+        else card.appendChild(note);
+      }
+      return;
+    }
+
+    const wrap = document.createElement("div");
+    wrap.className = "web-sources-strip";
+    wrap.setAttribute("aria-label", "Web sources");
+    wrap.innerHTML =
+      `<div class="web-sources-head"><span>SOURCES</span><span class="web-sources-count">${validSources.length}</span></div>` +
+      `<div class="web-sources-grid">${validSources.slice(0, 8).map((s, i) => {
+        const idx = Number(s.index || (i + 1));
+        const href = safeWebUrl(s.url);
+        const dom = String(s.domain || "").trim();
+        const title = String(s.title || dom || href).trim();
+        return `<a class="web-source-chip" href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="${esc(title)}">` +
+          `<span class="ws-idx">${idx}</span>` +
+          `<span class="ws-text"><strong class="ws-title">${esc(title)}</strong>${dom ? `<span class="ws-domain">${esc(dom)}</span>` : ""}</span>` +
+          `<span class="ws-ext" aria-hidden="true">↗</span>` +
+          `</a>`;
+      }).join("")}</div>`;
+
+    if (insertAfterEl && insertAfterEl.nextSibling) {
+      card.insertBefore(wrap, insertAfterEl.nextSibling);
+    } else {
+      card.appendChild(wrap);
+    }
+  }
+
+  function syncWebSearchToggleUI(enabled) {
+    state.webSearchEnabled = Boolean(enabled);
+    const btn = $("#btn-web-search");
+    if (btn) {
+      btn.setAttribute("aria-pressed", String(state.webSearchEnabled));
+      btn.classList.toggle("active", state.webSearchEnabled);
+    }
+    const cb = $("#set-web-search-enabled");
+    if (cb) cb.checked = state.webSearchEnabled;
+  }
+
+  function populateCanvasComponents(card, components, messageId = null, savedWidgetState = null, taskId = "", isHistorical = false) {
+    const isWebContextComp = (c) =>
+      String(c?.type || "").toLowerCase() === "image_gallery" &&
+      String(c?.data?.variant || "").toLowerCase() === "web_context";
+
+    const listAll = Array.isArray(components) ? components : [];
+    const standardComps = listAll.filter((c) => !isWebContextComp(c));
+    const webMediaComps = listAll.filter((c) => isWebContextComp(c));
+
     let slot = card.querySelector(".canvas-slot");
     if (!slot) {
       slot = document.createElement("div");
       slot.className = "canvas-slot";
-      card.appendChild(slot);
+      const bodyRef = card.querySelector(".msg-body");
+      if (bodyRef) card.insertBefore(slot, bodyRef);
+      else card.appendChild(slot);
     }
     slot.innerHTML = "";
-    if (!Array.isArray(components) || !components.length || !window.AriaCanvas) return;
-    let saveTimer = null;
+
+    let webSlot = card.querySelector(".web-media-slot");
+    if (webMediaComps.length) {
+      if (!webSlot) {
+        webSlot = document.createElement("div");
+        webSlot.className = "web-media-slot";
+        const bodyRef = card.querySelector(".msg-body");
+        if (bodyRef && bodyRef.nextSibling) card.insertBefore(webSlot, bodyRef.nextSibling);
+        else card.appendChild(webSlot);
+      }
+      webSlot.innerHTML = "";
+    } else if (webSlot) {
+      webSlot.remove();
+    }
+
+    if (!listAll.length || !window.AriaCanvas) return;
+    const saveTimers = new Map();
     const wByKey = { ...(savedWidgetState?.by_key || {}) };
     if (savedWidgetState?.template && !wByKey[savedWidgetState.template]) {
       wByKey[savedWidgetState.template] = savedWidgetState;
     }
-    const renderCtx = {
-      widgetState: savedWidgetState || null,
-      onSaveWidgetState: (nextState, compTemplate) => {
-        if (!messageId || typeof messageId !== "number") return;
-        const k = compTemplate || "default";
-        wByKey[k] = nextState;
-        clearTimeout(saveTimer);
-        saveTimer = setTimeout(() => persistMessageWidgetState(messageId, k, { ...nextState, by_key: wByKey }), 80);
-      },
+    const scheduleSave = (cid, nextState) => {
+      if (!messageId || typeof messageId !== "number") return;
+      const k = cid || "default";
+      wByKey[k] = nextState;
+      const prevTimer = saveTimers.get(k);
+      if (prevTimer) clearTimeout(prevTimer);
+      saveTimers.set(
+        k,
+        setTimeout(() => {
+          saveTimers.delete(k);
+          persistMessageWidgetState(messageId, k, { ...nextState, by_key: wByKey });
+        }, 120)
+      );
     };
     let okCount = 0;
     const errs = [];
     const failedComps = [];
     const componentResults = [];
-    components.forEach((comp, idx) => {
+    const mountComp = (targetSlot, comp, idx) => {
       const cid = String(comp?.component_id || `idx-${idx}`);
-      const wKey = comp?.data?.widget_type || comp?.data?.template || comp?.type || "";
-      const wState = wByKey[wKey] || (savedWidgetState && !savedWidgetState.template ? savedWidgetState : null);
-      const renderedCard = window.AriaCanvas.renderComponent(slot, comp, {
+      const legacyKey = comp?.data?.widget_type || comp?.data?.template || comp?.type || "";
+      const wState = wByKey[cid] || wByKey[legacyKey] || (savedWidgetState && !savedWidgetState.template && !savedWidgetState.by_key ? savedWidgetState : null);
+      let hydrated = false;
+      const renderedCard = window.AriaCanvas.renderComponent(targetSlot, comp, {
         componentId: cid,
         widgetState: wState,
-        onSaveWidgetState: (nextState) => renderCtx.onSaveWidgetState(nextState, wKey),
+        onSaveWidgetState: (nextState) => {
+          if (!hydrated) return;
+          scheduleSave(cid, nextState);
+        },
       });
+      queueMicrotask(() => { hydrated = true; });
       const ok = Boolean(renderedCard && renderedCard.dataset.renderOk === "true");
       if (ok) {
         okCount += 1;
@@ -840,10 +1184,12 @@
         errs.push(rErr);
         componentResults.push({ component_id: cid, rendered: false, error: rErr });
       }
-    });
-    if (components.length > 0 && !card.dataset.renderAckSent) {
+    };
+    standardComps.forEach((comp, idx) => mountComp(slot, comp, idx));
+    webMediaComps.forEach((comp, idx) => mountComp(webSlot, comp, standardComps.length + idx));
+    if (!isHistorical && listAll.length > 0 && !card.dataset.renderAckSent) {
       card.dataset.renderAckSent = "1";
-      sendRenderAck(taskId, messageId, okCount > 0 && errs.length === 0, okCount, errs, card, components.length, failedComps, componentResults);
+      sendRenderAck(taskId, messageId, okCount > 0 && errs.length === 0, okCount, errs, card, listAll.length, failedComps, componentResults);
     }
   }
 
@@ -925,7 +1271,10 @@
     }
 
     if (role === "assistant") {
-      populateCanvasComponents(card, richOpts.components || [], richOpts.messageId || null, richOpts.widgetState || null, richOpts.taskId || "");
+      populateCanvasComponents(card, richOpts.components || [], richOpts.messageId || null, richOpts.widgetState || null, richOpts.taskId || "", Boolean(richOpts.isHistorical));
+      const wSources = Array.isArray(richOpts.webSources) ? richOpts.webSources : [];
+      if (wSources.length) linkifyWebCitations(body, wSources);
+      renderWebSourcesStrip(card, wSources, richOpts.webSearchStatus || null);
     }
     renderArtifactsIntoCard(card, artifacts);
 
@@ -966,7 +1315,7 @@
       attachAssistantActionBar(card, content, recoveryMeta?.command || richOpts.command || "", richOpts.attachments || []);
       window.AriaAtelier?.decorateAssistantMessage?.(card, content, richOpts);
     } else if (role === "user") {
-      window.AriaAtelier?.attachUserMessageUI?.(card, content, richOpts.messageId || null);
+      window.AriaAtelier?.attachUserMessageUI?.(card, content, richOpts.messageId || null, richOpts.attachments || []);
     }
 
     list.appendChild(card);
@@ -1164,6 +1513,8 @@
       activity: Array.isArray(initialSnap?.activity) ? [...initialSnap.activity] : [...(prevSt.activity || [])],
       taskGraph: Array.isArray(initialSnap?.task_graph) ? [...initialSnap.task_graph] : [...(prevSt.taskGraph || [])],
       artifacts: Array.isArray(initialSnap?.artifacts) ? [...initialSnap.artifacts] : [...(prevSt.artifacts || [])],
+      webSources: Array.isArray(prevSt.webSources) ? [...prevSt.webSources] : [],
+      webSearchStatus: prevSt.webSearchStatus || null,
       attachments: Array.isArray(initialSnap?.attachments) ? [...initialSnap.attachments] : [...(prevSt.attachments || [])],
       command: initialSnap?.command || prevSt.command || state.activeTask?.command || "",
       model: initialSnap?.model_used || prevSt.model || state.activeTask?.model_used || "",
@@ -1306,8 +1657,24 @@
         st.components.push(evt.component);
         if (isViewingThisConv) {
           const card = ensureLiveAssistantCardForTask(taskId, convId);
-          const slot = card.querySelector(".canvas-slot");
-          if (slot && window.AriaCanvas) window.AriaCanvas.renderComponent(slot, evt.component);
+          const isWebCtx = String(evt.component?.type || "").toLowerCase() === "image_gallery" && String(evt.component?.data?.variant || "").toLowerCase() === "web_context";
+          let targetSlot = card.querySelector(isWebCtx ? ".web-media-slot" : ".canvas-slot");
+          if (isWebCtx && !targetSlot) {
+            targetSlot = document.createElement("div");
+            targetSlot.className = "web-media-slot";
+            const bodyRef = card.querySelector(".msg-body");
+            if (bodyRef && bodyRef.nextSibling) card.insertBefore(targetSlot, bodyRef.nextSibling);
+            else card.appendChild(targetSlot);
+          }
+          if (targetSlot && window.AriaCanvas) window.AriaCanvas.renderComponent(targetSlot, evt.component);
+          scrollFeedToBottomIfNear(false);
+        }
+      } else if (evt.type === "web_sources") {
+        st.webSources = Array.isArray(evt.sources) ? [...evt.sources] : [];
+        st.webSearchStatus = evt.status || null;
+        if (isViewingThisConv) {
+          const card = ensureLiveAssistantCardForTask(taskId, convId);
+          renderWebSourcesStrip(card, st.webSources, st.webSearchStatus);
           scrollFeedToBottomIfNear(false);
         }
       } else if (evt.type === "artifact_created" && evt.artifact) {
@@ -1363,11 +1730,12 @@
       } else if (evt.type === "permission_request") {
         syncInspectorVisibility("open_action");
         state.activePermId = evt.id;
+        state._seenPermIds?.add?.(evt.id);
         $("#perm-risk-badge").textContent = `${String(evt.risk_level || "high").toUpperCase()} RISK`;
         $("#perm-title").textContent = evt.title || "Approval Required";
         $("#perm-message").textContent = (evt.message || "") + (evt.in_app_popup ? "\n\n(Also displayed directly inside the active app window.)" : "");
         $("#perm-peek-wrap")?.classList.add("hidden");
-        $("#btn-perm-peek")?.classList.remove("hidden");
+        $("#btn-perm-peek")?.classList.toggle("hidden", !canShowScreenPeek());
         $("#modal-permission").classList.remove("hidden");
         const bar = $("#control-status-bar");
         if (bar) {
@@ -1437,6 +1805,7 @@
         state.activeTask = null;
         state.isExecuting = false;
         state.isPaused = false;
+        state.activePermId = null;
         removeLiveChatProgress();
         $("#modal-permission").classList.add("hidden");
         renderActiveTaskBanner();
@@ -1467,6 +1836,10 @@
             const bodyEl = liveCard.querySelector(".msg-body");
             if (bodyEl) renderRichMarkdownElement(bodyEl, out, false);
             populateCanvasComponents(liveCard, comps, msgDbId, null, taskId);
+            const finalWSources = Array.isArray(evt.web_sources) && evt.web_sources.length ? evt.web_sources : (st.webSources || []);
+            const finalWStatus = evt.web_search_status || st.webSearchStatus || null;
+            if (bodyEl && finalWSources.length) linkifyWebCitations(bodyEl, finalWSources);
+            renderWebSourcesStrip(liveCard, finalWSources, finalWStatus);
             renderArtifactsIntoCard(liveCard, arts);
             const oldRec = liveCard.querySelector(".msg-recovery-strip");
             if (oldRec) oldRec.remove();
@@ -1542,6 +1915,8 @@
               command: cmdLabel,
               taskGraph: evt.task_graph || st.taskGraph || [],
               actionChips: evt.action_chips || [],
+              webSources: Array.isArray(evt.web_sources) && evt.web_sources.length ? evt.web_sources : (st.webSources || []),
+              webSearchStatus: evt.web_search_status || st.webSearchStatus || null,
               pendingClarification: evt.pending_clarification || null,
             });
           }
@@ -1593,7 +1968,20 @@
           try {
             const snapRes = await api(`/api/tasks/${encodeURIComponent(taskId)}/snapshot`);
             const snap = snapRes.snapshot;
-            if (!snap) return;
+            if (!snap) {
+              state.activeStreamTaskId = "";
+              state.activeTask = null;
+              state.isExecuting = false;
+              state.isPaused = false;
+              state.activePermId = null;
+              delete state.taskStreamState[taskId];
+              removeLiveChatProgress();
+              $("#modal-permission")?.classList.add("hidden");
+              setExecutionUI(false, "IDLE", "idle");
+              renderActiveTaskBanner();
+              loadConversations();
+              return;
+            }
             if (ACTIVE_STATES.has(snap.state)) {
               connectTaskStream(taskId, state.lastEventSeq[taskId] || 0, snap.conversation_id || st.convId, snap);
             } else {
@@ -1601,6 +1989,9 @@
               state.activeStreamTaskId = "";
               state.activeTask = null;
               state.isExecuting = false;
+              state.isPaused = false;
+              state.activePermId = null;
+              $("#modal-permission")?.classList.add("hidden");
               delete state.taskStreamState[taskId];
               renderActiveTaskBanner();
               if (state.activeConversationId === snap.conversation_id) {
@@ -1610,12 +2001,14 @@
             }
           } catch (_) {
             if (state.activeConversationId === (state.activeTask?.conversation_id || "")) {
+              state.activePermId = null;
               setExecutionUI(false, "DISCONNECTED", "failed");
               updateLiveChatProgress("Connection to backend lost — reconnecting...", "DISCONNECTED");
             }
           }
         }, Math.min(4000, attempt * 1000));
       } else {
+        state.activePermId = null;
         setExecutionUI(false, "DISCONNECTED", "failed");
         toast("Lost connection to backend stream.", "err");
       }
@@ -1632,18 +2025,31 @@
 
     if (state.isExecuting) {
       if (await confirmDialog("Queue Background Task?", "ARIA is currently running a task. Queue this command to run sequentially right after it finishes?")) {
+        const hasExplicitAttsQ = Array.isArray(execOpts?.attachments);
+        const pendingAttsQ = hasExplicitAttsQ ? [...execOpts.attachments] : [...state.attachments];
+        const pendingCitedQ = hasExplicitAttsQ ? [] : [...(state.citedVaultDocs || [])];
         try {
-          await api("/api/queue", {
+          await api("/api/chat", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               command: cmd,
+              queue_if_busy: true,
               conversation_id: state.activeConversationId,
               project_id: state.activeProjectId || "",
               response_mode: state.responseMode || "auto",
+              attachments: pendingAttsQ,
+              include_project_context: Boolean(state.includeProjectContext),
+              web_search_enabled: Boolean(state.webSearchEnabled),
+              vault_doc_ids: pendingCitedQ.map((d) => d.id),
             }),
           });
           if (explicitText === null) inputEl.value = "";
+          if (!hasExplicitAttsQ) {
+            state.attachments = [];
+            state.citedVaultDocs = [];
+            renderAttachments();
+          }
           toast("Task added to background queue.", "ok");
         } catch (e) { toast(e.message, "err"); }
       }
@@ -1692,6 +2098,7 @@
           attachments: pendingAtts,
           response_mode: state.responseMode || "auto",
           include_project_context: Boolean(state.includeProjectContext),
+          web_search_enabled: Boolean(state.webSearchEnabled),
           vault_doc_ids: pendingCited.map((d) => d.id),
           project_id: state.activeProjectId || "",
         }),
@@ -1712,7 +2119,7 @@
         if (start.user_message_id) userCard.dataset.msgId = String(start.user_message_id);
         if (start.task_id) userCard.dataset.taskId = String(start.task_id);
         if (start.user_message_id) {
-          window.AriaAtelier?.attachUserMessageUI?.(userCard, cmd, start.user_message_id);
+          window.AriaAtelier?.attachUserMessageUI?.(userCard, cmd, start.user_message_id, pendingAtts);
         }
       }
       if (prevConvId) window.AriaAtelier?.clearDraftForConv?.(prevConvId);
@@ -1943,7 +2350,10 @@
               command: meta.command || "",
               taskGraph: meta.task_graph || [],
               actionChips: meta.action_chips || [],
+              webSources: meta.web_sources || [],
+              webSearchStatus: meta.web_search_status || null,
               pendingClarification: meta.pending_clarification || null,
+              isHistorical: true,
             }
           );
         }
@@ -2037,6 +2447,26 @@
     }
   }
 
+  async function runWorkflowPrompted(name, rawTemplate) {
+    let cmd = String(rawTemplate || "");
+    const paramNames = Array.from(new Set(Array.from(cmd.matchAll(/\{([a-zA-Z0-9_]+)\}/g)).map((m) => m[1])));
+    for (const key of paramNames) {
+      const dlg = await promptInputDialog({
+        title: `Workflow Parameter: ${name || "Workflow"}`,
+        label1: `Value for {${key}}`,
+        val1: "",
+      });
+      if (!dlg || !String(dlg.val1 || "").trim()) {
+        toast("Workflow cancelled.", "warn");
+        return;
+      }
+      cmd = cmd.replaceAll(`{${key}}`, String(dlg.val1).trim());
+    }
+    const ok = await confirmDialog(`Run Workflow: ${name || "Saved Workflow"}?`, `ARIA will run:\n\n${cmd}`);
+    if (!ok) return;
+    executeCommand(cmd);
+  }
+
   async function loadWorkflows() {
     try {
       const data = await api("/api/workflows");
@@ -2056,16 +2486,7 @@
         })
         .join("");
       el.querySelectorAll(".run-wf").forEach((b) => {
-        b.onclick = () => {
-          const cmd = b.dataset.cmd || "";
-          if (/\{[a-zA-Z0-9_]+\}/.test(cmd)) {
-            $("#command-input").value = cmd;
-            $("#command-input").focus();
-            toast("Fill bracketed parameter(s) and press Send.");
-          } else {
-            executeCommand(cmd);
-          }
-        };
+        b.onclick = () => runWorkflowPrompted(b.textContent || "Workflow", b.dataset.cmd || "");
       });
       el.querySelectorAll(".del-wf").forEach((b) => {
         b.onclick = async () => {
@@ -2109,7 +2530,9 @@
       state.artifacts = d.artifacts || [];
       const grid = $("#artifacts-grid");
       if (!state.artifacts.length) {
-        grid.innerHTML = `<div class="empty-hint">No matching artifacts found.</div>`;
+        grid.innerHTML = q
+          ? `<div class="empty-hint">No artifacts match "${esc(q)}". Clear the filter to see all saved files.</div>`
+          : `<div class="empty-hint">No artifacts created yet. Ask ARIA to build a document, spreadsheet, presentation, or program.</div>`;
         return;
       }
       grid.innerHTML = state.artifacts
@@ -2144,11 +2567,9 @@
       grid.querySelectorAll(".open-art").forEach((b) => (b.onclick = () => openArtifactOnDisk(b.dataset.path)));
       grid.querySelectorAll(".reveal-art").forEach((b) => (b.onclick = () => revealArtifactOnDisk(b.dataset.path)));
       grid.querySelectorAll(".copy-art").forEach((b) => {
-        b.onclick = () => {
-          navigator.clipboard?.writeText(b.dataset.path || "");
-          toast("Copied artifact path.");
-        };
+        b.onclick = () => copyTextSafe(b.dataset.path || "", "Copied artifact path.");
       });
+      applyRemoteCompanionControls();
       grid.querySelectorAll(".ren-art").forEach((b) => {
         b.onclick = async () => {
           const dlg = await promptInputDialog({ title: "Rename Artifact", label1: "Filename", val1: b.dataset.name });
@@ -2206,7 +2627,9 @@
       const list = $("#memory-list");
       const items = d.memories || [];
       if (!items.length) {
-        list.innerHTML = `<div class="empty-hint">No stored memories yet.</div>`;
+        list.innerHTML = q
+          ? `<div class="empty-hint">No memories match "${esc(q)}".</div>`
+          : `<div class="empty-hint">No stored memories yet. Add a fact, preference, or project detail above so ARIA remembers it across chats.</div>`;
         return;
       }
       list.innerHTML = items
@@ -2257,27 +2680,105 @@
   }
 
   // ── Settings, Models, Voice, Storage, Diagnostics, Audit, Logs ──────────────
-  async function loadSettings() {
+  function canShowScreenPeek() {
+    return Boolean(state.isRemoteSession && state.remoteScreenPeekEnabled);
+  }
+
+  function applyRemoteCompanionControls() {
+    const remote = Boolean(state.isRemoteSession);
+    document.body.classList.toggle("remote-companion", remote);
+    $("#remote-host-only-note")?.classList.toggle("hidden", !remote);
+    const hostOnlySelectors = [
+      "#btn-theme",
+      "#btn-mobile-theme",
+      "#set-theme",
+      "#set-motion",
+      "#btn-pull-model",
+      ".del-model",
+      "#btn-unload-vram",
+      "#btn-settings-unload",
+      "#btn-test-tts",
+      ".inst-pack",
+      ".rm-pack",
+      "#btn-mcp-sync",
+      "#btn-clear-memory",
+      "#btn-quick-undo",
+      "#btn-mobile-undo",
+      ".undo-rev-btn",
+      "#btn-vault-add-folder",
+      ".v-reidx",
+      ".v-del",
+      ".run-code-btn",
+      ".save-code-btn",
+      ".open-art",
+      ".reveal-art",
+      ".studio-art",
+      "#btn-studio-revise",
+      "#btn-storage-dryrun",
+      "#btn-preview-open",
+      "#btn-launch-onboarding",
+    ];
+    hostOnlySelectors.forEach((sel) => {
+      $$(sel).forEach((el) => {
+        if (remote) {
+          el.setAttribute("aria-disabled", "true");
+          if ("disabled" in el) el.disabled = true;
+          if (sel === "#btn-theme" || sel === "#btn-mobile-theme" || sel === "#btn-quick-undo" || sel === "#btn-mobile-undo") {
+            el.classList.add("hidden");
+          }
+        } else {
+          el.removeAttribute("aria-disabled");
+          if ("disabled" in el) el.disabled = false;
+          if (sel === "#btn-theme" || sel === "#btn-mobile-theme" || sel === "#btn-quick-undo" || sel === "#btn-mobile-undo") {
+            el.classList.remove("hidden");
+          }
+        }
+      });
+    });
+    if (remote) {
+      $("#view-settings")?.querySelectorAll("input, select, button.host-only-btn").forEach((el) => {
+        if (el.id === "btn-refresh-companion" || el.id === "btn-refresh-diag" || el.id === "btn-refresh-audit") return;
+        el.disabled = true;
+      });
+    } else {
+      $("#view-settings")?.querySelectorAll("input, select, button.host-only-btn").forEach((el) => {
+        if (el.id === "set-model" && el.options.length === 1 && !el.value) return;
+        el.disabled = false;
+      });
+    }
+  }
+
+  async function getSettingsCached(force = false) {
+    if (!force && state._settingsCache && Date.now() - state._settingsCacheTs < 5000) {
+      return state._settingsCache;
+    }
+    const s = await api("/api/settings");
+    state._settingsCache = s;
+    state._settingsCacheTs = Date.now();
+    return s;
+  }
+
+  async function loadSettings(force = false) {
     try {
-      const s = await api("/api/settings");
+      const s = await getSettingsCached(force);
+      state.remoteScreenPeekEnabled = Boolean(s.remote_screen_peek_enabled);
       $("#set-theme").value = s.theme || "obsidian";
       if ($("#set-motion") && (!state._userSetMotion || Date.now() - state._userSetMotion > 2000)) {
         $("#set-motion").value = s.motion_mode || "full";
         window.AriaAtelier?.applyMotionMode?.(s.motion_mode || "full");
       }
-      if (typeof s.focus_mode === "boolean") {
-        window.AriaAtelier?.toggleFocusMode?.(s.focus_mode);
+      if (typeof s.focus_mode === "boolean" && (!state._userSetFocus || Date.now() - state._userSetFocus > 2000)) {
+        window.AriaAtelier?.toggleFocusMode?.(s.focus_mode, false);
       }
       $("#set-profile").value = s.performance_profile || "balanced";
       $("#set-auto-adapt").checked = Boolean(s.auto_adapt_profile);
-      if ($("#set-idle-unload-seconds")) $("#set-idle-unload-seconds").value = String(s.idle_unload_seconds ?? 180);
+      if ($("#set-idle-unload-seconds")) $("#set-idle-unload-seconds").value = String(s.idle_unload_seconds ?? 300);
       if ($("#set-auto-gpu-yield")) $("#set-auto-gpu-yield").checked = s.auto_gpu_yield !== false;
       if ($("#set-auto-start-deps")) $("#set-auto-start-deps").checked = s.auto_start_dependencies !== false;
       if ($("#set-stop-owned-on-exit")) $("#set-stop-owned-on-exit").checked = s.stop_owned_dependencies_on_exit !== false;
       if ($("#set-manage-optional-services")) $("#set-manage-optional-services").checked = s.manage_optional_services !== false;
       if ($("#set-auto-reclaim-idle")) $("#set-auto-reclaim-idle").checked = s.auto_reclaim_idle_resources !== false;
-      if ($("#set-stop-ollama-on-exit")) $("#set-stop-ollama-on-exit").checked = s.stop_ollama_on_exit !== false;
-      if ($("#set-keep-ollama-running")) $("#set-keep-ollama-running").checked = Boolean(s.keep_ollama_running);
+      if ($("#set-keep-ollama-running")) $("#set-keep-ollama-running").checked = Boolean(s.keep_ollama_running || s.stop_ollama_on_exit === false);
       $("#set-sandbox").checked = Boolean(s.sandbox_enabled);
       $("#set-autonomy").value = s.autonomy_level || "medium";
       if ($("#set-control-mode")) $("#set-control-mode").value = s.control_mode || "isolated";
@@ -2286,6 +2787,7 @@
       $("#set-remote").checked = Boolean(s.remote_access_enabled);
       if ($("#set-companion-same-network")) $("#set-companion-same-network").checked = s.companion_same_network !== false;
       if ($("#set-screen-peek")) $("#set-screen-peek").checked = Boolean(s.remote_screen_peek_enabled);
+      $("#remote-token-status")?.classList.toggle("hidden", !s.remote_token_configured);
       if ($("#set-global-hotkey")) $("#set-global-hotkey").checked = Boolean(s.global_hotkey_enabled);
       if ($("#set-mcp-enabled")) $("#set-mcp-enabled").checked = Boolean(s.mcp_enabled);
       if ($("#set-browser-cdp-enabled")) $("#set-browser-cdp-enabled").checked = Boolean(s.browser_cdp_enabled);
@@ -2293,7 +2795,9 @@
       if ($("#set-manage-everything-lifecycle")) $("#set-manage-everything-lifecycle").checked = s.manage_everything_lifecycle !== false;
       if ($("#set-everything-enabled")) $("#set-everything-enabled").checked = s.everything_enabled !== false;
       if ($("#set-start-everything-with-aria")) $("#set-start-everything-with-aria").checked = Boolean(s.start_everything_with_aria);
-      loadCompanionInfo();
+      syncWebSearchToggleUI(Boolean(s.web_search_enabled));
+      state.webSearchImages = s.web_search_images !== false;
+      if ($("#set-web-search-images")) $("#set-web-search-images").checked = state.webSearchImages;
       $("#set-tts").checked = Boolean(s.voice_tts_enabled);
       $("#set-voice-lang").value = s.voice_language || "auto";
       $("#set-voice-rate").value = s.voice_rate || 1.0;
@@ -2304,16 +2808,20 @@
         micSel.dataset.saved = String(s.voice_mic_device || "");
         if (micSel.options.length) micSel.value = micSel.dataset.saved;
       }
+      applyRemoteCompanionControls();
     } catch (_) {}
   }
 
   async function saveSettingsPatch(patch) {
     try {
+      if ("focus_mode" in patch) state._userSetFocus = Date.now();
       const res = await api("/api/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(patch),
       });
+      state._settingsCache = null;
+      state._settingsCacheTs = 0;
       refreshStatus();
       return res;
     } catch (e) {
@@ -2322,27 +2830,80 @@
     }
   }
 
+  async function loadMcpServers() {
+    const box = $("#mcp-servers-list");
+    if (!box) return;
+    try {
+      const res = await api("/api/mcp/servers");
+      const servers = res.servers || [];
+      const tools = res.registered_tools || [];
+      if (!servers.length) {
+        box.innerHTML = `<div class="empty-hint">No external tool servers configured.</div>`;
+        return;
+      }
+      box.innerHTML = servers
+        .map((srv) => {
+          const argStr = Array.isArray(srv.args) && srv.args.length ? ` ${srv.args.join(" ")}` : "";
+          return (
+            `<div class="data-row">` +
+            `<div class="mem-meta"><span class="mem-key">${esc(srv.name || srv.id)} ${srv.enabled ? "• Enabled" : "• Off"}</span>` +
+            `<span class="mem-val">${esc((srv.command || "") + argStr)}</span></div>` +
+            `<div class="row-actions"><button type="button" class="tiny-btn danger del-mcp-btn host-only-btn" data-id="${esc(srv.id)}">Remove</button></div>` +
+            `</div>`
+          );
+        })
+        .join("") + (tools.length ? `<div class="attach-meta-sub">${tools.length} tool(s) currently synced.</div>` : "");
+      box.querySelectorAll(".del-mcp-btn").forEach((b) => {
+        b.onclick = async () => {
+          const ok = await confirmDialog("Remove Tool Server?", "Disconnect this external MCP server configuration?");
+          if (!ok) return;
+          try {
+            await api(`/api/mcp/servers/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
+            toast("Tool server removed.", "ok");
+            loadMcpServers();
+          } catch (e) { toast(e.message || "Could not remove server.", "err"); }
+        };
+      });
+      applyRemoteCompanionControls();
+    } catch (e) {
+      box.innerHTML = `<div class="empty-hint">${esc(e.message || "Could not load tool servers.")}</div>`;
+    }
+  }
+
   async function loadModelsSection() {
     try {
       const m = await api("/api/models");
       const sel = $("#set-model");
-      sel.innerHTML = (m.models_detailed || []).map((md) => `<option value="${esc(md.name)}">${esc(md.name)} (${md.size_gb} GB • ${esc(md.quantization)})</option>`).join("");
-      sel.value = m.active_model || "";
+      const detailed = Array.isArray(m.models_detailed) ? m.models_detailed : [];
+      if (detailed.length) {
+        sel.innerHTML = detailed.map((md) => {
+          const desc = [md.size_gb != null ? `${md.size_gb} GB` : "", md.parameter_size || ""].filter(Boolean).join(" · ");
+          return `<option value="${esc(md.name)}">${esc(md.name)}${desc ? ` — ${esc(desc)}` : ""}</option>`;
+        }).join("");
+        sel.value = m.active_model || detailed[0].name || "";
+        sel.disabled = Boolean(state.isRemoteSession);
+      } else {
+        sel.innerHTML = `<option value="">No local models installed (start Ollama &amp; pull qwen3.5:4b)</option>`;
+        sel.value = "";
+        sel.disabled = true;
+      }
+      const testBtn = $("#btn-test-model");
+      if (testBtn) testBtn.disabled = !sel.value;
 
       const tbl = $("#installed-models-table");
-      tbl.innerHTML = (m.models_detailed || []).map((md) => `
+      tbl.innerHTML = detailed.map((md) => `
         <div class="data-row">
           <div class="mem-meta">
             <span class="mem-key">${esc(md.name)} ${md.name === m.active_model ? "• ACTIVE" : ""}</span>
-            <span class="mem-val">${esc(md.parameter_size)} • ${esc(md.quantization)} • ${md.size_gb} GB</span>
+            <span class="mem-val">${esc(md.parameter_size || "Local model")} • ${md.size_gb} GB${md.quantization ? ` • ${esc(md.quantization)} compression` : ""}</span>
           </div>
           <div class="row-actions">
             ${md.name !== m.active_model ? `<button type="button" class="tiny-btn del-model" data-model="${esc(md.name)}">Remove</button>` : `<span class="art-verified">Primary</span>`}
           </div>
         </div>
-      `).join("") || `<div class="empty-hint">No Ollama models detected.</div>`;
+      `).join("") || `<div class="empty-hint">No local AI models installed yet. Install Ollama and pull <code>qwen3.5:4b</code> (balanced default) above.</div>`;
       tbl.querySelectorAll(".del-model").forEach((b) => {
-        b.onclick = async () => {
+        b.onclick = () => withBusy(b, async () => {
           const ok = await confirmDialog("Remove Local Model", `Delete Ollama model '${b.dataset.model}' from disk?`);
           if (!ok) return;
           try {
@@ -2351,17 +2912,20 @@
             loadModelsSection();
             refreshStatus();
           } catch (e) { toast(e.message, "err"); }
-        };
+        });
       });
+      applyRemoteCompanionControls();
     } catch (e) { toast(e.message, "err"); }
   }
 
   async function loadVoiceSection() {
     try {
-      const [vs, pk, st] = await Promise.all([api("/api/voice/status"), api("/api/packs"), api("/api/settings")]);
+      const [vs, pk, st] = await Promise.all([api("/api/voice/status"), api("/api/packs"), getSettingsCached(false)]);
       const micSel = $("#set-mic-device");
-      micSel.innerHTML = `<option value="">System Default Microphone</option>` +
-        (vs.microphones || []).map((mic) => `<option value="${mic.index}">${esc(mic.name)}</option>`).join("");
+      const mics = Array.isArray(vs.microphones) ? vs.microphones : [];
+      micSel.innerHTML = mics.length
+        ? `<option value="">System Default Microphone</option>` + mics.map((mic) => `<option value="${mic.index}">${esc(mic.name)}</option>`).join("")
+        : `<option value="">No microphones detected (using system default)</option>`;
       micSel.value = String(st.voice_mic_device || "");
 
       $("#packs-list").innerHTML = (pk.packs || []).map((p) => `
@@ -2397,10 +2961,17 @@
           } catch (e) { toast(e.message, "err"); }
         };
       });
+      applyRemoteCompanionControls();
     } catch (_) {}
   }
 
   async function loadStorage() {
+    const grid = $("#storage-breakdown-grid");
+    if (grid && !grid.querySelector(".metric-box:not(.skeleton-box)")) {
+      grid.innerHTML = ["Python Runtime", "AI Models", "Browser Cache", "Temp & __pycache__"]
+        .map((lbl) => `<div class="metric-box skeleton-box"><span>${lbl}</span><strong>Loading…</strong><small>Measuring disk usage…</small></div>`)
+        .join("");
+    }
     try {
       const st = await api("/api/storage");
       const b = st.breakdown || {};
@@ -2412,13 +2983,25 @@
         ["Browser Profile & Cache", `${b.browser_cache_mb ?? 0} MB`, `Persistent profile total: ${b.browser_profile_mb ?? 0} MB`],
         ["Reclaimable Caches & Temp", `${b.reclaimable_mb ?? 0} MB`, `Temp/shots ${((b.temp_mb || 0) + (b.screenshots_mb || 0)).toFixed(2)} MB • pycache ${b.pycache_mb ?? 0} MB`],
       ];
-      $("#storage-breakdown-grid").innerHTML = cards
-        .map(([lbl, val, sub]) => `<div class="metric-box"><span>${lbl}</span><strong>${val}</strong><small>${sub}</small></div>`)
-        .join("");
-    } catch (_) {}
+      if (grid) {
+        grid.innerHTML = cards
+          .map(([lbl, val, sub]) => `<div class="metric-box"><span>${lbl}</span><strong>${val}</strong><small>${sub}</small></div>`)
+          .join("");
+      }
+    } catch (e) {
+      if (grid) {
+        grid.innerHTML = `<div class="metric-box"><span>Storage Unavailable</span><strong>Error</strong><small>${esc(e.message || "Could not read disk usage.")}</small></div>`;
+      }
+    }
   }
 
   async function loadDiagnostics() {
+    const cardsEl = $("#diagnostics-cards");
+    if (cardsEl && !cardsEl.querySelector(".metric-box:not(.skeleton-box)")) {
+      cardsEl.innerHTML = ["System", "Memory", "Graphics", "Runtime"]
+        .map((lbl) => `<div class="metric-box skeleton-box"><span>${lbl}</span><strong>Loading…</strong><small>Inspecting device health…</small></div>`)
+        .join("");
+    }
     try {
       const d = await api("/api/diagnostics");
       const hw = d.hardware || {};
@@ -2462,7 +3045,8 @@
             const cmd = btn.getAttribute("data-cmd") || "";
             if (!cmd) return;
             try {
-              await navigator.clipboard.writeText(cmd);
+              const ok = await copyTextSafe(cmd);
+              if (!ok) return;
               const prev = btn.textContent;
               btn.textContent = "Copied!";
               setTimeout(() => { btn.textContent = prev || "Copy Install"; }, 1400);
@@ -2474,11 +3058,11 @@
       const lcBox = $("#doctor-lifecycle-list");
       const lc = d.lifecycle || d.accelerators?.lifecycle || {};
       if (lcBox) {
-        const loadedNames = (d.inference?.loaded_models || []).map((m) => m.name).join(", ") || "None (VRAM Idle)";
+        const loadedNames = (d.inference?.loaded_models || []).map((m) => m.name).join(", ") || "None (GPU memory idle)";
         const vramTxt = gpu.available ? `${gpu.vram_used_mb || 0} / ${gpu.vram_total_mb || 0} MiB` : "Unavailable";
         const evState = lc.everything_enabled === false
-          ? "Disabled (os.scandir mode)"
-          : (lc.everything_started_by_aria ? `ARIA-Managed Active (PID ${lc.everything_pid || "?"})` : "Idle / Not Running (On-Demand)");
+          ? "Built-in folder scan (Everything disabled)"
+          : (lc.everything_started_by_aria ? "Managed by ARIA (active)" : "Idle (starts on demand)");
         const managedProcs = Array.isArray(lc.managed_processes) ? lc.managed_processes : [];
         const extProcs = Array.isArray(lc.external_services) ? lc.external_services : [];
         const browserProcs = managedProcs.filter((p) => p.category === "browser");
@@ -2487,28 +3071,33 @@
           const cpu = p.cpu_percent != null ? ` • ${p.cpu_percent}% CPU` : "";
           const vram = p.gpu_vram_mb != null ? ` • ${p.gpu_vram_mb} MiB VRAM` : "";
           const up = p.uptime_s != null ? ` • ${Math.round(p.uptime_s)}s` : "";
-          return `${p.name} (PID ${p.pid || "?"} • ${p.ownership_status || (p.owned ? "aria_owned" : "external_reused")}${cpu}${ram}${vram}${up})`;
+          const owner = p.owned || p.ownership_status === "aria_owned" ? "managed" : "external";
+          return `${p.name} (${owner}${cpu}${ram}${vram}${up})`;
         };
         const procSummary = managedProcs.length
           ? managedProcs.map(fmtProc).join(", ")
-          : "None (0 active owned PIDs)";
+          : "None running";
         const extSummary = extProcs.length
           ? extProcs.map(fmtProc).join(", ")
           : "None";
         const rows = [
-          ["Windows Job Object", lc.job_object_active ? (lc.job_self_assigned ? "Active & Bound (Kill-on-Close)" : "Active") : "Inactive"],
-          ["Everything Indexer", evState],
-          ["agent-browser / Browsers", browserProcs.length ? `${browserProcs.length} active (ARIA-owned)` : "Idle"],
-          ["Ollama VRAM & Server", `${vramTxt} • Models: ${loadedNames} • Server: ${lc.ollama_started_by_aria ? `ARIA-Owned (PID ${lc.ollama_pid || "?"})` : "External / On-Demand Idle"}`],
-          ["ARIA-Owned Processes", procSummary],
+          ["Process Cleanup Guard", lc.job_object_active ? "Active (auto-cleans on exit)" : "Inactive"],
+          ["File Search Indexer", evState],
+          ["Managed Browsers", browserProcs.length ? `${browserProcs.length} active (managed)` : "Idle"],
+          ["Local AI Memory & Server", `${vramTxt} • Models: ${loadedNames} • ${lc.ollama_started_by_aria ? "Started by ARIA" : "External / idle"}`],
+          ["ARIA-Managed Processes", procSummary],
           ["External Reused Services", extSummary],
-          ["Managed Background Threads", `${(lc.managed_threads || []).filter((t) => t.alive).length} active`],
+          ["Background Workers", `${(lc.managed_threads || []).filter((t) => t.alive).length} active`],
         ];
         lcBox.innerHTML = rows
           .map(([k, v]) => `<div class="data-row"><strong>${esc(k)}</strong><span>${esc(v)}</span></div>`)
           .join("");
       }
-    } catch (_) {}
+    } catch (e) {
+      if (cardsEl) {
+        cardsEl.innerHTML = `<div class="metric-box"><span>Diagnostics Unavailable</span><strong>Offline</strong><small>${esc(e.message || "Could not read system diagnostics.")}</small></div>`;
+      }
+    }
   }
 
   async function loadAudit() {
@@ -2548,6 +3137,7 @@
 
   // ── Command Palette (Ctrl+K with keyboard navigation) ──────────────────────
   function openPalette() {
+    state._lastFocusEl = document.activeElement;
     $("#modal-palette").classList.remove("hidden");
     const inp = $("#palette-input");
     inp.value = "";
@@ -2566,9 +3156,9 @@
       { label: "Open Library (Memory, Bookmarks & Vault)", hint: "Alt+3", run: () => switchView("memory") },
       { label: "Open Settings & Hardware Diagnostics", hint: "Alt+4", run: () => switchView("settings") },
       { label: "Toggle Theme (Obsidian Ink / Warm Porcelain)", hint: "Theme", run: () => saveSettingsPatch({ theme: state.theme === "obsidian" ? "ivory" : "obsidian" }) },
-      { label: "Unload AI Model from GPU VRAM", hint: "VRAM", run: () => api("/api/models/unload", { method: "POST" }).then(() => { toast("GPU VRAM released."); refreshMiniTelemetry(); }).catch((e) => toast(e.message, "err")) },
+      ...(state.isRemoteSession ? [] : [{ label: "Free GPU Memory (Unload AI Model)", hint: "VRAM", run: () => api("/api/models/unload", { method: "POST" }).then(() => { toast("GPU memory released."); refreshMiniTelemetry(); }).catch((e) => toast(e.message, "err")) }]),
       { label: "Clean Temporary Files & Cache", hint: "Storage", run: () => { switchView("settings", "sec-storage"); } },
-      ...state.workflows.map((w) => ({ label: `Run Workflow: ${w.name}`, hint: "Workflow", run: () => executeCommand(w.command_template) })),
+      ...state.workflows.map((w) => ({ label: `Run Workflow: ${w.name}`, hint: "Workflow", run: () => runWorkflowPrompted(w.name, w.command_template) })),
       ...state.conversations.slice(0, 12).map((c) => ({ label: `Open Chat: ${c.title}`, hint: c.is_running ? "Running" : "Chat", run: () => selectConversation(c.id, true) })),
       ...extraActions,
     ].filter((a) => !q || a.label.toLowerCase().includes(q) || String(a.hint || "").toLowerCase().includes(q));
@@ -2586,11 +3176,47 @@
     });
   }
 
-  // ── Push-to-Talk Voice Recording ───────────────────────────────────────────
+  // ── Push-to-Talk Voice Recording (Laptop Mic or Remote Browser Upload) ─────
+  function stopRemoteMediaTracks() {
+    if (state._mediaStream) {
+      try { state._mediaStream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+      state._mediaStream = null;
+    }
+  }
+
   async function toggleVoiceRecording() {
     const micBtn = $("#btn-voice-mic");
     const banner = $("#voice-live-banner");
+    const liveLbl = $("#voice-live-label");
     if (!state.isRecording) {
+      if (state.isRemoteSession) {
+        if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+          toast("Audio recording is not supported in this browser.", "err");
+          return;
+        }
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          const mime = MediaRecorder.isTypeSupported?.("audio/webm") ? "audio/webm" : "";
+          const recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+          state._mediaStream = stream;
+          state._mediaRecorder = recorder;
+          state._mediaChunks = [];
+          recorder.ondataavailable = (ev) => {
+            if (ev.data && ev.data.size > 0) state._mediaChunks.push(ev.data);
+          };
+          recorder.start();
+          state.isRecording = true;
+          micBtn.classList.add("recording");
+          if (liveLbl) liveLbl.textContent = "Recording on this device…";
+          banner.classList.remove("hidden");
+        } catch (e) {
+          stopRemoteMediaTracks();
+          state._mediaRecorder = null;
+          state.isRecording = false;
+          toast(`Microphone unavailable: ${e.message}`, "err");
+        }
+        return;
+      }
       try {
         const dev = $("#set-mic-device")?.value;
         await api("/api/voice/record/start", {
@@ -2600,16 +3226,46 @@
         });
         state.isRecording = true;
         micBtn.classList.add("recording");
+        if (liveLbl) liveLbl.textContent = "Listening locally on this device…";
         banner.classList.remove("hidden");
       } catch (e) {
+        state.isRecording = false;
         toast(`Microphone unavailable: ${e.message}`, "err");
       }
     } else {
-      state.isRecording = false;
       micBtn.classList.remove("recording");
       banner.classList.add("hidden");
+      if (state.isRemoteSession && state._mediaRecorder) {
+        const recorder = state._mediaRecorder;
+        state._mediaRecorder = null;
+        try {
+          const audioBlob = await new Promise((resolve, reject) => {
+            recorder.onstop = () => resolve(new Blob(state._mediaChunks || [], { type: recorder.mimeType || "audio/webm" }));
+            recorder.onerror = (ev) => reject(ev?.error || new Error("Recording error"));
+            try { recorder.stop(); } catch (err) { reject(err); }
+          });
+          toast("Transcribing voice note…");
+          const fd = new FormData();
+          fd.append("audio", audioBlob, "voice.webm");
+          fd.append("language", $("#set-voice-lang")?.value || "auto");
+          const res = await api("/api/voice/transcribe", { method: "POST", body: fd });
+          if (res.text) {
+            const inp = $("#command-input");
+            inp.value = (inp.value ? inp.value + " " : "") + res.text;
+            inp.focus();
+            toast("Voice transcribed.", "ok");
+          }
+        } catch (e) {
+          toast(e.message || "Voice transcription failed.", "err");
+        } finally {
+          state.isRecording = false;
+          state._mediaChunks = [];
+          stopRemoteMediaTracks();
+        }
+        return;
+      }
       try {
-        toast("Transcribing locally on Whisper INT8...");
+        toast("Transcribing voice locally…");
         const lang = $("#set-voice-lang")?.value || "auto";
         const res = await api("/api/voice/record/stop", {
           method: "POST",
@@ -2620,27 +3276,61 @@
           const inp = $("#command-input");
           inp.value = (inp.value ? inp.value + " " : "") + res.text;
           inp.focus();
-          toast("Voice transcribed.");
+          toast("Voice transcribed.", "ok");
         }
       } catch (e) {
-        toast(e.message, "err");
+        toast(e.message || "Voice transcription failed.", "err");
+      } finally {
+        state.isRecording = false;
       }
     }
   }
 
   // ── Onboarding Check ───────────────────────────────────────────────────────
   async function maybeShowOnboarding(force = false) {
+    if (!force) {
+      if (state.userNavigated || state.isRemoteSession) return;
+      try {
+        if (sessionStorage.getItem("aria_ob_dismissed") === "1") return;
+      } catch (_) {}
+    }
     try {
       const ob = await api("/api/onboarding/check");
-      if (!force && ob.completed) return;
+      if (!force && (ob.completed || state.userNavigated)) return;
       const hw = ob.hardware || {};
       const live = ob.live || {};
+      const ramGb = Number(live.ram_total_gb || hw.ram_total_gb || 0);
+      const gpuLabel = live.gpu?.available
+        ? `GPU accelerated${live.gpu?.name ? ` · ${live.gpu.name}` : ""}`
+        : "CPU mode";
+      const installed = Array.isArray(ob.installed_models) ? ob.installed_models : [];
+      const modelList = installed.length ? installed.join(", ") : "None installed yet";
+      const recModel = ob.recommended_model || "qwen3.5:4b";
+      const ready = Boolean(ob.ollama_online && installed.length > 0);
+      const engineHtml = ready
+        ? `<div class="metric-box"><span>Local AI Engine</span><strong>Ready ✓</strong><small>Installed: ${esc(modelList)}</small></div>`
+        : ob.ollama_online
+          ? `<div class="metric-box"><span>Local AI Model</span><strong>Not Found</strong><small>Ollama is running, but no model is pulled yet. Run <code>ollama pull ${esc(recModel)}</code> in terminal, then click Retry.</small><div style="margin-top:6px;"><button type="button" id="btn-onboard-retry" class="tiny-btn accent">Retry Check</button></div></div>`
+          : `<div class="metric-box"><span>Local AI Engine</span><strong>Offline</strong><small>1. <a href="https://ollama.com/download" target="_blank" rel="noopener">Download &amp; install Ollama</a><br/>2. Launch Ollama, then run <code>ollama pull ${esc(recModel)}</code></small><div style="margin-top:6px;"><button type="button" id="btn-onboard-retry" class="tiny-btn accent">Retry Check</button></div></div>`;
       $("#onboard-body").innerHTML = `
-        <div class="metric-box"><span>Host System</span><strong>${esc(hw.os || "Windows 11")} (${esc(hw.hostname || "PC")})</strong><small>${esc(hw.cpu_name || "")}</small></div>
-        <div class="metric-box"><span>GPU &amp; Memory</span><strong>${live.gpu?.vram_total_mb || 0} MiB VRAM</strong><small>${Number(live.ram_total_gb || hw.ram_total_gb || 0).toFixed(1)} GB RAM</small></div>
-        <div class="metric-box"><span>Local Ollama Engine</span><strong>${ob.ollama_online ? "Online ✓" : "Offline"}</strong><small>Installed: ${(ob.installed_models || []).join(", ") || "None"}</small></div>
-        <div class="metric-box"><span>Recommended Config</span><strong>${esc(ob.recommended_model)}</strong><small>Profile: ${esc(ob.recommended_profile)} (Offline-first)</small></div>
+        <div class="metric-box"><span>Your Computer</span><strong>${esc(hw.os || "Windows")}</strong><small>${esc(hw.cpu_name || "Local processor")}</small></div>
+        <div class="metric-box"><span>Memory &amp; Graphics</span><strong>${ramGb ? `${ramGb.toFixed(0)} GB RAM` : "Ready"}</strong><small>${esc(gpuLabel)}</small></div>
+        ${engineHtml}
+        <div class="metric-box"><span>Recommended Setup</span><strong>${esc(recModel)}</strong><small>Profile: ${esc((ob.recommended_profile || "balanced").replace(/^./, (c) => c.toUpperCase()))} · Private offline</small></div>
       `;
+      const finBtn = $("#btn-onboard-finish");
+      const laterBtn = $("#btn-onboard-later");
+      if (finBtn) {
+        finBtn.disabled = !ready;
+        finBtn.className = ready ? "btn-primary" : "btn-ghost";
+        finBtn.textContent = ready ? "Finish Setup & Start" : "Finish Setup (Model Required)";
+      }
+      if (laterBtn) {
+        laterBtn.className = ready ? "btn-ghost" : "btn-primary";
+        laterBtn.textContent = ready ? "Skip for Now" : "Skip for Now (Set Up Later)";
+      }
+      $("#btn-onboard-retry")?.addEventListener("click", () => maybeShowOnboarding(true));
+      state._lastFocusEl = document.activeElement;
       $("#modal-onboarding").classList.remove("hidden");
     } catch (_) {}
   }
@@ -2688,7 +3378,13 @@
     if ($("#companion-qr-svg")) $("#companion-qr-svg").innerHTML = ch.qr_svg || "";
     if ($("#companion-pair-code")) $("#companion-pair-code").textContent = ch.code || "";
     if ($("#companion-pair-url")) $("#companion-pair-url").textContent = ch.pair_url || "";
-    if ($("#companion-transport-note")) $("#companion-transport-note").textContent = ch.network_note || "";
+    if ($("#companion-transport-note")) {
+      const baseNote = ch.network_note || "";
+      const isPlainHttp = /^http:\/\//i.test(String(ch.pair_url || ""));
+      $("#companion-transport-note").textContent = isPlainHttp
+        ? `${baseNote ? baseNote + " • " : ""}Warning: plaintext HTTP link (use only on a trusted private Wi-Fi/hotspot, or enable Tailscale Serve for HTTPS).`
+        : baseNote;
+    }
     if (ch.connectivity) renderCompanionConnectivity(ch.connectivity);
     return ch;
   }
@@ -2750,9 +3446,16 @@
           : `<div class="empty-hint">No active paired mobile devices.</div>`;
         listEl.querySelectorAll(".btn-revoke-dev").forEach((b) => {
           b.onclick = async () => {
-            await api(`/api/companion/devices/${encodeURIComponent(b.dataset.id)}/revoke`, { method: "POST" });
-            toast("Device revoked immediately", "ok");
-            loadCompanionInfo();
+            const devName = b.closest(".data-row")?.querySelector("strong")?.textContent || "this device";
+            const ok = await confirmDialog("Revoke Paired Device?", `Disconnect "${devName}" immediately? It will need to pair again to reconnect.`);
+            if (!ok) return;
+            try {
+              await api(`/api/companion/devices/${encodeURIComponent(b.dataset.id)}/revoke`, { method: "POST" });
+              toast("Device revoked immediately", "ok");
+              loadCompanionInfo();
+            } catch (e) {
+              toast(e.message || "Could not revoke device.", "err");
+            }
           };
         });
       }
@@ -2812,6 +3515,8 @@
         if (view) switchView(view);
       });
     });
+    $("#btn-mobile-studio")?.addEventListener("click", () => { closeMobileDrawers(); window.AriaAtelier?.toggleStudio?.(); });
+    $("#btn-mobile-focus")?.addEventListener("click", () => { closeMobileDrawers(); window.AriaAtelier?.toggleFocusMode?.(null, true); });
     $("#btn-mobile-undo")?.addEventListener("click", () => { closeMobileDrawers(); $("#btn-quick-undo")?.click(); });
     $("#btn-mobile-theme")?.addEventListener("click", () => { closeMobileDrawers(); $("#btn-theme")?.click(); });
     $("#btn-mobile-palette")?.addEventListener("click", () => { closeMobileDrawers(); $("#btn-palette")?.click(); });
@@ -2822,7 +3527,11 @@
     $("#btn-theme").onclick = () => {
       const next = state.theme === "obsidian" ? "ivory" : "obsidian";
       applyTheme(next);
-      saveSettingsPatch({ theme: next });
+      if (state.isRemoteSession) {
+        try { localStorage.setItem("aria_local_theme", next); } catch (_) {}
+      } else {
+        saveSettingsPatch({ theme: next });
+      }
     };
 
     $("#btn-new-session").onclick = createNewChat;
@@ -2969,26 +3678,51 @@
       e.target.value = "";
     });
 
-    const center = $("#center-stage");
-    center.addEventListener("dragover", (e) => { e.preventDefault(); $("#drop-overlay").classList.remove("hidden"); });
-    center.addEventListener("dragleave", (e) => { if (e.target === $("#drop-overlay")) $("#drop-overlay").classList.add("hidden"); });
-    center.addEventListener("drop", (e) => {
+    let dragDepth = 0;
+    const hasDraggedFiles = (e) => Array.from(e.dataTransfer?.types || []).includes("Files");
+    const hideDrop = () => {
+      dragDepth = 0;
+      $("#drop-overlay")?.classList.add("hidden");
+    };
+    document.addEventListener("dragenter", (e) => {
+      if (state.view !== "command" || !hasDraggedFiles(e)) return;
       e.preventDefault();
-      $("#drop-overlay").classList.add("hidden");
-      if (e.dataTransfer?.files?.length) uploadBrowserFiles(e.dataTransfer.files);
+      dragDepth += 1;
+      $("#drop-overlay")?.classList.remove("hidden");
     });
+    document.addEventListener("dragover", (e) => {
+      if (state.view !== "command" || !hasDraggedFiles(e)) return;
+      e.preventDefault();
+    });
+    document.addEventListener("dragleave", (e) => {
+      if (dragDepth <= 0) return;
+      dragDepth -= 1;
+      if (dragDepth <= 0 || e.clientX <= 0 || e.clientY <= 0 || e.clientX >= window.innerWidth || e.clientY >= window.innerHeight) {
+        hideDrop();
+      }
+    });
+    document.addEventListener("drop", (e) => {
+      const files = e.dataTransfer?.files;
+      hideDrop();
+      if (state.view === "command" && files?.length) {
+        e.preventDefault();
+        uploadBrowserFiles(files);
+      }
+    });
+    window.addEventListener("dragend", hideDrop);
+    window.addEventListener("blur", hideDrop);
 
     // Voice
     $("#btn-voice-mic").onclick = toggleVoiceRecording;
     $("#btn-voice-stop").onclick = toggleVoiceRecording;
 
     // Permission modal
-    $("#btn-perm-approve").onclick = async () => {
+    $("#btn-perm-approve").onclick = (ev) => withBusy(ev.currentTarget, async () => {
       if (!state.activePermId) return;
       try {
         await api("/api/permission_response", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: state.activePermId, approved: true }) });
       } catch (e) { toast(e.message, "err"); }
-    };
+    });
     $("#btn-perm-peek")?.addEventListener("click", async () => {
       const wrap = $("#perm-peek-wrap");
       const img = $("#perm-peek-img");
@@ -3002,19 +3736,24 @@
           throw new Error(j.error || `HTTP ${res.status}`);
         }
         const blob = await res.blob();
-        img.src = URL.createObjectURL(blob);
+        const objUrl = URL.createObjectURL(blob);
+        img.onload = () => {
+          setTimeout(() => URL.revokeObjectURL(objUrl), 250);
+        };
+        img.onerror = () => URL.revokeObjectURL(objUrl);
+        img.src = objUrl;
         wrap.classList.remove("hidden");
       } catch (e) {
         toast(e.message || "Screen peek unavailable", "err");
       }
     });
 
-    $("#btn-perm-deny").onclick = async () => {
+    $("#btn-perm-deny").onclick = (ev) => withBusy(ev.currentTarget, async () => {
       if (!state.activePermId) return;
       try {
         await api("/api/permission_response", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: state.activePermId, approved: false }) });
       } catch (e) { toast(e.message, "err"); }
-    };
+    });
 
     // Modals & Confirm & Input Dialog
     $("#btn-confirm-cancel").onclick = () => resolveConfirm(false);
@@ -3027,26 +3766,29 @@
     };
 
     $("#btn-close-preview").onclick = () => $("#modal-preview").classList.add("hidden");
-    $("#btn-preview-copy").onclick = () => { navigator.clipboard?.writeText($("#preview-content").textContent); toast("Copied preview text."); };
+    $("#btn-preview-copy").onclick = () => copyTextSafe($("#preview-content").textContent, "Copied preview text.");
     $("#btn-preview-open").onclick = () => state.previewPath && openArtifactOnDisk(state.previewPath);
 
     $("#btn-add-workflow").onclick = () => $("#modal-workflow").classList.remove("hidden");
     $("#btn-close-wf").onclick = () => $("#modal-workflow").classList.add("hidden");
     $("#btn-cancel-wf").onclick = () => $("#modal-workflow").classList.add("hidden");
-    $("#form-workflow").onsubmit = async (e) => {
+    $("#form-workflow").onsubmit = (e) => {
       e.preventDefault();
-      try {
-        await api("/api/workflows", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name: $("#wf-name").value, description: $("#wf-desc").value, command_template: $("#wf-cmd").value }),
-        });
-        $("#form-workflow").reset();
-        $("#modal-workflow").classList.add("hidden");
-        $("#workflows-sec")?.classList.remove("collapsed");
-        loadWorkflows();
-        toast("Workflow saved.");
-      } catch (err) { toast(err.message, "err"); }
+      const btn = e.currentTarget.querySelector('button[type="submit"]');
+      return withBusy(btn, async () => {
+        try {
+          await api("/api/workflows", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ name: $("#wf-name").value, description: $("#wf-desc").value, command_template: $("#wf-cmd").value }),
+          });
+          $("#form-workflow").reset();
+          $("#modal-workflow").classList.add("hidden");
+          $("#workflows-sec")?.classList.remove("collapsed");
+          loadWorkflows();
+          toast("Workflow saved.");
+        } catch (err) { toast(err.message, "err"); }
+      });
     };
 
     // Artifacts & Memory
@@ -3061,40 +3803,52 @@
       } catch (e) { toast(e.message, "err"); }
     };
     $("#memory-search").addEventListener("input", loadMemories);
-    $("#form-add-memory").onsubmit = async (e) => {
+    $("#form-add-memory").onsubmit = (e) => {
       e.preventDefault();
-      try {
-        await api("/api/memory", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ category: $("#mem-category").value, key: $("#mem-key").value, content: $("#mem-content").value }),
-        });
-        $("#mem-key").value = ""; $("#mem-content").value = "";
-        loadMemories();
-        toast("Memory saved.");
-      } catch (err) { toast(err.message, "err"); }
+      const btn = e.currentTarget.querySelector('button[type="submit"]');
+      return withBusy(btn, async () => {
+        try {
+          await api("/api/memory", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ category: $("#mem-category").value, key: $("#mem-key").value, content: $("#mem-content").value }),
+          });
+          $("#mem-key").value = ""; $("#mem-content").value = "";
+          loadMemories();
+          toast("Memory saved.");
+        } catch (err) { toast(err.message, "err"); }
+      });
     };
     $("#btn-export-memory").onclick = async () => {
       try {
         const b = await api("/api/memory/export");
         const blob = new Blob([JSON.stringify(b, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
-        a.href = URL.createObjectURL(blob);
+        a.href = url;
         a.download = "aria_memory_export.json";
         a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 2000);
       } catch (e) { toast(e.message, "err"); }
     };
-    $("#btn-clear-memory").onclick = async () => {
+    $("#btn-clear-memory").onclick = (ev) => withBusy(ev.currentTarget, async () => {
       if (!(await confirmDialog("Clear All Memory", "Permanently remove all stored personal memory facts? (Your conversations will not be deleted.)"))) return;
       try {
         await api("/api/memory/clear", { method: "POST" });
         loadMemories();
         toast("Personal memory cleared.");
       } catch (e) { toast(e.message, "err"); }
-    };
+    });
 
     // Settings Handlers
-    $("#set-theme").onchange = (e) => { applyTheme(e.target.value); saveSettingsPatch({ theme: e.target.value }); };
+    $("#set-theme").onchange = (e) => {
+      applyTheme(e.target.value);
+      if (state.isRemoteSession) {
+        try { localStorage.setItem("aria_local_theme", e.target.value); } catch (_) {}
+      } else {
+        saveSettingsPatch({ theme: e.target.value });
+      }
+    };
     $("#set-profile").onchange = (e) => saveSettingsPatch({ performance_profile: e.target.value });
     $("#set-auto-adapt").onchange = (e) => saveSettingsPatch({ auto_adapt_profile: e.target.checked });
     $("#set-idle-unload-seconds")?.addEventListener("change", (e) => saveSettingsPatch({ idle_unload_seconds: Number(e.target.value) }));
@@ -3103,14 +3857,8 @@
     $("#set-stop-owned-on-exit")?.addEventListener("change", (e) => saveSettingsPatch({ stop_owned_dependencies_on_exit: e.target.checked }));
     $("#set-manage-optional-services")?.addEventListener("change", (e) => saveSettingsPatch({ manage_optional_services: e.target.checked }));
     $("#set-auto-reclaim-idle")?.addEventListener("change", (e) => saveSettingsPatch({ auto_reclaim_idle_resources: e.target.checked }));
-    $("#set-stop-ollama-on-exit")?.addEventListener("change", (e) => {
-      const stop = Boolean(e.target.checked);
-      if ($("#set-keep-ollama-running")) $("#set-keep-ollama-running").checked = !stop;
-      saveSettingsPatch({ stop_ollama_on_exit: stop, keep_ollama_running: !stop });
-    });
     $("#set-keep-ollama-running")?.addEventListener("change", (e) => {
       const keep = Boolean(e.target.checked);
-      if ($("#set-stop-ollama-on-exit")) $("#set-stop-ollama-on-exit").checked = !keep;
       saveSettingsPatch({ keep_ollama_running: keep, stop_ollama_on_exit: !keep });
     });
     $("#set-sandbox").onchange = (e) => saveSettingsPatch({ sandbox_enabled: e.target.checked });
@@ -3125,90 +3873,151 @@
       saveSettingsPatch({ companion_same_network: e.target.checked }).then(() => loadCompanionInfo(true))
     );
     $("#btn-refresh-companion")?.addEventListener("click", () => loadCompanionInfo(true).then(() => toast("Network & firewall check refreshed", "ok")));
-    $("#set-screen-peek")?.addEventListener("change", (e) => saveSettingsPatch({ remote_screen_peek_enabled: e.target.checked }));
+    $("#set-screen-peek")?.addEventListener("change", (e) => {
+      state.remoteScreenPeekEnabled = Boolean(e.target.checked);
+      saveSettingsPatch({ remote_screen_peek_enabled: e.target.checked });
+    });
     $("#set-global-hotkey")?.addEventListener("change", (e) => saveSettingsPatch({ global_hotkey_enabled: e.target.checked }));
-    $("#set-mcp-enabled")?.addEventListener("change", (e) => saveSettingsPatch({ mcp_enabled: e.target.checked }));
+    $("#set-mcp-enabled")?.addEventListener("change", (e) => saveSettingsPatch({ mcp_enabled: e.target.checked }).then(() => loadMcpServers()));
+    $("#btn-mcp-sync")?.addEventListener("click", (ev) => withBusy(ev.currentTarget, async () => {
+      try {
+        const res = await api("/api/mcp/sync", { method: "POST" });
+        toast(`Synced ${(res.registered_tools || []).length} MCP tool(s).`, "ok");
+        loadMcpServers();
+      } catch (e) { toast(e.message || "MCP sync failed.", "err"); }
+    }, "Syncing…"));
+    $("#form-add-mcp")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const name = ($("#mcp-name-input")?.value || "").trim();
+      const command = ($("#mcp-cmd-input")?.value || "").trim();
+      const rawArgs = ($("#mcp-args-input")?.value || "").trim();
+      if (!name || !command) return;
+      const args = rawArgs ? rawArgs.split(/\s+/).filter(Boolean) : [];
+      try {
+        await api("/api/mcp/servers", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name, command, args, enabled: true }),
+        });
+        $("#mcp-name-input").value = "";
+        $("#mcp-cmd-input").value = "";
+        $("#mcp-args-input").value = "";
+        toast(`Added tool server "${name}".`, "ok");
+        loadMcpServers();
+      } catch (err) {
+        toast(err.message || "Could not add tool server.", "err");
+      }
+    });
     $("#set-browser-cdp-enabled")?.addEventListener("change", (e) => saveSettingsPatch({ browser_cdp_enabled: e.target.checked }));
     $("#set-browser-cdp-url")?.addEventListener("change", (e) => saveSettingsPatch({ browser_cdp_url: e.target.value.trim() || "http://127.0.0.1:9222" }));
     $("#set-manage-everything-lifecycle")?.addEventListener("change", (e) => saveSettingsPatch({ manage_everything_lifecycle: e.target.checked }));
     $("#set-everything-enabled")?.addEventListener("change", (e) => saveSettingsPatch({ everything_enabled: e.target.checked }));
     $("#set-start-everything-with-aria")?.addEventListener("change", (e) => saveSettingsPatch({ start_everything_with_aria: e.target.checked }));
+    $("#set-web-search-enabled")?.addEventListener("change", (e) => {
+      syncWebSearchToggleUI(e.target.checked);
+      saveSettingsPatch({ web_search_enabled: e.target.checked });
+    });
+    $("#set-web-search-images")?.addEventListener("change", (e) => {
+      state.webSearchImages = Boolean(e.target.checked);
+      saveSettingsPatch({ web_search_images: state.webSearchImages });
+    });
+    $("#btn-web-search")?.addEventListener("click", () => {
+      const next = !state.webSearchEnabled;
+      syncWebSearchToggleUI(next);
+      saveSettingsPatch({ web_search_enabled: next });
+      toast(next ? "Web search enabled — keyless search + relevant website images." : "Web search disabled — offline local mode.", "ok");
+    });
     $("#btn-dry-run")?.addEventListener("click", (e) => {
       state.dryRunMode = !state.dryRunMode;
       e.currentTarget.setAttribute("aria-pressed", String(state.dryRunMode));
       e.currentTarget.classList.toggle("active", state.dryRunMode);
     });
-    $("#btn-pair-mobile")?.addEventListener("click", async () => {
+    const ensureRemoteAccessConfirmed = async () => {
+      const remoteBox = $("#set-remote");
+      if (remoteBox && remoteBox.checked) return true;
+      const ok = await confirmDialog(
+        "Enable Remote Companion?",
+        "Creating a pairing QR code enables Remote Companion and opens port 5050 on your active LAN/hotspot network so authenticated phones can connect. Continue?"
+      );
+      return ok;
+    };
+    $("#btn-pair-mobile")?.addEventListener("click", (ev) => withBusy(ev.currentTarget, async () => {
+      if (!(await ensureRemoteAccessConfirmed())) return;
       try {
-        await regeneratePairingQr();
+        const ch = await regeneratePairingQr();
+        if ($("#set-remote")) $("#set-remote").checked = true;
+        if (ch?.pair_url && /^http:\/\//i.test(ch.pair_url)) {
+          toast("Pairing QR uses plaintext HTTP — use only on trusted private networks.", "warn");
+        }
         loadCompanionInfo(true);
       } catch (e) { toast(e.message, "err"); }
-    });
+    }, "Creating QR…"));
     $("#btn-copy-fw-fix")?.addEventListener("click", async () => {
       const cmd = ($("#companion-fw-cmd")?.textContent || "").trim();
       if (!cmd) return;
-      try { await navigator.clipboard.writeText(cmd); toast("Firewall command copied (run in Admin PowerShell)", "ok"); }
-      catch (_) { toast("Copy failed", "err"); }
+      await copyTextSafe(cmd, "Firewall command copied (run in Admin PowerShell)");
     });
     $("#btn-copy-tailscale-cmd")?.addEventListener("click", async () => {
       const cmd = ($("#companion-ts-cmd")?.textContent || "").trim();
       if (!cmd) return;
-      try { await navigator.clipboard.writeText(cmd); toast("Tailscale command copied", "ok"); }
-      catch (_) { toast("Copy failed", "err"); }
+      await copyTextSafe(cmd, "Tailscale command copied");
     });
-    $("#btn-refresh-tailscale")?.addEventListener("click", async () => {
-      await loadCompanionInfo(true);
-      await regeneratePairingQr();
-      toast("Refreshed Tailscale status and pairing QR", "ok");
-    });
+    $("#btn-refresh-tailscale")?.addEventListener("click", (ev) => withBusy(ev.currentTarget, async () => {
+      if (!(await ensureRemoteAccessConfirmed())) return;
+      try {
+        await loadCompanionInfo(true);
+        const ch = await regeneratePairingQr();
+        if ($("#set-remote")) $("#set-remote").checked = true;
+        if (ch?.pair_url && /^http:\/\//i.test(ch.pair_url)) {
+          toast("Refreshed (warning: link uses plaintext HTTP on LAN).", "warn");
+        } else {
+          toast("Refreshed Tailscale status and pairing QR", "ok");
+        }
+      } catch (e) {
+        toast(e.message || "Could not refresh Tailscale status.", "err");
+      }
+    }, "Refreshing…"));
     $("#btn-copy-pair-url")?.addEventListener("click", async () => {
       const txt = ($("#companion-pair-url")?.textContent || "").trim();
       if (!txt) return;
-      try {
-        await navigator.clipboard.writeText(txt);
-        toast("Pairing link copied", "ok");
-      } catch (_) { toast("Copy failed", "err"); }
+      await copyTextSafe(txt, "Pairing link copied");
     });
-    $("#btn-revoke-all-devices")?.addEventListener("click", async () => {
+    $("#btn-revoke-all-devices")?.addEventListener("click", (ev) => withBusy(ev.currentTarget, async () => {
       if (!(await confirmDialog("Revoke All Paired Phones", "Disconnect every paired mobile device immediately? They will need to scan a fresh QR code to reconnect."))) return;
       try {
         const res = await api("/api/companion/devices/revoke_all", { method: "POST" });
         toast(`Revoked ${res.revoked_count || 0} paired device(s)`, "ok");
         loadCompanionInfo();
       } catch (e) { toast(e.message, "err"); }
-    });
+    }));
     $("#btn-companion-logout")?.addEventListener("click", async () => {
       try {
         await api("/api/companion/logout", { method: "POST" });
       } catch (_) {}
-      localStorage.removeItem("aria_companion_token");
-      if (state._companionEs) {
-        try { state._companionEs.close(); } catch (_) {}
-        state._companionEs = null;
-      }
-      $("#btn-companion-logout")?.classList.add("hidden");
-      $("#btn-mobile-logout")?.classList.add("hidden");
-      $("#modal-pair")?.classList.remove("hidden");
+      clearSessionOnLogout(true);
       toast("Logged out from this phone", "ok");
     });
-    $("#form-pair-exchange")?.addEventListener("submit", async (e) => {
+    $("#form-pair-exchange")?.addEventListener("submit", (e) => {
       e.preventDefault();
       const code = ($("#pair-code-input")?.value || "").trim();
       const deviceName = ($("#pair-device-name")?.value || "").trim();
       if (!code) return;
-      try {
-        await api("/api/companion/pair/exchange", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ code, device_name: deviceName }),
-        });
-        localStorage.removeItem("aria_companion_token");
-        $("#pair-error-banner")?.classList.add("hidden");
-        $("#modal-pair")?.classList.add("hidden");
-        toast("Phone paired! Stay signed in until Log Out.", "ok");
-        if (window.location.search) window.history.replaceState({}, "", "/");
-        await bootstrapAppSession();
-      } catch (err) { toast(err.message || "Pairing failed", "err"); }
+      const btn = e.currentTarget.querySelector('button[type="submit"]');
+      return withBusy(btn, async () => {
+        try {
+          await api("/api/companion/pair/exchange", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ code, device_name: deviceName }),
+          });
+          localStorage.removeItem("aria_companion_token");
+          $("#pair-error-banner")?.classList.add("hidden");
+          $("#modal-pair")?.classList.add("hidden");
+          toast("Phone paired! Stay signed in until Log Out.", "ok");
+          if (window.location.search) window.history.replaceState({}, "", "/");
+          await bootstrapAppSession();
+        } catch (err) { toast(err.message || "Pairing failed", "err"); }
+      }, "Connecting…");
     });
     $("#set-tts").onchange = (e) => { saveSettingsPatch({ voice_tts_enabled: e.target.checked }); $("#tts-pill-status").textContent = e.target.checked ? "TTS On" : "TTS Off"; };
     $("#set-voice-lang").onchange = (e) => saveSettingsPatch({ voice_language: e.target.value });
@@ -3220,22 +4029,35 @@
     $("#btn-gen-token").onclick = async () => {
       const r = await saveSettingsPatch({ generate_remote_token: true });
       if (r?.generated_token) {
+        $("#remote-token-status")?.classList.remove("hidden");
         const bn = $("#remote-token-banner");
-        bn.textContent = `New DPAPI Bearer Token (copy now, shown once): ${r.generated_token}`;
+        bn.innerHTML =
+          `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">` +
+          `<span>New access token (copy now, shown once): <code>${esc(r.generated_token)}</code></span>` +
+          `<button type="button" class="tiny-btn accent" id="btn-copy-gen-token">Copy Token</button>` +
+          `</div>`;
+        bn.querySelector("#btn-copy-gen-token")?.addEventListener("click", () => {
+          copyTextSafe(r.generated_token, "Access token copied.");
+        });
         bn.classList.remove("hidden");
       }
     };
     $("#btn-test-model").onclick = async () => {
       const btn = $("#btn-test-model");
       const bn = $("#model-test-output");
+      const modelVal = $("#set-model")?.value || "";
+      if (!modelVal) {
+        toast("Select a local model first.", "warn");
+        return;
+      }
       btn.disabled = true;
-      bn.textContent = "Testing local Ollama model response...";
+      bn.textContent = "Testing local model response…";
       bn.classList.remove("hidden");
       try {
-        const res = await api("/api/test_connection", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model: $("#set-model").value }) });
+        const res = await api("/api/test_connection", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model: modelVal }) });
         bn.textContent = res.message;
       } catch (e) { bn.textContent = `Test failed: ${e.message}`; }
-      finally { btn.disabled = false; }
+      finally { btn.disabled = !$("#set-model")?.value; }
     };
     $("#btn-settings-unload").onclick = () => $("#btn-unload-vram").click();
     $("#btn-pull-model").onclick = async () => {
@@ -3255,15 +4077,15 @@
     $("#btn-test-tts").onclick = () => api("/api/voice/speak", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: "ARIA local voice output is ready." }) }).catch((e) => toast(e.message, "err"));
     $("#btn-stop-tts").onclick = () => api("/api/voice/stop_speak", { method: "POST" }).catch((e) => toast(e.message, "err"));
 
-    $("#btn-storage-dryrun").onclick = async () => {
+    $("#btn-storage-dryrun").onclick = (ev) => withBusy(ev.currentTarget, async () => {
       try {
         const r = await api("/api/storage/cleanup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ dry_run: true }) });
         const bn = $("#storage-cleanup-result");
         bn.textContent = `Preview: ${r.files_affected} safe reclaimable cache/temp file(s) (${r.reclaimed_mb} MB). Active uploads & databases untouched.`;
         bn.classList.remove("hidden");
       } catch (e) { toast(e.message, "err"); }
-    };
-    $("#btn-storage-clean").onclick = async () => {
+    }, "Scanning…");
+    $("#btn-storage-clean").onclick = (ev) => withBusy(ev.currentTarget, async () => {
       if (!(await confirmDialog("Clean Safe Caches & Temporary Files", "Delete safe temporary files, expired screenshots, browser HTTP caches, and __pycache__? Saved documents, memory, and conversations are preserved."))) return;
       try {
         const r = await api("/api/storage/cleanup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ dry_run: false }) });
@@ -3272,14 +4094,22 @@
         bn.classList.remove("hidden");
         loadStorage();
       } catch (e) { toast(e.message, "err"); }
-    };
+    }, "Cleaning…");
     $("#btn-refresh-diag").onclick = loadDiagnostics;
-    $("#btn-reclaim-idle")?.addEventListener("click", async () => {
+    $("#btn-reclaim-idle")?.addEventListener("click", (ev) => withBusy(ev.currentTarget, async () => {
       try {
         const res = await api("/api/system/reclaim", { method: "POST" });
-        toast(`Reclaimed background tools & VRAM (${res.elapsed_ms ?? 0}ms, stopped ${res.processes_terminated ?? 0} process(es))`, "ok");
+        toast(`Reclaimed background tools & GPU memory (${res.elapsed_ms ?? 0}ms, stopped ${res.processes_terminated ?? 0} process(es))`, "ok");
         await Promise.all([loadDiagnostics(), refreshStatus()]);
       } catch (e) { toast(`Reclaim failed: ${e.message}`, "err"); }
+    }, "Stopping…"));
+    $("#btn-copy-logs")?.addEventListener("click", () => {
+      const txt = $("#live-logs-box")?.textContent || "";
+      copyTextSafe(txt, "Logs copied.");
+    });
+    $("#btn-clear-logs")?.addEventListener("click", () => {
+      const pre = $("#live-logs-box");
+      if (pre) pre.textContent = "Display cleared. Waiting for new live system logs…\n";
     });
     $("#btn-refresh-audit").onclick = loadAudit;
     $("#btn-refresh-tasks").onclick = loadConversations;
@@ -3289,15 +4119,27 @@
     const closeOnboard = async (markComplete) => {
       $("#modal-onboarding").classList.add("hidden");
       if (markComplete) {
+        try { sessionStorage.removeItem("aria_ob_dismissed"); } catch (_) {}
         try { await api("/api/onboarding/complete", { method: "POST" }); } catch (_) {}
+      } else {
+        try { sessionStorage.setItem("aria_ob_dismissed", "1"); } catch (_) {}
       }
+      restoreModalFocus();
     };
-    $("#btn-onboard-skip").onclick = () => closeOnboard(true);
-    $("#btn-onboard-later").onclick = () => closeOnboard(true);
+    $("#btn-onboard-skip").onclick = () => closeOnboard(false);
+    $("#btn-onboard-later").onclick = () => closeOnboard(false);
     $("#btn-onboard-finish").onclick = () => closeOnboard(true);
 
     // Palette Search & Keyboard Nav + Global Keyboard Shortcuts
     const palInp = $("#palette-input");
+    const syncPaletteSelection = () => {
+      const items = $$("#palette-results .palette-item");
+      items.forEach((el, idx) => {
+        const sel = idx === state.paletteIdx;
+        el.classList.toggle("selected", sel);
+        if (sel) el.scrollIntoView({ block: "nearest" });
+      });
+    };
     palInp.addEventListener("input", (e) => {
       state.paletteIdx = 0;
       renderPaletteItems(e.target.value);
@@ -3307,24 +4149,45 @@
       if (e.key === "ArrowDown") {
         e.preventDefault();
         state.paletteIdx = (state.paletteIdx + 1) % state.paletteActions.length;
-        renderPaletteItems(palInp.value);
+        syncPaletteSelection();
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
         state.paletteIdx = (state.paletteIdx - 1 + state.paletteActions.length) % state.paletteActions.length;
-        renderPaletteItems(palInp.value);
+        syncPaletteSelection();
       } else if (e.key === "Enter") {
         e.preventDefault();
         const act = state.paletteActions[state.paletteIdx];
         $("#modal-palette").classList.add("hidden");
+        restoreModalFocus();
         if (act) act.run();
       }
     });
 
     document.addEventListener("keydown", (e) => {
+      if (e.key === "Tab") {
+        const openModals = $$(".modal-backdrop:not(.hidden)");
+        const topModal = openModals[openModals.length - 1];
+        if (topModal) {
+          const focusables = Array.from(
+            topModal.querySelectorAll('button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])')
+          ).filter((el) => el.offsetParent !== null);
+          if (focusables.length) {
+            const first = focusables[0];
+            const last = focusables[focusables.length - 1];
+            if (e.shiftKey && (document.activeElement === first || !topModal.contains(document.activeElement))) {
+              e.preventDefault();
+              last.focus();
+            } else if (!e.shiftKey && (document.activeElement === last || !topModal.contains(document.activeElement))) {
+              e.preventDefault();
+              first.focus();
+            }
+          }
+        }
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         openPalette();
-      } else if (e.ctrlKey && e.code === "Space") {
+      } else if (e.ctrlKey && e.shiftKey && e.code === "Space") {
         e.preventDefault();
         toggleVoiceRecording();
       } else if (e.altKey && e.key === "1") { switchView("command"); }
@@ -3334,21 +4197,34 @@
       else if (e.altKey && e.key.toLowerCase() === "n") { $("#btn-toggle-nav").click(); }
       else if (e.altKey && e.key.toLowerCase() === "i") { $("#btn-toggle-inspector").click(); }
       else if (e.key === "Escape") {
-        if (!$("#modal-palette").classList.contains("hidden")) $("#modal-palette").classList.add("hidden");
-        else if ($("#mobile-more-menu") && !$("#mobile-more-menu").classList.contains("hidden")) {
+        const lb = document.querySelector(".img-lightbox-overlay, .chart-expand-overlay");
+        if (lb) {
+          const closeBtn = lb.querySelector(".img-lb-close, .chart-expand-close");
+          if (closeBtn) closeBtn.click();
+          else lb.remove();
+          return;
+        }
+        if (!$("#modal-palette").classList.contains("hidden")) {
+          $("#modal-palette").classList.add("hidden");
+          restoreModalFocus();
+        } else if ($("#mobile-more-menu") && !$("#mobile-more-menu").classList.contains("hidden")) {
           $("#mobile-more-menu").classList.add("hidden");
           $("#btn-mobile-more")?.setAttribute("aria-expanded", "false");
-        }
+        } else if (!$("#modal-input-dialog").classList.contains("hidden")) closeInputDialog(null);
+        else if (!$("#modal-confirm").classList.contains("hidden")) resolveConfirm(false);
+        else if (!$("#modal-preview").classList.contains("hidden")) { $("#modal-preview").classList.add("hidden"); restoreModalFocus(); }
+        else if (!$("#modal-workflow").classList.contains("hidden")) { $("#modal-workflow").classList.add("hidden"); restoreModalFocus(); }
+        else if (!$("#modal-onboarding").classList.contains("hidden")) closeOnboard(false);
+        else if (window.AriaAtelier?.handleEscapeOverlay?.()) return;
         else if (isMobileViewport() && (!$("#workspace-grid")?.classList.contains("nav-collapsed") || !$("#workspace-grid")?.classList.contains("insp-collapsed"))) {
           closeMobileDrawers();
+        } else if (state.activePermId) $("#btn-perm-deny").click();
+        else if (state.isExecuting && e.shiftKey) $("#btn-stop").click();
+        else if (state.isExecuting) {
+          confirmDialog("Stop Running Task?", "Stop the active ARIA task right now? (Tip: Shift+Esc stops immediately.)").then((ok) => {
+            if (ok) $("#btn-stop").click();
+          });
         }
-        else if (!$("#modal-input-dialog").classList.contains("hidden")) closeInputDialog(null);
-        else if (!$("#modal-preview").classList.contains("hidden")) $("#modal-preview").classList.add("hidden");
-        else if (!$("#modal-workflow").classList.contains("hidden")) $("#modal-workflow").classList.add("hidden");
-        else if (!$("#modal-onboarding").classList.contains("hidden")) closeOnboard(true);
-        else if (!$("#modal-confirm").classList.contains("hidden")) resolveConfirm(false);
-        else if (state.activePermId) $("#btn-perm-deny").click();
-        else if (state.isExecuting) $("#btn-stop").click();
       }
     });
   }
@@ -3362,18 +4238,34 @@
         try {
           const msg = JSON.parse(ev.data || "{}");
           if (msg.type === "permission_request" && msg.id) {
+            if (state.activePermId === msg.id || (!state.isRemoteSession && state.activeEventSource && state._seenPermIds?.has?.(msg.id))) {
+              return;
+            }
+            state._seenPermIds?.add?.(msg.id);
             state.activePermId = msg.id;
             if ($("#perm-risk-badge")) $("#perm-risk-badge").textContent = `${String(msg.risk_level || "high").toUpperCase()} RISK`;
             if ($("#perm-title")) $("#perm-title").textContent = msg.title || "Approval Required";
             $("#perm-message").textContent = msg.message || "";
             $("#perm-peek-wrap")?.classList.add("hidden");
-            $("#btn-perm-peek")?.classList.remove("hidden");
+            $("#btn-perm-peek")?.classList.toggle("hidden", !canShowScreenPeek());
             $("#modal-permission")?.classList.remove("hidden");
             setExecutionUI(true, "AWAITING_APPROVAL", "awaiting_approval");
           } else if (msg.type === "permission_resolved") {
             $("#modal-permission")?.classList.add("hidden");
             state.activePermId = null;
             if (state.isExecuting) setExecutionUI(true, "EXECUTING", "executing");
+          } else if (msg.type === "emergency_stop") {
+            $("#modal-permission")?.classList.add("hidden");
+            state.activePermId = null;
+            state.isExecuting = false;
+            state.isPaused = false;
+            state.activeTask = null;
+            setExecutionUI(false, "CANCELLED", "cancelled");
+            renderActiveTaskBanner();
+            toast("Emergency stop triggered.", "warn");
+          } else if (msg.type === "quick_command_trigger") {
+            $("#command-input")?.focus();
+            openPalette();
           } else if (msg.type === "task_completed" && msg.title) {
             toast(`Completed: ${msg.title}`, "ok");
           }
@@ -3430,9 +4322,15 @@
       sess = await api("/api/companion/session");
     } catch (_) {}
 
+    state.isRemoteSession = Boolean(sess && sess.is_companion);
     if (sess && sess.is_companion) {
+      try {
+        const lt = localStorage.getItem("aria_local_theme");
+        if (lt) applyTheme(lt);
+      } catch (_) {}
       $("#btn-companion-logout")?.classList.toggle("hidden", !sess.authenticated);
       $("#btn-mobile-logout")?.classList.toggle("hidden", !sess.authenticated);
+      applyRemoteCompanionControls();
       if (!sess.authenticated) {
         $("#modal-pair")?.classList.remove("hidden");
         return false;
@@ -3441,6 +4339,7 @@
     } else {
       $("#btn-companion-logout")?.classList.add("hidden");
       $("#btn-mobile-logout")?.classList.add("hidden");
+      applyRemoteCompanionControls();
     }
 
     const [st] = await Promise.all([refreshStatus(), loadConversations()]);
@@ -3473,8 +4372,21 @@
       if (isMobileViewport()) {
         $("#workspace-grid")?.classList.add("nav-collapsed", "insp-collapsed");
         syncMobileDrawers();
+      } else if (isTabletViewport()) {
+        $("#workspace-grid")?.classList.add("insp-collapsed");
       }
-      window.addEventListener("resize", syncMobileDrawers);
+      if (state.isRemoteSession) {
+        try {
+          const lt = localStorage.getItem("aria_local_theme");
+          if (lt) applyTheme(lt);
+        } catch (_) {}
+      }
+      window.addEventListener("resize", () => {
+        if (isTabletViewport() && !isMobileViewport() && !state.inspectorPinned) {
+          $("#workspace-grid")?.classList.add("insp-collapsed");
+        }
+        syncMobileDrawers();
+      });
       bindEvents();
       window.AriaAtelier?.init?.({
         state,
@@ -3482,6 +4394,7 @@
         toast,
         confirmDialog,
         promptInputDialog,
+        openPalette,
         switchView,
         switchSettingsSection,
         loadConversations,

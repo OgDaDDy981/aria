@@ -709,7 +709,7 @@ class _WindowsJobSupervisor:
             target_h = self._ollama_handle
         if target_h and self._assign_pid_to_handle(target_h, pid):
             return True
-        return self.assign_pid(pid)
+        return False
 
     def set_ollama_kill_on_close(self, enabled: bool) -> None:
         if os.name != "nt":
@@ -757,6 +757,34 @@ class _WindowsJobSupervisor:
                 kernel32.CloseHandle(proc_h)
         except Exception:
             return False
+
+    def set_main_kill_on_close(self, enabled: bool) -> None:
+        if os.name != "nt":
+            return
+        with self._lock:
+            h = self._handle
+            breakaway_ok = self._breakaway_ok
+        if not h:
+            return
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.SetInformationJobObject.argtypes = [
+                wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD
+            ]
+            kernel32.SetInformationJobObject.restype = wintypes.BOOL
+            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            flags = _JOB_OBJECT_LIMIT_BREAKAWAY_OK if breakaway_ok else 0
+            if enabled:
+                flags |= _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            info.BasicLimitInformation.LimitFlags = flags
+            kernel32.SetInformationJobObject(
+                wintypes.HANDLE(h),
+                _JobObjectExtendedLimitInformation,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            )
+        except Exception:
+            pass
 
     def close(self) -> None:
         with self._lock:
@@ -842,11 +870,14 @@ class LifecycleManager:
         self._active_leases: dict[str, dict[str, str]] = {}
         self._dependency_last_used: dict[str, float] = {}
         self._psutil_proc_cache: dict[int, Any] = {}
-        self._gpu_pid_cache_ts: float = 0.0
+        self._gpu_pid_cache_ts: float = -999.0
         self._gpu_pid_cache: dict[int, int] = {}
 
         self._shutdown_requested: bool = False
         self._shutting_down: bool = False
+        self._shutdown_owner_tid: int = 0
+        self._shutdown_done_event = threading.Event()
+        self._shutdown_done_event.set()
         self._shutdown_count: int = 0
         self._last_shutdown_reason: str = ""
         self._last_shutdown_report: dict[str, Any] = {}
@@ -929,7 +960,7 @@ class LifecycleManager:
     @property
     def is_shutting_down(self) -> bool:
         with self._lock:
-            return bool(self._shutting_down or (self._shutdown_requested and self._shutdown_count == 0))
+            return bool(self._shutting_down or self._shutdown_requested)
 
     @property
     def is_accepting_tasks(self) -> bool:
@@ -948,6 +979,8 @@ class LifecycleManager:
         with self._lock:
             self._shutdown_requested = False
             self._shutting_down = False
+            self._shutdown_owner_tid = 0
+            self._shutdown_done_event.set()
             self._shutdown_count = 0
             self._last_shutdown_reason = ""
             self._active_leases.clear()
@@ -1531,8 +1564,9 @@ class LifecycleManager:
     def _query_gpu_vram_by_pid(self) -> dict[int, int]:
         """On-demand lightweight GPU VRAM per-PID lookup (cached 2s, never continuous)."""
         now = time.monotonic()
-        if (now - self._gpu_pid_cache_ts) < 2.0:
-            return dict(self._gpu_pid_cache)
+        with self._lock:
+            if (now - self._gpu_pid_cache_ts) < 2.0:
+                return dict(self._gpu_pid_cache)
         mapping: dict[int, int] = {}
         try:
             res = subprocess.run(
@@ -1555,8 +1589,9 @@ class LifecycleManager:
                         mapping[int(parts[0])] = vram
         except Exception:
             pass
-        self._gpu_pid_cache = mapping
-        self._gpu_pid_cache_ts = now
+        with self._lock:
+            self._gpu_pid_cache = mapping
+            self._gpu_pid_cache_ts = now
         return dict(mapping)
 
     def _sample_pid_metrics(self, pid: int, gpu_map: dict[int, int]) -> dict[str, Any]:
@@ -1565,11 +1600,12 @@ class LifecycleManager:
         vram_mb = gpu_map.get(pid)
         if psutil is not None and pid > 0:
             try:
-                p = self._psutil_proc_cache.get(pid)
-                if p is None or p.pid != pid:
-                    p = psutil.Process(pid)
-                    p.cpu_percent(interval=None)
-                    self._psutil_proc_cache[pid] = p
+                with self._lock:
+                    p = self._psutil_proc_cache.get(pid)
+                    if p is None or p.pid != pid:
+                        p = psutil.Process(pid)
+                        p.cpu_percent(interval=None)
+                        self._psutil_proc_cache[pid] = p
                 cpu_pct = round(float(p.cpu_percent(interval=None)), 1)
                 ram_mb = round(float(p.memory_info().rss) / (1024 * 1024), 1)
                 # Aggregate subtree RSS + VRAM for process trees (Chrome/Ollama runner children)
@@ -1581,7 +1617,8 @@ class LifecycleManager:
                     except Exception:
                         pass
             except Exception:
-                self._psutil_proc_cache.pop(pid, None)
+                with self._lock:
+                    self._psutil_proc_cache.pop(pid, None)
         return {
             "cpu_percent": cpu_pct,
             "ram_mb": ram_mb,
@@ -1682,9 +1719,11 @@ class LifecycleManager:
         deadline_ts: float,
         respect_leases: bool = False,
         respect_detach: bool = False,
+        min_idle_s: float = 0.0,
     ) -> tuple[int, list[dict[str, Any]]]:
         killed = 0
         outcomes: list[dict[str, Any]] = []
+        now_wall = time.time()
         with self._lock:
             targets = [
                 rec for rec in self._processes.values()
@@ -1696,6 +1735,11 @@ class LifecycleManager:
             if respect_leases and lease_key and self.has_active_lease(lease_key):
                 outcomes.append(
                     {"pid": rec.pid, "name": rec.name, "status": "skipped_active_lease", "cleanup_succeeded": True}
+                )
+                continue
+            if min_idle_s > 0.0 and (now_wall - float(rec.last_used_at or 0.0)) < min_idle_s:
+                outcomes.append(
+                    {"pid": rec.pid, "name": rec.name, "status": "skipped_recently_used", "cleanup_succeeded": True}
                 )
                 continue
             if respect_detach and rec.detach_on_exit:
@@ -1934,17 +1978,26 @@ class LifecycleManager:
 
     # ── Safe Idle Resource Reclamation ────────────────────────────────────────
 
-    def reclaim_idle_resources(self, *, timeout_s: float = 4.0, force: bool = False) -> dict[str, Any]:
+    def reclaim_idle_resources(
+        self,
+        *,
+        timeout_s: float = 4.0,
+        force: bool = False,
+        min_idle_s: float = 0.0,
+    ) -> dict[str, Any]:
         """Safely reclaim idle tools/models while ARIA stays open without breaking active tasks."""
         if not force and not self.auto_reclaim_idle_resources:
             return {"success": True, "skipped": True, "reason": "auto_reclaim_disabled"}
 
         t0 = time.monotonic()
+        now_wall = time.time()
         deadline = t0 + max(1.0, timeout_s)
+        eff_min_idle = 0.0 if force else max(0.0, float(min_idle_s or 0.0))
         results: dict[str, Any] = {}
 
         with self._lock:
             idle_hooks = sorted((h for h in self._hooks.values() if h.idle_reclaim), key=lambda x: x.priority)
+            last_used_map = dict(self._dependency_last_used)
 
         for hk in idle_hooks:
             if time.monotonic() >= deadline:
@@ -1952,17 +2005,28 @@ class LifecycleManager:
             if hk.lease_key and self.has_active_lease(hk.lease_key):
                 results[hk.name] = f"skipped_active_lease:{hk.lease_key}"
                 continue
+            if eff_min_idle > 0.0 and hk.lease_key and (now_wall - float(last_used_map.get(hk.lease_key, 0.0))) < eff_min_idle:
+                results[hk.name] = f"skipped_recently_used:{hk.lease_key}"
+                continue
             try:
                 results[hk.name] = hk.fn()
             except Exception as exc:
                 results[hk.name] = f"error: {exc}"
 
-        ev_res = self.stop_owned_everything(timeout_s=min(2.0, max(0.4, deadline - time.monotonic())))
+        if force or self.manage_everything_lifecycle:
+            ev_last = float(last_used_map.get("everything", 0.0))
+            if eff_min_idle > 0.0 and (now_wall - ev_last) < eff_min_idle:
+                ev_res: dict[str, Any] = {"stopped": False, "reason": "skipped_recently_used"}
+            else:
+                ev_res = self.stop_owned_everything(timeout_s=min(2.0, max(0.4, deadline - time.monotonic())))
+        else:
+            ev_res = {"stopped": False, "reason": "manage_everything_lifecycle_disabled"}
         killed, proc_outcomes = self._terminate_managed_processes(
             categories={"browser", "desktop", "code_runner", "sandbox", "mcp", "everything", "voice"},
             deadline_ts=deadline,
             respect_leases=True,
             respect_detach=True,
+            min_idle_s=eff_min_idle,
         )
         return {
             "success": True,
@@ -1998,24 +2062,43 @@ class LifecycleManager:
 
     def shutdown_all(self, reason: str = "exit", *, timeout_s: float = 8.0, force: bool = False) -> dict[str, Any]:
         """Idempotent coordinated shutdown across tasks, browsers, models, daemons, threads, and WAL DB."""
+        cur_tid = threading.get_ident()
+        wait_ev: Optional[threading.Event] = None
         with self._lock:
             if self._shutting_down:
-                return {"already_running": True, "reason": self._last_shutdown_reason}
-            if self._shutdown_count > 0 and not force:
+                if self._shutdown_owner_tid == cur_tid:
+                    return {"already_running": True, "reason": self._last_shutdown_reason}
+                wait_ev = self._shutdown_done_event
+            elif self._shutdown_count > 0 and not force:
                 return {
                     "already_completed": True,
                     "shutdown_count": self._shutdown_count,
                     "reason": self._last_shutdown_reason,
                     "last_report": dict(self._last_shutdown_report),
                 }
-            self._shutdown_requested = True
-            self._shutting_down = True
-            self._last_shutdown_reason = reason
-            self._job.set_ollama_kill_on_close(
-                bool(self.stop_owned_dependencies_on_exit and self.stop_ollama_on_exit and not self.keep_ollama_running)
-            )
-            hooks = sorted(self._hooks.values(), key=lambda h: h.priority)
-            threads = list(self._threads.values())
+            else:
+                self._shutdown_requested = True
+                self._shutting_down = True
+                self._shutdown_owner_tid = cur_tid
+                self._shutdown_done_event.clear()
+                self._last_shutdown_reason = reason
+                self._job.set_ollama_kill_on_close(
+                    bool(self.stop_owned_dependencies_on_exit and self.stop_ollama_on_exit and not self.keep_ollama_running)
+                )
+                hooks = sorted(self._hooks.values(), key=lambda h: h.priority)
+                threads = list(self._threads.values())
+
+        if wait_ev is not None:
+            wait_ev.wait(timeout=max(0.5, float(timeout_s or 8.0)))
+            with self._lock:
+                if self._shutting_down:
+                    return {"already_running": True, "reason": self._last_shutdown_reason}
+                return {
+                    "already_completed": True,
+                    "shutdown_count": self._shutdown_count,
+                    "reason": self._last_shutdown_reason,
+                    "last_report": dict(self._last_shutdown_report),
+                }
 
         t0 = time.monotonic()
         total_budget = max(2.0, float(timeout_s or 8.0))
@@ -2093,12 +2176,21 @@ class LifecycleManager:
                 self._last_shutdown_report = dict(report)
             return report
         finally:
+            # Keep _shutdown_requested latched until explicit reset_for_restart()
             with self._lock:
                 self._shutting_down = False
-                self._shutdown_requested = False
+                self._shutdown_owner_tid = 0
+                self._shutdown_done_event.set()
 
     def close_job_object(self) -> None:
-        """Close process-wide Job Object handles on final interpreter exit."""
+        """Close process-wide Job Object handles on final interpreter exit, honoring keep-alive policies."""
+        try:
+            if self.keep_ollama_running or not self.stop_ollama_on_exit:
+                self._job.set_ollama_kill_on_close(False)
+            if not self.stop_owned_dependencies_on_exit:
+                self._job.set_main_kill_on_close(False)
+        except Exception:
+            pass
         with self._lock:
             for rec in list(self._processes.values()):
                 _win32_close_handle(rec.handle)
@@ -2126,7 +2218,18 @@ class LifecycleManager:
         atexit.register(_invoke, "atexit")
 
         def _sig_handler(signum: int, frame: Any) -> None:
-            _invoke(f"signal_{signum}")
+            # Avoid acquiring locks inside a signal frame; latch flag and delegate cleanly
+            self._shutdown_requested = True
+            try:
+                th = threading.Thread(
+                    target=_invoke,
+                    args=(f"signal_{signum}",),
+                    daemon=True,
+                    name=f"ARIA-SigShutdown-{signum}",
+                )
+                th.start()
+            except Exception:
+                pass
             raise SystemExit(0)
 
         if threading.current_thread() is threading.main_thread():

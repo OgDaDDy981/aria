@@ -37,8 +37,10 @@ def classify_failure(error: str) -> str:
         return "unsupported"
     if "connect" in err and "11434" in err:
         return "service_offline"
-    if "permission" in err or "being used by another process" in err:
+    if "being used by another process" in err or "sharing violation" in err or "file is locked" in err or "permissionerror" in err or ("permission denied" in err and any(ext in err for ext in (".docx", ".xlsx", ".pptx", ".pdf", ".csv", ".txt", "errno 13"))):
         return "file_locked"
+    if "permission denied" in err or "access is denied" in err or "unauthorized" in err:
+        return "permission"
     if "timed out" in err or "timeout" in err or "temporarily" in err or "rate limit" in err or "net::err_" in err:
         return "transient_network"
     if "out of memory" in err or "cuda" in err or "vram" in err:
@@ -139,7 +141,11 @@ class RecoveryEngine:
 
         # Never escalate read-only/prepare action into submit/send/delete
         read_acts = {"navigate", "get_state", "extract_page", "search_extract", "list_windows", "inspect_controls", "read", "list", "search", "exists"}
-        conseq_acts = {"send_message", "submit_form", "click_submit", "delete", "organize_apply", "whatsapp_message", "click", "press"}
+        conseq_acts = {
+            "send_message", "submit_form", "click_submit", "delete", "organize_apply",
+            "whatsapp_message", "click", "click_ref", "som_click", "fill_ref",
+            "press", "press_key", "select_option", "batch",
+        }
         if orig_act in read_acts and new_act in conseq_acts:
             return False, f"Recovery cannot escalate '{orig_act}' into consequential action '{new_act}'."
 
@@ -162,7 +168,12 @@ class RecoveryEngine:
                     return False, "Recovery cannot alter literal user message payload."
             exclusions = {str(x).lower() for x in (getattr(contract, "exclusions", []) or [])}
             if exclusions & {"send_message", "do_not_send", "submit_form"}:
-                if new_act in ("send_message", "submit_form", "click_submit") or new_params.get("send_now") or new_params.get("submit"):
+                if (
+                    new_act in ("send_message", "submit_form", "click_submit")
+                    or (new_act in ("press", "press_key") and str(new_params.get("key") or "").lower() in ("enter", "return"))
+                    or new_params.get("send_now")
+                    or new_params.get("submit")
+                ):
                     return False, "Recovery violates user send/submit exclusion."
 
             # Prevent changing target domain/origin unexpectedly
@@ -184,11 +195,14 @@ class RecoveryEngine:
         *,
         action_spec: dict[str, Any] | None = None,
         contract: Any = None,
+        cancel_event: Any = None,
     ) -> tuple[bool, str, dict[str, Any], str]:
         """
         Return (should_retry, alternative_tool, updated_params, strategy_note).
         Enforces action-level idempotency, protected parameter invariance, and bounded retries.
         """
+        if cancel_event is not None and cancel_event.is_set():
+            return False, tool_name, params, "Task cancelled; skipping recovery."
         tool_count = self._attempts.get(tool_name, 0) + 1
         self._attempts[tool_name] = tool_count
 
@@ -249,7 +263,11 @@ class RecoveryEngine:
         if tool_name == "browser_control" and fclass == "transient_network":
             act = str(params.get("action") or "").lower()
             if act in ("navigate", "get_state", "extract_page", "search_extract", "search_site", "screenshot"):
-                time.sleep(1.0)
+                if cancel_event is not None:
+                    if cancel_event.wait(1.0):
+                        return False, tool_name, params, "Task cancelled during retry backoff."
+                else:
+                    time.sleep(1.0)
                 return True, tool_name, params, "Retrying safe browser read/navigation after transient network timeout."
             return False, tool_name, params, "REOBSERVE_REQUIRED: Network error during interactive browser step; re-observe state before acting."
 

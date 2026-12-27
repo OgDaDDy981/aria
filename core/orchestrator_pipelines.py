@@ -510,7 +510,11 @@ class OrchestratorPipelinesMixin:
                 unread_notes.append(
                     f"{s.get('name', 'Document')}: {ucnt} page(s){up_str} contained no extractable text (possibly scanned images without OCR)."
                 )
-        if unread_notes and "truncat" not in full_text.lower() and "extractable text" not in full_text.lower():
+        if unread_notes and not re.search(
+            r"\bsource\s+coverage\s+notice\b|\b(?:document|content|extract(?:ed|ion))\s+(?:was\s+)?truncated\b|\bno\s+extractable\s+text\b",
+            full_text,
+            re.IGNORECASE,
+        ):
             full_text = (full_text + "\n\n> **Source Coverage Notice:** " + " ".join(unread_notes)).strip()
 
         if ctx.cancel_event.is_set():
@@ -704,7 +708,9 @@ class OrchestratorPipelinesMixin:
                 f"Opened {app_req or 'browser'} on {svc or target_url}",
                 {"action": "navigate", "url": target_url, "browser_channel": browser_ch},
             )
-            if not r1.success or ctx.cancel_event.is_set():
+            if ctx.cancel_event.is_set():
+                return self._finalize_result(command, ctx, step_records, "", cancelled=True, emit=emit)
+            if not r1.success:
                 return self._finalize_media_outcome(command, ctx, contract, step_records, emit)
 
         if ctx.cancel_event.is_set() or not self._wait_if_paused(ctx, emit):
@@ -722,8 +728,10 @@ class OrchestratorPipelinesMixin:
                     "browser_channel": browser_ch,
                 },
             )
-            # Dependency gate: do NOT run downstream media_control if channel/video selection failed
-            if not r2.success or ctx.cancel_event.is_set():
+            # Dependency gate: do NOT run downstream media_action if channel/video selection failed
+            if ctx.cancel_event.is_set():
+                return self._finalize_result(command, ctx, step_records, "", cancelled=True, emit=emit)
+            if not r2.success:
                 return self._finalize_media_outcome(command, ctx, contract, step_records, emit)
 
         if ctx.cancel_event.is_set() or not self._wait_if_paused(ctx, emit):
@@ -734,7 +742,7 @@ class OrchestratorPipelinesMixin:
             r3 = _exec_browser_step(
                 len(step_records) + 1,
                 "Verified active playback" if action in ("play", "resume") else "Paused media playback",
-                {"action": "media_control", "media_action": action, "expected_channel": channel},
+                {"action": "media_action", "media_action": action, "expected_channel": channel},
             )
 
         return self._finalize_media_outcome(command, ctx, contract, step_records, emit)
@@ -766,12 +774,36 @@ class OrchestratorPipelinesMixin:
         if vrep.verified:
             ch_txt = d_last.get("channel_name") or contract.fast_path.get("channel") or contract.service or "requested source"
             title_txt = d_last.get("media_title") or d_last.get("title") or "selected video"
-            final_msg = (
-                f"Started and verified playback of **{title_txt}**"
-                + (f" from **{ch_txt}**" if ch_txt else "")
-                + (f" in {contract.application}." if contract.application else ".")
-            )
-            if d_last.get("current_time_t2") is not None:
+            fp_action = str(contract.fast_path.get("action") or "").strip().lower()
+            cmd_l_m = (command or "").lower()
+            if not fp_action:
+                if re.search(r"\bunmute\b", cmd_l_m):
+                    fp_action = "unmute"
+                elif re.search(r"\bmute\b", cmd_l_m):
+                    fp_action = "mute"
+                elif re.search(r"\bpause\b", cmd_l_m):
+                    fp_action = "pause"
+                elif re.search(r"\bresume\b", cmd_l_m):
+                    fp_action = "resume"
+            if fp_action == "pause" or (fp_action in ("", "play") and d_last.get("paused") is True):
+                final_msg = "Paused playback."
+            elif fp_action == "mute":
+                final_msg = "Muted playback."
+            elif fp_action == "unmute":
+                final_msg = "Unmuted playback."
+            elif fp_action == "resume":
+                final_msg = (
+                    f"Resumed and verified playback of **{title_txt}**"
+                    + (f" from **{ch_txt}**" if ch_txt else "")
+                    + (f" in {contract.application}." if contract.application else ".")
+                )
+            else:
+                final_msg = (
+                    f"Started and verified playback of **{title_txt}**"
+                    + (f" from **{ch_txt}**" if ch_txt else "")
+                    + (f" in {contract.application}." if contract.application else ".")
+                )
+            if fp_action not in ("pause", "mute", "unmute") and d_last.get("current_time_t2") is not None:
                 final_msg += f" ({d_last.get('current_time_t1', 0):.1f}s → {d_last.get('current_time_t2', 0):.1f}s)."
         else:
             last_err = next((s.get("error") for s in reversed(step_records) if not s.get("success") and s.get("error")), "")
@@ -915,6 +947,19 @@ class OrchestratorPipelinesMixin:
             if pg_cnt:
                 extra_instr_parts.append(f"Provide thorough depth appropriate for roughly {int(pg_cnt)} pages.")
 
+        if spec.doc_type == "pdf" and re.search(r"\b(?:latex|tex\s+based|\.tex)\b", command or "", re.IGNORECASE):
+            extra_instr_parts.append(
+                "Note: this PDF is typeset with offline KaTeX math (`$...$`, `$$...$$`); include textbook-quality sections, "
+                "worked step-by-step solved examples, clear equations, and summary tables."
+            )
+        if spec.doc_type == "pdf" and re.search(r"\btextbook\b", command or "", re.IGNORECASE):
+            extra_instr_parts.append("Structure at textbook depth with clear progressive chapters and worked examples.")
+        if spec.doc_type in ("pdf", "docx") and getattr(spec, "wants_visuals", False) and not re.search(r"\b(?:python|code|script|matplotlib)\b", command or "", re.IGNORECASE):
+            extra_instr_parts.append(
+                'When illustrating concepts, emit 1 fenced ```aria-canvas block matching EXACTLY '
+                '{"type":"educational_diagram","title":"...","data":{"kind":"concept_map","nodes":[{"id":"n1","label":"..."}],"edges":[{"from":"n1","to":"n2","label":"..."}]}} '
+                '(or a ```mermaid flowchart TD block). Do NOT emit custom ```json diagram formats or Python matplotlib scripts.'
+            )
         eff_length = "long" if (spec.doc_type == "pptx" and (sp_cnt >= 2 or dur_mins >= 12 or (explicit_sc or 0) >= 9)) else spec.length
         cg_params: dict[str, Any] = {
             "topic": clean_subj,
@@ -1024,11 +1069,15 @@ class OrchestratorPipelinesMixin:
             cand_path = target_base_dir / smart
             if cand_path.exists():
                 stem = cand_path.stem
+                found_alt = False
                 for idx in range(2, 50):
                     alt = target_base_dir / f"{stem}_v{idx}{ext}"
                     if not alt.exists():
                         smart = alt.name
+                        found_alt = True
                         break
+                if not found_alt:
+                    smart = f"{stem}_{int(time.time())}{ext}"
             filename = f"{save_dir_name}/{smart}" if save_dir_name else smart
 
         off_params: dict[str, Any] = {
@@ -1062,7 +1111,14 @@ class OrchestratorPipelinesMixin:
         except Exception:
             pass
 
-        images_excluded = bool(re.search(r"\b(?:no\s+(?:images?|photos?|pictures?)|without\s+(?:images?|photos?|pictures?)|text[\s\-]?only)\b", low_cmd))
+        images_excluded = bool(
+            re.search(
+                r"\b(?:no\s+(?:images?|photos?|pictures?)|without\s+(?:images?|photos?|pictures?)|"
+                r"(?:don'?t|do\s+not|never|avoid|skip)\s+(?:add|include|insert|use|put|embed)\s+(?:any\s+)?(?:images?|photos?|pictures?)|"
+                r"text[\s\-]?only)\b",
+                low_cmd,
+            )
+        )
         wants_web_photos = (not images_excluded) and (not spec.edit_active_word) and (
             spec.doc_type == "pptx"
             or bool(getattr(spec, "wants_visuals", False))
@@ -1116,6 +1172,91 @@ class OrchestratorPipelinesMixin:
             from tools.web_images import should_use_vector_diagram
             if spec.doc_type in ("docx", "pdf") or should_use_vector_diagram(f"{command} {spec.topic}") or bool(re.search(r"\b(?:diagram|chart|graph|plot|flowchart|architecture)\b", low_cmd)):
                 emb_comps = self._build_inline_visuals_for_document(command, spec, cg_res.output or "")
+                # If content_generator produced no valid Canvas/Mermaid block (e.g. invented custom JSON),
+                # run one bounded schema-constrained visual synthesis call so requested PDF/DOCX diagrams are actually rendered.
+                if not emb_comps and not ctx.cancel_event.is_set():
+                    try:
+                        from core.canvas_schema import validate_visual_component
+                        from core.task_graph import VISUAL_SPEC_JSON_SCHEMA
+                        from models.base_client import parse_llm_json_response
+
+                        ctx.inference_calls += 1
+                        vis_prompt = (
+                            f"Design ONE clear, accurate diagram or math_graph for this document topic: {title_clean}\n"
+                            f"User request: {command[:260]}\n"
+                            "Return minified JSON matching ONE of (choose concept_map/flowchart for conceptual/process topics, math_graph ONLY for mathematical/wave/function topics):\n"
+                            '- {"type":"educational_diagram","title":"...","data":{"kind":"concept_map","nodes":[{"id":"n1","label":"..."}],"edges":[{"from":"n1","to":"n2","label":"..."}]}}\n'
+                            '- {"type":"flowchart","title":"...","data":{"direction":"TD","nodes":[{"id":"n1","label":"...","shape":"pill|rect|diamond"}],"edges":[{"from":"n1","to":"n2","label":"..."}]}}\n'
+                            '- {"type":"math_graph","title":"...","data":{"variable":"x","x_min":<num>,"x_max":<num>,"x_label":"...","y_label":"...","expressions":[{"expr":"<RHS formula of x>","label":"..."}]}}'
+                        )
+                        try:
+                            jr_raw = self.inference.generate_json(
+                                prompt=vis_prompt,
+                                system_prompt="Return ONLY single-line valid JSON matching the requested schema. Zero prose.",
+                                max_tokens=700,
+                                cancel_event=ctx.cancel_event,
+                                json_schema=VISUAL_SPEC_JSON_SCHEMA,
+                            )
+                        except TypeError:
+                            jr_raw = self.inference.generate_json(
+                                prompt=vis_prompt,
+                                system_prompt="Return ONLY single-line valid JSON matching the requested schema. Zero prose.",
+                                max_tokens=700,
+                                cancel_event=ctx.cancel_event,
+                            )
+                        jr = parse_llm_json_response(jr_raw)
+                        ctx.total_tokens += getattr(jr, "tokens_used", 0) or 0
+                        parsed_v = jr.parsed if (jr.success and isinstance(jr.parsed, dict)) else None
+                        if parsed_v:
+                            cands_v = parsed_v["blocks"] if isinstance(parsed_v.get("blocks"), list) else [parsed_v]
+                            for cv in cands_v[:2]:
+                                if not isinstance(cv, dict):
+                                    continue
+                                ok_v, clean_v, _ = validate_visual_component(cv)
+                                if not ok_v:
+                                    ok_v, clean_v, _ = validate_visual_component(self._normalize_visual_candidate(cv))
+                                if ok_v:
+                                    emb_comps.append(clean_v)
+                    except Exception as vis_exc:
+                        logger.debug(f"Document visual synthesis fallback skipped: {vis_exc}", "CANVAS")
+                # Strip custom pseudo-diagram or embedded ARIA Canvas ```json blocks when code wasn't requested
+                if not re.search(r"\b(?:json|code|script|program)\b", low_cmd):
+                    _strip_visual_json_types = {
+                        "educational_diagram", "flowchart", "math_graph",
+                        "line_chart", "bar_chart", "pie_chart", "donut_chart",
+                        "scatter_plot", "histogram", "timeline", "comparison",
+                    }
+                    def _strip_fake_diag_json(m_j: re.Match[str]) -> str:
+                        body_j = (m_j.group(1) or "").strip()
+                        if re.search(r'"(?:diagram_type|basis_states|superposition_vector|chart_type|visual_type)"', body_j):
+                            return "\n\n"
+                        if body_j.startswith("{"):
+                            try:
+                                import json as _json_mod
+                                obj_j = _json_mod.loads(body_j)
+                                if isinstance(obj_j, dict):
+                                    if (
+                                        str(obj_j.get("type") or "").lower() in _strip_visual_json_types
+                                        and isinstance(obj_j.get("data"), dict)
+                                    ):
+                                        return "\n\n"
+                                    if isinstance(obj_j.get("blocks"), list) and any(
+                                        isinstance(b, dict)
+                                        and str(b.get("type") or "").lower() in _strip_visual_json_types
+                                        and isinstance(b.get("data"), dict)
+                                        for b in obj_j["blocks"]
+                                    ):
+                                        return "\n\n"
+                            except Exception:
+                                pass
+                        return m_j.group(0)
+                    cleaned_json_md = re.sub(
+                        r"(?:^|\n)```json[ \t]*\n([\s\S]*?)```[ \t]*(?:\n|$)",
+                        _strip_fake_diag_json,
+                        str(off_params.get("content") or ""),
+                        flags=re.IGNORECASE,
+                    )
+                    off_params["content"] = re.sub(r"\n{3,}", "\n\n", cleaned_json_md).strip()
                 if emb_comps:
                     emb_images = self._render_components_to_temp_images(
                         emb_comps,
@@ -1124,6 +1265,14 @@ class OrchestratorPipelinesMixin:
                     )
                     if emb_images:
                         off_params["images"] = emb_images
+                        # Remove fenced diagram/aria-canvas specs from rendered document prose once embedded as crisp PNG figures
+                        cleaned_doc_md = re.sub(
+                            r"(?:^|\n)```(?:mermaid|flowchart|aria-canvas)[ \t]*\n[\s\S]*?```[ \t]*(?:\n|$)",
+                            "\n\n",
+                            str(off_params.get("content") or ""),
+                            flags=re.IGNORECASE,
+                        )
+                        off_params["content"] = re.sub(r"\n{3,}", "\n\n", cleaned_doc_md).strip()
                         for c_emb in emb_comps:
                             ctx.components.append(c_emb)
                             emit({"type": "visual_component", "component": c_emb})
@@ -1207,11 +1356,22 @@ class OrchestratorPipelinesMixin:
             stat_str = f"({int(d_out['pages'])} pages)"
         else:
             stat_str = f"({wc} words, {hc} sections)"
+        latex_note = ""
+        if spec.doc_type == "pdf" and re.search(r"\b(?:latex|tex\s+based|\.tex)\b", command or "", re.IGNORECASE):
+            import shutil as _shutil
+            has_tex = any(_shutil.which(b) for b in ("pdflatex", "xelatex", "lualatex", "tectonic"))
+            if not has_tex:
+                eng_lbl = "Studio HTML + offline KaTeX" if d_out.get("pdf_engine") == "studio" else str(d_out.get("pdf_engine") or "ReportLab")
+                latex_note = (
+                    f"\n\n> **Typesetting Note:** No local LaTeX compiler (`pdflatex`/`tectonic`) is installed on this PC, "
+                    f"so this PDF was rendered with **{eng_lbl}**."
+                )
         final_msg = (
             f"Created and verified **{Path(fpath).name if fpath else title_clean}** "
             f"{stat_str}."
             + (" Opened in Microsoft Word." if (opened and spec.doc_type == "docx") else (" Opened in your default viewer." if opened else ""))
             + (f"\n\nSaved to `{fpath}`" if fpath else "")
+            + latex_note
         )
         timings = {
             **cg_timings,
@@ -1236,6 +1396,19 @@ class OrchestratorPipelinesMixin:
         content = str(fp.get("content") or "").strip()
         comps = list(fp.get("components") or [])
         smart_name = generate_smart_filename(topic=topic, title=topic, doc_type=doc_type, style="report")
+        ext_exp = f".{doc_type}"
+        cand_exp = DOCUMENTS_DIR / smart_name
+        if cand_exp.exists():
+            stem_exp = cand_exp.stem
+            found_exp = False
+            for idx in range(2, 50):
+                alt_exp = DOCUMENTS_DIR / f"{stem_exp}_v{idx}{ext_exp}"
+                if not alt_exp.exists():
+                    smart_name = alt_exp.name
+                    found_exp = True
+                    break
+            if not found_exp:
+                smart_name = f"{stem_exp}_{int(time.time())}{ext_exp}"
         emb_images = self._render_components_to_temp_images(comps, theme="dark" if doc_type == "pptx" else "light")
         off_args: dict[str, Any] = {
             "doc_type": doc_type,
@@ -1267,7 +1440,7 @@ class OrchestratorPipelinesMixin:
             "duration_ms": dur_ms, "data": off_res.data or {}, "verified": off_res.verified,
         }]
         self._push_activity(ctx, emit, lbl, "completed" if off_res.success else "failed", off_res.error)
-        ans = f"Exported the prior content to **{smart_name}** (`{off_res.data.get('file_path', smart_name)}`)." if off_res.success else f"Export failed: {off_res.error}"
+        ans = f"Exported the prior content to **{smart_name}** (`{(off_res.data or {}).get('file_path', smart_name)}`)." if off_res.success else f"Export failed: {off_res.error}"
         return self._finalize_result(command, ctx, step_rec, ans, emit=emit, timings={"inference_calls": 0}, explicit_error="" if off_res.success else off_res.error)
 
 
@@ -1284,6 +1457,8 @@ class OrchestratorPipelinesMixin:
         lbl = f"Updating slide {slide_num} in {Path(pptx_path).name}"
         emit({"type": "task_stage", "stage": "generating", "message": f"Drafting updated content for slide {slide_num}..."})
         self._push_activity(ctx, emit, lbl, "running")
+        if ctx.cancel_event.is_set() or not self._wait_if_paused(ctx, emit):
+            return self._finalize_result(command, ctx, [], "", cancelled=True, emit=emit)
         cg_res: ToolResult = self.tools.execute(
             "content_generator",
             {
@@ -1292,8 +1467,10 @@ class OrchestratorPipelinesMixin:
                 "length": "short",
             },
             trusted_meta=self._build_trusted_meta(ctx),
-            internal_runtime={"_cancel_event": ctx.cancel_event},
+            internal_runtime={"_cancel_event": ctx.cancel_event, "_pause_event": ctx.pause_event},
         )
+        if ctx.cancel_event.is_set():
+            return self._finalize_result(command, ctx, [], "", cancelled=True, emit=emit)
         cg_t = (cg_res.data or {}).get("timings") or {}
         ctx.inference_calls += int(cg_t.get("inference_calls", 1) if cg_res.success else 1)
         step1 = {
@@ -1305,9 +1482,14 @@ class OrchestratorPipelinesMixin:
         if not cg_res.success:
             return self._finalize_result(command, ctx, [step1], _friendly_error_summary(cg_res.error), emit=emit, explicit_error=cg_res.error)
 
-        lines = [re.sub(r"^[\-\*•#\d.\s]+", "", ln).strip() for ln in (cg_res.output or "").splitlines() if ln.strip()]
+        # Strip markdown heading/bullet prefixes and numbered-list markers ("1. ") without stripping leading years/numbers ("2024 Revenue grew")
+        lines = [re.sub(r"^(?:[-*•#]+\s+|\d+[.)]\s+)", "", ln).strip() for ln in (cg_res.output or "").splitlines() if ln.strip()]
         new_title = (lines[0] if lines else f"Slide {slide_num}")[:90]
-        new_bullets = [b for b in lines[1:7] if len(b) >= 4] or [command[:120]]
+        new_bullets = [b for b in lines[1:7] if len(b) >= 4]
+        if not new_bullets and lines:
+            # Single-paragraph output: extract real sentences instead of dumping raw user command as a fake bullet
+            sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", lines[0]) if len(s.strip()) >= 8]
+            new_bullets = sents[:6] if len(sents) > 1 else [lines[0][:200]]
         off_args = {
             "doc_type": "pptx",
             "filename": pptx_path,

@@ -244,7 +244,8 @@ class TestCompanionQRAndPersistence(unittest.TestCase):
                 f"</body></html>"
             )
             with sync_playwright() as p:
-                browser = p.chromium.launch(headless=True)
+                from core.studio_pdf import launch_headless_chromium
+                browser = launch_headless_chromium(p)
                 try:
                     page = browser.new_page(viewport={"width": 600, "height": 500})
                     page.set_content(html)

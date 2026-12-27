@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -18,6 +19,7 @@ from typing import Any, Callable, Optional
 from config import (
     DEFAULT_FALLBACK_MODEL,
     DEFAULT_MODEL,
+    DEFAULT_VISION_MODEL,
     OLLAMA_BASE_URL,
     PERFORMANCE_PROFILES,
     get_ollama_runtime_status,
@@ -36,6 +38,36 @@ MAI_UI_MODELS: tuple[str, ...] = (
     "maternion/mai-ui:2b",
     "mai-ui:2b",
 )
+
+_EMBED_MODEL_MARKERS: tuple[str, ...] = ("nomic-embed", "bge-", "mxbai-embed", "embed")
+_VISION_MODEL_MARKERS: tuple[str, ...] = ("mai-ui", "vl", "vision", "qwen3.5:4b", "qwen3.5:2b", "llava", "gemma3")
+_THINKING_MODEL_MARKERS: tuple[str, ...] = ("qwen3", "deepseek-r1", "qwq", "reasoning")
+_THINKING_R1_RE = re.compile(r"(?:^|[-_:/])r1(?:$|[-_:])", re.IGNORECASE)
+_RETRYABLE_MODEL_ERR_RE = re.compile(
+    r"(?:not\s+found|404|out\s+of\s+memory|\boom\b|cuda\s+error|unable\s+to\s+allocate|failed\s+to\s+allocate)",
+    re.IGNORECASE,
+)
+
+
+def _is_embedding_model(name: str) -> bool:
+    low = str(name or "").strip().lower()
+    return any(tok in low for tok in _EMBED_MODEL_MARKERS)
+
+
+def _is_vision_model(name: str) -> bool:
+    low = str(name or "").strip().lower()
+    if not low or _is_embedding_model(low):
+        return False
+    return any(tok in low for tok in _VISION_MODEL_MARKERS)
+
+
+def _model_supports_thinking(name: str) -> bool:
+    low = str(name or "").strip().lower()
+    if not low or _is_embedding_model(low):
+        return False
+    if any(tok in low for tok in _THINKING_MODEL_MARKERS):
+        return True
+    return bool(_THINKING_R1_RE.search(low))
 
 # Process-global active inference tracker so secondary InferenceManager instances
 # (or tests) never reap/evict models mid-generation or right after another instance's turn.
@@ -56,6 +88,7 @@ class InferenceManager:
         prefs = db.get_all_prefs()
         self._primary_model: str = prefs.get("model", DEFAULT_MODEL)
         self._fallback_model: str = prefs.get("fallback_model", DEFAULT_FALLBACK_MODEL)
+        self._vision_model: str = prefs.get("vision_model", DEFAULT_VISION_MODEL)
         self._profile_name: str = prefs.get("performance_profile", "balanced").lower()
         if self._profile_name not in PERFORMANCE_PROFILES:
             self._profile_name = "balanced"
@@ -68,6 +101,7 @@ class InferenceManager:
 
         self._last_inference_ts: float = 0.0
         self._active_model_in_session: str = ""
+        self._aria_loaded_models: set[str] = set()
         self._session_ctx: Optional[int] = None
         self._is_inferring: bool = False
         self._last_prefix_hash: str = ""
@@ -146,13 +180,15 @@ class InferenceManager:
             demand = "normal"
 
         cfg = dict(PERFORMANCE_PROFILES[configured])
-        if ctx_override is not None and int(ctx_override) >= 1024:
-            cfg["num_ctx"] = int(ctx_override)
+        if ctx_override is not None:
+            clamped_ctx = max(1024, min(int(ctx_override), 32768))
+            cfg["num_ctx"] = clamped_ctx
             cfg["ctx_tier"] = demand
-            return configured, cfg, f"{reason} (locked task num_ctx={int(ctx_override)})"
+            return configured, cfg, f"{reason} (locked task num_ctx={clamped_ctx})"
 
         already_loaded = False
         already_resident_pct = 0.0
+        eff_session_ctx = self._session_ctx
         metrics: dict[str, Any] | None = None
         if self._auto_adapt and configured != "eco":
             metrics = hardware_monitor.get_live_metrics(gpu_poll_interval_s=10.0)
@@ -171,7 +207,7 @@ class InferenceManager:
                         if sz > 0:
                             already_resident_pct = round((sz_v / sz) * 100.0, 1)
                         if loaded_ctx in (1024, 2048, 3072, 4096, 6144, 8192, 12288, 16384):
-                            self._session_ctx = loaded_ctx
+                            eff_session_ctx = loaded_ctx
                         break
 
             if on_battery:
@@ -197,6 +233,12 @@ class InferenceManager:
         total_vram = int(gpu.get("vram_total_mb", 0) if gpu.get("available") else 0)
         free_ram = float(metrics.get("ram_free_gb", 8.0) or 8.0)
         ollama_env = get_ollama_runtime_status()
+        # Avoid forcing num_gpu=999 blindly on <= 6 GB GPUs under VRAM pressure; let Ollama auto-offload safely
+        if gpu.get("available"):
+            if total_vram > 6500 or (total_vram >= 5500 and free_vram >= 4200 and free_ram >= 3.0):
+                cfg["num_gpu"] = 999
+            else:
+                cfg.pop("num_gpu", None)
 
         if demand == "quick":
             cfg["num_ctx"] = min(int(cfg.get("num_ctx", 4096)), 4096)
@@ -216,11 +258,11 @@ class InferenceManager:
                         return configured, cfg, f"{reason} (heavy num_ctx={cfg['num_ctx']} with {kv_t} KV cache)"
 
         if self._auto_adapt:
-            if not self._active_model_in_session and self._session_ctx is None:
+            if not self._active_model_in_session and eff_session_ctx is None:
                 max_auto_ctx = int(cfg.get("max_auto_ctx", cfg["num_ctx"]) or cfg["num_ctx"])
                 vram_clamp_mb = 1100 if demand == "heavy" else 2500
                 if gpu.get("available") and free_vram < vram_clamp_mb and int(cfg.get("num_ctx", 4096)) > 2048 and not already_loaded:
-                    self._session_ctx = 2048
+                    eff_session_ctx = 2048
                     reason = f"{reason} (num_ctx=2048 for {int(free_vram)} MB free VRAM)"
                 elif (
                     max_auto_ctx > int(cfg.get("num_ctx", 4096))
@@ -230,16 +272,21 @@ class InferenceManager:
                     and free_ram >= float(cfg.get("min_free_ram_gb", 2.5))
                     and (free_vram >= 3400 or (already_loaded and already_resident_pct >= 90.0 and free_vram >= 1200))
                 ):
-                    self._session_ctx = max_auto_ctx
+                    eff_session_ctx = max_auto_ctx
                     kv_type = ollama_env["effective"]["OLLAMA_KV_CACHE_TYPE"]
                     reason = f"{reason} (num_ctx={max_auto_ctx} with {kv_type} KV cache & {free_vram} MB free VRAM)"
                 else:
-                    self._session_ctx = None
-            if self._session_ctx is not None:
-                cfg["num_ctx"] = int(self._session_ctx)
+                    eff_session_ctx = None
+            if eff_session_ctx is not None:
+                cfg["num_ctx"] = int(eff_session_ctx)
 
         cfg["ctx_tier"] = demand
         return configured, cfg, reason
+
+    def update_session_ctx(self, ctx_value: Optional[int]) -> None:
+        """Explicitly update cached session context size without mutating state inside read paths."""
+        with self._state_lock:
+            self._session_ctx = max(1024, min(int(ctx_value), 32768)) if ctx_value is not None else None
 
     def set_profile(self, profile_name: str, auto_adapt: Optional[bool] = None) -> None:
         name = profile_name.lower().strip()
@@ -260,17 +307,16 @@ class InferenceManager:
             with self._state_lock:
                 self._primary_model = target
                 db.set_pref("model", target)
-                db.set_pref("vision_model", target)
             logger.info(f"Active local model set to '{target}'", "INFERENCE")
 
     def get_preferred_info(self) -> tuple[str, str]:
         return "ollama", self._primary_model
 
     def select_runtime_model(self, profile_cfg: dict[str, Any]) -> str:
-        """Select single active model based on installed models and profile."""
-        installed_names = self.get_installed_model_names()
+        """Select single active non-embedding model based on installed models and profile."""
+        installed_names = [m for m in self.get_installed_model_names() if not _is_embedding_model(m)]
         if not installed_names:
-            if profile_cfg.get("prefer_fallback_model") and self._fallback_model:
+            if profile_cfg.get("prefer_fallback_model") and self._fallback_model and not _is_embedding_model(self._fallback_model):
                 return self._fallback_model
             return self._primary_model
 
@@ -299,12 +345,13 @@ class InferenceManager:
 
     def get_installed_models_detailed(self, force_refresh: bool = False) -> list[dict[str, Any]]:
         now = time.time()
-        if not force_refresh and self._cached_models and (now - self._cached_models_ts < 20.0):
+        if not force_refresh and self._cached_models_ts > 0.0 and (now - self._cached_models_ts < 20.0):
+            return list(self._cached_models)
+        if not self.is_online(force_refresh=force_refresh):
             return list(self._cached_models)
         models = OllamaClient.get_installed_models(self._base_url)
-        if models:
-            self._cached_models = models
-            self._cached_models_ts = now
+        self._cached_models = models
+        self._cached_models_ts = now
         return list(self._cached_models)
 
     def get_installed_models(self, force_refresh: bool = False) -> list[str]:
@@ -323,8 +370,11 @@ class InferenceManager:
         if OllamaClient.is_service_online(self._base_url):
             self._cached_online = True
             self._cached_online_ts = time.time()
-            owned = lifecycle_manager.is_owned_ollama_alive()
-            pid = lifecycle_manager.ollama_pid if owned else OllamaClient.find_running_ollama_pid(self._base_url)
+            owned_alive = lifecycle_manager.is_owned_ollama_alive()
+            pid_on_url = OllamaClient.find_running_ollama_pid(self._base_url)
+            # Only classify as owned when the live daemon serving THIS URL matches ARIA's owned PID
+            owned = bool(owned_alive and (pid_on_url <= 0 or pid_on_url == lifecycle_manager.ollama_pid))
+            pid = lifecycle_manager.ollama_pid if owned else pid_on_url
             if not owned:
                 lifecycle_manager.register_external_service(
                     "ollama",
@@ -434,7 +484,7 @@ class InferenceManager:
 
     def unload_idle_models(self) -> list[str]:
         """Unload idle Ollama models to free VRAM/RAM unless an active inference lease is held."""
-        if not self._is_inferring and lifecycle_manager.has_active_lease("ollama") and not lifecycle_manager.is_shutting_down:
+        if (self._is_inferring or lifecycle_manager.has_active_lease("ollama")) and not lifecycle_manager.is_shutting_down:
             return []
         unloaded = OllamaClient.unload_all_models(self._base_url)
         for name in unloaded:
@@ -530,10 +580,28 @@ class InferenceManager:
             except Exception:
                 pass
         try:
-            OllamaClient.unload_all_models(self._base_url)
-            with self._state_lock:
-                self._active_model_in_session = ""
-                self._session_ctx = None
+            keep_running = bool(
+                getattr(lifecycle_manager, "keep_ollama_running", False)
+                or not getattr(lifecycle_manager, "stop_ollama_on_exit", True)
+            )
+            if keep_running:
+                with self._state_lock:
+                    owned_models = set(self._aria_loaded_models)
+                    if self._active_model_in_session:
+                        owned_models.add(self._active_model_in_session)
+                for m_name in owned_models:
+                    if m_name:
+                        OllamaClient.unload_model(m_name, self._base_url)
+                with self._state_lock:
+                    self._aria_loaded_models.clear()
+                    self._active_model_in_session = ""
+                    self._session_ctx = None
+            else:
+                OllamaClient.unload_all_models(self._base_url)
+                with self._state_lock:
+                    self._aria_loaded_models.clear()
+                    self._active_model_in_session = ""
+                    self._session_ctx = None
         except Exception:
             pass
         if self._reaper_thread.is_alive() and self._reaper_thread is not threading.current_thread():
@@ -574,6 +642,8 @@ class InferenceManager:
         task_complexity: str = "normal",
         prefix_hash: str = "",
         ctx_override: Optional[int] = None,
+        use_vision_model: bool = False,
+        cancel_event: Optional[threading.Event] = None,
     ) -> LLMResponse:
         if lifecycle_manager.is_shutting_down:
             return LLMResponse(
@@ -583,15 +653,65 @@ class InferenceManager:
                 success=False,
                 error="ARIA is shutting down.",
             )
-        self.ensure_ollama_running()
+        if cancel_event and cancel_event.is_set():
+            return LLMResponse(
+                text="",
+                model=self._primary_model,
+                provider="ollama",
+                success=False,
+                error="Cancelled by user",
+                user_cancelled=True,
+            )
+        ready_status = self.ensure_ollama_running()
+        if not (isinstance(ready_status, dict) and ready_status.get("ready")):
+            err = (ready_status.get("error") if isinstance(ready_status, dict) else "") or "Ollama service is unavailable."
+            return LLMResponse(
+                text="",
+                model=self._primary_model,
+                provider="ollama",
+                success=False,
+                error=str(err),
+            )
         with lifecycle_manager.dependency_lease("ollama", owner="inference"):
             with self._inference_lock:
                 eff_name, cfg, reason = self.get_profile_config(task_demand=task_complexity, ctx_override=ctx_override)
-                target_model = self.select_runtime_model(cfg)
+                installed = self.get_installed_model_names()
+                if use_vision_model:
+                    vis_cand = self._vision_model or DEFAULT_VISION_MODEL
+                    if not installed:
+                        target_model = vis_cand
+                    elif vis_cand in installed and _is_vision_model(vis_cand):
+                        target_model = vis_cand
+                    else:
+                        vision_installed = [m for m in installed if _is_vision_model(m)]
+                        if vision_installed:
+                            target_model = next(
+                                (m for m in vision_installed if any(tag in m.lower() for tag in _VISION_MODEL_MARKERS)),
+                                vision_installed[0],
+                            )
+                        else:
+                            return LLMResponse(
+                                text="",
+                                model=vis_cand,
+                                provider="ollama",
+                                success=False,
+                                error="No vision-capable model is installed in Ollama (refusing to send images to a text-only or embedding model).",
+                            )
+                else:
+                    target_model = self.select_runtime_model(cfg)
 
-                # Enforce single-model VRAM discipline: unload different model before loading new one
+                # Enforce single-model VRAM discipline: unload ALL other loaded models before swapping
+                loaded = self.get_loaded_models()
+                swapped = False
+                for m in loaded:
+                    m_name = str(m.get("name") or "")
+                    if m_name and m_name != target_model:
+                        OllamaClient.unload_model(m_name, self._base_url)
+                        swapped = True
                 if self._active_model_in_session and self._active_model_in_session != target_model:
                     OllamaClient.unload_model(self._active_model_in_session, self._base_url)
+                    swapped = True
+                if swapped:
                     self._session_ctx = None
                     self._last_prefix_hash = ""
 
@@ -602,11 +722,50 @@ class InferenceManager:
                     _GLOBAL_ACTIVE_INFER_COUNT += 1
                 try:
                     resp = fn(client, cfg)
+                    # Bounded single retry to fallback model on 404 or OOM
+                    if (
+                        not resp.success
+                        and not resp.user_cancelled
+                        and _RETRYABLE_MODEL_ERR_RE.search(str(resp.error or ""))
+                    ):
+                        fb_cand = ""
+                        for cand in (self._fallback_model, DEFAULT_FALLBACK_MODEL):
+                            c_str = str(cand or "").strip()
+                            if (
+                                c_str
+                                and c_str != target_model
+                                and not _is_embedding_model(c_str)
+                                and (not installed or c_str in installed)
+                                and (not use_vision_model or _is_vision_model(c_str))
+                            ):
+                                fb_cand = c_str
+                                break
+                        if fb_cand:
+                            logger.warning(
+                                f"Retrying inference on fallback '{fb_cand}' after '{target_model}' error: {str(resp.error)[:160]}",
+                                "INFERENCE",
+                            )
+                            try:
+                                OllamaClient.unload_model(target_model, self._base_url)
+                            except Exception:
+                                pass
+                            fb_cfg = dict(cfg)
+                            if re.search(r"out\s+of\s+memory|\boom\b|cuda\s+error|allocate", str(resp.error or ""), re.IGNORECASE):
+                                fb_cfg.pop("num_gpu", None)
+                            fb_client = self._get_client(fb_cand)
+                            resp = fn(fb_client, fb_cfg)
+                            target_model = fb_cand
+
                     now_ts = time.time()
                     self._last_inference_ts = now_ts
                     with _GLOBAL_INFER_LOCK:
                         _GLOBAL_LAST_INFER_TS = now_ts
-                    self._active_model_in_session = target_model
+                    if resp.success:
+                        with self._state_lock:
+                            self._active_model_in_session = target_model
+                            self._aria_loaded_models.add(target_model)
+                        if ctx_override is None and cfg.get("num_ctx"):
+                            self.update_session_ctx(int(cfg["num_ctx"]))
                     self._record_metrics(resp, prefix_hash=prefix_hash)
                     return resp
                 finally:
@@ -660,15 +819,19 @@ class InferenceManager:
         complex_reasoning: bool = False,
         requested_mode: str = "auto",
         is_tool_turn: bool = False,
+        max_tokens: Optional[int] = None,
     ) -> bool:
         """
         Keep extended thinking OFF by default in Quick/Auto/Balanced and tool-calling turns;
-        enable ONLY on complex math/logic/planning turns inside Performance mode.
+        enable automatically ONLY on complex math/logic/planning turns inside Performance mode
+        when token budget >= 4096 so <think> cannot starve visible output to 0 chars.
         """
         if explicit_think is not None:
             return bool(explicit_think)
         req_l = str(requested_mode or "auto").strip().lower()
         if req_l == "quick" or is_tool_turn:
+            return False
+        if max_tokens is not None and int(max_tokens) < 4096:
             return False
         if bool(cfg.get("complex_think", False)) and complex_reasoning:
             return True
@@ -692,12 +855,18 @@ class InferenceManager:
         if cancel_event and cancel_event.is_set():
             return LLMResponse(text="", model=self._primary_model, provider="ollama", success=False, error="Cancelled by user", user_cancelled=True)
         def _run(client: OllamaClient, cfg: dict[str, Any]) -> LLMResponse:
-            use_think = self._resolve_selective_think(
-                cfg,
-                explicit_think=think,
-                complex_reasoning=complex_reasoning,
-                requested_mode=requested_mode,
-                is_tool_turn=False,
+            eff_max = max_tokens if max_tokens is not None else cfg["max_tokens"]
+            use_think = (
+                self._resolve_selective_think(
+                    cfg,
+                    explicit_think=think,
+                    complex_reasoning=complex_reasoning,
+                    requested_mode=requested_mode,
+                    is_tool_turn=False,
+                    max_tokens=eff_max,
+                )
+                if _model_supports_thinking(getattr(client, "model", self._primary_model))
+                else None
             )
             full_msgs = list(messages or [])
             if system_prompt:
@@ -709,11 +878,12 @@ class InferenceManager:
                 messages=full_msgs,
                 tools=None,
                 num_ctx=cfg["num_ctx"],
-                max_tokens=max_tokens or cfg["max_tokens"],
+                max_tokens=eff_max,
                 think=use_think,
                 keep_alive=cfg["keep_alive"],
                 on_token=on_token,
                 cancel_event=cancel_event,
+                num_gpu=cfg.get("num_gpu"),
             )
 
         sys_text = system_prompt or (
@@ -724,6 +894,7 @@ class InferenceManager:
             task_complexity=task_demand,
             prefix_hash=self._compute_prefix_hash(sys_text, None),
             ctx_override=num_ctx_override,
+            cancel_event=cancel_event,
         )
 
     def chat_with_tools(
@@ -741,23 +912,30 @@ class InferenceManager:
         temperature: float = 0.0,
     ) -> LLMResponse:
         def _run(client: OllamaClient, cfg: dict[str, Any]) -> LLMResponse:
-            use_think = self._resolve_selective_think(
-                cfg,
-                explicit_think=think,
-                complex_reasoning=complex_reasoning,
-                requested_mode=requested_mode,
-                is_tool_turn=True if think is None else False,
+            eff_max = max_tokens if max_tokens is not None else cfg["max_tokens"]
+            use_think = (
+                self._resolve_selective_think(
+                    cfg,
+                    explicit_think=think,
+                    complex_reasoning=complex_reasoning,
+                    requested_mode=requested_mode,
+                    is_tool_turn=True if think is None else False,
+                    max_tokens=eff_max,
+                )
+                if _model_supports_thinking(getattr(client, "model", self._primary_model))
+                else None
             )
             return client.chat(
                 messages=messages,
                 tools=tools,
                 num_ctx=cfg["num_ctx"],
-                max_tokens=max_tokens or cfg["max_tokens"],
+                max_tokens=eff_max,
                 temperature=float(temperature),
                 think=use_think,
                 keep_alive=cfg["keep_alive"],
                 on_token=on_token,
                 cancel_event=cancel_event,
+                num_gpu=cfg.get("num_gpu"),
             )
 
         sys_text = str(messages[0].get("content", "")) if messages and messages[0].get("role") == "system" else ""
@@ -766,6 +944,7 @@ class InferenceManager:
             task_complexity=task_demand,
             prefix_hash=self._compute_prefix_hash(sys_text, tools),
             ctx_override=num_ctx_override,
+            cancel_event=cancel_event,
         )
 
     def generate(
@@ -783,25 +962,37 @@ class InferenceManager:
         num_ctx_override: Optional[int] = None,
     ) -> LLMResponse:
         def _run(client: OllamaClient, cfg: dict[str, Any]) -> LLMResponse:
-            use_think = self._resolve_selective_think(
-                cfg,
-                explicit_think=think,
-                complex_reasoning=complex_reasoning,
-                requested_mode=requested_mode,
-                is_tool_turn=False,
+            eff_max = max_tokens if max_tokens is not None else cfg["max_tokens"]
+            use_think = (
+                self._resolve_selective_think(
+                    cfg,
+                    explicit_think=think,
+                    complex_reasoning=complex_reasoning,
+                    requested_mode=requested_mode,
+                    is_tool_turn=False,
+                    max_tokens=eff_max,
+                )
+                if _model_supports_thinking(getattr(client, "model", self._primary_model))
+                else None
             )
             return client.generate(
                 prompt=prompt,
                 system_prompt=system_prompt,
-                max_tokens=max_tokens or cfg["max_tokens"],
+                max_tokens=eff_max,
                 on_token=on_token,
                 cancel_event=cancel_event,
                 num_ctx=cfg["num_ctx"],
                 think=use_think,
                 keep_alive=cfg["keep_alive"],
+                num_gpu=cfg.get("num_gpu"),
             )
 
-        return self._prepare_model_and_run(_run, task_complexity=task_demand, ctx_override=num_ctx_override)
+        return self._prepare_model_and_run(
+            _run,
+            task_complexity=task_demand,
+            ctx_override=num_ctx_override,
+            cancel_event=cancel_event,
+        )
 
     def generate_json(
         self,
@@ -814,21 +1005,24 @@ class InferenceManager:
         task_demand: str = "normal",
     ) -> LLMResponse:
         def _run(client: OllamaClient, cfg: dict[str, Any]) -> LLMResponse:
+            eff_max = max_tokens if max_tokens is not None else min(cfg["max_tokens"], 900)
             return client.generate_json(
                 prompt=prompt,
                 system_prompt=system_prompt,
-                max_tokens=max_tokens or min(cfg["max_tokens"], 900),
+                max_tokens=eff_max,
                 cancel_event=cancel_event,
                 num_ctx=int(cfg["num_ctx"]),
-                think=False,
+                think=False if _model_supports_thinking(getattr(client, "model", self._primary_model)) else None,
                 keep_alive=cfg["keep_alive"],
                 json_schema=json_schema,
+                num_gpu=cfg.get("num_gpu"),
             )
 
         return self._prepare_model_and_run(
             _run,
             task_complexity=task_demand,
             prefix_hash=self._compute_prefix_hash(system_prompt or "", None),
+            cancel_event=cancel_event,
         )
 
     def generate_vision(
@@ -847,9 +1041,11 @@ class InferenceManager:
                 num_ctx=cfg["num_ctx"],
                 keep_alive=cfg["keep_alive"],
                 cancel_event=cancel_event,
+                num_gpu=cfg.get("num_gpu"),
+                think=False if _model_supports_thinking(getattr(client, "model", self._primary_model)) else None,
             )
 
-        return self._prepare_model_and_run(_run)
+        return self._prepare_model_and_run(_run, use_vision_model=True, cancel_event=cancel_event)
 
     def resolve_mai_ui_model(self, force_refresh: bool = False) -> str:
         """Detect an installed local MAI-UI-2B model (ahmadwaqar/mai-ui:2b or maternion/mai-ui:2b)."""
@@ -887,7 +1083,13 @@ class InferenceManager:
                 text="", model="mai-ui:2b", provider="ollama",
                 success=False, error="Cancelled by user", user_cancelled=True,
             )
-        self.ensure_ollama_running()
+        ready_status = self.ensure_ollama_running()
+        if not (isinstance(ready_status, dict) and ready_status.get("ready")):
+            err = (ready_status.get("error") if isinstance(ready_status, dict) else "") or "Ollama service is offline."
+            return LLMResponse(
+                text="", model="ahmadwaqar/mai-ui:2b", provider="ollama",
+                success=False, error=f"Ollama is offline: {err}",
+            )
         mai_model = self.resolve_mai_ui_model()
         if not mai_model:
             return LLMResponse(
@@ -934,6 +1136,7 @@ class InferenceManager:
                         cancel_event=cancel_event,
                         response_format="json",
                         temperature=0.0,
+                        think=False if _model_supports_thinking(getattr(client, "model", self._primary_model)) else None,
                     )
                     now_ts = time.time()
                     self._last_inference_ts = now_ts
@@ -959,8 +1162,8 @@ class InferenceManager:
         ollama_env = get_ollama_runtime_status()
         gpu_resident_pct = 0.0
         for m in loaded:
-            sz = float(m.get("size", 0) or 0)
-            sz_v = float(m.get("size_vram", 0) or 0)
+            sz = float(m.get("size_mb", 0) or m.get("size", 0) or 0)
+            sz_v = float(m.get("vram_mb", 0) or m.get("size_vram", 0) or 0)
             if sz > 0:
                 gpu_resident_pct = round((sz_v / sz) * 100.0, 1)
                 break

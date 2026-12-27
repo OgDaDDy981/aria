@@ -8,12 +8,28 @@ and free of garish full-screen borders — matte frosted obsidian glass inspired
 from __future__ import annotations
 
 import json
+import secrets
 from typing import Any
 
+# Per-process cryptographic nonce & non-enumerable controller slot so untrusted page JS
+# cannot spoof or spy on overlay state/control actions.
+_OVERLAY_NONCE = secrets.token_hex(16)
+_CTRL_KEY = f"__aria_{secrets.token_hex(8)}"
 
-OVERLAY_BOOTSTRAP_JS = r"""
+
+def get_overlay_nonce() -> str:
+    """Return the per-process overlay nonce for host-side bridge verification."""
+    return _OVERLAY_NONCE
+
+
+_OVERLAY_BOOTSTRAP_TEMPLATE = r"""
 (() => {
-  if (window.__ariaOverlayReady && document.getElementById('aria-overlay-host')) {
+  const _ctrlKey = __ARIA_CTRL_KEY__;
+  const _nonce = __ARIA_OVERLAY_NONCE__;
+  if (window[_ctrlKey]) {
+    if (!document.getElementById('aria-overlay-host')) {
+      try { window[_ctrlKey].remount(_nonce); } catch (_) {}
+    }
     return true;
   }
   const existing = document.getElementById('aria-overlay-host');
@@ -23,7 +39,7 @@ OVERLAY_BOOTSTRAP_JS = r"""
   host.id = 'aria-overlay-host';
   host.setAttribute('aria-hidden', 'false');
   host.style.cssText = 'position:fixed;inset:0;z-index:2147483646;pointer-events:none;background:transparent;border:none;margin:0;padding:0;';
-  const shadow = host.attachShadow({ mode: 'open' });
+  const shadow = host.attachShadow({ mode: 'closed' });
 
   const style = document.createElement('style');
   style.textContent = `
@@ -248,8 +264,7 @@ OVERLAY_BOOTSTRAP_JS = r"""
       <div class="aria-perm-title"></div>
       <div class="aria-perm-msg"></div>
       <div class="aria-perm-actions">
-        <button type="button" class="aria-btn aria-btn-deny">Deny</button>
-        <button type="button" class="aria-btn aria-btn-allow">Allow</button>
+        <span style="font-size:11px;color:rgba(203,213,225,0.88);font-weight:500;">Approve in ARIA window</span>
       </div>
     </div>
     <div class="aria-capsule" role="status" aria-live="polite">
@@ -271,54 +286,55 @@ OVERLAY_BOOTSTRAP_JS = r"""
   const permTitle = dock.querySelector('.aria-perm-title');
   const permMsg = dock.querySelector('.aria-perm-msg');
 
-  window.__ariaPermResponses = window.__ariaPermResponses || {};
-  window.__ariaControlAction = '';
+  const _push = (typeof window.ariaOverlayPush === 'function') ? window.ariaOverlayPush.bind(window) : null;
+  let controlAction = '';
   let activePermId = '';
   let reticleTimer = null;
   let tagTimer = null;
 
   dock.querySelector('.aria-cap-btn.pause').addEventListener('click', (e) => {
     e.stopPropagation();
-    window.__ariaControlAction = 'pause';
+    if (!e.isTrusted) return;
+    controlAction = 'pause';
     dotEl.className = 'aria-dot paused';
     statusEl.textContent = 'ARIA · Pause requested';
-    try { if (typeof window.ariaOverlayPush === 'function') window.ariaOverlayPush({ type: 'control', action: 'pause' }); } catch (_) {}
+    try { if (_push) _push({ type: 'control', action: 'pause', nonce: _nonce }); } catch (_) {}
   });
   dock.querySelector('.aria-cap-btn.stop').addEventListener('click', (e) => {
     e.stopPropagation();
-    window.__ariaControlAction = 'stop';
+    if (!e.isTrusted) return;
+    controlAction = 'stop';
     dotEl.className = 'aria-dot paused';
     statusEl.textContent = 'ARIA · Stopping…';
-    try { if (typeof window.ariaOverlayPush === 'function') window.ariaOverlayPush({ type: 'control', action: 'stop' }); } catch (_) {}
+    try { if (_push) _push({ type: 'control', action: 'stop', nonce: _nonce }); } catch (_) {}
   });
 
-  const resolveLocalPerm = (approved) => {
-    if (!activePermId) return;
-    const pid = activePermId;
-    window.__ariaPermResponses[pid] = { approved: Boolean(approved), ts: Date.now() };
-    permCard.classList.remove('visible');
-    activePermId = '';
-    dotEl.className = 'aria-dot';
-    statusEl.textContent = approved ? 'ARIA · Approved, continuing' : 'ARIA · Denied';
-    try { if (typeof window.ariaOverlayPush === 'function') window.ariaOverlayPush({ type: 'permission', id: pid, approved: Boolean(approved) }); } catch (_) {}
-  };
-  dock.querySelector('.aria-btn-allow').addEventListener('click', (e) => { e.stopPropagation(); resolveLocalPerm(true); });
-  dock.querySelector('.aria-btn-deny').addEventListener('click', (e) => { e.stopPropagation(); resolveLocalPerm(false); });
-
-  window.__ariaOverlay = {
-    setStatus(text, mode) {
+  const controller = Object.freeze({
+    remount(n) {
+      if (n !== _nonce) return false;
+      if (!document.getElementById('aria-overlay-host')) {
+        (document.body || document.documentElement).appendChild(host);
+      }
+      return true;
+    },
+    setStatus(n, text, mode) {
+      if (n !== _nonce) return false;
       statusEl.textContent = String(text || 'ARIA · Working');
       dotEl.className = 'aria-dot' + (mode === 'paused' ? ' paused' : (mode === 'awaiting' ? ' awaiting' : ''));
       capsuleEl.classList.add('visible');
+      return true;
     },
-    hide() {
+    hide(n) {
+      if (n !== _nonce) return false;
       capsuleEl.classList.remove('visible');
       cursor.classList.remove('visible');
       reticle.classList.remove('visible');
       permCard.classList.remove('visible');
       activePermId = '';
+      return true;
     },
-    moveAndPulse(x, y, label, bbox, doPulse) {
+    moveAndPulse(n, x, y, label, bbox, doPulse) {
+      if (n !== _nonce) return false;
       const tx = Math.max(4, Math.min((window.innerWidth || 1280) - 8, Number(x) || 0));
       const ty = Math.max(4, Math.min((window.innerHeight || 720) - 8, Number(y) || 0));
       cursor.classList.add('visible');
@@ -352,8 +368,10 @@ OVERLAY_BOOTSTRAP_JS = r"""
         statusEl.textContent = `ARIA · ${String(label).slice(0, 44)}`;
         dotEl.className = 'aria-dot';
       }
+      return true;
     },
-    showPermission(id, title, msg, risk) {
+    showPermission(n, id, title, msg, risk) {
+      if (n !== _nonce) return false;
       activePermId = String(id || '');
       permTitle.textContent = String(title || 'Confirm action');
       permMsg.textContent = String(msg || '');
@@ -363,22 +381,47 @@ OVERLAY_BOOTSTRAP_JS = r"""
       permCard.classList.add('visible');
       capsuleEl.classList.add('visible');
       dotEl.className = 'aria-dot awaiting';
-      statusEl.textContent = 'ARIA · Waiting for confirmation';
+      statusEl.textContent = 'ARIA · Approve in ARIA window';
+      return true;
     },
-    dismissPermission(id) {
+    dismissPermission(n, id) {
+      if (n !== _nonce) return false;
       if (!id || activePermId === String(id)) {
         permCard.classList.remove('visible');
         activePermId = '';
         dotEl.className = 'aria-dot';
       }
+      return true;
     },
-  };
+    peekControl(n) {
+      if (n !== _nonce) return '';
+      return controlAction;
+    },
+    pollControl(n) {
+      if (n !== _nonce) return '';
+      const a = controlAction;
+      controlAction = '';
+      return a;
+    },
+  });
+
+  Object.defineProperty(window, _ctrlKey, {
+    value: controller,
+    enumerable: false,
+    writable: false,
+    configurable: false,
+  });
 
   (document.body || document.documentElement).appendChild(host);
-  window.__ariaOverlayReady = true;
   return true;
 })();
 """
+
+OVERLAY_BOOTSTRAP_JS = (
+    _OVERLAY_BOOTSTRAP_TEMPLATE
+    .replace("__ARIA_CTRL_KEY__", json.dumps(_CTRL_KEY))
+    .replace("__ARIA_OVERLAY_NONCE__", json.dumps(_OVERLAY_NONCE))
+)
 
 
 def build_init_overlay_js() -> str:
@@ -401,46 +444,66 @@ def build_move_and_pulse_js(
     pulse: bool = True,
 ) -> str:
     """Return JS expression that ensures overlay exists and animates virtual cursor smoothly."""
+    ck = json.dumps(_CTRL_KEY)
+    nk = json.dumps(_OVERLAY_NONCE)
     args = json.dumps([float(x), float(y), str(label or "")[:44], bbox or None, bool(pulse)])
-    return f"(() => {{ {OVERLAY_BOOTSTRAP_JS}; const a={args}; window.__ariaOverlay.moveAndPulse(a[0],a[1],a[2],a[3],a[4]); return JSON.stringify({{ok:true}}); }})()"
+    return f"(() => {{ {OVERLAY_BOOTSTRAP_JS}; const c=window[{ck}]; const a={args}; if(c) c.moveAndPulse({nk},a[0],a[1],a[2],a[3],a[4]); return JSON.stringify({{ok:true}}); }})()"
 
 
 def build_status_js(text: str, mode: str = "active") -> str:
+    ck = json.dumps(_CTRL_KEY)
+    nk = json.dumps(_OVERLAY_NONCE)
     args = json.dumps([str(text or "")[:64], str(mode or "active")])
-    return f"(() => {{ {OVERLAY_BOOTSTRAP_JS}; const a={args}; window.__ariaOverlay.setStatus(a[0],a[1]); return JSON.stringify({{ok:true}}); }})()"
+    return f"(() => {{ {OVERLAY_BOOTSTRAP_JS}; const c=window[{ck}]; const a={args}; if(c) c.setStatus({nk},a[0],a[1]); return JSON.stringify({{ok:true}}); }})()"
 
 
 def build_hide_js() -> str:
-    return "(() => { if(window.__ariaOverlay) window.__ariaOverlay.hide(); return JSON.stringify({ok:true}); })()"
+    ck = json.dumps(_CTRL_KEY)
+    nk = json.dumps(_OVERLAY_NONCE)
+    return f"(() => {{ const c=window[{ck}]; if(c) c.hide({nk}); return JSON.stringify({{ok:true}}); }})()"
 
 
 def build_show_permission_js(req_id: str, title: str, message: str, risk_level: str = "medium") -> str:
     # Keep message concise — strip noisy raw JSON parameter dump for clean visual presentation
+    ck = json.dumps(_CTRL_KEY)
+    nk = json.dumps(_OVERLAY_NONCE)
     clean_msg = str(message or "").split("\n\nParameters:")[0].strip()[:220]
     args = json.dumps([str(req_id), str(title or "Approval Required")[:80], clean_msg, str(risk_level or "medium")])
-    return f"(() => {{ {OVERLAY_BOOTSTRAP_JS}; const a={args}; window.__ariaOverlay.showPermission(a[0],a[1],a[2],a[3]); return JSON.stringify({{ok:true}}); }})()"
+    return f"(() => {{ {OVERLAY_BOOTSTRAP_JS}; const c=window[{ck}]; const a={args}; if(c) c.showPermission({nk},a[0],a[1],a[2],a[3]); return JSON.stringify({{ok:true}}); }})()"
 
 
 def build_poll_permission_js(req_id: str) -> str:
-    rid = json.dumps(str(req_id))
+    # Informational-only page overlay: untrusted page JS must NEVER resolve/approve permissions.
+    _ = str(req_id)
+    ck = json.dumps(_CTRL_KEY)
+    nk = json.dumps(_OVERLAY_NONCE)
     return (
         "(() => {"
-        f" const r=(window.__ariaPermResponses||{{}})[{rid}];"
-        " const act=window.__ariaControlAction||'';"
+        f" const c=window[{ck}];"
+        f" const act=(c&&typeof c.peekControl==='function')?c.peekControl({nk}):'';"
         " if(act==='stop') return JSON.stringify({resolved:true,approved:false,control:'stop'});"
-        " if(r) return JSON.stringify({resolved:true,approved:Boolean(r.approved),control:act});"
         " return JSON.stringify({resolved:false,control:act});"
         "})()"
     )
 
 
 def build_dismiss_permission_js(req_id: str) -> str:
+    ck = json.dumps(_CTRL_KEY)
+    nk = json.dumps(_OVERLAY_NONCE)
     rid = json.dumps(str(req_id))
-    return f"(() => {{ if(window.__ariaOverlay) window.__ariaOverlay.dismissPermission({rid}); return JSON.stringify({{ok:true}}); }})()"
+    return f"(() => {{ const c=window[{ck}]; if(c) c.dismissPermission({nk},{rid}); return JSON.stringify({{ok:true}}); }})()"
 
 
 def build_poll_control_js() -> str:
-    return "(() => { const a=window.__ariaControlAction||''; window.__ariaControlAction=''; return JSON.stringify({action:a}); })()"
+    ck = json.dumps(_CTRL_KEY)
+    nk = json.dumps(_OVERLAY_NONCE)
+    return (
+        "(() => {"
+        f" const c=window[{ck}];"
+        f" const a=(c&&typeof c.pollControl==='function')?c.pollControl({nk}):'';"
+        " return JSON.stringify({action:a});"
+        "})()"
+    )
 
 
 def clean_permission_summary(message: str) -> str:

@@ -46,6 +46,8 @@ class DesktopControlHUD:
         self._q: "queue.Queue[tuple[str, dict[str, Any]]]" = queue.Queue()
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
+        self._ready_ev = threading.Event()
+        self._init_ok = False
         self._started = False
         self._stopped = False
 
@@ -56,15 +58,19 @@ class DesktopControlHUD:
             if self._stopped:
                 return False
             if self._started and self._thread and self._thread.is_alive():
-                return True
+                return self._init_ok
             try:
                 import tkinter  # noqa: F401
             except Exception:
                 return False
+            self._ready_ev.clear()
+            self._init_ok = False
             self._started = True
             self._thread = threading.Thread(target=self._run_loop, name="aria-desktop-hud", daemon=True)
             self._thread.start()
-            return True
+        self._ready_ev.wait(timeout=1.5)
+        with self._lock:
+            return bool(self._init_ok and self._thread and self._thread.is_alive())
 
     def show_status(
         self,
@@ -155,8 +161,13 @@ class DesktopControlHUD:
             status_lbl = tk.Label(row, text="ARIA · Ready", bg=bg_main, fg=fg_main, font=("Segoe UI", 9, "bold"))
             status_lbl.pack(side="left")
             stop_cb: dict[str, Optional[Callable[[], None]]] = {"fn": None}
+            def _on_stop_click(_e: Any) -> None:
+                fn = stop_cb.get("fn")
+                if fn:
+                    threading.Thread(target=fn, daemon=True, name="aria-hud-stop-cb").start()
+
             stop_btn = tk.Label(row, text="Stop", bg=bg_main, fg=fg_muted, font=("Segoe UI", 8), cursor="hand2", padx=6)
-            stop_btn.bind("<Button-1>", lambda _e: stop_cb["fn"]() if stop_cb["fn"] else None)
+            stop_btn.bind("<Button-1>", _on_stop_click)
             stop_btn.pack(side="right", padx=(12, 0))
 
             # Permission expansion frame (hidden until ASK)
@@ -169,6 +180,18 @@ class DesktopControlHUD:
             btn_row.pack(fill="x")
 
             perm_state: dict[str, Any] = {"id": "", "cb": None}
+            pending_perms: list[dict[str, Any]] = []
+
+            def _present_perm(pdata: dict[str, Any]) -> None:
+                perm_state["id"] = pdata["id"]
+                perm_state["cb"] = pdata["on_resolve"]
+                dot.itemconfig(dot_id, fill="#e2e8f0")
+                status_lbl.config(text="ARIA · Confirmation needed")
+                perm_title.config(text=pdata["title"])
+                perm_msg.config(text=pdata["message"])
+                allow_btn.config(bg="#f4f5f8" if pdata["risk"] != "high" else "#fecdd3")
+                perm_box.pack(fill="x", pady=(6, 0))
+                _show_noactivate(pdata.get("rect"))
 
             def _resolve(approved: bool) -> None:
                 cb = perm_state.get("cb")
@@ -177,12 +200,17 @@ class DesktopControlHUD:
                 perm_box.pack_forget()
                 root.update_idletasks()
                 if cb:
-                    try:
-                        cb(approved)
-                    except Exception:
-                        pass
-                status_lbl.config(text="ARIA · Continuing…")
-                dot.itemconfig(dot_id, fill="#93c5fd")
+                    def _run_cb() -> None:
+                        try:
+                            cb(approved)
+                        except Exception:
+                            pass
+                    threading.Thread(target=_run_cb, daemon=True, name="aria-hud-perm-cb").start()
+                if pending_perms:
+                    _present_perm(pending_perms.pop(0))
+                    return
+                status_lbl.config(text="ARIA · Continuing…" if approved else "ARIA · Denied")
+                dot.itemconfig(dot_id, fill="#93c5fd" if approved else "#fda4af")
 
             deny_btn = tk.Button(
                 btn_row, text="Deny", command=lambda: _resolve(False),
@@ -213,13 +241,16 @@ class DesktopControlHUD:
 
             def _show_noactivate(rect: Optional[tuple[int, int, int, int]]) -> None:
                 _place(rect)
-                root.deiconify()
                 root.update_idletasks()
                 try:
                     hwnd = int(ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id())
                     _apply_noactivate(hwnd)
                 except Exception:
-                    pass
+                    hwnd = 0
+                root.deiconify()
+                if hwnd:
+                    _apply_noactivate(hwnd)
+                root.update_idletasks()
 
             def _poll() -> None:
                 try:
@@ -237,29 +268,38 @@ class DesktopControlHUD:
                             dot.itemconfig(dot_id, fill="#93c5fd")
                             _show_noactivate(data.get("rect"))
                         elif cmd == "perm":
-                            perm_state["id"] = data["id"]
-                            perm_state["cb"] = data["on_resolve"]
-                            dot.itemconfig(dot_id, fill="#e2e8f0")
-                            status_lbl.config(text="ARIA · Confirmation needed")
-                            perm_title.config(text=data["title"])
-                            perm_msg.config(text=data["message"])
-                            allow_btn.config(bg="#f4f5f8" if data["risk"] != "high" else "#fecdd3")
-                            perm_box.pack(fill="x", pady=(6, 0))
-                            _show_noactivate(data.get("rect"))
+                            if perm_state["id"]:
+                                pending_perms.append(data)
+                            else:
+                                _present_perm(data)
                         elif cmd == "dismiss_perm":
-                            if not data["id"] or perm_state["id"] == data["id"]:
+                            target_id = data["id"]
+                            if target_id:
+                                pending_perms[:] = [p for p in pending_perms if p["id"] != target_id]
+                            if not target_id or perm_state["id"] == target_id:
                                 perm_state["id"] = ""
                                 perm_state["cb"] = None
                                 perm_box.pack_forget()
-                                root.withdraw()
+                                if not target_id:
+                                    pending_perms.clear()
+                                if pending_perms:
+                                    _present_perm(pending_perms.pop(0))
+                                else:
+                                    root.withdraw()
                 except queue.Empty:
                     pass
                 root.after(80, _poll)
 
             root.after(80, _poll)
+            with self._lock:
+                self._init_ok = True
+            self._ready_ev.set()
             root.mainloop()
         except Exception:
-            pass
+            with self._lock:
+                self._init_ok = False
+                self._started = False
+            self._ready_ev.set()
 
 
 desktop_hud = DesktopControlHUD()

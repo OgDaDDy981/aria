@@ -295,7 +295,8 @@ class TestVisualIntentAndMobileUI(unittest.TestCase):
         t.start()
         try:
             with sync_playwright() as p:
-                browser = p.chromium.launch(headless=True)
+                from core.studio_pdf import launch_headless_chromium
+                browser = launch_headless_chromium(p)
                 try:
                     for vw, vh in ((360, 780), (390, 844)):
                         page = browser.new_page(viewport={"width": vw, "height": vh}, is_mobile=True, has_touch=True)

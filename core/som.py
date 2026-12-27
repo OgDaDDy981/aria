@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -139,19 +140,29 @@ def query_som_recommendation(
     raw_txt = str(resp.text).strip()
     m_idx = None
     reason = ""
+    json_parsed = False
     json_m = re.search(r"\{[\s\S]*?\}", raw_txt)
     if json_m:
         try:
             obj = json.loads(json_m.group(0))
-            if obj.get("index") is not None:
-                m_idx = int(obj["index"])
-            reason = str(obj.get("reason") or "")[:180]
+            if isinstance(obj, dict):
+                json_parsed = True
+                raw_idx = obj.get("index")
+                if raw_idx is not None and not isinstance(raw_idx, bool):
+                    if isinstance(raw_idx, int):
+                        m_idx = raw_idx
+                    elif isinstance(raw_idx, str) and re.fullmatch(r"\d+", raw_idx.strip()):
+                        m_idx = int(raw_idx.strip())
+                reason = str(obj.get("reason") or "")[:180]
         except Exception:
             pass
-    if m_idx is None:
-        num_m = re.search(r"\[(\d+)\]", raw_txt) or re.search(r"\b(\d{1,2})\b", raw_txt)
-        if num_m:
-            m_idx = int(num_m.group(1))
+    if m_idx is None and not json_parsed:
+        low_txt = raw_txt.lower()
+        refused = bool(re.search(r"\b(?:null|none|no\s+match|not\s+found|not\s+visible|cannot|unable|don't\s+see|absent)\b", low_txt))
+        if not refused:
+            num_m = re.search(r"\[(\d+)\]", raw_txt)
+            if num_m:
+                m_idx = int(num_m.group(1))
 
     valid_ids = {int(m["index"]) for m in marks}
     if m_idx not in valid_ids:
@@ -184,7 +195,12 @@ def parse_mai_ui_bbox(
                 pt = obj.get("coordinate") or obj.get("point")
                 if len(pt) >= 2:
                     px, py = float(pt[0]), float(pt[1])
-                    coords = [px - 8.0, py - 8.0, px + 8.0, py + 8.0]
+                    if not (math.isfinite(px) and math.isfinite(py)):
+                        coords = None
+                    else:
+                        if width > 0 and height > 0 and max(abs(px), abs(py)) <= 1.05:
+                            px, py = px * width, py * height
+                        coords = [px - 8.0, py - 8.0, px + 8.0, py + 8.0]
         except Exception:
             coords = None
 
@@ -196,7 +212,7 @@ def parse_mai_ui_bbox(
         if arr_m:
             coords = [float(arr_m.group(i)) for i in range(1, 5)]
 
-    if not coords:
+    if not coords or not all(math.isfinite(v) for v in coords):
         return {"bbox": None, "center": None, "reason": reason}
 
     x1, y1, x2, y2 = coords

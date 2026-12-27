@@ -280,12 +280,25 @@ def _extract_inline_dataset(cmd: str) -> dict[str, Any] | None:
         if after_first and not re.match(r"^[\$₹€£+-]?\s*\d", after_first):
             data_text = after_first
 
-    # 2. Label: Value or Label = Value pairs (supports years like 2021: 3.4%, currency $1,200, negative values, and missing values N/A|null|none)
+    # 2. Label: Value or Label = Value pairs (supports years like 2021: 3.4%, currency $1,200, negative values, Unicode/Devanagari labels, and missing values N/A|null|none)
+    # Require explicit chart/data context OR structured delimiter (:|=) OR currency/unit/% OR >=3 items so prose like "Today is 5 and tomorrow is 6" never fabricates a dataset.
     pair_re = re.compile(
-        r"""(?:^|[,;\n•\-]\s*|\band\s+)["']?([A-Za-z0-9][A-Za-z0-9 _\-&./()]{0,90}?)["']?\s*(?::|=|\bis\b)\s*([\$₹€£])?\s*(-?\d+(?:,\d{3})*(?:\.\d+)?|n/a|na|null|none)\s*(%|GW|MW|kW|kg|g|m|km|USD|EUR|INR|M|B|K)?(?=$|\s*[,;\n.]|\s+and\b|\s*\([^)]{1,28}\))""",
+        r"""(?:^|[,;\n•\-]\s*|\band\s+)["']?([^\W\d_][\w\u0900-\u097F _\-&./()]{0,90}?|\d{4})["']?\s*(:|=|\bis\b)\s*([\$₹€£])?\s*(-?\d+(?:,\d{3})*(?:\.\d+)?|n/a|na|null|none)\s*(%|GW|MW|kW|kg|g|m|km|USD|EUR|INR|M|B|K)?(?=$|\s*[,;\n.]|\s+and\b|\s*\([^)]{1,28}\))""",
         re.IGNORECASE,
     )
+    has_data_cue = bool(
+        re.search(
+            r"\b(?:chart|graph|plot|bar|line|pie|donut|doughnut|histogram|scatter|data|dataset|values?|compare|comparison|sales|revenue|profit|budget|expenses?|score|scores|rate|rates|count|total|percent|percentage|metrics?|trend|breakdown|distribution|stats?|statistics|survey|table)\b",
+            text,
+            re.IGNORECASE,
+        )
+    )
     matches = list(pair_re.finditer(data_text))
+    if len(matches) >= 2:
+        has_struct_delim = any(m.group(2) in (":", "=") for m in matches)
+        has_unit_or_curr = any(bool(m.group(3) or m.group(5)) for m in matches)
+        if not (has_data_cue or has_struct_delim or has_unit_or_curr or len(matches) >= 3):
+            matches = []
     if len(matches) >= 2:
         raw_pairs: list[tuple[str, float | None, str]] = []
         for idx_m, m in enumerate(matches[:60]):
@@ -305,7 +318,7 @@ def _extract_inline_dataset(cmd: str) -> dict[str, Any] | None:
             ).strip()
             if not lbl or lbl.lower() in ("example", "sample", "chart", "graph", "data"):
                 continue
-            num_s = m.group(3).replace(",", "").strip()
+            num_s = m.group(4).replace(",", "").strip()
             if num_s.lower() in ("n/a", "na", "null", "none"):
                 val: float | None = None
             else:
@@ -313,7 +326,7 @@ def _extract_inline_dataset(cmd: str) -> dict[str, Any] | None:
                     val = float(num_s)
                 except ValueError:
                     continue
-            u = (m.group(2) or m.group(4) or "").strip()
+            u = (m.group(3) or m.group(5) or "").strip()
             raw_pairs.append((lbl, val, u))
         if len(raw_pairs) >= 2 and any(p[1] is not None for p in raw_pairs):
             peer_words = [len(p[0].split()) for p in raw_pairs[1:] if p[0].split()]
@@ -340,7 +353,7 @@ def _extract_inline_dataset(cmd: str) -> dict[str, Any] | None:
                 seg_src = m_lead.group(1)
         chunks = [c.strip() for c in re.split(r"\s*[,;\n]+\s*|\s+\band\b\s+", seg_src) if c.strip()]
         item_re = re.compile(
-            r"""^["']?([A-Za-z0-9][A-Za-z0-9 _&./]{0,36}?)["']?\s*(?:-|\(|at)?\s*([\$₹€£])?\s*(-?\d+(?:,\d{3})*(?:\.\d+)?)\s*(%|GW|MW|kW|kg|g|m|km|USD|EUR|INR|M|B|K)?\)?$""",
+            r"""^["']?([\w\u0900-\u097F][\w\u0900-\u097F _&./]{0,36}?)["']?\s*(?:-|\(|at)?\s*([\$₹€£])?\s*(-?\d+(?:,\d{3})*(?:\.\d+)?)\s*(%|GW|MW|kW|kg|g|m|km|USD|EUR|INR|M|B|K)?\)?$""",
             re.IGNORECASE,
         )
         labels = []
@@ -693,10 +706,8 @@ def classify_deliverables(
     elif _ILLUSTRATIVE_EXAMPLE_RE.search(low):
         provenance = "illustrative_example"
     elif is_data_chart and not inline_dataset:
-        if is_general_macro_comparison and not is_live_volatile_or_empirical_series:
-            provenance = "model_estimated_historical"
-        else:
-            provenance = "unavailable_offline"
+        # Never encourage fabricating empirical/historical figures offline without a grounded source
+        provenance = "unavailable_offline"
     elif is_math_graph or is_prob_dist or is_interactive:
         provenance = "mathematical_definition"
     else:
@@ -898,28 +909,57 @@ def _extract_local_image_gallery(attachments: list[dict[str, Any]] | None, low: 
     }
 
 
-def _to_clean_float(val: Any) -> float | None:
-    """Parse spreadsheet numeric cells including currency/comma formatting."""
+_STRICT_NUM_RE = re.compile(r"^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?$")
+
+
+def _parse_numeric_cell(val: Any) -> tuple[float | None, bool]:
+    """Parse spreadsheet numeric cells safely -> (number, is_percent). Rejects space-separated numbers like '12 34'."""
     if isinstance(val, bool) or val is None:
-        return None
+        return None, False
     if isinstance(val, (int, float)):
-        return float(val)
+        return float(val), False
     txt = str(val).strip()
     if not txt:
-        return None
-    cleaned = re.sub(r"[$₹€£,\s%]", "", txt)
+        return None, False
+    is_pct = False
+    if txt.endswith("%"):
+        is_pct = True
+        txt = txt[:-1].strip()
+    # Strip a single leading/trailing currency symbol (do NOT strip internal whitespace)
+    txt = re.sub(r"^[$₹€£]\s*", "", txt)
+    txt = re.sub(r"\s*[$₹€£]$", "", txt)
+    # Normalize sign before currency e.g. "-$1,234.50"
+    m_neg_cur = re.match(r"^([+-])\s*[$₹€£]\s*(.+)$", txt)
+    if m_neg_cur:
+        txt = m_neg_cur.group(1) + m_neg_cur.group(2)
+    if not _STRICT_NUM_RE.match(txt):
+        return None, False
     try:
-        return float(cleaned)
+        return float(txt.replace(",", "")), is_pct
     except ValueError:
+        return None, False
+
+
+def _to_clean_float(val: Any) -> float | None:
+    """Parse numeric cells including currency/comma thousands formatting; returns None for '12 34' or percent strings like '10%'."""
+    num, is_pct = _parse_numeric_cell(val)
+    if is_pct:
         return None
+    return num
 
 
-def _read_tabular_rows(path: Path, command_low: str = "") -> tuple[list[list[Any]], str]:
-    """Read bounded rows from local .csv or .xlsx spreadsheet, respecting requested sheet name if mentioned."""
+def _read_tabular_rows(path: Path, command_low: str = "", max_rows: int = 50000) -> tuple[list[list[Any]], str]:
+    """Read rows from local .csv or .xlsx spreadsheet (safety-bounded), respecting requested sheet name if mentioned."""
     ext = path.suffix.lower()
     if ext == ".csv":
         with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
-            return [r for idx, r in enumerate(csv.reader(fh)) if idx < 80 and any(str(c).strip() for c in r)], path.stem
+            out_rows: list[list[Any]] = []
+            for r in csv.reader(fh):
+                if any(str(c).strip() for c in r):
+                    out_rows.append(r)
+                    if len(out_rows) >= max_rows:
+                        break
+            return out_rows, path.stem
     if ext == ".xlsx":
         import openpyxl
         wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
@@ -933,8 +973,13 @@ def _read_tabular_rows(path: Path, command_low: str = "") -> tuple[list[list[Any
                         ws = wb[sname]
                         selected_name = sname
                         break
-            rows = [list(r) for idx, r in enumerate(ws.iter_rows(values_only=True)) if idx < 80 and any(c is not None and str(c).strip() for c in r)]
-            return rows, selected_name
+            out_rows = []
+            for r in ws.iter_rows(values_only=True):
+                if any(c is not None and str(c).strip() for c in r):
+                    out_rows.append(list(r))
+                    if len(out_rows) >= max_rows:
+                        break
+            return out_rows, selected_name
         finally:
             wb.close()
     return [], ""
@@ -958,46 +1003,90 @@ def _build_chart_from_spreadsheet_attachment(attachments: list[dict[str, Any]] |
         return None
 
     headers = [str(h if h is not None else f"Col {i+1}").strip() for i, h in enumerate(rows[0])]
-    data_rows = rows[1:61]
+    all_data_rows = rows[1:]
+    total_rows = len(all_data_rows)
+    data_rows = all_data_rows[:60]
+    truncated = total_rows > len(data_rows)
+
+    # Prefer non-numeric descriptive columns, skipping obvious long-notes columns when a shorter ID/Name exists
     label_col = 0
+    best_label_score: tuple[int, int, float] | None = None
     for ci in range(len(headers)):
-        nums = sum(1 for r in data_rows if ci < len(r) and _to_clean_float(r[ci]) is not None)
-        if nums == 0:
-            label_col = ci
-            break
+        nums = sum(1 for r in data_rows if ci < len(r) and _parse_numeric_cell(r[ci])[0] is not None)
+        non_empty_lens = [
+            len(str(r[ci]).strip())
+            for r in data_rows
+            if ci < len(r) and r[ci] is not None and str(r[ci]).strip()
+        ]
+        if not non_empty_lens:
+            continue
+        avg_len = sum(non_empty_lens) / len(non_empty_lens)
+        h_low = headers[ci].lower()
+        is_note_col = int(bool(re.search(r"\b(?:notes?|comments?|descriptions?|remarks?|details?|memo)\b", h_low)) or avg_len > 40)
+        is_text_col = int(nums == 0)
+        if is_text_col:
+            cand_score = (is_text_col, -is_note_col, -abs(avg_len - 12.0))
+            if best_label_score is None or cand_score > best_label_score:
+                best_label_score = cand_score
+                label_col = ci
 
     labels = [str(r[label_col] if label_col < len(r) and r[label_col] is not None else f"Row {idx+1}").strip()[:60] for idx, r in enumerate(data_rows)]
     series: list[dict[str, Any]] = []
+    series_col_indices: list[int] = []
+    series_is_pct: list[bool] = []
     for ci, h in enumerate(headers):
         if ci == label_col:
             continue
         vals: list[float | None] = []
         valid_cnt = 0
+        pct_cnt = 0
         for r in data_rows:
-            nv = _to_clean_float(r[ci] if ci < len(r) else None)
+            nv, is_pct = _parse_numeric_cell(r[ci] if ci < len(r) else None)
             if nv is not None:
                 valid_cnt += 1
+                if is_pct:
+                    pct_cnt += 1
             vals.append(round(nv, 4) if nv is not None else None)
         if valid_cnt >= max(1, len(data_rows) // 2):
-            series.append({"name": h or f"Series {len(series)+1}", "values": vals})
+            all_pct = valid_cnt > 0 and pct_cnt == valid_cnt
+            s_name = h or f"Series {len(series)+1}"
+            if all_pct and "%" not in s_name:
+                s_name = f"{s_name} (%)"
+            series.append({"name": s_name, "values": vals, **({"unit": "%"} if all_pct else {})})
+            series_col_indices.append(ci)
+            series_is_pct.append(all_pct)
             if len(series) >= 4:
                 break
     if not series:
         return None
 
     ctype = "bar_chart"
-    if "donut" in low:
+    if re.search(r"\b(?:donut|doughnut)\b", low):
         ctype = "donut_chart"
-    elif "pie" in low:
+    elif re.search(r"\bpie\b", low):
         ctype = "pie_chart"
-    elif "histogram" in low:
+    elif re.search(r"\bhistogram\b", low):
         ctype = "histogram"
-    elif "line" in low or "trend" in low:
+    elif re.search(r"\b(?:line|trend)\b", low):
         ctype = "line_chart"
-    elif "scatter" in low:
+    elif re.search(r"\bscatter\b", low):
         ctype = "scatter_plot"
 
     src_sheet = f" (sheet '{sheet_name}')" if (sheet_name and target_path.suffix.lower() == ".xlsx") else ""
+    primary_ci = series_col_indices[0]
+    all_finite_pairs: list[tuple[str, float]] = []
+    for idx, r in enumerate(all_data_rows):
+        nv, _ = _parse_numeric_cell(r[primary_ci] if primary_ci < len(r) else None)
+        if nv is not None:
+            lbl = str(r[label_col] if label_col < len(r) and r[label_col] is not None else f"Row {idx+1}").strip()[:60]
+            all_finite_pairs.append((lbl, nv))
+
+    source_note = (
+        f"Showing first {len(labels)} of {total_rows} rows from {target_path.name}{src_sheet}; "
+        f"summary statistics computed across all {len(all_finite_pairs)} valid rows."
+        if truncated
+        else f"Exact values parsed from {target_path.name}{src_sheet} ({len(labels)} rows)"
+    )
     chart_comp = {
         "version": 1,
         "type": ctype,
@@ -1008,25 +1097,33 @@ def _build_chart_from_spreadsheet_attachment(attachments: list[dict[str, Any]] |
             "series": series,
             "x_label": headers[label_col] if label_col < len(headers) else "Category",
             "y_label": series[0]["name"],
-            "source_note": f"Exact values parsed from {target_path.name}{src_sheet} ({len(labels)} rows)",
+            "truncated": truncated,
+            "total_rows": total_rows,
+            "displayed_rows": len(labels),
+            "source_note": source_note,
         },
     }
     components: list[dict[str, Any]] = [chart_comp]
-    primary_vals = series[0]["values"]
-    finite_pairs = [(i, v) for i, v in enumerate(primary_vals) if isinstance(v, (int, float))]
-    if finite_pairs:
-        tot = sum(v for _, v in finite_pairs)
-        peak_idx, peak_val = max(finite_pairs, key=lambda iv: iv[1])
+    if all_finite_pairs:
+        tot = sum(v for _, v in all_finite_pairs)
+        peak_lbl, peak_val = max(all_finite_pairs, key=lambda iv: iv[1])
+        _, min_val = min(all_finite_pairs, key=lambda iv: iv[1])
+        peak_pct = round((peak_val / tot) * 100.0, 1) if tot > 0 else 0.0
         components.append({
             "version": 1,
             "type": "metric_summary",
             "title": f"Measured Summary — {series[0]['name']}",
             "data": {
                 "title": f"Measured Summary — {target_path.name}{src_sheet}",
+                "truncated": truncated,
+                "total_rows": total_rows,
+                "displayed_rows": len(labels),
                 "metrics": [
-                    {"label": f"Total {series[0]['name']}", "value": round(tot, 2), "basis": "measured", "note": f"Across {len(finite_pairs)} valid rows"},
-                    {"label": "Average", "value": round(tot / len(finite_pairs), 2), "basis": "measured"},
-                    {"label": "Peak Item", "value": labels[peak_idx], "unit": str(round(peak_val, 2)), "percent": 100.0 if tot > 0 else 0.0, "basis": "measured"},
+                    {"label": f"Total {series[0]['name']}", "value": round(tot, 2), "basis": "measured", "note": f"Across all {len(all_finite_pairs)} valid rows"},
+                    {"label": "Average", "value": round(tot / len(all_finite_pairs), 2), "basis": "measured"},
+                    {"label": "Min", "value": round(min_val, 2), "basis": "measured"},
+                    {"label": "Max", "value": round(peak_val, 2), "basis": "measured"},
+                    {"label": "Peak Item", "value": peak_lbl, "unit": str(round(peak_val, 2)), "percent": peak_pct, "basis": "measured"},
                 ],
             },
         })
@@ -1096,8 +1193,46 @@ def _extract_explicit_domain(cmd: str) -> tuple[float, float] | None:
 
 
 def _extract_explicit_multi_exprs(cmd: str) -> list[str]:
-    """Extract multiple explicit formulas like 'Plot sin(x) and cos(x)' or 'f(x)=x^2, g(x)=x^3'."""
-    parts = re.split(r"\s*(?:\band\b|,|;)\s*", cmd)
+    """Extract multiple explicit formulas like 'Plot sin(x) and cos(x)' or 'f(x)=x^2, g(x)=x^3' without splitting call args or range clauses."""
+    # Strip explicit domain range clauses first so "between -5 and 5" is never split on 'and'
+    cleaned_cmd = re.sub(
+        r"\s+(?:from|over|between|on)\s+-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\s+(?:to|and)\s+-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b",
+        "",
+        cmd or "",
+        flags=re.IGNORECASE,
+    )
+    # Split on top-level ',', ';', or word 'and' outside parentheses
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    i = 0
+    n = len(cleaned_cmd)
+    while i < n:
+        ch = cleaned_cmd[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            if ch in (",", ";"):
+                seg = cleaned_cmd[start:i].strip()
+                if seg:
+                    parts.append(seg)
+                start = i + 1
+            elif cleaned_cmd[i:i + 3].lower() == "and":
+                prev_ok = (i == 0 or not cleaned_cmd[i - 1].isalnum())
+                next_ok = (i + 3 >= n or not cleaned_cmd[i + 3].isalnum())
+                if prev_ok and next_ok:
+                    seg = cleaned_cmd[start:i].strip()
+                    if seg:
+                        parts.append(seg)
+                    start = i + 3
+                    i += 2
+        i += 1
+    tail = cleaned_cmd[start:].strip()
+    if tail:
+        parts.append(tail)
+
     found: list[str] = []
     fn_re = re.compile(
         r"\b((?:\d+(?:\.\d+)?\s*\*\s*)?(?:sin|cos|tan|asin|acos|atan|sinh|cosh|tanh|exp|log|ln|sqrt|abs|sinc|normpdf)\s*\([^()]+\)(?:\s*[\+\-\*/\^]\s*[A-Za-z0-9_.\(\)\s\+\-\*/\^]+)?)",
@@ -1291,6 +1426,7 @@ def detect_canvas_request(
                 series_payload = inline_dataset.get("series") or [{"name": req_lu.get("y_label") or inline_dataset.get("y_label") or "Values", "values": inline_dataset["values"]}]
             else:
                 return None
+            is_illustrative = bool(_ILLUSTRATIVE_EXAMPLE_RE.search(low) or re.search(r"\b(?:sample|example)\b|e\.g\.", low))
             return {
                 "component": {
                     "version": 1,
@@ -1303,8 +1439,8 @@ def detect_canvas_request(
                         "x_label": req_lu.get("x_label") or inline_dataset.get("x_label") or "",
                         "y_label": req_lu.get("y_label") or inline_dataset.get("y_label") or "",
                         "unit": req_lu.get("unit") or inline_dataset.get("unit") or "",
-                        "illustrative": False,
-                        "source_note": "Exact values supplied by user",
+                        "illustrative": is_illustrative,
+                        "source_note": "Illustrative sample values" if is_illustrative else "Exact values supplied by user",
                     },
                 },
                 "response_mode": ResponseMode.MIXED_RICH if re.search(r"\b(?:explain|understand|analyze|compare|summary)\b", low) else ResponseMode.CHART_EXPLANATION,
@@ -1362,9 +1498,14 @@ def detect_canvas_request(
     is_interactive_req = any(
         w in low for w in ("interactive", "slider", "sliders", "adjust", "explorer", "live", "tune", "widget", "manipulate")
     )
+    has_fourier_waveform = bool(re.search(r"\b(?:square|sawtooth|triangle|pulse)\s+wave\b|\b(?:square|sawtooth|triangle|pulse)\b", eff_low))
+    has_non_preset_fourier_target = bool(
+        re.search(r"\b(?:parabola|quadratic|cubic|exponential|half[\s\-]?wave|full[\s\-]?wave|rectified|ramp|step|cosine|sine|bell|gaussian|abs)\b|x\s*\^?\s*\*?\*?\s*[23]|\|x\|", eff_low)
+        and not has_fourier_waveform
+    )
     has_fourier_series_cue = bool(
         re.search(r"\b(?:fourier\s+series|square\s+wave|sawtooth|triangle\s+wave|pulse\s+wave|harmonics|gibbs)\b", eff_low)
-    )
+    ) and not has_non_preset_fourier_target
     if has_fourier_series_cue and is_interactive_req:
         wf = "sawtooth" if "sawtooth" in eff_low else ("triangle" if "triangle" in eff_low else ("pulse" if "pulse" in eff_low else "square"))
         m_harm = re.search(r"\b(\d{1,2})\s+harmonics?\b", eff_low)
@@ -1434,7 +1575,12 @@ def detect_canvas_request(
         expr_candidates = _extract_explicit_multi_exprs(cmd)
         exprs: list[dict[str, str]] = []
         for raw_e in expr_candidates[:4]:
-            norm_e = raw_e.replace("ln(", "log(").replace("e^x", "exp(x)")
+            norm_e = raw_e.replace("ln(", "log(")
+            norm_e = re.sub(
+                r"(?<![A-Za-z0-9_])e\^(\([^()]+\)|[+-]?[A-Za-z0-9_.]+)",
+                lambda m: f"exp({m.group(1)[1:-1] if (m.group(1).startswith('(') and m.group(1).endswith(')')) else m.group(1)})",
+                norm_e,
+            )
             if not re.search(rf"\b{re.escape(indep_var)}\b", norm_e) and not re.search(r"[a-zA-Z]", norm_e):
                 continue
             try:

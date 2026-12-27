@@ -456,7 +456,8 @@ class TestAriaNextGen25(unittest.TestCase):
 
     # ── 16-25. Full Browser UI Verification via Playwright Chromium ───────────
     def _open_ui(self, pw):
-        browser = pw.chromium.launch(headless=True)
+        from core.studio_pdf import launch_headless_chromium
+        browser = launch_headless_chromium(pw)
         context = browser.new_context(viewport={"width": 1366, "height": 860})
         page = context.new_page()
         console_errors: list[str] = []

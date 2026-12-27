@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -35,11 +36,8 @@ APP_CACHE_FILE = CACHE_DIR / "app_paths.json"
 
 
 class DesktopAutomationTool:
-    DESCRIPTION = (
-        "Control Windows 11 apps and UIA controls. Prefer 'inspect_controls' (returns [c1]..[cN] refs + auto SoM fallback), "
-        "'click_ref'/'click_control', 'type_and_submit'/'type_text', and 'som_click'; use 'capture_and_read' only when needed."
-    )
-    CAPABILITIES = ["open_app", "close_app", "window_management", "uia_controls", "som_visual_grounding", "keyboard_mouse_fallback"]
+    DESCRIPTION = "Windows 11 apps, UIA, OS settings (set_wallpaper, list_wallpapers, open_settings, set_theme, volume)."
+    CAPABILITIES = ["open_app", "close_app", "window_management", "os_settings", "wallpaper", "uia_controls", "som_visual_grounding", "keyboard_mouse_fallback"]
     SIDE_EFFECTS = "desktop_ui_and_process_control"
     VERIFICATION_CAPABILITIES = ["window_title_match", "process_active", "uia_tree_inspection", "som_visual_grounding"]
     SAFE_TO_RETRY = False
@@ -52,8 +50,8 @@ class DesktopAutomationTool:
         "focus_window": {"read_only": False, "effect_category": SideEffectCategory.NAVIGATION, "safe_to_retry": True, "idempotent": True, "required_params": ["app_name"]},
         "arrange_window": {"read_only": False, "effect_category": SideEffectCategory.NAVIGATION, "safe_to_retry": True, "idempotent": True, "required_params": ["arrangement"]},
         "close_app": {"read_only": False, "effect_category": SideEffectCategory.PROCESS_CONTROL, "safe_to_retry": False, "idempotent": False, "required_params": ["app_name"]},
-        "click_control": {"read_only": False, "effect_category": SideEffectCategory.AMBIGUOUS_INTERACTIVE, "safe_to_retry": False, "idempotent": False, "any_of_params": [["control_id", "control_name", "som_index"]]},
-        "click_ref": {"read_only": False, "effect_category": SideEffectCategory.AMBIGUOUS_INTERACTIVE, "safe_to_retry": False, "idempotent": False, "any_of_params": [["control_id", "control_name", "som_index"]]},
+        "click_control": {"read_only": False, "effect_category": SideEffectCategory.AMBIGUOUS_INTERACTIVE, "safe_to_retry": False, "idempotent": False, "any_of_params": [["ref", "control_id", "control_name", "name", "som_index"]]},
+        "click_ref": {"read_only": False, "effect_category": SideEffectCategory.AMBIGUOUS_INTERACTIVE, "safe_to_retry": False, "idempotent": False, "any_of_params": [["ref", "control_id", "control_name", "name", "som_index"]]},
         "hover": {"read_only": True, "effect_category": SideEffectCategory.READ_ONLY, "safe_to_retry": True, "idempotent": True},
         "drag": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "safe_to_retry": False, "idempotent": False},
         "scroll": {"read_only": True, "effect_category": SideEffectCategory.READ_ONLY, "safe_to_retry": True, "idempotent": True},
@@ -62,7 +60,12 @@ class DesktopAutomationTool:
         "type_and_submit": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "safe_to_retry": False, "idempotent": False, "required_params": ["content"]},
         "shortcut": {"read_only": False, "effect_category": SideEffectCategory.AMBIGUOUS_INTERACTIVE, "safe_to_retry": False, "idempotent": False, "required_params": ["shortcut"]},
         "dismiss_dialog": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "safe_to_retry": False, "idempotent": False},
-        "whatsapp_message": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "safe_to_retry": False, "idempotent": False, "required_params": ["recipient", "message"]},
+        "whatsapp_message": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "permission_level": "ask", "risk_level": "high", "safe_to_retry": False, "idempotent": False, "required_params": ["recipient", "message"]},
+        "set_wallpaper": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "safe_to_retry": True, "idempotent": True, "required_params": ["wallpaper"]},
+        "list_wallpapers": {"read_only": True, "effect_category": SideEffectCategory.READ_ONLY, "safe_to_retry": True, "idempotent": True},
+        "open_settings": {"read_only": False, "effect_category": SideEffectCategory.NAVIGATION, "safe_to_retry": True, "idempotent": True},
+        "set_theme": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "safe_to_retry": True, "idempotent": True, "required_params": ["mode"]},
+        "volume": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "safe_to_retry": False, "idempotent": False, "required_params": ["mode"]},
     }
     PARAMETERS_SCHEMA = {
         "type": "object",
@@ -77,29 +80,39 @@ class DesktopAutomationTool:
                     "som_inspect", "som_click",
                     "type_text", "type_and_submit", "shortcut", "dismiss_dialog",
                     "capture_and_read", "whatsapp_message",
+                    "set_wallpaper", "list_wallpapers", "open_settings", "set_theme", "volume",
                 ],
-                "description": "Desktop action.",
+                "description": "Desktop/OS action.",
             },
-            "app_name": {"type": "string", "description": "App name (notepad, calc, chrome)."},
-            "ref": {"type": "string", "description": "Control ref ('c1', '@e1')."},
-            "control_id": {"type": "string", "description": "Control ref ('c1')."},
-            "control_name": {"type": "string", "description": "Control name or ref."},
-            "target_ref": {"type": "string", "description": "Drag destination ref."},
+            "app_name": {"type": "string", "description": "App/settings page."},
+            "wallpaper": {"type": "string", "description": "Name or path."},
+            "mode": {"type": "string", "description": "dark/light or mute/up/down."},
+            "ref": {"type": "string", "description": "Ref ('c1')."},
+            "control_id": {"type": "string", "description": "Ref id."},
+            "control_name": {"type": "string", "description": "Control name."},
+            "name": {"type": "string", "description": "Control name alias."},
+            "target_ref": {"type": "string", "description": "Drag target."},
             "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
             "amount": {"type": "integer"},
             "x": {"type": "integer"},
             "y": {"type": "integer"},
+            "from_x": {"type": "integer"},
+            "from_y": {"type": "integer"},
+            "url": {"type": "string"},
+            "backend": {"type": "string"},
+            "force": {"type": "boolean"},
+            "force_som": {"type": "boolean"},
             "interaction_mode": {"type": "string", "enum": ["auto", "physical", "semantic"]},
-            "som_index": {"type": "integer", "description": "SoM target index."},
-            "content": {"type": "string", "description": "Text to type/paste."},
-            "shortcut": {"type": "string", "description": "Shortcut (e.g. 'ctrl+s')."},
+            "som_index": {"type": "integer"},
+            "content": {"type": "string"},
+            "shortcut": {"type": "string"},
             "arrangement": {"type": "string", "enum": ["maximize", "minimize", "restore", "left", "right"]},
-            "objective": {"type": "string", "description": "Target question for on-demand vision."},
-            "auto_som": {"type": "boolean", "description": "Trigger Set-of-Mark fallback when UIA has < 3 labeled controls."},
-            "press_enter": {"type": "boolean", "description": "Press Enter after typing."},
-            "recipient": {"type": "string", "description": "Recipient name."},
-            "message": {"type": "string", "description": "Message text."},
-            "send_now": {"type": "boolean", "description": "Send immediately (requires approval)."},
+            "objective": {"type": "string"},
+            "auto_som": {"type": "boolean"},
+            "press_enter": {"type": "boolean"},
+            "recipient": {"type": "string"},
+            "message": {"type": "string"},
+            "send_now": {"type": "boolean"},
         },
     }
 
@@ -203,6 +216,11 @@ class DesktopAutomationTool:
             "dismiss_dialog": self._dismiss_dialog,
             "capture_and_read": self._capture_and_read,
             "whatsapp_message": self._whatsapp_message,
+            "set_wallpaper": self._set_wallpaper,
+            "list_wallpapers": self._list_wallpapers,
+            "open_settings": self._open_settings,
+            "set_theme": self._set_theme,
+            "volume": self._volume,
         }
         handler = dispatch.get(action)
         if not handler:
@@ -224,64 +242,205 @@ class DesktopAutomationTool:
             pass
         return None
 
+    def _lookup_app_paths_registry(self, exe_name: str) -> str | None:
+        """Resolve an executable via HKLM/HKCU Windows App Paths (strips quotes & avoids .exe.exe)."""
+        raw = str(exe_name or "").strip().strip('"')
+        if not raw or "\\" in raw or "/" in raw or ":" in raw:
+            return None
+        cand_file = raw if raw.lower().endswith((".exe", ".msc")) else f"{raw}.exe"
+        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            try:
+                with winreg.OpenKey(hive, rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{cand_file}") as k:
+                    val = str(winreg.QueryValue(k, None) or "").strip().strip('"')
+                    if val and os.path.exists(val):
+                        return val
+            except OSError:
+                continue
+        return None
+
     def _resolve_app_executable(self, app_name: str) -> str:
         key = app_name.lower().strip()
-        if key in APP_REGISTRY:
-            return APP_REGISTRY[key]
+        mapped = str(APP_REGISTRY.get(key) or "").strip()
+        if mapped:
+            low_mapped = mapped.lower()
+            if ":" in mapped or low_mapped.startswith("shell:"):
+                return mapped
+            if os.path.exists(mapped):
+                return mapped
+            if key in self._app_cache and os.path.exists(self._app_cache[key]):
+                return self._app_cache[key]
+            found_which = shutil.which(mapped)
+            if found_which and os.path.exists(found_which):
+                self._app_cache[key] = found_which
+                self._save_cache()
+                return found_which
+            found_reg = self._lookup_app_paths_registry(mapped)
+            if found_reg:
+                self._app_cache[key] = found_reg
+                self._save_cache()
+                try:
+                    from memory.database import db
+                    db.save_env_hint("app_path", key, f"App '{app_name}' resolves from App Paths '{found_reg}'", metadata={"exe": found_reg})
+                except Exception:
+                    pass
+                return found_reg
         if os.path.exists(app_name):
             return app_name
         if key in self._app_cache and os.path.exists(self._app_cache[key]):
             return self._app_cache[key]
+        found_direct = shutil.which(key)
+        if found_direct and os.path.exists(found_direct):
+            self._app_cache[key] = found_direct
+            self._save_cache()
+            return found_direct
 
-        # Search Start Menu .lnk safely via win32com
+        # Search Start Menu .lnk safely via win32com with word-boundary scoring
         start_dirs = [
             Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
             Path(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs"),
         ]
+        best_lnk: tuple[int, str] = (0, "")
         for sd in start_dirs:
             if not sd.is_dir():
                 continue
             for lnk in sd.rglob("*.lnk"):
-                if key in lnk.stem.lower():
+                stem_l = lnk.stem.lower()
+                sc = 100 if stem_l == key else (80 - abs(len(stem_l) - len(key)) if re.search(rf"\b{re.escape(key)}\b", stem_l) else (40 if key in stem_l else 0))
+                if sc > best_lnk[0]:
                     target = self._resolve_shortcut_target(str(lnk))
                     if target:
-                        self._app_cache[key] = target
-                        self._save_cache()
-                        try:
-                            from memory.database import db
-                            db.save_env_hint("app_path", key, f"App '{app_name}' launches reliably from '{target}'", metadata={"exe": target})
-                        except Exception:
-                            pass
-                        return target
-
-        # Search Registry App Paths
-        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                        best_lnk = (sc, target)
+        if best_lnk[0] >= 40 and best_lnk[1]:
+            target = best_lnk[1]
+            self._app_cache[key] = target
+            self._save_cache()
             try:
-                with winreg.OpenKey(hive, rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{key}.exe") as k:
-                    val = winreg.QueryValue(k, None)
-                    if val and os.path.exists(val):
-                        self._app_cache[key] = val
-                        self._save_cache()
-                        try:
-                            from memory.database import db
-                            db.save_env_hint("app_path", key, f"App '{app_name}' resolves from App Paths '{val}'", metadata={"exe": val})
-                        except Exception:
-                            pass
-                        return val
-            except OSError:
-                continue
+                from memory.database import db
+                db.save_env_hint("app_path", key, f"App '{app_name}' launches reliably from '{target}'", metadata={"exe": target})
+            except Exception:
+                pass
+            return target
 
+        # Search Registry App Paths by user-supplied key name as well
+        found_reg_key = self._lookup_app_paths_registry(key)
+        if found_reg_key:
+            self._app_cache[key] = found_reg_key
+            self._save_cache()
+            try:
+                from memory.database import db
+                db.save_env_hint("app_path", key, f"App '{app_name}' resolves from App Paths '{found_reg_key}'", metadata={"exe": found_reg_key})
+            except Exception:
+                pass
+            return found_reg_key
+
+        # Search installed Windows Store / AppX / StartApps (cached, launched via shell:AppsFolder)
+        try:
+            from tools.windows_system import discover_appx_app
+            appx_uri = discover_appx_app(app_name)
+            if appx_uri:
+                self._app_cache[key] = appx_uri
+                self._save_cache()
+                return appx_uri
+        except Exception:
+            pass
+
+        if mapped:
+            return mapped
         return f"{key}.exe" if not key.endswith(".exe") and ":" not in key else key
+
+    def _set_wallpaper(self, params: dict[str, Any]) -> ToolResult:
+        from tools.windows_system import set_wallpaper
+        query = str(params.get("wallpaper") or params.get("content") or params.get("app_name") or "").strip()
+        if not query:
+            return ToolResult(success=False, error="wallpaper name or file path is required.")
+        res = set_wallpaper(query)
+        if not res.get("success"):
+            return ToolResult(success=False, error=str(res.get("error") or "Failed to set wallpaper."), data=res)
+        ok_v = bool(res.get("verified"))
+        msg = (
+            f"Applied desktop wallpaper **{res['name']}** (`{res['path']}`)"
+            + (" and verified via Windows Registry." if ok_v else " (SystemParametersInfoW succeeded; readback differed).")
+        )
+        return ToolResult(
+            success=True,
+            output=msg,
+            data={**res, "changed": True, "state_changed": True, "evidence_level": "os_state_verified" if ok_v else "os_api_called"},
+            verified=ok_v,
+            verification_summary=f"Wallpaper set to {res['name']} ({res['path']}).",
+        )
+
+    def _list_wallpapers(self, params: dict[str, Any]) -> ToolResult:
+        from tools.windows_system import get_current_wallpaper, list_available_wallpapers
+        items = list_available_wallpapers()
+        cur = get_current_wallpaper()
+        themes = [it for it in items if it["source"] == "windows_theme"]
+        others = [it for it in items if it["source"] != "windows_theme"][:25]
+        lines = [f"Current wallpaper: {cur or '(unknown)'}"]
+        if themes:
+            lines.append("Windows Themes: " + ", ".join(it["name"] for it in themes))
+        if others:
+            lines.append("Other wallpapers/images: " + ", ".join(f"{it['name']} ({it['source']})" for it in others))
+        return ToolResult(
+            success=True,
+            output="\n".join(lines),
+            data={"current": cur, "themes": themes, "wallpapers": items[:50], "count": len(items), "evidence_level": "observed"},
+            verified=True,
+            verification_summary=f"Found {len(items)} wallpapers/themes.",
+        )
+
+    def _open_settings(self, params: dict[str, Any]) -> ToolResult:
+        from tools.windows_system import resolve_settings_uri
+        page = str(params.get("app_name") or params.get("content") or params.get("mode") or "settings").strip()
+        uri = resolve_settings_uri(page)
+        return self._open_app({**params, "app_name": uri})
+
+    def _set_theme(self, params: dict[str, Any]) -> ToolResult:
+        from tools.windows_system import set_windows_theme
+        mode = str(params.get("mode") or params.get("content") or "").strip().lower()
+        res = set_windows_theme(mode)
+        if not res.get("success"):
+            return ToolResult(success=False, error=str(res.get("error") or "Failed to set theme."), data=res)
+        ok_v = bool(res.get("verified"))
+        return ToolResult(
+            success=True,
+            output=f"Switched Windows theme to **{res['mode']} mode**" + (" and verified via registry." if ok_v else "."),
+            data={**res, "changed": True, "state_changed": True, "evidence_level": "os_state_verified" if ok_v else "os_api_called"},
+            verified=ok_v,
+            verification_summary=f"Windows theme set to {res['mode']}.",
+        )
+
+    def _volume(self, params: dict[str, Any]) -> ToolResult:
+        from tools.windows_system import adjust_system_volume
+        mode = str(params.get("mode") or params.get("direction") or "toggle_mute").strip().lower()
+        steps = int(params.get("amount") or 5)
+        res = adjust_system_volume(mode, steps=steps)
+        if not res.get("success"):
+            return ToolResult(success=False, error=str(res.get("error") or "Volume action failed."), data=res)
+        return ToolResult(
+            success=True,
+            output=f"Sent Windows volume action `{res['action']}` ({res['steps']} step(s)). {res['note']}",
+            data={**res, "changed": True},
+            verified=False,
+            verification_summary="Media volume key issued (hardware scalar level not queried).",
+        )
 
     def _open_app(self, params: dict[str, Any]) -> ToolResult:
         app_name = str(params.get("app_name") or "").strip()
         if not app_name:
             return ToolResult(success=False, error="app_name is required.")
 
-        # Priority 2 (OS-native Windows protocol deep link e.g. ms-settings:display)
+        # Resolve known aliases (e.g. 'settings' -> 'ms-settings:', 'control panel' -> 'control.exe', 'personalizer' -> 'ms-settings:personalization-background')
+        # BEFORE calling agent-desktop or subprocess so OS deep links never fail with WinError 2.
+        from tools.windows_system import is_safe_windows_protocol
         low_app = app_name.lower()
-        is_protocol = any(low_app.startswith(p) for p in ("ms-settings:", "ms-clock:", "calculator:"))
-        if not is_protocol and self._should_use_agent_desktop(params):
+        mapped_alias = APP_REGISTRY.get(low_app, "")
+        exe_candidate = mapped_alias or app_name
+        is_protocol = is_safe_windows_protocol(exe_candidate) or exe_candidate.lower().startswith(("shell:appsfolder\\", "shell:recyclebinfolder"))
+        tmeta = params.get("_trusted_meta") if isinstance(params.get("_trusted_meta"), dict) else {}
+        cand_url = str(params.get("url") or tmeta.get("launch_url") or "").strip()
+        is_browser_app = any(b in low_app for b in ("chrome", "edge", "msedge", "brave", "firefox"))
+        launch_url = cand_url if (is_browser_app and cand_url.lower().startswith(("http://", "https://")) and not any(c in cand_url for c in ("\n", "\r", '"'))) else ""
+        if not is_protocol and not launch_url and self._should_use_agent_desktop(params):
             drv = self._get_agent_desktop()
             assert drv is not None
             ad_res = drv.launch(app_name, activate=True, headed=True)
@@ -291,6 +450,9 @@ class DesktopAutomationTool:
                     time.sleep(0.55)
                     obs_state = self._capture_desktop_state_ad(drv, app_name)
                 ctrl_block = obs_state["controls_text"]
+                lbl_cnt = int(obs_state.get("labeled_count") or 0)
+                if lbl_cnt == 0:
+                    ctrl_block += "\n[HINT: 0 accessible UI controls found. Call som_inspect or capture_and_read to inspect visually instead of typing blindly.]"
                 return ToolResult(
                     success=True,
                     output=f"Launched '{app_name}' via agent-desktop (changed=True)\n{ctrl_block}",
@@ -305,7 +467,8 @@ class DesktopAutomationTool:
                         "snapshot_id": obs_state["snapshot_id"],
                         "controls": obs_state["controls"],
                         "elements": obs_state["elements"],
-                        "labeled_control_count": obs_state["labeled_count"],
+                        "labeled_control_count": lbl_cnt,
+                        "needs_visual_grounding": lbl_cnt == 0,
                         "evidence_level": "app_state_achieved",
                     },
                     context_updates={"last_app_name": app_name, "last_app_window_title": obs_state.get("window_title", "")},
@@ -316,20 +479,28 @@ class DesktopAutomationTool:
                 return ToolResult(success=False, error=str(ad_res.get("error") or "Access denied launching app."), data={"policy_denied": True})
             if not ad_res.get("fallback_needed"):
                 logger.warning(f"agent-desktop launch returned '{ad_res.get('error')}'; falling back cleanly to Win32.", "DESKTOP")
-        exe = app_name if is_protocol else self._resolve_app_executable(app_name)
-        logger.info(f"Launching '{app_name}' -> {exe}", "DESKTOP")
+        exe = exe_candidate if is_protocol else self._resolve_app_executable(app_name)
+        is_protocol = is_protocol or is_safe_windows_protocol(exe) or exe.lower().startswith(("shell:appsfolder\\", "shell:recyclebinfolder"))
+        can_popen_direct = bool(exe and not is_protocol and (os.path.exists(exe) or shutil.which(exe)))
+        eff_launch_url = launch_url if can_popen_direct else ""
+        if launch_url and not can_popen_direct and not is_protocol:
+            logger.warning(f"Resolved exe '{exe}' for '{app_name}' is not directly addressable for Popen; falling back to ShellExecute without URL arg.", "DESKTOP")
+        logger.info(f"Launching '{app_name}' -> {exe}" + (f" [url={eff_launch_url}]" if eff_launch_url else ""), "DESKTOP")
         pid = 0
         try:
+            if eff_launch_url and not is_protocol:
+                raise OSError("Launch browser directly with URL argument")
             os.startfile(exe)
         except Exception as start_err:
             if is_protocol:
-                return ToolResult(success=False, error=f"Could not open Windows protocol '{app_name}': {start_err}")
+                return ToolResult(success=False, error=f"Could not open Windows protocol '{exe}': {start_err}")
             try:
                 base_flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
                 flags = lifecycle_manager.create_breakaway_flags(base_flags)
+                launch_cmd = [exe, eff_launch_url] if eff_launch_url else [exe]
                 try:
                     proc = subprocess.Popen(
-                        [exe],
+                        launch_cmd,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         stdin=subprocess.DEVNULL,
@@ -338,7 +509,7 @@ class DesktopAutomationTool:
                     )
                 except OSError:
                     proc = subprocess.Popen(
-                        [exe],
+                        launch_cmd,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         stdin=subprocess.DEVNULL,
@@ -354,12 +525,21 @@ class DesktopAutomationTool:
             "ms-settings:": ("settings", "systemsettings"),
             "ms-clock:": ("clock", "wintime"),
             "calculator:": ("calculator", "calc"),
+            "ms-calculator:": ("calculator", "calc"),
+            "windowsdefender:": ("security", "sechealthui"),
+            "ms-windows-store:": ("store", "winstore"),
+            "ms-photos:": ("photos", "photos"),
+            "ms-screenclip:": ("snip", "screenclip"),
+            "microsoft.windows.camera:": ("camera", "windowscamera"),
+            "control.exe": ("control panel", "explorer"),
+            "devmgmt.msc": ("device manager", "mmc"),
         }
+        exe_low = exe.lower()
         win_pattern, target_stem = next(
-            ((wp, ps) for pfx, (wp, ps) in proto_hints.items() if low_app.startswith(pfx)),
-            (app_name, Path(exe).stem.lower()),
+            ((wp, ps) for pfx, (wp, ps) in proto_hints.items() if exe_low.startswith(pfx) or low_app.startswith(pfx)),
+            (app_name, Path(exe).stem.lower() if ":" not in exe else low_app),
         )
-        deadline = time.time() + (4.0 if is_protocol else 12.0)
+        deadline = time.time() + (5.0 if is_protocol else 12.0)
         win_title = ""
         proc_found = False
         while time.time() < deadline:
@@ -403,38 +583,82 @@ class DesktopAutomationTool:
             return ToolResult(success=False, error="app_name is required.")
         exe = APP_REGISTRY.get(app_name.lower(), app_name)
         target_stem = Path(exe).stem.lower().rstrip(":")
+        app_stem = Path(app_name).stem.lower().rstrip(":")
+
+        critical_os_stems = {
+            "explorer", "svchost", "csrss", "lsass", "winlogon", "dwm",
+            "services", "smss", "wininit", "system", "registry", "fontdrvhost",
+            "sihost", "taskmgr", "searchhost", "startmenuexperiencehost",
+            "shellexperiencehost", "msedgewebview2", "ctfmon", "audiodg",
+        }
+        if target_stem in critical_os_stems or app_stem in critical_os_stems:
+            return ToolResult(
+                success=False,
+                error=f"Refusing to terminate critical OS/shell process '{app_name}'.",
+                data={"blocked_critical_process": True, "evidence_level": "none"},
+            )
+
+        force = bool(params.get("force", False))
+        multi_window_stems = {"chrome", "msedge", "firefox", "brave", "opera", "winword", "excel", "powerpnt"}
         ad_closed = False
         if self._should_use_agent_desktop(params):
             drv = self._get_agent_desktop()
             if drv is not None:
-                res_c = drv.close_app(app_name, force=bool(params.get("force")))
+                res_c = drv.close_app(app_name, force=force)
                 ad_closed = bool(res_c.get("success"))
                 if ad_closed:
                     time.sleep(0.25)
 
-        terminated_procs = []
-        for p in psutil.process_iter(["pid", "name"]):
-            try:
-                pname = (p.info["name"] or "").lower()
-                if (target_stem and target_stem in pname) or (len(app_name) >= 3 and app_name.lower() in pname):
-                    p.terminate()
-                    terminated_procs.append(p)
-            except Exception:
-                pass
-        if terminated_procs:
-            psutil.wait_procs(terminated_procs, timeout=2.0)
-            return ToolResult(
-                success=True,
-                output=f"Closed {len(terminated_procs)} process(es) for '{app_name}'.",
-                data={"terminated": len(terminated_procs), "evidence_level": "consequential_completed"},
-                verified=True,
-            )
         if ad_closed:
             return ToolResult(
                 success=True,
                 output=f"Closed '{app_name}' gracefully via agent-desktop.",
                 data={"terminated": 1, "backend": "agent-desktop", "evidence_level": "consequential_completed"},
                 verified=True,
+            )
+
+        if (target_stem in multi_window_stems or app_stem in multi_window_stems) and not force:
+            return ToolResult(
+                success=False,
+                error=(
+                    f"Refusing to force-kill all '{app_name}' processes/windows indiscriminately "
+                    "(may close unsaved work or other open tabs). Pass force=True only after explicit confirmation."
+                ),
+                data={"multi_window_warning": True, "evidence_level": "none"},
+            )
+
+        terminated_procs = []
+        protected_pids = {os.getpid(), os.getppid()}
+        try:
+            cur_proc = psutil.Process(os.getpid())
+            for anc in cur_proc.parents():
+                protected_pids.add(int(anc.pid))
+        except Exception:
+            pass
+        allowed_stems = {s for s in (target_stem, app_stem) if s and s not in critical_os_stems}
+        for p in psutil.process_iter(["pid", "name"]):
+            try:
+                pid = int(p.info["pid"])
+                if pid in protected_pids:
+                    continue
+                pname = (p.info["name"] or "").lower()
+                pstem = Path(pname).stem.lower()
+                if pstem in critical_os_stems:
+                    continue
+                if pstem in allowed_stems:
+                    p.terminate()
+                    terminated_procs.append(p)
+            except Exception:
+                pass
+        if terminated_procs:
+            gone, alive = psutil.wait_procs(terminated_procs, timeout=2.0)
+            all_closed = len(alive) == 0
+            return ToolResult(
+                success=all_closed,
+                output=f"Closed {len(gone)} process(es) for '{app_name}'." + (f" ({len(alive)} still alive)" if alive else ""),
+                error="" if all_closed else f"{len(alive)} process(es) for '{app_name}' did not terminate within timeout.",
+                data={"terminated": len(gone), "still_alive": [p.pid for p in alive], "evidence_level": "consequential_completed" if all_closed else "input_issued"},
+                verified=all_closed,
             )
         return ToolResult(success=False, error=f"No running process found matching '{app_name}'.")
 
@@ -446,9 +670,13 @@ class DesktopAutomationTool:
             if ad_wins.get("success"):
                 raw_data = ad_wins.get("data")
                 win_items = (
-                    raw_data.get("windows", raw_data.get("items", []))
-                    if isinstance(raw_data, dict)
-                    else (raw_data if isinstance(raw_data, list) else [])
+                    raw_data.get("data")
+                    if isinstance(raw_data, dict) and isinstance(raw_data.get("data"), list)
+                    else (
+                        raw_data.get("windows", raw_data.get("items", []))
+                        if isinstance(raw_data, dict)
+                        else (raw_data if isinstance(raw_data, list) else [])
+                    )
                 )
                 lines = []
                 for w in win_items[:25]:
@@ -612,7 +840,10 @@ class DesktopAutomationTool:
             tx = int(getattr(w, "left", 0) + max(40, getattr(w, "width", 400) // 2))
             ty = int(getattr(w, "top", 0) + max(40, getattr(w, "height", 400) // 2))
         if tx is None or ty is None:
-            tx, ty = win_pointer.get_os_cursor_pos()
+            pos = win_pointer.get_os_cursor_pos()
+            if pos is None:
+                return ToolResult(success=False, error="Could not determine cursor position for scroll; specify x and y.")
+            tx, ty = pos
         dy_val = amount if direction == "up" else (-amount if direction == "down" else 0)
         dx_val = -amount if direction == "left" else (amount if direction == "right" else 0)
         if self._should_use_agent_desktop(params):
@@ -749,7 +980,7 @@ class DesktopAutomationTool:
         try:
             rect = elem.rectangle()
             x1, y1, x2, y2 = int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
-            if (x2 - x1) >= 4 and (y2 - y1) >= 4 and x2 > 0 and y2 > 0:
+            if (x2 - x1) >= 4 and (y2 - y1) >= 4:
                 return [x1, y1, x2, y2], [int((x1 + x2) / 2), int((y1 + y2) / 2)]
         except Exception:
             pass
@@ -1057,7 +1288,8 @@ class DesktopAutomationTool:
         app_name = str(params.get("app_name") or "").strip()
         raw_ref = str(params.get("control_id") or params.get("ref") or "").strip().strip("[]").lstrip("@")
         ctrl_id = raw_ref.split(":")[-1] if ":" in raw_ref else raw_ref
-        ctrl = str(params.get("control_name") or "").strip()
+        ctrl = str(params.get("control_name") or params.get("name") or "").strip()
+        exact_only = bool(params.get("_exact_match") or params.get("exact_match"))
         if not ctrl_id and ctrl:
             maybe_id = ctrl.strip("[]").lstrip("@").split(":")[-1]
             if maybe_id in self._last_controls:
@@ -1243,17 +1475,22 @@ class DesktopAutomationTool:
                     if not self._is_uia_visible_enabled(child):
                         continue
                     text = self._safe_uia_text(child)
-                    if not text or not pattern.search(text):
+                    if not text:
                         continue
-                    if text.casefold() == ctrl.casefold():
-                        exact_matches.append((child, ctype, text))
-                    else:
-                        partial_matches.append((child, ctype, text))
+                    norm_text = text.replace("&", "").strip()
+                    if exact_only:
+                        if norm_text.casefold() == ctrl.casefold():
+                            exact_matches.append((child, ctype, text))
+                    elif pattern.search(text):
+                        if norm_text.casefold() == ctrl.casefold():
+                            exact_matches.append((child, ctype, text))
+                        else:
+                            partial_matches.append((child, ctype, text))
                 except Exception:
                     continue
 
-            matches = exact_matches if exact_matches else partial_matches
-            if not matches:
+            matches = exact_matches if (exact_matches or exact_only) else partial_matches
+            if not matches and not exact_only:
                 for ctype in ("Button", "MenuItem", "TabItem", "ListItem", "Hyperlink", "CheckBox", None):
                     try:
                         kwargs: dict[str, Any] = {"title_re": f"(?i).*{re.escape(ctrl)}.*", "found_index": 0}
@@ -1353,8 +1590,8 @@ class DesktopAutomationTool:
         app_name = str(params.get("app_name") or "").strip()
         try:
             if app_name:
-                for label in ("Cancel", "Close", "Don't Save", "No", "OK"):
-                    res = self._click_control({"app_name": app_name, "control_name": label})
+                for label in ("Cancel", "No", "Close", "OK"):
+                    res = self._click_control({"app_name": app_name, "control_name": label, "_exact_match": True})
                     if res.success:
                         return ToolResult(success=True, output=f"Dismissed dialog via '{label}' button.", data={"evidence_level": "app_state_achieved"}, verified=True)
                 w = find_window_by_pattern(app_name)
@@ -1379,8 +1616,11 @@ class DesktopAutomationTool:
                 force_activate_window(w)
                 time.sleep(0.2)
                 if w.width > 50 and w.height > 50:
-                    bbox = (max(0, int(w.left)), max(0, int(w.top)), int(w.left + w.width), int(w.top + w.height))
-        img = ImageGrab.grab(bbox=bbox)
+                    bbox = (int(w.left), int(w.top), int(w.left + w.width), int(w.top + w.height))
+        try:
+            img = ImageGrab.grab(bbox=bbox, all_screens=True)
+        except TypeError:
+            img = ImageGrab.grab(bbox=bbox)
         orig_w, orig_h = img.size
         img.thumbnail((1280, 720))
         new_w, new_h = img.size
@@ -1649,7 +1889,13 @@ class DesktopAutomationTool:
                         read_ok, read_val = True, read_val2
                 readback_matched = bool(read_ok and (text == read_val or (text.strip() and text.strip() in read_val)))
                 if read_ok and not readback_matched and allow_phys:
-                    drv.type_text(ad_ref, text, headed=allow_phys)
+                    # Only retry physical typing if the field is actually empty; otherwise clear first so text never doubles!
+                    if not read_val.strip():
+                        drv.type_text(ad_ref, text, headed=allow_phys)
+                    elif text.strip().casefold() not in read_val.casefold() and read_val.strip().casefold() not in text.casefold():
+                        cleared = drv.set_value(ad_ref, "")
+                        if cleared.get("success"):
+                            drv.type_text(ad_ref, text, headed=allow_phys)
                     r_ok3, r_val3 = drv.get_prop(ad_ref, prop="value")
                     if not r_ok3 or not r_val3:
                         r_ok3, r_val3 = drv.get_prop(ad_ref, prop="text")
@@ -1791,11 +2037,22 @@ class DesktopAutomationTool:
                 except Exception:
                     pass
 
-            pyperclip.copy(text)
-            time.sleep(0.1)
-            pyautogui.hotkey("ctrl", "v")
-            time.sleep(0.25)
-            pyperclip.copy("")
+            try:
+                prev_clip = pyperclip.paste()
+            except Exception:
+                prev_clip = None
+            try:
+                pyperclip.copy(text)
+                time.sleep(0.12)
+                pyautogui.hotkey("ctrl", "v")
+                time.sleep(0.55)
+            finally:
+                try:
+                    # Avoid overwriting the user's clipboard if they copied something else during paste
+                    if prev_clip is not None and pyperclip.paste() == text:
+                        pyperclip.copy(prev_clip)
+                except Exception:
+                    pass
 
             readback_ok = False
             if uia_win:
@@ -1871,6 +2128,7 @@ class DesktopAutomationTool:
         import pyperclip
         import webbrowser
 
+        is_browser = False
         w = find_window_by_pattern("whatsapp")
         if not w:
             try:
@@ -1882,7 +2140,10 @@ class DesktopAutomationTool:
         if not w:
             webbrowser.open("https://web.whatsapp.com/")
             time.sleep(2.5)
-            w = find_window_by_pattern("whatsapp") or find_window_by_pattern("browser")
+            w = find_window_by_pattern("whatsapp")
+            if not w:
+                w = find_window_by_pattern("browser")
+                is_browser = bool(w)
         if not w or not self._verify_foreground_window(w, timeout=2.0):
             return ToolResult(
                 success=False,
@@ -1890,22 +2151,62 @@ class DesktopAutomationTool:
                 data={"evidence_level": "none"},
             )
 
-        # Search recipient via Ctrl+F then verify chat results via UIA instead of blind Enter
-        pyautogui.hotkey("ctrl", "f")
-        time.sleep(0.3)
-        pyperclip.copy(recipient)
-        pyautogui.hotkey("ctrl", "v")
-        time.sleep(0.8)
-        pyperclip.copy("")
+        def _paste_preserving_clipboard(val: str) -> None:
+            try:
+                saved = pyperclip.paste()
+            except Exception:
+                saved = None
+            try:
+                pyperclip.copy(val)
+                time.sleep(0.12)
+                pyautogui.hotkey("ctrl", "v")
+                time.sleep(0.6)
+            finally:
+                try:
+                    # Only restore clipboard if it still holds our temporary value (never clobber user secrets)
+                    if saved is not None and pyperclip.paste() == val:
+                        pyperclip.copy(saved)
+                except Exception:
+                    pass
 
         recipient_cf = recipient.casefold()
         uia_win = None
         try:
             uia_win, _ = self._connect_uia_window("whatsapp")
-            if not uia_win:
+            if not uia_win and is_browser:
                 uia_win, _ = self._connect_uia_window("browser")
         except Exception:
             uia_win = None
+
+        # On WhatsApp Web (browser), do NOT press Ctrl+F (opens browser Find-in-Page); focus the UIA search box instead.
+        if is_browser:
+            focused_search = False
+            if uia_win:
+                try:
+                    for ch in uia_win.descendants()[:120]:
+                        ct = getattr(ch.element_info, "control_type", "") or ""
+                        if ct not in ("Edit", "Document"):
+                            continue
+                        nm = self._safe_uia_text(ch).lower()
+                        if "search" in nm or "find" in nm:
+                            ch.click_input()
+                            focused_search = True
+                            break
+                except Exception:
+                    focused_search = False
+            if not focused_search:
+                return ToolResult(
+                    success=False,
+                    error="Could not locate WhatsApp Web search input safely via UIA (refusing browser Ctrl+F).",
+                    data={"evidence_level": "none", "recipient_confirmed": False},
+                )
+            _paste_preserving_clipboard(recipient)
+            time.sleep(0.6)
+        else:
+            pyautogui.hotkey("ctrl", "f")
+            time.sleep(0.3)
+            _paste_preserving_clipboard(recipient)
+            time.sleep(0.55)
 
         matched_items = []
         if uia_win:
@@ -1922,31 +2223,32 @@ class DesktopAutomationTool:
             except Exception:
                 pass
 
-        exact_items = [item for item in matched_items if item[1].casefold() == recipient_cf]
-        if len(matched_items) > 1 and not exact_items:
-            candidates = [{"name": t[:100]} for _, t in matched_items[:8]]
+        exact_items = [item for item in matched_items if item[1].strip().casefold() == recipient_cf]
+        if len(exact_items) > 1:
+            candidates = [{"name": t[:100]} for _, t in exact_items[:8]]
             return ToolResult(
                 success=False,
-                error=f"Multiple WhatsApp chats matched '{recipient}'. Please clarify which contact/chat to select.",
+                error=f"Multiple WhatsApp chats exactly matched '{recipient}'. Please disambiguate which contact/chat to select.",
                 data={"disambiguation_required": True, "candidates": candidates, "evidence_level": "none"},
             )
-
-        if exact_items:
-            try:
-                exact_items[0][0].click_input()
-            except Exception:
-                pyautogui.press("enter")
-        elif len(matched_items) == 1:
-            try:
-                matched_items[0][0].click_input()
-            except Exception:
-                pyautogui.press("enter")
-        else:
+        if not exact_items:
+            if matched_items:
+                candidates = [{"name": t[:100]} for _, t in matched_items[:8]]
+                return ToolResult(
+                    success=False,
+                    error=f"No exact WhatsApp contact match for '{recipient}' (refusing substring send to avoid messaging the wrong person).",
+                    data={"disambiguation_required": True, "candidates": candidates, "evidence_level": "none", "recipient_confirmed": False},
+                )
             return ToolResult(
                 success=False,
                 error=f"Could not observe a WhatsApp chat matching '{recipient}' after searching; aborting before typing message.",
                 data={"evidence_level": "input_issued", "recipient_confirmed": False},
             )
+
+        try:
+            exact_items[0][0].click_input()
+        except Exception:
+            pyautogui.press("enter")
 
         time.sleep(0.5)
         if not self._verify_foreground_window(w):
@@ -1956,15 +2258,29 @@ class DesktopAutomationTool:
                 data={"evidence_level": "none"},
             )
 
-        # Verify active chat header/text contains recipient
+        # Verify active chat header/pane contains recipient (strictly excluding search/edit inputs!)
         recipient_confirmed = False
         if uia_win:
             try:
-                header_texts = [
-                    self._safe_uia_text(c).casefold()
-                    for c in uia_win.descendants()[:100]
-                ]
-                recipient_confirmed = any(recipient_cf in ht for ht in header_texts if ht)
+                win_rect = uia_win.rectangle()
+                win_mid_x = (int(win_rect.left) + int(win_rect.right)) // 2
+                hdr_max_y = int(win_rect.top) + max(180, int((win_rect.bottom - win_rect.top) * 0.25))
+                for c in uia_win.descendants()[:180]:
+                    ct = getattr(c.element_info, "control_type", "") or ""
+                    if ct in ("Edit", "Document"):
+                        continue
+                    txt = self._safe_uia_text(c).strip().casefold()
+                    if not txt or (txt != recipient_cf and not re.match(rf"^{re.escape(recipient_cf)}(?:\s*[\|\-•·\n]|$)", txt)):
+                        continue
+                    try:
+                        r = c.rectangle()
+                        if r.top <= hdr_max_y and (r.left >= win_mid_x - 150 or ct in ("Header", "TitleBar")):
+                            recipient_confirmed = True
+                            break
+                    except Exception:
+                        if ct in ("Header", "TitleBar") or txt == recipient_cf:
+                            recipient_confirmed = True
+                            break
             except Exception:
                 recipient_confirmed = False
         if not recipient_confirmed:
@@ -1974,10 +2290,8 @@ class DesktopAutomationTool:
                 data={"evidence_level": "input_issued", "recipient_confirmed": False},
             )
 
-        pyperclip.copy(message)
-        pyautogui.hotkey("ctrl", "v")
-        time.sleep(0.3)
-        pyperclip.copy("")
+        _paste_preserving_clipboard(message)
+        time.sleep(0.05)
 
         draft_observed = False
         if uia_win:
@@ -2036,12 +2350,13 @@ class DesktopAutomationTool:
                 pass
 
         return ToolResult(
-            success=True,
+            success=bool(outgoing_observed),
             output=(
                 f"Sent WhatsApp message to '{recipient}' and observed it in chat."
                 if outgoing_observed
-                else f"Pressed Enter to send WhatsApp message to '{recipient}', but outgoing message was NOT confirmed via UIA."
+                else ""
             ),
+            error="" if outgoing_observed else f"Pressed Enter to send WhatsApp message to '{recipient}', but outgoing message was NOT confirmed via UIA.",
             data={
                 "status": "sent" if outgoing_observed else "unverified",
                 "recipient": recipient,

@@ -151,7 +151,8 @@ class TestLiveLocalModelE2E(unittest.TestCase):
         ext_urls: list[str] = []
         p_errs: list[str] = []
         with sync_playwright() as pw:
-            browser = pw.chromium.launch(headless=True)
+            from core.studio_pdf import launch_headless_chromium
+            browser = launch_headless_chromium(pw)
             ctx = browser.new_context(viewport={"width": 1440, "height": 960})
             page = ctx.new_page()
 

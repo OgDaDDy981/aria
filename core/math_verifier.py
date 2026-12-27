@@ -28,7 +28,7 @@ _SAFE_FUNCS = {
     "sqrt": math.sqrt,
     "abs": abs,
     "exp": math.exp,
-    "log": math.log10,
+    "log": math.log,
     "log10": math.log10,
     "log2": math.log2,
     "ln": math.log,
@@ -100,18 +100,66 @@ def _ast_eval(node: ast.AST, env: dict[str, float] | None = None) -> float:
         if fn is None:
             raise ValueError(f"Disallowed function: {fn_name}")
         args = [_ast_eval(a, env) for a in node.args]
-        if fn_name in ("factorial", "comb", "perm"):
-            args = [int(round(a)) for a in args]
+        if fn_name == "pow":
+            if len(args) != 2:
+                raise ValueError("pow requires 2 arguments")
+            if abs(args[1]) > 256:
+                raise ValueError("Exponent too large")
+            return float(pow(args[0], args[1]))
+        if fn_name == "factorial":
+            if len(args) != 1 or not math.isfinite(args[0]) or args[0] < 0 or args[0] > 170 or abs(args[0] - round(args[0])) > 1e-9:
+                raise ValueError("factorial requires integer in [0, 170]")
+            return float(math.factorial(int(round(args[0]))))
+        if fn_name in ("comb", "perm"):
+            if len(args) != 2 or not all(math.isfinite(a) and abs(a - round(a)) <= 1e-9 for a in args):
+                raise ValueError(f"{fn_name} requires 2 integer arguments")
+            n_i, k_i = int(round(args[0])), int(round(args[1]))
+            if n_i < 0 or n_i > 1000 or k_i < 0 or k_i > n_i:
+                raise ValueError(f"{fn_name} arguments out of bounds (0 <= k <= n <= 1000)")
+            return float(fn(n_i, k_i))
         return float(fn(*args))
     raise ValueError("Unsupported expression")
+
+
+_SCI_NOT_RE = re.compile(r"(?<![A-Za-z0-9_])(\d+(?:\.\d+)?[eE][+-]?\d+)(?![0-9])")
+_LOG_BASE_FUNC_RE = re.compile(r"(?<![A-Za-z0-9_])(log(?:10|2))(?=\s*\()", re.IGNORECASE)
 
 
 def _normalize_expr(raw: str) -> str:
     s = str(raw or "").strip()
     s = s.replace("×", "*").replace("÷", "/").replace("−", "-").replace("^", "**")
+    sci_stashed: list[str] = []
+    fn_stashed: list[str] = []
+
+    def _stash_sci(m: re.Match[str]) -> str:
+        idx = len(sci_stashed)
+        sci_stashed.append(m.group(1))
+        return f"@@SCITOK{idx}@@"
+
+    def _stash_fn(m: re.Match[str]) -> str:
+        idx = len(fn_stashed)
+        fn_stashed.append(m.group(1))
+        return f"@@FNTOK{idx}@@"
+
+    s = _SCI_NOT_RE.sub(_stash_sci, s)
+    s = _LOG_BASE_FUNC_RE.sub(_stash_fn, s)
+    # Convert trailing percentage literals (e.g. '100%', '20% + 5%') without touching modulo (e.g. '10 % 3')
+    s = re.sub(
+        r"(\d+(?:\.\d+)?|\)|@@SCITOK\d+@@)\s*%(?!\s*[A-Za-z0-9_(.\[])",
+        r"(\1*0.01)",
+        s,
+    )
+    # Implicit multiplication for scientific tokens (e.g. '2e-3x', '2e-3(x+1)', '(x+1)2e-3')
+    s = re.sub(r"(@@SCITOK\d+@@)\s*([A-Za-z(]|@@FNTOK\d+@@)", r"\1*\2", s)
+    s = re.sub(r"(\d|\))\s*(@@SCITOK\d+@@)", r"\1*\2", s)
+    s = re.sub(r"(\d|\))\s*(@@FNTOK\d+@@)", r"\1*\2", s)
     s = re.sub(r"(\d)\s*([A-Za-z(])", r"\1*\2", s)
     s = re.sub(r"\)\s*\(", r")*(", s)
     s = re.sub(r"\)\s*([A-Za-z0-9])", r")*\1", s)
+    for idx, tok in enumerate(sci_stashed):
+        s = s.replace(f"@@SCITOK{idx}@@", tok)
+    for idx, tok in enumerate(fn_stashed):
+        s = s.replace(f"@@FNTOK{idx}@@", tok)
     return s
 
 
@@ -302,13 +350,17 @@ def _solve_matrix_query(query: str) -> dict[str, Any] | None:
 # ─── Quadratic & Calculus Verifiers ───────────────────────────────────────────
 
 def _solve_quadratic_query(query: str) -> dict[str, Any] | None:
-    s = str(query or "").replace("−", "-").replace("^2", "**2")
-    m = re.search(
-        r"([+-]?\s*\d*\.?\d*)\s*\*?\s*x\*\*2\s*([+-]\s*\d*\.?\d*)\s*\*?\s*x\s*([+-]\s*\d+\.?\d*)\s*=\s*0",
-        s.replace(" ", ""),
-        re.IGNORECASE,
-    )
-    if not m:
+    s = str(query or "").replace("−", "-").replace("^2", "**2").replace(" ", "")
+    # Extract candidate equation ending with =0 (supports missing b, missing c, and reordered terms)
+    m_eq = re.search(r"([+-]?(?:\d*\.?\d*\*?x(?:\*\*2)?|\d+(?:\.\d+)?)(?:[+-](?:\d*\.?\d*\*?x(?:\*\*2)?|\d+(?:\.\d+)?))*)=0(?![0-9.])", s, re.IGNORECASE)
+    if not m_eq:
+        return None
+    lhs = m_eq.group(1)
+    if "x**2" not in lhs.lower():
+        return None
+    # Split signed terms cleanly and accumulate coefficients a, b, c
+    terms = re.findall(r"[+-]?[^+-]+", lhs)
+    if not terms or "".join(terms) != lhs:
         return None
 
     def _coef(raw_c: str, default_one: float = 1.0) -> float:
@@ -319,10 +371,22 @@ def _solve_quadratic_query(query: str) -> dict[str, Any] | None:
             return -default_one
         return float(t)
 
+    a = 0.0
+    b = 0.0
+    c = 0.0
     try:
-        a = _coef(m.group(1), 1.0)
-        b = _coef(m.group(2), 1.0)
-        c = float(m.group(3))
+        for term in terms:
+            t_low = term.lower()
+            if t_low.endswith("x**2"):
+                a += _coef(term[:-4], 1.0)
+            elif t_low.endswith("x"):
+                if "x**" in t_low:
+                    return None
+                b += _coef(term[:-1], 1.0)
+            else:
+                if "x" in t_low:
+                    return None
+                c += float(term)
     except Exception:
         return None
     if abs(a) < 1e-12:
@@ -382,11 +446,19 @@ def _solve_calculus_or_stats(query: str) -> dict[str, Any] | None:
             )
             return {"kind": "statistics", "summary": blk, "verification_block": blk, "fast_path_answer": None}
 
-    # nCr / nPr
-    m_comb = re.search(r"\b(\d+)\s*(C|P|choose)\s*(\d+)\b", query or "")
+    # nCr / nPr (require 'choose', exact full math expression, or explicit math cue — avoid 'Room 3 P 2')
+    q_str = (query or "").strip()
+    m_comb = re.search(r"\b(\d+)\s+(choose)\s+(\d+)\b", q_str, re.IGNORECASE)
+    if not m_comb:
+        m_comb = re.fullmatch(
+            r"(?:what\s+is\s+|calculate\s+|compute\s+|evaluate\s+|solve\s+)?(\d+)\s*(C|P)\s*(\d+)\s*\??",
+            q_str,
+        )
+    if not m_comb and re.search(r"\b(?:n[cp]r|combinat\w*|permutat\w*|ways|calculate|compute|evaluate|solve)\b", low):
+        m_comb = re.search(r"\b(\d+)\s*(C|P)\s*(\d+)\b", q_str)
     if m_comb:
         n_v, op, k_v = int(m_comb.group(1)), m_comb.group(2).upper(), int(m_comb.group(3))
-        if 0 <= k_v <= n_v <= 500:
+        if 0 <= k_v <= n_v <= 1000:
             val = math.comb(n_v, k_v) if op in ("C", "CHOOSE") else math.perm(n_v, k_v)
             lbl = f"C({n_v},{k_v})" if op in ("C", "CHOOSE") else f"P({n_v},{k_v})"
             blk = f"{lbl} = {val}"
@@ -402,7 +474,7 @@ def _solve_calculus_or_stats(query: str) -> dict[str, Any] | None:
         f0 = evaluate_safe_expression(expr_raw, {"x": x0})
         if fp is not None and fm is not None and f0 is not None:
             slope = (fp - fm) / (2.0 * eps)
-            blk = f"At x={_fmt_num(x0)}: f({x0})={_fmt_num(f0)}, exact numeric derivative f'({x0})={_fmt_num(slope)}."
+            blk = f"At x={_fmt_num(x0)}: f({x0})={_fmt_num(f0)}, numeric derivative f'({x0})={_fmt_num(slope)}."
             return {"kind": "calculus_derivative", "summary": blk, "verification_block": blk, "fast_path_answer": None}
 
     return None
