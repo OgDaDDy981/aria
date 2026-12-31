@@ -1,8 +1,8 @@
 """
 ARIA — Peak-Efficiency Local Agency Engine Verification Suite (7 Focused Scenarios)
 Covers:
-  1. Native Rust `agent-browser` driver, semantic link classification, typo fix, & <=4 step search-and-play
-  2. Playwright fallback & <100ms non-blocking DOM media inspection (zero 6.0s timeouts)
+  1. Persistent Playwright browser automation, semantic link classification, typo fix, & <=4 step search-and-play
+  2. Playwright direct navigation & <100ms non-blocking DOM media inspection (zero 6.0s timeouts)
   3. Native Rust `agent-desktop` driver, UIPI POLICY_DENIED honesty, & pywinauto fallback
   4. On-demand MAI-UI-2B visual GUI grounding (<3 labeled refs guard, keep_alive=0, format='json', temp=0)
   5. Zero-browser `trafilatura` (fast=True Markdown) web extraction & BS4 fallback
@@ -168,6 +168,7 @@ class TestPeakAgencyEngines(unittest.TestCase):
         # Rule 2: When < 3 labeled refs exist, invoke MAI-UI-2B with keep_alive=0, format='json', temp=0.0 & unload prior
         mgr = InferenceManager()
         mgr._active_model_in_session = "qwen3.5:4b"
+        mgr._aria_loaded_models.add("qwen3.5:4b")
         vision_calls: list[dict] = []
 
         class FakeClient:

@@ -1421,9 +1421,16 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                 dup_err = "Duplicate non-idempotent consequential action suppressed (already completed for this target & payload in current task)."
                 return tool_name, ToolResult(success=False, error=dup_err, data={"duplicate_suppressed": True}), "duplicate_blocked", validated_args, 0
 
+        # Build trusted runtime metadata ONLY from orchestrator/context (never model params)
+        trusted_meta = self._build_trusted_meta(ctx)
         safe_emit_params = redact_structured({k: v for k, v in validated_args.items() if k != "content" or len(str(v)) <= 300})
-        emit({"type": "tool_started", "step": step_num, "tool": tool_name, "params": safe_emit_params, "iteration": iteration})
-        emit({"type": "tool_call", "step": step_num, "tool": tool_name, "params": safe_emit_params, "iteration": iteration})
+        _tmeta_emit = {
+            "control_mode": trusted_meta.get("control_mode", "isolated"),
+            "execution_mode": trusted_meta.get("execution_mode", "auto"),
+            "allow_physical_input": bool(trusted_meta.get("allow_physical_input", False)),
+        }
+        emit({"type": "tool_started", "step": step_num, "tool": tool_name, "params": safe_emit_params, "iteration": iteration, **_tmeta_emit})
+        emit({"type": "tool_call", "step": step_num, "tool": tool_name, "params": safe_emit_params, "iteration": iteration, **_tmeta_emit})
 
         if not sec.allowed:
             db.log_audit("SECURITY", tool_name, sec.risk_level, "BLOCKED", sec.reason)
@@ -1458,8 +1465,6 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
         if ctx.cancel_event.is_set() or not self._wait_if_paused(ctx, emit):
             return tool_name, ToolResult(success=False, error="Cancelled"), "cancelled", validated_args, 0
 
-        # Build trusted runtime metadata ONLY from orchestrator/context (never model params)
-        trusted_meta = self._build_trusted_meta(ctx)
         if hitl_approved:
             trusted_meta["user_approved"] = True
 
@@ -2414,6 +2419,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     "has_active_player": has_pl_flag,
                     "media_state": ms_t,
                     "cursor_action": cur_act,
+                    "control_mode": str(db.get_pref("control_mode", "isolated") or "isolated").lower().strip(),
                 })
                 emit({
                     "type": "tool_result",
@@ -2433,6 +2439,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     "has_active_player": has_pl_flag,
                     "media_state": ms_t,
                     "cursor_action": cur_act,
+                    "control_mode": str(db.get_pref("control_mode", "isolated") or "isolated").lower().strip(),
                 })
                 # Ambiguous multiple targets -> stop immediately and request focused disambiguation
                 if t_data.get("disambiguation_required"):

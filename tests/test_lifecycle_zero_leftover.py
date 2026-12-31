@@ -184,6 +184,7 @@ class TestLifecycleZeroLeftover(unittest.TestCase):
 
             with patch("models.inference_manager.threading.Thread"):
                 mgr = InferenceManager()
+            mgr._aria_loaded_models.update({"qwen3.5:4b", "maternion/mai-ui:2b"})
 
             unload_posts: list[tuple[str, dict]] = []
             cli_stops: list[list[str]] = []
@@ -205,9 +206,11 @@ class TestLifecycleZeroLeftover(unittest.TestCase):
             active_ps = [
                 {"name": "qwen3.5:4b", "size_mb": 3400.0, "vram_mb": 3400.0},
                 {"name": "maternion/mai-ui:2b", "size_mb": 1700.0, "vram_mb": 1700.0},
+                {"name": "llama3:latest", "size_mb": 4200.0, "vram_mb": 4000.0},
             ]
 
-            with patch("models.ollama_client.OllamaClient.get_loaded_models", return_value=active_ps), \
+            with patch.object(mgr, "is_online", return_value=True), \
+                 patch("models.ollama_client.OllamaClient.get_loaded_models", return_value=active_ps), \
                  patch("models.ollama_client.httpx.Client", _FakeHttpClient):
                 # Mark an ARIA-owned offline PID so shutdown_all() cleans ownership safely
                 lifecycle_manager.ollama_started_by_aria = True
@@ -381,56 +384,61 @@ class TestLifecycleZeroLeftover(unittest.TestCase):
                     idle_reclaim=True,
                 )
 
-                with patch.object(aria_srv, "db", iso_db), \
-                     patch.object(OllamaClient, "get_loaded_models", return_value=[{"name": "qwen3.5:4b", "vram_mb": 3200.0}]), \
-                     patch.object(OllamaClient, "unload_model", return_value=True) as unload_mock:
-                    client = aria_srv.app.test_client()
+                aria_srv.backend.inference._aria_loaded_models.add("qwen3.5:4b")
+                try:
+                    with patch.object(aria_srv, "db", iso_db), \
+                         patch.object(aria_srv.backend.inference, "is_online", return_value=True), \
+                         patch.object(OllamaClient, "get_loaded_models", return_value=[{"name": "qwen3.5:4b", "vram_mb": 3200.0}]), \
+                         patch.object(OllamaClient, "unload_model", return_value=True) as unload_mock:
+                        client = aria_srv.app.test_client()
 
-                    # 1. Settings defaults & persistence (ARIA-owned Ollama defaults to stopping cleanly on exit)
-                    r_set = client.get("/api/settings")
-                    self.assertEqual(r_set.status_code, 200)
-                    s_data = r_set.get_json()
-                    self.assertTrue(s_data["manage_everything_lifecycle"])
-                    self.assertTrue(s_data["everything_enabled"])
-                    self.assertFalse(s_data["start_everything_with_aria"])
-                    self.assertTrue(s_data["stop_ollama_on_exit"])
-                    self.assertFalse(s_data["keep_ollama_running"])
-                    self.assertTrue(s_data["auto_start_dependencies"])
-                    self.assertTrue(s_data["stop_owned_dependencies_on_exit"])
-                    self.assertTrue(s_data["manage_optional_services"])
-                    self.assertTrue(s_data["auto_reclaim_idle_resources"])
+                        # 1. Settings defaults & persistence (ARIA-owned Ollama defaults to stopping cleanly on exit)
+                        r_set = client.get("/api/settings")
+                        self.assertEqual(r_set.status_code, 200)
+                        s_data = r_set.get_json()
+                        self.assertTrue(s_data["manage_everything_lifecycle"])
+                        self.assertTrue(s_data["everything_enabled"])
+                        self.assertFalse(s_data["start_everything_with_aria"])
+                        self.assertTrue(s_data["stop_ollama_on_exit"])
+                        self.assertFalse(s_data["keep_ollama_running"])
+                        self.assertTrue(s_data["auto_start_dependencies"])
+                        self.assertTrue(s_data["stop_owned_dependencies_on_exit"])
+                        self.assertTrue(s_data["manage_optional_services"])
+                        self.assertTrue(s_data["auto_reclaim_idle_resources"])
 
-                    r_post = client.post(
-                        "/api/settings",
-                        json={"keep_ollama_running": True, "everything_enabled": False},
-                    )
-                    self.assertEqual(r_post.status_code, 200)
-                    self.assertTrue(lifecycle_manager.keep_ollama_running)
-                    self.assertFalse(lifecycle_manager.stop_ollama_on_exit)
-                    self.assertFalse(lifecycle_manager.everything_enabled)
+                        r_post = client.post(
+                            "/api/settings",
+                            json={"keep_ollama_running": True, "everything_enabled": False},
+                        )
+                        self.assertEqual(r_post.status_code, 200)
+                        self.assertTrue(lifecycle_manager.keep_ollama_running)
+                        self.assertFalse(lifecycle_manager.stop_ollama_on_exit)
+                        self.assertFalse(lifecycle_manager.everything_enabled)
 
-                    # 2. ARIA Doctor + Diagnostics report live managed lifecycle status
-                    r_doc = client.get("/api/doctor")
-                    self.assertEqual(r_doc.status_code, 200)
-                    doc_data = r_doc.get_json()
-                    self.assertIn("lifecycle", doc_data)
-                    self.assertIn("job_object_active", doc_data["lifecycle"])
-                    self.assertEqual(len(doc_data["engines"]), 5)
+                        # 2. ARIA Doctor + Diagnostics report live managed lifecycle status
+                        r_doc = client.get("/api/doctor")
+                        self.assertEqual(r_doc.status_code, 200)
+                        doc_data = r_doc.get_json()
+                        self.assertIn("lifecycle", doc_data)
+                        self.assertIn("job_object_active", doc_data["lifecycle"])
+                        self.assertEqual(len(doc_data["engines"]), 5)
 
-                    r_diag = client.get("/api/diagnostics")
-                    self.assertEqual(r_diag.status_code, 200)
-                    diag_data = r_diag.get_json()
-                    self.assertIn("lifecycle", diag_data)
-                    self.assertEqual(diag_data["lifecycle"]["everything_enabled"], False)
+                        r_diag = client.get("/api/diagnostics")
+                        self.assertEqual(r_diag.status_code, 200)
+                        diag_data = r_diag.get_json()
+                        self.assertIn("lifecycle", diag_data)
+                        self.assertEqual(diag_data["lifecycle"]["everything_enabled"], False)
 
-                    # 3. Stop All Background Tools Now triggers immediate idle reclamation & VRAM eviction
-                    r_rec = client.post("/api/system/reclaim")
-                    self.assertEqual(r_rec.status_code, 200)
-                    rec_data = r_rec.get_json()
-                    self.assertTrue(rec_data["success"])
-                    self.assertEqual(idle_fired["count"], 1)
-                    unload_mock.assert_called_with("qwen3.5:4b", aria_srv.backend.inference._base_url)
-                    self.assertIn("lifecycle", rec_data)
+                        # 3. Stop All Background Tools Now triggers immediate idle reclamation & VRAM eviction
+                        r_rec = client.post("/api/system/reclaim")
+                        self.assertEqual(r_rec.status_code, 200)
+                        rec_data = r_rec.get_json()
+                        self.assertTrue(rec_data["success"])
+                        self.assertEqual(idle_fired["count"], 1)
+                        unload_mock.assert_called_with("qwen3.5:4b", aria_srv.backend.inference._base_url)
+                        self.assertIn("lifecycle", rec_data)
+                finally:
+                    aria_srv.backend.inference._aria_loaded_models.discard("qwen3.5:4b")
 
 
 if __name__ == "__main__":

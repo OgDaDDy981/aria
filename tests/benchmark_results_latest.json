@@ -1,0 +1,169 @@
+{
+  "timestamp": "2026-12-31 21:26:18",
+  "results": [
+    {
+      "model": "qwen3.5:4b",
+      "speed": {
+        "ok": true,
+        "tokens_per_sec": 37.76,
+        "ttft_ms": 12140,
+        "load_ms": 11317,
+        "eval_tokens": 166,
+        "total_ms": 16536,
+        "error": ""
+      },
+      "resources": {
+        "ps": {
+          "size_mb": 2934.1,
+          "vram_mb": 2934.1,
+          "gpu_offload_pct": 100.0,
+          "context_length": 4096
+        },
+        "ram_before_gb": 7.98,
+        "ram_after_gb": 8.86,
+        "ram_delta_gb": 0.88,
+        "vram_before_mb": {
+          "used_mb": 0,
+          "free_mb": 6001,
+          "total_mb": 6144
+        },
+        "vram_after_mb": {
+          "used_mb": 3679,
+          "free_mb": 2323,
+          "total_mb": 6144
+        },
+        "vram_delta_mb": 3679
+      },
+      "coding": {
+        "passed": true,
+        "error": "",
+        "tokens_per_sec": 38.38
+      },
+      "tool_selection": {
+        "score": "3/3",
+        "hits": 3,
+        "details": [
+          {
+            "expected": "browser_control.navigate",
+            "got": "browser_control.navigate",
+            "ok": true
+          },
+          {
+            "expected": "desktop_automation.list_bluetooth_devices",
+            "got": "desktop_automation.list_bluetooth_devices",
+            "ok": true
+          },
+          {
+            "expected": "file_manager.read_file",
+            "got": "file_manager.read_file",
+            "ok": true
+          }
+        ]
+      },
+      "multistep": {
+        "score": "3/3",
+        "steps": [
+          true,
+          true,
+          true
+        ]
+      },
+      "screenshot": {
+        "passed": true,
+        "ok": true,
+        "error": "",
+        "reply": " save file, delete"
+      },
+      "recovery": {
+        "passed": true,
+        "got_tool": "browser_control",
+        "got_args": {
+          "action": "click",
+          "ref": "e7"
+        }
+      }
+    },
+    {
+      "model": "qwen3.5:9b-text",
+      "speed": {
+        "ok": true,
+        "tokens_per_sec": 14.43,
+        "ttft_ms": 14351,
+        "load_ms": 13255,
+        "eval_tokens": 138,
+        "total_ms": 23920,
+        "error": ""
+      },
+      "resources": {
+        "ps": {
+          "size_mb": 5221.7,
+          "vram_mb": 4037.3,
+          "gpu_offload_pct": 77.3,
+          "context_length": 4096
+        },
+        "ram_before_gb": 8.12,
+        "ram_after_gb": 9.96,
+        "ram_delta_gb": 1.84,
+        "vram_before_mb": {
+          "used_mb": 0,
+          "free_mb": 6001,
+          "total_mb": 6144
+        },
+        "vram_after_mb": {
+          "used_mb": 4133,
+          "free_mb": 1869,
+          "total_mb": 6144
+        },
+        "vram_delta_mb": 4133
+      },
+      "coding": {
+        "passed": true,
+        "error": "",
+        "tokens_per_sec": 14.77
+      },
+      "tool_selection": {
+        "score": "3/3",
+        "hits": 3,
+        "details": [
+          {
+            "expected": "browser_control.navigate",
+            "got": "browser_control.navigate",
+            "ok": true
+          },
+          {
+            "expected": "desktop_automation.list_bluetooth_devices",
+            "got": "desktop_automation.list_bluetooth_devices",
+            "ok": true
+          },
+          {
+            "expected": "file_manager.read_file",
+            "got": "file_manager.read_file",
+            "ok": true
+          }
+        ]
+      },
+      "multistep": {
+        "score": "3/3",
+        "steps": [
+          true,
+          true,
+          true
+        ]
+      },
+      "screenshot": {
+        "passed": false,
+        "ok": false,
+        "error": "HTTP 400: {\"error\":\"Multimodal data provided, but model does not support multimodal requests.\"}",
+        "reply": ""
+      },
+      "recovery": {
+        "passed": true,
+        "got_tool": "browser_control",
+        "got_args": {
+          "action": "click",
+          "ref": "e7"
+        }
+      }
+    }
+  ]
+}

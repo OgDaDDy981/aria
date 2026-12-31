@@ -348,7 +348,7 @@
                 <div id="attachments-tray" class="attachments-tray hidden"></div>
                 <div id="control-status-bar" class="control-status-bar hidden" role="status" aria-live="polite">
                   <span id="control-status-dot" class="control-dot"></span>
-                  <span id="control-mode-tag" class="control-mode-tag">Isolated Cursor</span>
+                  <span id="control-mode-tag" class="control-mode-tag">Isolated Virtual Cursor</span>
                   <span id="control-status-text" class="control-status-text">Ready</span>
                   <div class="control-status-actions">
                     <button type="button" id="btn-ctl-bar-takeover" class="control-ghost-btn" title="Pause and take control">Take Over</button>
@@ -905,10 +905,10 @@
                     <div class="setting-row">
                       <div class="setting-info">
                         <strong>Agent Control Mode &amp; Cursor</strong>
-                        <p>Isolated mode runs a virtual cursor inside managed browsers and semantic UIA on desktop apps.</p>
+                        <p><strong>Isolated Virtual Cursor</strong> (default) never moves your real Windows mouse — it uses ARIA's virtual cursor inside its managed browser and semantic UIA on desktop apps. <strong>Shared Physical Mouse</strong> moves your real OS pointer with verified foreground HWND focus, click-injection checks, and Stop/Pause cancellation.</p>
                       </div>
                       <select id="set-control-mode" class="input-field" aria-label="Control mode">
-                        <option value="isolated">Isolated Virtual Cursor</option>
+                        <option value="isolated">Isolated Virtual Cursor (Default)</option>
                         <option value="physical">Shared Physical Mouse</option>
                         <option value="background">Background (Headless)</option>
                       </select>
@@ -1024,12 +1024,17 @@
                     <div class="setting-row setting-row-stack">
                       <div class="setting-row-top">
                         <div class="setting-info">
-                          <strong>Live Browser Session Handoff</strong>
-                          <p>Connect to a Chrome or Edge remote-debugging session you launched.</p>
+                          <strong>Live Browser Session Handoff (Optional Loopback CDP)</strong>
+                          <p>By default, ARIA runs an <strong>isolated Playwright browser profile</strong> (<code>%USERPROFILE%\.aria\browser_profile</code>) so it does not inherit your regular Chrome/Edge logins, cookies, or open tabs. Enable this only when you want ARIA to attach to a local loopback Chrome/Edge debugging port.</p>
                         </div>
                         <label class="toggle"><input id="set-browser-cdp-enabled" type="checkbox" /><span>Enabled</span></label>
                       </div>
                       <input id="set-browser-cdp-url" type="text" class="input-field cdp-url-input" value="http://127.0.0.1:9222" placeholder="http://127.0.0.1:9222" aria-label="Browser debugging endpoint URL" />
+                      <p class="muted" style="margin:6px 0 0; font-size:12px;">
+                        Loopback-only setup (non-localhost URLs are rejected): launch Chrome or Edge with
+                        <code>chrome.exe --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 --user-data-dir="%LOCALAPPDATA%\ARIA-CDP-Profile"</code>
+                        (or <code>msedge.exe</code> with the same flags), then enable this toggle.
+                      </p>
                     </div>
                     <div class="setting-row">
                       <div class="setting-info">

@@ -1226,6 +1226,7 @@ def api_status():
         "adaptation_reason": inf["adaptation_reason"],
         "auto_adapt": inf["auto_adapt"],
         "theme": prefs.get("theme", "obsidian"),
+        "control_mode": str(prefs.get("control_mode", "isolated") or "isolated").lower().strip(),
         "onboarding_completed": bool(prefs.get("onboarding_completed", False)),
         "stats": inf["stats"],
     })
@@ -1279,7 +1280,7 @@ def api_system_reclaim():
     )
     if not vram_hook_ran and not backend.is_executing and not getattr(backend.inference, "_is_inferring", False):
         try:
-            res["ollama_unloaded"] = OllamaClient.unload_all_models(backend.inference._base_url)
+            res["ollama_unloaded"] = backend.inference.unload_idle_models()
         except Exception as exc:
             logger.debug(f"Explicit reclaim Ollama unload warning: {exc}", "SERVER")
             res["ollama_unloaded"] = []

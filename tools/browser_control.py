@@ -255,7 +255,7 @@ class BrowserControlTool:
                     "screenshot", "som_inspect", "som_click", "close",
                     "search_extract", "extract_page", "open_url", "search_site",
                 ],
-                "description": "Web action: read-only ('extract_page','search_extract') or browser ('navigate','click','hover','drag','fill','press','select_option','scroll','back','forward','media_action','close').",
+                "description": "Browser/web action (extract_page, search_extract, navigate, click, fill, press, scroll, media_action, close).",
             },
             "ref": {"type": "string", "description": "Element ref (e1/@e1)."},
             "target_ref": {"type": "string", "description": "Target ref for drag."},
@@ -307,6 +307,8 @@ class BrowserControlTool:
         self._overlay_binding: str = f"__ariaPush_{self._overlay_token[:12]}"
         self._perm_push_responses: dict[str, dict[str, Any]] = {}
         self._control_push_action: str = ""
+        self._cancel_event: threading.Event | None = None
+        self._pause_event: threading.Event | None = None
         self._lock = threading.Lock()
         self._playwright = None
         self._cdp_browser = None
@@ -2120,6 +2122,35 @@ class BrowserControlTool:
             time.sleep(0.08)
 
 
+    def _resolve_control_events(
+        self,
+        cancel_event: threading.Event | None = None,
+        pause_event: threading.Event | None = None,
+    ) -> tuple[threading.Event | None, threading.Event | None]:
+        return (
+            cancel_event if cancel_event is not None else self._cancel_event,
+            pause_event if pause_event is not None else self._pause_event,
+        )
+
+    def _wait_if_paused_or_cancelled(
+        self,
+        cancel_event: threading.Event | None = None,
+        pause_event: threading.Event | None = None,
+    ) -> str:
+        """
+        Check task-specific cancel/pause events (and authenticated overlay control pushes).
+        Blocks cleanly while paused while still reacting immediately to Stop/cancel.
+        Returns "cancelled" if aborted, or "" when execution may proceed.
+        """
+        c_ev, p_ev = self._resolve_control_events(cancel_event, pause_event)
+        if (c_ev is not None and c_ev.is_set()) or self._control_push_action == "stop":
+            return "cancelled"
+        while (p_ev is not None and p_ev.is_set()) or self._control_push_action == "pause":
+            if (c_ev is not None and c_ev.is_set()) or self._control_push_action == "stop":
+                return "cancelled"
+            time.sleep(0.04)
+        return ""
+
     def _smooth_move_and_click(
         self,
         page,
@@ -2129,12 +2160,42 @@ class BrowserControlTool:
         label: str = "",
         click: bool = True,
         allow_physical_os: bool | None = None,
+        strict_physical: bool = False,
+        cancel_event: threading.Event | None = None,
+        pause_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         """
         Scroll target smoothly into view, highlight bounding box, move Playwright pointer
         (and real Windows OS pointer when interactive & visible) along a multi-step trajectory,
-        and click naturally so hover/pointer events fire.
+        honoring task-specific cancel/pause at every step and immediately before clicking.
+        Verifies foreground HWND and `click_os_cursor()` return value in physical mode.
         """
+        c_ev, p_ev = self._resolve_control_events(cancel_event, pause_event)
+
+        def _cancelled_meta(mode: str, *, step: int | None = None, focus_verified: bool | None = None, hwnd: int = 0) -> dict[str, Any]:
+            out: dict[str, Any] = {
+                "moved": False,
+                "arrived": False,
+                "os_cursor_moved": False,
+                "os_cursor_arrived": False,
+                "os_cursor_verified": False,
+                "dom_pointer_moved": False,
+                "clicked": False,
+                "os_cursor_clicked": False,
+                "aborted": "cancelled",
+                "interaction_mode": mode,
+            }
+            if step is not None:
+                out["step"] = step
+            if focus_verified is not None:
+                out["focus_verified"] = focus_verified
+            if hwnd:
+                out["foreground_hwnd"] = int(hwnd)
+            return out
+
+        if self._wait_if_paused_or_cancelled(c_ev, p_ev) == "cancelled":
+            return _cancelled_meta("physical_win32" if allow_physical_os else "browser_dom_pointer")
+
         box: dict[str, float] | None = None
         if loc is not None:
             try:
@@ -2154,13 +2215,34 @@ class BrowserControlTool:
         elif target_xy is not None:
             tx, ty = float(target_xy[0]), float(target_xy[1])
         else:
+            if self._wait_if_paused_or_cancelled(c_ev, p_ev) == "cancelled":
+                return _cancelled_meta("semantic_dom")
+            clicked_sem = False
             if click and loc is not None:
                 loc.click(timeout=4000)
-            return {"moved": False, "os_cursor_moved": False, "dom_pointer_moved": False, "steps": 0, "highlighted": False, "interaction_mode": "semantic_dom", "fallback": "locator_click"}
+                clicked_sem = True
+            return {
+                "moved": False,
+                "arrived": False,
+                "os_cursor_moved": False,
+                "os_cursor_arrived": False,
+                "os_cursor_verified": False,
+                "dom_pointer_moved": False,
+                "clicked": clicked_sem,
+                "steps": 0,
+                "highlighted": False,
+                "interaction_mode": "semantic_dom",
+                "fallback": "locator_click",
+            }
 
         use_physical = bool(allow_physical_os) if allow_physical_os is not None else (self._current_headless is False)
+        physical_fallback_reason = ""
         if use_physical:
+            target_hwnd = 0
+            fg_ok = False
             try:
+                if self._wait_if_paused_or_cancelled(c_ev, p_ev) == "cancelled":
+                    return _cancelled_meta("physical_win32")
                 try:
                     page.bring_to_front()
                 except Exception:
@@ -2169,76 +2251,259 @@ class BrowserControlTool:
                     "() => ({screenX:window.screenX,screenY:window.screenY,outerWidth:window.outerWidth,outerHeight:window.outerHeight,innerWidth:window.innerWidth,innerHeight:window.innerHeight,devicePixelRatio:window.devicePixelRatio||1,title:document.title||''})"
                 )
                 if isinstance(geom, dict) and geom.get("innerWidth"):
-                    if geom.get("title"):
-                        win_pointer.focus_window_by_title_substr(str(geom["title"]))
-                    px, py = win_pointer.css_viewport_to_physical_screen(tx, ty, geom)
-                    highlighted = self._inject_cursor_and_highlight(page, box=box, tx=tx, ty=ty, label=label)
-                    try:
-                        page.mouse.move(tx, ty, steps=8)
-                    except Exception:
-                        pass
-                    ok_os, os_meta = win_pointer.move_os_cursor_smooth(px, py, duration=0.22, steps=12)
-                    if ok_os:
-                        if click:
-                            win_pointer.click_os_cursor()
+                    proc_hint = self._current_channel if self._current_channel in ("chrome", "msedge") else "browser"
+                    title_s = str(geom.get("title") or "").strip()
+                    if title_s:
+                        fg_ok, target_hwnd = win_pointer.focus_window_by_title_substr(title_s, process_hint=proc_hint)
+                    else:
+                        cur_hwnd = win_pointer.get_foreground_hwnd()
+                        cur_proc = win_pointer.get_hwnd_process_name(cur_hwnd)
+                        fg_ok = bool(cur_hwnd and win_pointer._process_matches_hint(cur_proc, proc_hint))
+                        target_hwnd = cur_hwnd if fg_ok else 0
+
+                    if not fg_ok:
+                        physical_fallback_reason = "foreground_verification_failed"
+                        if strict_physical:
+                            return {
+                                "moved": False,
+                                "arrived": False,
+                                "os_cursor_moved": False,
+                                "os_cursor_arrived": False,
+                                "os_cursor_verified": False,
+                                "dom_pointer_moved": False,
+                                "clicked": False,
+                                "os_cursor_clicked": False,
+                                "click_failed": bool(click),
+                                "focus_verified": False,
+                                "foreground_hwnd": int(target_hwnd or 0),
+                                "error": "Foreground browser window could not be verified before physical interaction.",
+                                "interaction_mode": "physical_win32",
+                            }
+                    else:
+                        px, py = win_pointer.css_viewport_to_physical_screen(tx, ty, geom, hwnd=target_hwnd)
+                        highlighted = self._inject_cursor_and_highlight(page, box=box, tx=tx, ty=ty, label=label)
+                        try:
+                            page.mouse.move(tx, ty, steps=8)
+                        except Exception:
+                            pass
+                        if self._wait_if_paused_or_cancelled(c_ev, p_ev) == "cancelled":
                             self._clear_target_highlight(page)
-                        self._cursor_pos = (tx, ty)
+                            return _cancelled_meta("physical_win32", focus_verified=True, hwnd=target_hwnd)
+
+                        ok_os, os_meta = win_pointer.move_os_cursor_smooth(
+                            px,
+                            py,
+                            duration=0.22,
+                            steps=12,
+                            cancel_event=c_ev,
+                            pause_event=p_ev,
+                        )
+                        if os_meta.get("aborted") == "cancelled":
+                            self._clear_target_highlight(page)
+                            return {
+                                **os_meta,
+                                "dom_pointer_moved": True,
+                                "highlighted": highlighted,
+                                "clicked": False,
+                                "os_cursor_clicked": False,
+                                "focus_verified": True,
+                                "foreground_hwnd": int(target_hwnd),
+                                "interaction_mode": "physical_win32",
+                            }
+                        if ok_os:
+                            os_clicked = False
+                            if click:
+                                # Re-check cancel/pause and foreground HWND immediately before Win32 click injection.
+                                if self._wait_if_paused_or_cancelled(c_ev, p_ev) == "cancelled":
+                                    self._clear_target_highlight(page)
+                                    return {
+                                        **os_meta,
+                                        "dom_pointer_moved": True,
+                                        "highlighted": highlighted,
+                                        "clicked": False,
+                                        "os_cursor_clicked": False,
+                                        "aborted": "cancelled",
+                                        "focus_verified": True,
+                                        "foreground_hwnd": int(target_hwnd),
+                                        "interaction_mode": "physical_win32",
+                                    }
+                                if not win_pointer.verify_foreground_hwnd(target_hwnd):
+                                    # Attempt one verified refocus; abort rather than clicking an unrelated window.
+                                    if title_s:
+                                        fg_re, target_hwnd = win_pointer.focus_window_by_title_substr(title_s, process_hint=proc_hint)
+                                    else:
+                                        fg_re = False
+                                    if not fg_re or not win_pointer.verify_foreground_hwnd(target_hwnd):
+                                        self._clear_target_highlight(page)
+                                        return {
+                                            **os_meta,
+                                            "dom_pointer_moved": True,
+                                            "highlighted": highlighted,
+                                            "clicked": False,
+                                            "os_cursor_clicked": False,
+                                            "click_failed": True,
+                                            "focus_verified": False,
+                                            "foreground_hwnd": int(target_hwnd or 0),
+                                            "css_to": [round(tx, 1), round(ty, 1)],
+                                            "label": str(label or "")[:64],
+                                            "error": "Foreground browser window focus was lost before physical click.",
+                                            "interaction_mode": "physical_win32",
+                                        }
+                                os_clicked = bool(win_pointer.click_os_cursor())
+                                self._clear_target_highlight(page)
+                                if not os_clicked:
+                                    return {
+                                        **os_meta,
+                                        "dom_pointer_moved": True,
+                                        "highlighted": highlighted,
+                                        "clicked": False,
+                                        "os_cursor_clicked": False,
+                                        "click_failed": True,
+                                        "focus_verified": True,
+                                        "foreground_hwnd": int(target_hwnd),
+                                        "css_to": [round(tx, 1), round(ty, 1)],
+                                        "label": str(label or "")[:64],
+                                        "error": "Win32 click_os_cursor() failed to inject mouse click.",
+                                        "interaction_mode": "physical_win32",
+                                    }
+                            self._cursor_pos = (tx, ty)
+                            return {
+                                **os_meta,
+                                "dom_pointer_moved": True,
+                                "highlighted": highlighted,
+                                "clicked": os_clicked,
+                                "os_cursor_clicked": os_clicked,
+                                "click_failed": False,
+                                "focus_verified": True,
+                                "foreground_hwnd": int(target_hwnd),
+                                "css_to": [round(tx, 1), round(ty, 1)],
+                                "label": str(label or "")[:64],
+                                "interaction_mode": "physical_win32",
+                            }
+                        if strict_physical:
+                            self._clear_target_highlight(page)
+                            return {
+                                **os_meta,
+                                "dom_pointer_moved": True,
+                                "highlighted": highlighted,
+                                "clicked": False,
+                                "os_cursor_clicked": False,
+                                "click_failed": bool(click),
+                                "focus_verified": True,
+                                "foreground_hwnd": int(target_hwnd),
+                                "error": str(os_meta.get("error") or "Physical OS cursor did not reach target coordinates."),
+                                "interaction_mode": "physical_win32",
+                            }
+                        physical_fallback_reason = "os_cursor_move_failed"
+                else:
+                    physical_fallback_reason = "window_geometry_unavailable"
+                    if strict_physical:
                         return {
-                            **os_meta,
-                            "dom_pointer_moved": True,
-                            "highlighted": highlighted,
-                            "css_to": [round(tx, 1), round(ty, 1)],
-                            "label": str(label or "")[:64],
+                            "moved": False,
+                            "arrived": False,
+                            "os_cursor_moved": False,
+                            "os_cursor_arrived": False,
+                            "os_cursor_verified": False,
+                            "dom_pointer_moved": False,
+                            "clicked": False,
+                            "os_cursor_clicked": False,
+                            "click_failed": bool(click),
+                            "focus_verified": False,
+                            "error": "Browser window geometry unavailable for physical click verification.",
                             "interaction_mode": "physical_win32",
                         }
-            except Exception:
-                pass
+            except Exception as exc:
+                physical_fallback_reason = f"physical_error:{exc}"
+                if strict_physical:
+                    return {
+                        "moved": False,
+                        "arrived": False,
+                        "os_cursor_moved": False,
+                        "os_cursor_arrived": False,
+                        "os_cursor_verified": False,
+                        "dom_pointer_moved": False,
+                        "clicked": False,
+                        "os_cursor_clicked": False,
+                        "click_failed": bool(click),
+                        "focus_verified": False,
+                        "error": f"Physical browser interaction failed: {exc}",
+                        "interaction_mode": "physical_win32",
+                    }
 
         sx, sy = self._cursor_pos
         dist = ((tx - sx) ** 2 + (ty - sy) ** 2) ** 0.5
         steps = max(8, min(18, int(dist / 35.0) + 6))
         highlighted = self._inject_cursor_and_highlight(page, box=box, tx=tx, ty=ty, label=label)
-        moved = False
+        moved_ok = False
         try:
-            page.mouse.move(tx, ty, steps=steps)
-            moved = True
+            for idx in range(1, steps + 1):
+                if self._wait_if_paused_or_cancelled(c_ev, p_ev) == "cancelled":
+                    self._clear_target_highlight(page)
+                    return _cancelled_meta("browser_dom_pointer", step=idx)
+                t = idx / float(steps)
+                ease = 1.0 - (1.0 - t) * (1.0 - t)
+                ix = sx + (tx - sx) * ease
+                iy = sy + (ty - sy) * ease
+                page.mouse.move(ix, iy)
+            moved_ok = True
             self._cursor_pos = (tx, ty)
         except Exception:
-            moved = False
+            moved_ok = False
 
+        dom_displaced = bool(moved_ok and (abs(tx - sx) + abs(ty - sy) > 0.5))
+        dom_clicked = False
         if click:
+            if self._wait_if_paused_or_cancelled(c_ev, p_ev) == "cancelled":
+                self._clear_target_highlight(page)
+                return _cancelled_meta("browser_dom_pointer")
             time.sleep(0.05)
+            # Re-check cancel/pause immediately before dispatching DOM click.
+            if self._wait_if_paused_or_cancelled(c_ev, p_ev) == "cancelled":
+                self._clear_target_highlight(page)
+                return _cancelled_meta("browser_dom_pointer")
             try:
-                if moved:
+                if moved_ok:
                     page.mouse.click(tx, ty)
                 elif loc is not None:
                     loc.click(timeout=4000)
                 else:
                     page.mouse.click(tx, ty)
+                dom_clicked = True
             except Exception:
                 if loc is not None:
                     loc.click(timeout=4000)
+                    dom_clicked = True
                 else:
                     raise
             self._clear_target_highlight(page)
 
-        return {
-            "moved": moved,
+        result_meta: dict[str, Any] = {
+            "moved": dom_displaced,
+            "arrived": moved_ok,
             "os_cursor_moved": False,
-            "dom_pointer_moved": moved,
-            "steps": steps if moved else 0,
+            "os_cursor_arrived": False,
+            "os_cursor_verified": False,
+            "os_cursor_clicked": False,
+            "dom_pointer_moved": moved_ok,
+            "clicked": dom_clicked,
+            "steps": steps if moved_ok else 0,
+            "distance_moved_px": round(dist, 1) if dom_displaced else 0.0,
             "from": [round(sx, 1), round(sy, 1)],
             "to": [round(tx, 1), round(ty, 1)],
             "highlighted": highlighted,
             "label": str(label or "")[:64],
-            "interaction_mode": "browser_dom_pointer" if moved else "semantic_dom",
+            "interaction_mode": "browser_dom_pointer" if moved_ok else "semantic_dom",
         }
+        if physical_fallback_reason:
+            result_meta["physical_fallback"] = True
+            result_meta["fallback_reason"] = physical_fallback_reason
+        return result_meta
 
 
     def _search_and_select(self, params: dict[str, Any]) -> ToolResult:
         """
         Generalized DOM search & entity-preserving selection on websites/media platforms.
-        Routes to the single active backend session (agent-browser or Playwright) with zero split-session browser launches.
+        Routes through the single active persistent Playwright session with zero split-session browser launches.
         """
         query = str(params.get("query") or "").strip()
         if not query:
@@ -2596,11 +2861,19 @@ class BrowserControlTool:
             return ToolResult(success=False, error="No active browser page for media_control.")
         media_action = str(params.get("media_action") or "play").lower().strip()
         expected_channel = str(params.get("expected_channel") or "").strip()
+        cancel_ev, pause_ev = self._resolve_control_events()
+        strict_phys = str(params.get("interaction_mode") or "").lower().strip() == "physical"
 
         def _do() -> ToolResult:
             page = self._page
             if page is None or page.is_closed():
                 return ToolResult(success=False, error="No active browser page for media_control.")
+            if self._wait_if_paused_or_cancelled(cancel_ev, pause_ev) == "cancelled":
+                return ToolResult(
+                    success=False,
+                    error="Media control cancelled by user.",
+                    data={"aborted": "cancelled", "user_cancelled": True, "clicked": False, "os_cursor_clicked": False},
+                )
 
             # Single synchronous DOM check — NEVER call waiting Playwright locators here
             s1 = self._probe_media_js(page)
@@ -2631,7 +2904,22 @@ class BrowserControlTool:
                         }"""
                     )
                     if skip_xy:
-                        self._smooth_move_and_click(page, target_xy=(float(skip_xy[0]), float(skip_xy[1])), label="Skip Ad", click=True)
+                        skip_meta = self._smooth_move_and_click(
+                            page,
+                            target_xy=(float(skip_xy[0]), float(skip_xy[1])),
+                            label="Skip Ad",
+                            click=True,
+                            allow_physical_os=self._allow_physical_pointer(params),
+                            strict_physical=strict_phys,
+                            cancel_event=cancel_ev,
+                            pause_event=pause_ev,
+                        )
+                        if skip_meta.get("aborted") == "cancelled":
+                            return ToolResult(
+                                success=False,
+                                error="Media control cancelled by user.",
+                                data={"aborted": "cancelled", "user_cancelled": True, "cursor_action": skip_meta},
+                            )
                         time.sleep(0.25)
                         s1 = self._probe_media_js(page)
                 except Exception:
@@ -2688,18 +2976,45 @@ class BrowserControlTool:
                     }"""
                 )
                 clicked_btn = False
+                play_click_meta: dict[str, Any] = {}
                 if isinstance(play_target, dict) and "x" in play_target and "y" in play_target:
                     try:
-                        self._smooth_move_and_click(
+                        play_click_meta = self._smooth_move_and_click(
                             page,
                             target_xy=(float(play_target["x"]), float(play_target["y"])),
                             label="Play",
                             click=True,
                             allow_physical_os=self._allow_physical_pointer(params),
+                            strict_physical=strict_phys,
+                            cancel_event=cancel_ev,
+                            pause_event=pause_ev,
                         )
-                        clicked_btn = True
+                        if play_click_meta.get("aborted") == "cancelled":
+                            return ToolResult(
+                                success=False,
+                                error="Media control cancelled by user.",
+                                data={"aborted": "cancelled", "user_cancelled": True, "clicked": False, "os_cursor_clicked": False, "cursor_action": play_click_meta},
+                            )
+                        if play_click_meta.get("click_failed"):
+                            action_err = str(play_click_meta.get("error") or "Physical Play click failed.")
+                            if strict_phys:
+                                return ToolResult(
+                                    success=False,
+                                    error=action_err,
+                                    data={**s1, "click_failed": True, "clicked": False, "os_cursor_clicked": False, "cursor_action": play_click_meta},
+                                    verified=False,
+                                )
+                            clicked_btn = False
+                        else:
+                            clicked_btn = bool(play_click_meta.get("clicked", False))
                     except Exception:
                         clicked_btn = False
+                if self._wait_if_paused_or_cancelled(cancel_ev, pause_ev) == "cancelled":
+                    return ToolResult(
+                        success=False,
+                        error="Media control cancelled by user.",
+                        data={"aborted": "cancelled", "user_cancelled": True, "clicked": clicked_btn, "cursor_action": play_click_meta},
+                    )
                 res_play = page.evaluate(
                     """async (alreadyClicked) => {
                         const findMedia = () => {
@@ -2879,11 +3194,19 @@ class BrowserControlTool:
     def _click(self, params: dict[str, Any]) -> ToolResult:
         if self._page is None:
             return ToolResult(success=False, error="No active Playwright page. Call 'navigate' first.")
+        cancel_ev, pause_ev = self._resolve_control_events()
+        strict_phys = str(params.get("interaction_mode") or "").lower().strip() == "physical"
 
         def _do() -> ToolResult:
             page = self._page
             if page is None or page.is_closed():
                 return ToolResult(success=False, error="No active Playwright page. Call 'navigate' first.")
+            if self._wait_if_paused_or_cancelled(cancel_ev, pause_ev) == "cancelled":
+                return ToolResult(
+                    success=False,
+                    error="Click cancelled by user.",
+                    data={"aborted": "cancelled", "user_cancelled": True, "clicked": False, "os_cursor_clicked": False},
+                )
             raw_eid = self._normalize_ref_id(str(params.get("element_id") or params.get("ref") or ""))
             cur_url_pre = str(getattr(page, "url", "") or "")
             dead_on_url = self._dead_targets_by_url.get(cur_url_pre, set())
@@ -2954,7 +3277,45 @@ class BrowserControlTool:
                 label=target_lbl,
                 click=True,
                 allow_physical_os=self._allow_physical_pointer(params),
+                strict_physical=strict_phys,
+                cancel_event=cancel_ev,
+                pause_event=pause_ev,
             )
+            if cursor_meta.get("aborted") == "cancelled":
+                return ToolResult(
+                    success=False,
+                    error="Click cancelled by user.",
+                    data={
+                        "url": url_before,
+                        "aborted": "cancelled",
+                        "user_cancelled": True,
+                        "clicked": False,
+                        "os_cursor_clicked": False,
+                        "os_cursor_moved": bool(cursor_meta.get("os_cursor_moved")),
+                        "interaction_mode": cursor_meta.get("interaction_mode", "semantic_dom"),
+                        "cursor_action": cursor_meta,
+                    },
+                )
+            if cursor_meta.get("click_failed"):
+                err_clk = str(cursor_meta.get("error") or "Physical click injection failed.")
+                return ToolResult(
+                    success=False,
+                    error=err_clk,
+                    data={
+                        "url": url_before,
+                        "click_failed": True,
+                        "clicked": False,
+                        "os_cursor_clicked": False,
+                        "click_verified": False,
+                        "focus_verified": cursor_meta.get("focus_verified"),
+                        "foreground_hwnd": cursor_meta.get("foreground_hwnd", 0),
+                        "os_cursor_moved": bool(cursor_meta.get("os_cursor_moved")),
+                        "os_cursor_verified": bool(cursor_meta.get("os_cursor_verified")),
+                        "interaction_mode": cursor_meta.get("interaction_mode", "physical_win32"),
+                        "cursor_action": cursor_meta,
+                    },
+                    verified=False,
+                )
             try:
                 page.wait_for_load_state("domcontentloaded", timeout=2000)
             except Exception:
@@ -3078,7 +3439,12 @@ class BrowserControlTool:
                     "state_changed": state_changed,
                     "interaction_mode": cursor_meta.get("interaction_mode", "semantic_dom"),
                     "os_cursor_moved": bool(cursor_meta.get("os_cursor_moved")),
+                    "os_cursor_arrived": bool(cursor_meta.get("os_cursor_arrived", cursor_meta.get("arrived"))),
                     "os_cursor_verified": bool(cursor_meta.get("os_cursor_verified")),
+                    "os_cursor_clicked": bool(cursor_meta.get("os_cursor_clicked")),
+                    "click_verified": bool((not dead_click) and (not cursor_meta.get("click_failed")) and (state_changed or new_msgs)),
+                    "focus_verified": cursor_meta.get("focus_verified"),
+                    "foreground_hwnd": cursor_meta.get("foreground_hwnd", 0),
                     "dom_pointer_moved": bool(cursor_meta.get("dom_pointer_moved")),
                     "cursor_action": cursor_meta,
                     "target_ref": str(raw_eid or params.get("name") or ""),
@@ -3111,11 +3477,19 @@ class BrowserControlTool:
         if self._page is None:
             return ToolResult(success=False, error="No active Playwright page. Call 'navigate' first.")
         value = str(params.get("value") if params.get("value") is not None else "")
+        cancel_ev, pause_ev = self._resolve_control_events()
+        strict_phys = str(params.get("interaction_mode") or "").lower().strip() == "physical"
 
         def _do() -> ToolResult:
             page = self._page
             if page is None or page.is_closed():
                 return ToolResult(success=False, error="No active Playwright page. Call 'navigate' first.")
+            if self._wait_if_paused_or_cancelled(cancel_ev, pause_ev) == "cancelled":
+                return ToolResult(
+                    success=False,
+                    error="Fill cancelled by user.",
+                    data={"aborted": "cancelled", "user_cancelled": True, "clicked": False, "os_cursor_clicked": False},
+                )
             eff_params = dict(params)
             if not eff_params.get("element_id") and eff_params.get("ref"):
                 eff_params["element_id"] = eff_params["ref"]
@@ -3138,7 +3512,22 @@ class BrowserControlTool:
                 label=target_lbl,
                 click=True,
                 allow_physical_os=self._allow_physical_pointer(params),
+                strict_physical=strict_phys,
+                cancel_event=cancel_ev,
+                pause_event=pause_ev,
             )
+            if cursor_meta.get("aborted") == "cancelled":
+                return ToolResult(
+                    success=False,
+                    error="Fill cancelled by user.",
+                    data={"url": page.url, "aborted": "cancelled", "user_cancelled": True, "cursor_action": cursor_meta},
+                )
+            if cursor_meta.get("click_failed"):
+                return ToolResult(
+                    success=False,
+                    error=str(cursor_meta.get("error") or "Physical click failed while focusing input."),
+                    data={"url": page.url, "click_failed": True, "os_cursor_clicked": False, "cursor_action": cursor_meta},
+                )
             el_tag = loc.evaluate("el => el.tagName.toLowerCase()")
             if el_tag == "select":
                 sel_info, matched = self._smart_select_option(loc, value)
@@ -3253,11 +3642,18 @@ class BrowserControlTool:
         key = str(params.get("key") or "Enter")
         if self._page is None:
             return ToolResult(success=False, error="No active Playwright page.")
+        cancel_ev, pause_ev = self._resolve_control_events()
 
         def _do() -> ToolResult:
             page = self._page
             if page is None or page.is_closed():
                 return ToolResult(success=False, error="No active Playwright page.")
+            if self._wait_if_paused_or_cancelled(cancel_ev, pause_ev) == "cancelled":
+                return ToolResult(
+                    success=False,
+                    error="Key press cancelled by user.",
+                    data={"aborted": "cancelled", "user_cancelled": True},
+                )
             before_obs = self._collect_structured_observation(page)
             page.keyboard.press(key)
             time.sleep(0.30)
@@ -3300,8 +3696,12 @@ class BrowserControlTool:
             return ToolResult(success=False, error="Parameter 'value' is required for select_option.")
         if self._page is None:
             return ToolResult(success=False, error="No active Playwright page.")
+        cancel_ev, pause_ev = self._resolve_control_events()
+        strict_phys = str(params.get("interaction_mode") or "").lower().strip() == "physical"
 
         def _do() -> ToolResult:
+            if self._wait_if_paused_or_cancelled(cancel_ev, pause_ev) == "cancelled":
+                return ToolResult(success=False, error="Select option cancelled by user.", data={"aborted": "cancelled", "user_cancelled": True})
             loc, err, cands = self._resolve_locator_safe(self._page, params, consequential=False)
             if loc is None:
                 return ToolResult(success=False, error=err, data={"disambiguation_required": bool(cands), "candidates": cands})
@@ -3312,7 +3712,12 @@ class BrowserControlTool:
                 label=str(params.get("name") or "select"),
                 click=False,
                 allow_physical_os=self._allow_physical_pointer(params),
+                strict_physical=strict_phys,
+                cancel_event=cancel_ev,
+                pause_event=pause_ev,
             )
+            if cursor_meta.get("aborted") == "cancelled":
+                return ToolResult(success=False, error="Select option cancelled by user.", data={"aborted": "cancelled", "user_cancelled": True, "cursor_action": cursor_meta})
             sel_info, matched = self._smart_select_option(loc, value)
             obs = self._collect_structured_observation(self._page)
             self._last_obs = obs
@@ -3429,8 +3834,12 @@ class BrowserControlTool:
     def _hover(self, params: dict[str, Any]) -> ToolResult:
         if self._page is None:
             return ToolResult(success=False, error="No active Playwright page.")
+        cancel_ev, pause_ev = self._resolve_control_events()
+        strict_phys = str(params.get("interaction_mode") or "").lower().strip() == "physical"
 
         def _do() -> ToolResult:
+            if self._wait_if_paused_or_cancelled(cancel_ev, pause_ev) == "cancelled":
+                return ToolResult(success=False, error="Hover cancelled by user.", data={"aborted": "cancelled", "user_cancelled": True})
             loc, err, cands = self._resolve_locator_safe(self._page, params, consequential=False)
             if loc is None:
                 return ToolResult(success=False, error=err, data={"disambiguation_required": bool(cands), "candidates": cands})
@@ -3441,7 +3850,12 @@ class BrowserControlTool:
                 label=str(params.get("name") or params.get("element_id") or "hover"),
                 click=False,
                 allow_physical_os=self._allow_physical_pointer(params),
+                strict_physical=strict_phys,
+                cancel_event=cancel_ev,
+                pause_event=pause_ev,
             )
+            if cursor_meta.get("aborted") == "cancelled":
+                return ToolResult(success=False, error="Hover cancelled by user.", data={"aborted": "cancelled", "user_cancelled": True, "cursor_action": cursor_meta})
             loc.hover(timeout=3000)
             after_obs = self._collect_structured_observation(self._page)
             self._last_obs = after_obs
@@ -3454,10 +3868,12 @@ class BrowserControlTool:
                     "interactive_elements": after_obs["interactive_elements"],
                     "interaction_mode": cursor_meta.get("interaction_mode", "semantic_dom"),
                     "os_cursor_moved": bool(cursor_meta.get("os_cursor_moved")),
+                    "os_cursor_arrived": bool(cursor_meta.get("os_cursor_arrived", cursor_meta.get("arrived"))),
                     "dom_pointer_moved": bool(cursor_meta.get("dom_pointer_moved")),
+                    "focus_verified": cursor_meta.get("focus_verified"),
                     "cursor_action": cursor_meta,
                 },
-                verified=bool(cursor_meta.get("moved") or cursor_meta.get("dom_pointer_moved")),
+                verified=bool(cursor_meta.get("arrived") or cursor_meta.get("moved") or cursor_meta.get("dom_pointer_moved")),
             )
 
         try:
@@ -3472,14 +3888,19 @@ class BrowserControlTool:
             return ToolResult(success=False, error="Both source 'element_id' and destination 'target_ref' are required for drag.")
         if self._page is None:
             return ToolResult(success=False, error="No active Playwright page.")
+        cancel_ev, pause_ev = self._resolve_control_events()
 
         def _do() -> ToolResult:
+            if self._wait_if_paused_or_cancelled(cancel_ev, pause_ev) == "cancelled":
+                return ToolResult(success=False, error="Drag cancelled by user.", data={"aborted": "cancelled", "user_cancelled": True})
             src_loc, src_err, _ = self._resolve_locator_safe(self._page, {"element_id": src_ref}, consequential=False)
             dst_loc, dst_err, _ = self._resolve_locator_safe(self._page, {"element_id": dst_ref}, consequential=False)
             if src_loc is None:
                 return ToolResult(success=False, error=src_err or f"Source element {src_ref} not found")
             if dst_loc is None:
                 return ToolResult(success=False, error=dst_err or f"Target element {dst_ref} not found")
+            if self._wait_if_paused_or_cancelled(cancel_ev, pause_ev) == "cancelled":
+                return ToolResult(success=False, error="Drag cancelled by user.", data={"aborted": "cancelled", "user_cancelled": True})
             before_obs = self._last_obs or self._collect_structured_observation(self._page)
             src_loc.drag_to(dst_loc, timeout=5000)
             after_obs = self._collect_structured_observation(self._page)
@@ -4011,10 +4432,15 @@ class BrowserControlTool:
                 return res
 
 
+        cancel_ev, pause_ev = self._resolve_control_events()
+        strict_phys = str(params.get("interaction_mode") or "").lower().strip() == "physical"
+
         def _do_xy() -> ToolResult:
             page = self._page
             if page is None or page.is_closed():
                 return ToolResult(success=False, error="No active Playwright page.")
+            if self._wait_if_paused_or_cancelled(cancel_ev, pause_ev) == "cancelled":
+                return ToolResult(success=False, error="Browser SoM click cancelled by user.", data={"aborted": "cancelled", "user_cancelled": True, "clicked": False, "os_cursor_clicked": False})
             before_obs = self._collect_structured_observation(page)
             cx, cy = mark["center"]
             cursor_meta = self._smooth_move_and_click(
@@ -4022,7 +4448,24 @@ class BrowserControlTool:
                 target_xy=(float(cx), float(cy)),
                 label=str(mark.get("name") or mark.get("role") or f"SoM #{idx}"),
                 click=True,
+                allow_physical_os=self._allow_physical_pointer(params),
+                strict_physical=strict_phys,
+                cancel_event=cancel_ev,
+                pause_event=pause_ev,
             )
+            if cursor_meta.get("aborted") == "cancelled":
+                return ToolResult(
+                    success=False,
+                    error="Browser SoM click cancelled by user.",
+                    data={"som_index": idx, "aborted": "cancelled", "user_cancelled": True, "clicked": False, "os_cursor_clicked": False, "cursor_action": cursor_meta},
+                )
+            if cursor_meta.get("click_failed"):
+                return ToolResult(
+                    success=False,
+                    error=str(cursor_meta.get("error") or "Physical SoM click failed."),
+                    data={"som_index": idx, "click_failed": True, "clicked": False, "os_cursor_clicked": False, "focus_verified": cursor_meta.get("focus_verified"), "cursor_action": cursor_meta},
+                    verified=False,
+                )
             time.sleep(0.25)
             after_obs = self._collect_structured_observation(self._page or page)
             self._last_obs = after_obs
@@ -4040,7 +4483,12 @@ class BrowserControlTool:
                     "state_changed": state_changed,
                     "interaction_mode": cursor_meta.get("interaction_mode", "semantic_dom"),
                     "os_cursor_moved": bool(cursor_meta.get("os_cursor_moved")),
+                    "os_cursor_arrived": bool(cursor_meta.get("os_cursor_arrived", cursor_meta.get("arrived"))),
                     "os_cursor_verified": bool(cursor_meta.get("os_cursor_verified")),
+                    "os_cursor_clicked": bool(cursor_meta.get("os_cursor_clicked")),
+                    "click_verified": bool((not cursor_meta.get("click_failed")) and state_changed),
+                    "focus_verified": cursor_meta.get("focus_verified"),
+                    "foreground_hwnd": cursor_meta.get("foreground_hwnd", 0),
                     "dom_pointer_moved": bool(cursor_meta.get("dom_pointer_moved")),
                     "cursor_action": cursor_meta,
                     "added_lines": diff["added_lines"],

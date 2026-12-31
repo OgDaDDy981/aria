@@ -36,7 +36,7 @@ APP_CACHE_FILE = CACHE_DIR / "app_paths.json"
 
 
 class DesktopAutomationTool:
-    DESCRIPTION = "Windows 11 apps, UIA, OS settings (set_wallpaper, list_wallpapers, open_settings, list_bluetooth_devices, set_theme, volume)."
+    DESCRIPTION = "Windows 11 apps, UIA, settings, wallpapers, Bluetooth, theme, volume."
     CAPABILITIES = ["open_app", "close_app", "window_management", "os_settings", "wallpaper", "bluetooth_devices", "uia_controls", "som_visual_grounding", "keyboard_mouse_fallback"]
     SIDE_EFFECTS = "desktop_ui_and_process_control"
     VERIFICATION_CAPABILITIES = ["window_title_match", "process_active", "uia_tree_inspection", "som_visual_grounding"]
@@ -64,6 +64,8 @@ class DesktopAutomationTool:
         "set_wallpaper": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "safe_to_retry": True, "idempotent": True, "required_params": ["wallpaper"]},
         "list_wallpapers": {"read_only": True, "effect_category": SideEffectCategory.READ_ONLY, "safe_to_retry": True, "idempotent": True},
         "list_bluetooth_devices": {"read_only": True, "effect_category": SideEffectCategory.READ_ONLY, "safe_to_retry": True, "idempotent": True},
+        "open_bluetooth_pairing": {"read_only": False, "effect_category": SideEffectCategory.NAVIGATION, "safe_to_retry": True, "idempotent": True},
+        "verify_bluetooth_connection": {"read_only": True, "effect_category": SideEffectCategory.READ_ONLY, "safe_to_retry": True, "idempotent": True, "any_of_params": [["name", "content", "app_name"]]},
         "open_settings": {"read_only": False, "effect_category": SideEffectCategory.NAVIGATION, "safe_to_retry": True, "idempotent": True},
         "set_theme": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "safe_to_retry": True, "idempotent": True, "required_params": ["mode"]},
         "volume": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "safe_to_retry": False, "idempotent": False, "required_params": ["mode"]},
@@ -81,7 +83,7 @@ class DesktopAutomationTool:
                     "som_inspect", "som_click",
                     "type_text", "type_and_submit", "shortcut", "dismiss_dialog",
                     "capture_and_read", "whatsapp_message",
-                    "set_wallpaper", "list_wallpapers", "list_bluetooth_devices", "open_settings", "set_theme", "volume",
+                    "set_wallpaper", "list_wallpapers", "list_bluetooth_devices", "open_bluetooth_pairing", "verify_bluetooth_connection", "open_settings", "set_theme", "volume",
                 ],
                 "description": "Desktop/OS action.",
             },
@@ -220,6 +222,8 @@ class DesktopAutomationTool:
             "set_wallpaper": self._set_wallpaper,
             "list_wallpapers": self._list_wallpapers,
             "list_bluetooth_devices": self._list_bluetooth_devices,
+            "open_bluetooth_pairing": self._open_bluetooth_pairing,
+            "verify_bluetooth_connection": self._verify_bluetooth_connection,
             "open_settings": self._open_settings,
             "set_theme": self._set_theme,
             "volume": self._volume,
@@ -397,15 +401,22 @@ class DesktopAutomationTool:
             return ToolResult(success=False, error=str(res.get("error") or "Bluetooth query failed."), data=res)
         adapters = list(res.get("adapters") or [])
         devices = list(res.get("devices") or [])
+        connected = [d for d in devices if d.get("connected")]
+        disconnected = [d for d in devices if not d.get("connected")]
         lines = []
         if adapters:
             lines.append("Bluetooth adapter(s): " + ", ".join(f"{a['name']} ({a['status']})" for a in adapters))
         else:
             lines.append("Bluetooth adapter(s): none reported")
-        if devices:
-            lines.append("Paired/known devices: " + ", ".join(f"{d['name']} ({d['status']})" for d in devices))
+        if connected:
+            lines.append("Connected (paired) devices: " + ", ".join(f"{d['name']} (connected)" for d in connected))
         else:
-            lines.append("Paired/known devices: none")
+            lines.append("Connected (paired) devices: none")
+        if disconnected:
+            lines.append("Paired (disconnected) devices: " + ", ".join(f"{d['name']} ({d['status']})" for d in disconnected))
+        else:
+            lines.append("Paired (disconnected) devices: none")
+        lines.append("Nearby unpaired devices: not scanned automatically (use open_bluetooth_pairing / ms-settings:bluetooth -> Add device -> Bluetooth).")
         if res.get("note"):
             lines.append(f"Note: {res['note']}")
         return ToolResult(
@@ -413,7 +424,45 @@ class DesktopAutomationTool:
             output="\n".join(lines),
             data={**res, "evidence_level": "observed"},
             verified=True,
-            verification_summary=f"Found {len(devices)} known Bluetooth device(s) and {len(adapters)} adapter(s).",
+            verification_summary=f"Found {len(connected)} connected and {len(disconnected)} disconnected paired Bluetooth device(s), {len(adapters)} adapter(s).",
+        )
+
+    def _open_bluetooth_pairing(self, params: dict[str, Any]) -> ToolResult:
+        from tools.windows_system import open_bluetooth_pairing
+        res = open_bluetooth_pairing()
+        if not res.get("success"):
+            return ToolResult(success=False, error=str(res.get("error") or "Failed to open Bluetooth settings."), data=res)
+        return ToolResult(
+            success=True,
+            output=str(res.get("note") or "Opened Windows Bluetooth discovery & pairing settings (ms-settings:bluetooth)."),
+            data={**res, "evidence_level": "navigation_issued"},
+            verified=True,
+            verification_summary="Opened Windows Settings Bluetooth pairing UI (ms-settings:bluetooth); complete pairing there then run verify_bluetooth_connection.",
+        )
+
+    def _verify_bluetooth_connection(self, params: dict[str, Any]) -> ToolResult:
+        from tools.windows_system import verify_bluetooth_connection
+        dev_name = str(params.get("name") or params.get("content") or params.get("app_name") or "").strip()
+        res = verify_bluetooth_connection(dev_name)
+        if not res.get("success"):
+            return ToolResult(success=False, error=str(res.get("error") or "Bluetooth verification failed."), data=res)
+        state = str(res.get("connection_state") or "unknown")
+        is_conn = bool(res.get("connected"))
+        matches = list(res.get("matches") or [])
+        names_s = ", ".join(str(m.get("name") or "") for m in matches) or dev_name
+        if is_conn:
+            msg = f"Verified Bluetooth device '{names_s}' is paired AND connected."
+        elif res.get("paired"):
+            msg = f"Device '{names_s}' is paired in Windows, but currently disconnected (connection_state=paired_disconnected)."
+        else:
+            msg = f"Device '{dev_name}' is not paired in Windows yet. Use open_bluetooth_pairing to scan and pair."
+        return ToolResult(
+            success=is_conn,
+            output=msg,
+            error="" if is_conn else msg,
+            data={**res, "evidence_level": "observed"},
+            verified=is_conn,
+            verification_summary=f"Bluetooth '{dev_name}' state={state}.",
         )
 
     def _open_settings(self, params: dict[str, Any]) -> ToolResult:

@@ -590,15 +590,23 @@ def discover_appx_app(app_name: str) -> str | None:
 def list_bluetooth_devices() -> dict[str, Any]:
     """
     Read-only inspection of Windows Bluetooth radio and paired/known Bluetooth devices
-    via PowerShell `Get-PnpDevice -Class Bluetooth` (no radio mutations, bounded timeout).
-    Clearly notes that un-paired nearby devices require live Windows Settings discovery.
+    via PowerShell `Get-PnpDevice -Class Bluetooth` plus `DEVPKEY_Device_IsConnected`
+    (no radio mutations, bounded timeout).
+    Clearly distinguishes connected vs paired-disconnected devices from nearby unpaired
+    discoverable devices (which require Windows Settings discovery & user consent).
     """
     if os.name != "nt":
         return {"success": False, "error": "Bluetooth inspection is only supported on Windows."}
     try:
         ps_cmd = (
             "Get-PnpDevice -Class Bluetooth -ErrorAction SilentlyContinue | "
-            "Select-Object Status, FriendlyName, InstanceId | ConvertTo-Json -Compress"
+            "Select-Object Status, Present, FriendlyName, InstanceId | "
+            "ForEach-Object { "
+            "$conn = (Get-PnpDeviceProperty -InstanceId $_.InstanceId "
+            "-KeyName '{83DA6326-97A6-4088-9453-A1923F573B29} 15' -ErrorAction SilentlyContinue).Data; "
+            "[PSCustomObject]@{Status=$_.Status; Present=$_.Present; Connected=$conn; "
+            "FriendlyName=$_.FriendlyName; InstanceId=$_.InstanceId} } | "
+            "ConvertTo-Json -Compress"
         )
         proc = subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
@@ -606,7 +614,7 @@ def list_bluetooth_devices() -> dict[str, Any]:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=7.0,
+            timeout=10.0,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             shell=False,
         )
@@ -619,12 +627,24 @@ def list_bluetooth_devices() -> dict[str, Any]:
                 "success": True,
                 "adapters": [],
                 "devices": [],
-                "note": "No Bluetooth adapters or known devices reported by Windows PnP. Nearby unpaired devices require live discovery in Windows Settings -> Bluetooth & devices -> Add device.",
+                "paired_devices": [],
+                "connected_devices": [],
+                "nearby_unpaired_devices": [],
+                "live_scan_performed": False,
+                "pairing_uri": "ms-settings:bluetooth",
+                "count": 0,
+                "connected_count": 0,
+                "note": (
+                    "No Bluetooth adapters or paired devices reported by Windows PnP. "
+                    "Nearby unpaired devices require live discovery in Windows Settings "
+                    "(ms-settings:bluetooth -> Add device -> Bluetooth)."
+                ),
             }
         parsed = json.loads(raw_out)
         items = [parsed] if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
-        adapters: list[dict[str, str]] = []
-        devices: list[dict[str, str]] = []
+        adapters: list[dict[str, Any]] = []
+        devices: list[dict[str, Any]] = []
+        connected_devices: list[dict[str, Any]] = []
         infra_tokens = (
             "generic attribute profile",
             "generic attribute service",
@@ -644,30 +664,106 @@ def list_bluetooth_devices() -> dict[str, Any]:
                 continue
             name = str(it.get("FriendlyName") or "").strip()
             status = str(it.get("Status") or "Unknown").strip()
+            conn_raw = it.get("Connected")
+            connected: bool | None = conn_raw if isinstance(conn_raw, bool) else None
             if not name:
                 continue
             low_n = name.lower()
             if any(tok in low_n for tok in infra_tokens):
                 continue
-            if "adapter" in low_n or ("bluetooth" in low_n and ("realtek" in low_n or "intel" in low_n or "mediatek" in low_n or "qualcomm" in low_n or "broadcom" in low_n or "radio" in low_n)):
-                adapters.append({"name": name, "status": status})
+            if "adapter" in low_n or (
+                "bluetooth" in low_n
+                and any(v in low_n for v in ("realtek", "intel", "mediatek", "qualcomm", "broadcom", "radio"))
+            ):
+                adapters.append({"name": name, "status": status, "enabled": bool(status.lower() == "ok")})
                 continue
             if low_n in seen_names:
                 continue
             seen_names.add(low_n)
-            devices.append({"name": name, "status": status})
+            conn_state = (
+                "connected"
+                if connected is True
+                else ("paired_disconnected" if connected is False else "unknown")
+            )
+            entry = {
+                "name": name,
+                "status": status,
+                "paired": True,
+                "connected": bool(connected is True),
+                "connection_state": conn_state,
+            }
+            devices.append(entry)
+            if connected is True:
+                connected_devices.append(entry)
         return {
             "success": True,
             "adapters": adapters,
             "devices": devices,
+            "paired_devices": list(devices),
+            "connected_devices": connected_devices,
+            "nearby_unpaired_devices": [],
+            "live_scan_performed": False,
+            "pairing_uri": "ms-settings:bluetooth",
             "count": len(devices),
+            "connected_count": len(connected_devices),
             "note": (
-                "Lists paired/known Windows PnP Bluetooth devices and adapter status only; "
-                "new unpaired nearby devices are NOT exposed here — use Windows Settings "
-                "(ms-settings:bluetooth -> Add device -> Bluetooth) to scan for unpaired devices."
+                "Lists paired/known Windows PnP Bluetooth devices and real connection state only "
+                "(connected vs paired_disconnected). Nearby unpaired discoverable devices are NOT "
+                "scanned automatically here — open Windows Settings (ms-settings:bluetooth -> Add device -> Bluetooth) "
+                "to scan and pair, then call verify_bluetooth_connection to verify connection state."
             ),
         }
     except subprocess.TimeoutExpired:
-        return {"success": False, "error": "Bluetooth device query timed out after 7s."}
+        return {"success": False, "error": "Bluetooth device query timed out after 10s."}
     except Exception as exc:
         return {"success": False, "error": f"Bluetooth device query error: {exc}"}
+
+
+def open_bluetooth_pairing() -> dict[str, Any]:
+    """Open Windows Settings Bluetooth discovery & pairing page (user completes PIN/consent)."""
+    if os.name != "nt":
+        return {"success": False, "error": "Bluetooth pairing settings are only supported on Windows."}
+    uri = "ms-settings:bluetooth"
+    try:
+        os.startfile(uri)  # type: ignore[attr-defined]
+        return {
+            "success": True,
+            "uri": uri,
+            "note": (
+                "Opened Windows Settings -> Bluetooth & devices. Click 'Add device' -> 'Bluetooth' "
+                "to scan for nearby unpaired devices and complete pairing, then run verify_bluetooth_connection."
+            ),
+        }
+    except Exception as exc:
+        return {"success": False, "uri": uri, "error": f"Could not open Windows Bluetooth Settings: {exc}"}
+
+
+def verify_bluetooth_connection(device_name: str) -> dict[str, Any]:
+    """Re-query Windows PnP Bluetooth state to verify whether `device_name` is paired and connected."""
+    target = str(device_name or "").strip()
+    if not target:
+        return {"success": False, "error": "Device name is required for Bluetooth connection verification."}
+    res = list_bluetooth_devices()
+    if not res.get("success"):
+        return {**res, "paired": False, "connected": False, "device_name": target}
+    needle = target.lower()
+    matches = [
+        d for d in (res.get("devices") or [])
+        if needle in str(d.get("name") or "").lower()
+    ]
+    connected_matches = [d for d in matches if d.get("connected")]
+    return {
+        "success": True,
+        "device_name": target,
+        "found": bool(matches),
+        "paired": bool(matches),
+        "connected": bool(connected_matches),
+        "matches": matches,
+        "connection_state": (
+            "connected"
+            if connected_matches
+            else ("paired_disconnected" if matches else "not_paired")
+        ),
+        "adapters": res.get("adapters") or [],
+        "pairing_uri": "ms-settings:bluetooth",
+    }

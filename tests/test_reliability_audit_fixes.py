@@ -436,7 +436,7 @@ class TestLiveWin11BrowserSection8(unittest.TestCase):
             # 12. Recover from dead click (Dead Button has no DOM change)
             dead_el = next(e for e in elems if "dead button" in str(e.get("name") or "").lower())
             r_dead = bc.execute({"action": "click", "element_id": dead_el["id"], "_trusted_meta": t_interactive})
-            self.assertTrue(r_dead.success)
+            self.assertFalse(r_dead.success)
             self.assertTrue((r_dead.data or {}).get("dead_click"))
             dyn_el = next(e for e in elems if "delayed dynamic button" in str(e.get("name") or "").lower())
             r_recov = bc.execute({"action": "click", "element_id": dyn_el["id"], "_trusted_meta": t_interactive})
@@ -548,10 +548,14 @@ class TestLiveWin11DesktopSection8(unittest.TestCase):
             self.assertGreater(_dist(p0, p1), 20.0)
 
             # Physical click sequence: 7 + 5 = -> verify display contains "12"
-            for btn in (b_seven, b_plus, b_five, b_eq):
+            # Note: cursor is already positioned on 'Seven' from the hover immediately above,
+            # so zero-distance movement honestly reports os_cursor_moved=False while arrived/verified=True.
+            for idx, btn in enumerate((b_seven, b_plus, b_five, b_eq)):
                 r_c = da.execute({"action": "click_ref", "app_name": "calc", "control_id": btn["id"], "_trusted_meta": t_interactive})
                 self.assertTrue(r_c.success, r_c.error)
-                self.assertTrue((r_c.data or {}).get("os_cursor_moved"))
+                self.assertTrue((r_c.data or {}).get("os_cursor_verified"), f"Expected verified arrival on {btn['name']}: {r_c.data}")
+                if idx > 0:
+                    self.assertTrue((r_c.data or {}).get("os_cursor_moved"), f"Expected cursor movement to {btn['name']}: {r_c.data}")
             s_post = da.execute({"action": "inspect_controls", "app_name": "calc", "_trusted_meta": t_interactive})
             disp_texts = " ".join(str(e.get("name") or "") for e in (s_post.data or {}).get("elements") or [])
             self.assertIn("12", disp_texts, f"Expected Calculator display 12 in UIA tree: {disp_texts}")

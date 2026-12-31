@@ -140,8 +140,10 @@ class TestPeakEfficiencyMaster(unittest.TestCase):
 
             # GPU pressure yield + configurable idle timeout
             mgr._active_model_in_session = "qwen3.5:4b"
+            mgr._aria_loaded_models.add("qwen3.5:4b")
             with patch("memory.database.db.get_pref", side_effect=lambda k, d=None: True if k == "auto_gpu_yield" else (120 if k == "idle_unload_seconds" else d)):
-                with patch.object(mgr, "get_loaded_models", return_value=[{"name": "qwen3.5:4b"}]):
+                with patch.object(mgr, "is_online", return_value=True), \
+                     patch.object(mgr, "get_loaded_models", return_value=[{"name": "qwen3.5:4b"}]):
                     with patch.object(mgr, "unload_idle_models", return_value=["qwen3.5:4b"]) as mock_unload:
                         yielded = mgr.check_gpu_pressure_yield(metrics={"gpu": {"available": True, "vram_free_mb": 250, "vram_total_mb": 6144, "util_pct": 90}})
                         self.assertEqual(yielded, ["qwen3.5:4b"])

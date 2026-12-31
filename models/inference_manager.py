@@ -69,6 +69,17 @@ def _model_supports_thinking(name: str) -> bool:
         return True
     return bool(_THINKING_R1_RE.search(low))
 
+
+def _canonical_model_name(name: str) -> str:
+    """Normalize Ollama model tag for ownership matching (`llama3` == `llama3:latest`)."""
+    low = str(name or "").strip().lower()
+    if not low:
+        return ""
+    tail = low.rsplit("/", 1)[-1]
+    if ":" not in tail:
+        return f"{low}:latest"
+    return low
+
 # Process-global active inference tracker so secondary InferenceManager instances
 # (or tests) never reap/evict models mid-generation or right after another instance's turn.
 _GLOBAL_INFER_LOCK = threading.Lock()
@@ -488,20 +499,64 @@ class InferenceManager:
             on_abort=lambda: lifecycle_manager.stop_owned_ollama(timeout_s=1.5),
         )
 
-    def unload_idle_models(self) -> list[str]:
-        """Unload idle Ollama models to free VRAM/RAM unless an active inference lease is held."""
-        if (self._is_inferring or lifecycle_manager.has_active_lease("ollama")) and not lifecycle_manager.is_shutting_down:
-            return []
-        unloaded = OllamaClient.unload_all_models(self._base_url)
-        for name in unloaded:
-            logger.info(f"Unloaded model '{name}' from VRAM/RAM", "INFERENCE")
+    def _has_loaded_owned_model(self, loaded: Optional[list[dict[str, Any]]] = None) -> bool:
         with self._state_lock:
-            self._active_model_in_session = ""
-            self._session_ctx = None
+            owned = set(self._aria_loaded_models)
+        if not owned:
+            return False
+        items = loaded if loaded is not None else self.get_loaded_models()
+        return any(_canonical_model_name(str(m.get("name") or "")) in owned for m in items)
+
+    def _unload_owned_models(self, *, loaded: Optional[list[dict[str, Any]]] = None, exclude: str = "") -> list[str]:
+        """Unload ONLY resident Ollama models that ARIA itself loaded, preserving external apps' models."""
+        with self._state_lock:
+            owned = set(self._aria_loaded_models)
+        if not owned:
+            return []
+        if not self.is_online():
+            return []
+        items = loaded if loaded is not None else OllamaClient.get_loaded_models(self._base_url)
+        exclude_canon = _canonical_model_name(exclude) if exclude else ""
+        resident_owned: list[tuple[str, str]] = []
+        resident_canons: set[str] = set()
+        for m in items:
+            raw_name = str(m.get("name") or "").strip()
+            canon = _canonical_model_name(raw_name)
+            if not raw_name or not canon:
+                continue
+            resident_canons.add(canon)
+            if canon in owned and canon != exclude_canon:
+                resident_owned.append((raw_name, canon))
+
+        # Prune stale entries that are no longer resident on the server (unless excluded)
+        with self._state_lock:
+            self._aria_loaded_models = {
+                c for c in self._aria_loaded_models if c in resident_canons or (exclude_canon and c == exclude_canon)
+            }
+
+        unloaded: list[str] = []
+        unloaded_canons: set[str] = set()
+        for raw_name, canon in resident_owned:
+            if OllamaClient.unload_model(raw_name, self._base_url):
+                unloaded.append(raw_name)
+                unloaded_canons.add(canon)
+                logger.info(f"Unloaded ARIA-owned model '{raw_name}' from VRAM/RAM", "INFERENCE")
+        if unloaded_canons:
+            with self._state_lock:
+                self._aria_loaded_models.difference_update(unloaded_canons)
+                if _canonical_model_name(self._active_model_in_session) in unloaded_canons:
+                    self._active_model_in_session = ""
+                    self._session_ctx = None
         return unloaded
 
+    def unload_idle_models(self) -> list[str]:
+        """Unload idle ARIA-owned Ollama models to free VRAM/RAM; never touches externally loaded models."""
+        if (self._is_inferring or lifecycle_manager.has_active_lease("ollama")) and not lifecycle_manager.is_shutting_down:
+            return []
+        return self._unload_owned_models()
+
     def check_gpu_pressure_yield(self, metrics: Optional[dict[str, Any]] = None) -> list[str]:
-        """Unload idle Ollama model when external GPU apps exert real VRAM pressure, with global active-inference grace."""
+        """Unload idle ARIA-owned Ollama models when external GPU apps exert real VRAM pressure."""
         if (
             self._is_inferring
             or lifecycle_manager.has_active_lease("ollama")
@@ -524,7 +579,7 @@ class InferenceManager:
         if (other_active or recent_infer) and free_mb >= 350:
             return []
         loaded = self.get_loaded_models()
-        if not loaded:
+        if not self._has_loaded_owned_model(loaded):
             return []
         unloaded = self.unload_idle_models()
         if unloaded:
@@ -541,7 +596,7 @@ class InferenceManager:
         return float(cfg.get("idle_unload_seconds", 300))
 
     def _idle_reaper_loop(self) -> None:
-        """Low-overhead idle watchdog; unloads models on configurable idle timeout or heavy external GPU pressure."""
+        """Low-overhead idle watchdog; unloads only ARIA-owned models on idle timeout or GPU pressure."""
         while not self._stop_reaper.wait(timeout=30.0):
             try:
                 if (
@@ -561,8 +616,8 @@ class InferenceManager:
                     recent_global = (_GLOBAL_LAST_INFER_TS > 0.0) and ((time.time() - _GLOBAL_LAST_INFER_TS) < idle_limit)
                 if not other_active and not recent_global and (time.time() - self._last_inference_ts) >= idle_limit:
                     loaded = self.get_loaded_models()
-                    if loaded:
-                        self.unload_idle_models()
+                    if self._has_loaded_owned_model(loaded):
+                        self._unload_owned_models(loaded=loaded)
                     self._last_inference_ts = 0.0
             except Exception:
                 pass
@@ -586,28 +641,13 @@ class InferenceManager:
             except Exception:
                 pass
         try:
-            keep_running = bool(
-                getattr(lifecycle_manager, "keep_ollama_running", False)
-                or not getattr(lifecycle_manager, "stop_ollama_on_exit", True)
-            )
-            if keep_running:
-                with self._state_lock:
-                    owned_models = set(self._aria_loaded_models)
-                    if self._active_model_in_session:
-                        owned_models.add(self._active_model_in_session)
-                for m_name in owned_models:
-                    if m_name:
-                        OllamaClient.unload_model(m_name, self._base_url)
-                with self._state_lock:
-                    self._aria_loaded_models.clear()
-                    self._active_model_in_session = ""
-                    self._session_ctx = None
-            else:
-                OllamaClient.unload_all_models(self._base_url)
-                with self._state_lock:
-                    self._aria_loaded_models.clear()
-                    self._active_model_in_session = ""
-                    self._session_ctx = None
+            # Always unload ONLY ARIA-owned models on shutdown so externally loaded models
+            # serving other applications remain untouched even when stop_ollama_on_exit=True.
+            self._unload_owned_models()
+            with self._state_lock:
+                self._aria_loaded_models.clear()
+                self._active_model_in_session = ""
+                self._session_ctx = None
         except Exception:
             pass
         if self._reaper_thread.is_alive() and self._reaper_thread is not threading.current_thread():
@@ -706,20 +746,26 @@ class InferenceManager:
                 else:
                     target_model = self.select_runtime_model(cfg)
 
-                # Enforce single-model VRAM discipline: unload ALL other loaded models before swapping
+                # Enforce single-model VRAM discipline ONLY for ARIA-owned models;
+                # externally loaded models used by other applications are always preserved.
                 loaded = self.get_loaded_models()
-                swapped = False
-                for m in loaded:
-                    m_name = str(m.get("name") or "")
-                    if m_name and m_name != target_model:
-                        OllamaClient.unload_model(m_name, self._base_url)
+                pre_loaded_canon = {_canonical_model_name(str(m.get("name") or "")) for m in loaded if m.get("name")}
+                target_canon = _canonical_model_name(target_model)
+                swapped = bool(self._unload_owned_models(loaded=loaded, exclude=target_model))
+                with self._state_lock:
+                    if self._active_model_in_session and _canonical_model_name(self._active_model_in_session) != target_canon:
+                        self._active_model_in_session = ""
                         swapped = True
-                if self._active_model_in_session and self._active_model_in_session != target_model:
-                    OllamaClient.unload_model(self._active_model_in_session, self._base_url)
-                    swapped = True
                 if swapped:
                     self._session_ctx = None
                     self._last_prefix_hash = ""
+
+                # Record ownership only if ARIA itself initiates loading this model
+                # (externally pre-loaded models reused by ARIA stay unowned and untouched).
+                aria_initiated_load = target_canon not in pre_loaded_canon
+                if aria_initiated_load:
+                    with self._state_lock:
+                        self._aria_loaded_models.add(target_canon)
 
                 client = self._get_client(target_model)
                 global _GLOBAL_ACTIVE_INFER_COUNT, _GLOBAL_LAST_INFER_TS
@@ -751,16 +797,37 @@ class InferenceManager:
                                 f"Retrying inference on fallback '{fb_cand}' after '{target_model}' error: {str(resp.error)[:160]}",
                                 "INFERENCE",
                             )
-                            try:
-                                OllamaClient.unload_model(target_model, self._base_url)
-                            except Exception:
-                                pass
+                            if re.search(r"not\s+found|404", str(resp.error or ""), re.IGNORECASE) and aria_initiated_load:
+                                with self._state_lock:
+                                    self._aria_loaded_models.discard(target_canon)
+                            elif aria_initiated_load:
+                                try:
+                                    if OllamaClient.unload_model(target_model, self._base_url):
+                                        with self._state_lock:
+                                            self._aria_loaded_models.discard(target_canon)
+                                except Exception:
+                                    pass
+                            fb_canon = _canonical_model_name(fb_cand)
+                            if fb_canon not in pre_loaded_canon:
+                                with self._state_lock:
+                                    self._aria_loaded_models.add(fb_canon)
+                                aria_initiated_load = True
+                            else:
+                                aria_initiated_load = False
                             fb_cfg = dict(cfg)
                             if re.search(r"out\s+of\s+memory|\boom\b|cuda\s+error|allocate", str(resp.error or ""), re.IGNORECASE):
                                 fb_cfg.pop("num_gpu", None)
                             fb_client = self._get_client(fb_cand)
                             resp = fn(fb_client, fb_cfg)
                             target_model = fb_cand
+                            target_canon = fb_canon
+                    elif (
+                        not resp.success
+                        and aria_initiated_load
+                        and re.search(r"not\s+found|404", str(resp.error or ""), re.IGNORECASE)
+                    ):
+                        with self._state_lock:
+                            self._aria_loaded_models.discard(target_canon)
 
                     now_ts = time.time()
                     self._last_inference_ts = now_ts
@@ -769,7 +836,6 @@ class InferenceManager:
                     if resp.success:
                         with self._state_lock:
                             self._active_model_in_session = target_model
-                            self._aria_loaded_models.add(target_model)
                         if ctx_override is None and cfg.get("num_ctx"):
                             self.update_session_ctx(int(cfg["num_ctx"]))
                     self._record_metrics(resp, prefix_hash=prefix_hash)
@@ -1114,17 +1180,19 @@ class InferenceManager:
 
         with lifecycle_manager.dependency_lease("ollama", owner="mai_ui_grounding"):
             with self._inference_lock:
-                # Strict single-model 6 GB VRAM guard: unload active primary model before transient 2B call
+                # Strict single-model 6 GB VRAM guard: unload ONLY ARIA-owned models before transient 2B call
                 loaded = self.get_loaded_models()
-                for m in loaded:
-                    m_name = str(m.get("name") or "")
-                    if m_name and m_name != mai_model:
-                        OllamaClient.unload_model(m_name, self._base_url)
-                if self._active_model_in_session and self._active_model_in_session != mai_model:
-                    OllamaClient.unload_model(self._active_model_in_session, self._base_url)
-                    self._active_model_in_session = ""
-                    self._session_ctx = None
-                    self._last_prefix_hash = ""
+                pre_loaded_canon = {_canonical_model_name(str(m.get("name") or "")) for m in loaded if m.get("name")}
+                mai_canon = _canonical_model_name(mai_model)
+                mai_pre_loaded = mai_canon in pre_loaded_canon
+                self._unload_owned_models(loaded=loaded, exclude=mai_model)
+                with self._state_lock:
+                    if self._active_model_in_session and _canonical_model_name(self._active_model_in_session) != mai_canon:
+                        self._active_model_in_session = ""
+                        self._session_ctx = None
+                        self._last_prefix_hash = ""
+                    if not mai_pre_loaded:
+                        self._aria_loaded_models.add(mai_canon)
 
                 client = self._get_client(mai_model)
                 global _GLOBAL_ACTIVE_INFER_COUNT, _GLOBAL_LAST_INFER_TS
@@ -1138,7 +1206,7 @@ class InferenceManager:
                         system_prompt=system_prompt,
                         max_tokens=220,
                         num_ctx=2048,
-                        keep_alive=0,
+                        keep_alive=0 if not mai_pre_loaded else "5m",
                         cancel_event=cancel_event,
                         response_format="json",
                         temperature=0.0,
@@ -1149,17 +1217,22 @@ class InferenceManager:
                     with _GLOBAL_INFER_LOCK:
                         _GLOBAL_LAST_INFER_TS = now_ts
                     # Immediate eviction policy: do not mark MAI-UI-2B as session resident
-                    self._active_model_in_session = ""
+                    if not mai_pre_loaded:
+                        with self._state_lock:
+                            self._active_model_in_session = ""
                     self._record_metrics(resp, prefix_hash="")
                     return resp
                 finally:
                     self._is_inferring = False
                     with _GLOBAL_INFER_LOCK:
                         _GLOBAL_ACTIVE_INFER_COUNT = max(0, _GLOBAL_ACTIVE_INFER_COUNT - 1)
-                    try:
-                        OllamaClient.unload_model(mai_model, self._base_url)
-                    except Exception:
-                        pass
+                    if not mai_pre_loaded:
+                        try:
+                            if OllamaClient.unload_model(mai_model, self._base_url):
+                                with self._state_lock:
+                                    self._aria_loaded_models.discard(mai_canon)
+                        except Exception:
+                            pass
 
     def get_diagnostics(self) -> dict[str, Any]:
         eff_name, cfg, reason = self.get_profile_config()
@@ -1192,6 +1265,7 @@ class InferenceManager:
             "max_auto_ctx": cfg.get("max_auto_ctx", cfg["num_ctx"]),
             "is_inferring": self._is_inferring,
             "loaded_models": loaded,
+            "aria_owned_models": sorted(self._aria_loaded_models),
             "gpu_resident_pct": gpu_resident_pct,
             "vram_headroom": {
                 "available": bool(gpu.get("available")),

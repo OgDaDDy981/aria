@@ -106,10 +106,13 @@ def css_viewport_to_physical_screen(
     css_x: float,
     css_y: float,
     geom: dict[str, Any],
+    *,
+    hwnd: int = 0,
 ) -> tuple[int, int]:
     """
     Convert Chromium DOM/viewport CSS coordinates (`css_x`, `css_y`) to Win32 physical
-    screen pixels using window outer/inner chrome geometry and `devicePixelRatio`.
+    screen pixels using window outer/inner chrome geometry and real Win32 window DPI/rect
+    (handles Playwright emulating devicePixelRatio=1.0 on 125%/150% Windows 11 displays).
     """
     wx = float(geom.get("screenX") or 0.0)
     wy = float(geom.get("screenY") or 0.0)
@@ -123,6 +126,35 @@ def css_viewport_to_physical_screen(
 
     chrome_side = max(0.0, (ow - iw) / 2.0) if (ow > 0 and iw > 0) else 0.0
     chrome_top = max(0.0, (oh - ih) - chrome_side) if (oh > 0 and ih > 0) else 0.0
+
+    if os.name == "nt" and hwnd:
+        try:
+            _ensure_per_monitor_dpi_context()
+            u32 = ctypes.windll.user32
+            wr = wintypes.RECT()
+            if u32.GetWindowRect(wintypes.HWND(int(hwnd)), ctypes.byref(wr)):
+                win_phys_w = float(wr.right - wr.left)
+                win_phys_h = float(wr.bottom - wr.top)
+                dpi_scale = 0.0
+                try:
+                    dpi = int(u32.GetDpiForWindow(wintypes.HWND(int(hwnd))) or 0)
+                    if 48 <= dpi <= 576:
+                        dpi_scale = dpi / 96.0
+                except Exception:
+                    dpi_scale = 0.0
+                # Prefer actual Win32 physical-to-CSS ratio (catches Playwright dpr=1.0 override on scaled displays).
+                scale_x = (win_phys_w / ow) if (ow > 100.0 and win_phys_w > 100.0) else (dpi_scale or dpr)
+                scale_y = (win_phys_h / oh) if (oh > 100.0 and win_phys_h > 100.0) else scale_x
+                if not (0.5 <= scale_x <= 6.0):
+                    scale_x = dpi_scale or dpr
+                if not (0.5 <= scale_y <= 6.0):
+                    scale_y = scale_x
+                phys_x = int(round(float(wr.left) + (chrome_side + float(css_x)) * scale_x))
+                phys_y = int(round(float(wr.top) + (chrome_top + float(css_y)) * scale_y))
+                return clamp_to_virtual_screen(phys_x, phys_y)
+        except Exception:
+            pass
+
     css_screen_x = wx + chrome_side + float(css_x)
     css_screen_y = wy + chrome_top + float(css_y)
     phys_x = int(round(css_screen_x * dpr))
@@ -169,6 +201,66 @@ def set_os_cursor_pos(x: int, y: int) -> bool:
         return False
 
 
+def get_foreground_hwnd() -> int:
+    """Return the current foreground window handle (0 if unavailable or non-Windows)."""
+    if os.name != "nt":
+        return 0
+    try:
+        return int(ctypes.windll.user32.GetForegroundWindow() or 0)
+    except Exception:
+        return 0
+
+
+def verify_foreground_hwnd(hwnd: int) -> bool:
+    """Return True strictly when `hwnd` is non-zero and is currently the OS foreground window."""
+    if os.name != "nt" or not hwnd:
+        return False
+    return get_foreground_hwnd() == int(hwnd)
+
+
+def get_hwnd_process_name(hwnd: int) -> str:
+    """Best-effort lowercase executable basename owning `hwnd` (e.g. 'msedge.exe')."""
+    if os.name != "nt" or not hwnd:
+        return ""
+    try:
+        u32 = ctypes.windll.user32
+        k32 = ctypes.windll.kernel32
+        pid = wintypes.DWORD(0)
+        u32.GetWindowThreadProcessId(wintypes.HWND(int(hwnd)), ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        hproc = k32.OpenProcess(0x1000, False, int(pid.value))
+        if not hproc:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(512)
+            size = wintypes.DWORD(len(buf))
+            if k32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+                return os.path.basename(buf.value or "").lower()
+        finally:
+            k32.CloseHandle(hproc)
+    except Exception:
+        pass
+    return ""
+
+
+def _process_matches_hint(proc_name: str, process_hint: str) -> bool:
+    hint = str(process_hint or "").strip().lower()
+    if not hint:
+        return True
+    p = str(proc_name or "").strip().lower()
+    if not p:
+        return False
+    if hint in ("browser", "chromium"):
+        return p in ("msedge.exe", "chrome.exe", "chromium.exe", "brave.exe", "chrome-headless-shell.exe")
+    if hint in ("edge", "msedge"):
+        return p == "msedge.exe"
+    if hint == "chrome":
+        return p in ("chrome.exe", "chromium.exe")
+    return hint in p
+
+
 def move_os_cursor_smooth(
     tx: int,
     ty: int,
@@ -182,9 +274,11 @@ def move_os_cursor_smooth(
     """
     Smoothly glide the REAL Windows OS cursor along an eased trajectory, checking
     cancel/pause at every intermediate step and verifying `GetCursorPos()` arrival.
+    Reports movement (`moved` / `os_cursor_moved`) strictly from initial-vs-final
+    coordinate displacement, separate from arrival (`arrived` / `os_cursor_verified`).
     """
     if cancel_event and cancel_event.is_set():
-        return False, {"moved": False, "os_cursor_moved": False, "aborted": "cancelled"}
+        return False, {"moved": False, "arrived": False, "os_cursor_moved": False, "os_cursor_arrived": False, "os_cursor_verified": False, "aborted": "cancelled"}
 
     mock_pag = pyautogui_override
     if mock_pag is None:
@@ -197,9 +291,11 @@ def move_os_cursor_smooth(
     n_steps = max(8, min(24, int(steps or 14)))
 
     if mock_pag is not None:
+        start_pos: Optional[tuple[int, int]] = None
         try:
             pos = mock_pag.position()
-            sx, sy = int(pos[0]), int(pos[1])
+            start_pos = (int(pos[0]), int(pos[1]))
+            sx, sy = start_pos
         except Exception:
             sx, sy = target_x, target_y
         prev_pause = getattr(mock_pag, "PAUSE", 0.1)
@@ -208,10 +304,10 @@ def move_os_cursor_smooth(
             dt = dur / float(n_steps)
             for idx in range(1, n_steps + 1):
                 if cancel_event and cancel_event.is_set():
-                    return False, {"moved": False, "os_cursor_moved": False, "aborted": "cancelled", "step": idx}
+                    return False, {"moved": False, "arrived": False, "os_cursor_moved": False, "os_cursor_arrived": False, "os_cursor_verified": False, "aborted": "cancelled", "step": idx}
                 while pause_event and pause_event.is_set():
                     if cancel_event and cancel_event.is_set():
-                        return False, {"moved": False, "os_cursor_moved": False, "aborted": "cancelled", "step": idx}
+                        return False, {"moved": False, "arrived": False, "os_cursor_moved": False, "os_cursor_arrived": False, "os_cursor_verified": False, "aborted": "cancelled", "step": idx}
                     time.sleep(0.04)
                 t = idx / float(n_steps)
                 ease = 1.0 - (1.0 - t) * (1.0 - t)
@@ -224,14 +320,33 @@ def move_os_cursor_smooth(
                 mock_pag.PAUSE = prev_pause
             except Exception:
                 pass
-        return True, {
-            "moved": True,
-            "os_cursor_moved": True,
-            "os_cursor_verified": True,
+        end_pos: tuple[int, int] = (target_x, target_y)
+        try:
+            p_end = mock_pag.position()
+            if p_end is not None:
+                # Only treat position() as updated if mock moved away from initial or started at target
+                cand_end = (int(p_end[0]), int(p_end[1]))
+                if cand_end != start_pos or start_pos == (target_x, target_y):
+                    end_pos = cand_end
+        except Exception:
+            pass
+        dist_err = abs(end_pos[0] - target_x) + abs(end_pos[1] - target_y)
+        arrived = dist_err <= 8
+        disp_euclid = ((end_pos[0] - start_pos[0]) ** 2 + (end_pos[1] - start_pos[1]) ** 2) ** 0.5 if start_pos is not None else 0.0
+        moved_any = bool(start_pos is not None and (abs(end_pos[0] - start_pos[0]) + abs(end_pos[1] - start_pos[1])) > 0)
+        return arrived, {
+            "moved": moved_any,
+            "arrived": arrived,
+            "os_cursor_moved": moved_any,
+            "os_cursor_arrived": arrived,
+            "os_cursor_verified": arrived,
+            "distance_moved_px": round(disp_euclid, 1),
+            "target_error_px": dist_err,
             "steps": n_steps,
             "duration_ms": int(dur * 1000),
             "from": [sx, sy],
             "to": [target_x, target_y],
+            "verified_pos": [end_pos[0], end_pos[1]],
             "method": "mock_pyautogui",
         }
 
@@ -242,10 +357,10 @@ def move_os_cursor_smooth(
     dt = dur / float(n_steps)
     for idx in range(1, n_steps + 1):
         if cancel_event and cancel_event.is_set():
-            return False, {"moved": False, "os_cursor_moved": False, "aborted": "cancelled", "step": idx}
+            return False, {"moved": False, "arrived": False, "os_cursor_moved": False, "os_cursor_arrived": False, "os_cursor_verified": False, "aborted": "cancelled", "step": idx}
         while pause_event and pause_event.is_set():
             if cancel_event and cancel_event.is_set():
-                return False, {"moved": False, "os_cursor_moved": False, "aborted": "cancelled", "step": idx}
+                return False, {"moved": False, "arrived": False, "os_cursor_moved": False, "os_cursor_arrived": False, "os_cursor_verified": False, "aborted": "cancelled", "step": idx}
             time.sleep(0.04)
         t = idx / float(n_steps)
         ease = 1.0 - (1.0 - t) * (1.0 - t)
@@ -254,25 +369,36 @@ def move_os_cursor_smooth(
         set_os_cursor_pos(ix, iy)
         time.sleep(dt)
 
+    if cancel_event and cancel_event.is_set():
+        return False, {"moved": False, "arrived": False, "os_cursor_moved": False, "os_cursor_arrived": False, "os_cursor_verified": False, "aborted": "cancelled"}
+
     # Final exact snap and empirical GetCursorPos verification
     set_os_cursor_pos(target_x, target_y)
     end_pos = get_os_cursor_pos()
     if end_pos is None:
         return False, {
             "moved": False,
+            "arrived": False,
             "os_cursor_moved": False,
+            "os_cursor_arrived": False,
             "os_cursor_verified": False,
+            "distance_moved_px": 0.0,
             "from": [sx, sy],
             "to": [target_x, target_y],
             "error": "GetCursorPos unavailable",
         }
     dist_err = abs(end_pos[0] - target_x) + abs(end_pos[1] - target_y)
     arrived = dist_err <= 8
-    moved_any = (start_pos is None) or (abs(end_pos[0] - sx) + abs(end_pos[1] - sy) > 0) or arrived
+    moved_any = bool(start_pos is not None and (abs(end_pos[0] - start_pos[0]) + abs(end_pos[1] - start_pos[1])) > 0)
+    disp_euclid = ((end_pos[0] - start_pos[0]) ** 2 + (end_pos[1] - start_pos[1]) ** 2) ** 0.5 if start_pos is not None else 0.0
     return arrived, {
-        "moved": arrived,
-        "os_cursor_moved": bool(arrived and moved_any),
+        "moved": moved_any,
+        "arrived": arrived,
+        "os_cursor_moved": moved_any,
+        "os_cursor_arrived": arrived,
         "os_cursor_verified": arrived,
+        "distance_moved_px": round(disp_euclid, 1),
+        "target_error_px": dist_err,
         "steps": n_steps,
         "duration_ms": int(dur * 1000),
         "from": [sx, sy],
@@ -376,7 +502,7 @@ def wheel_os_cursor(delta_y: int) -> bool:
 
 
 def focus_window_by_title_substr(title_substr: str, *, process_hint: str = "") -> tuple[bool, int]:
-    """Find and bring a visible window whose title contains `title_substr` to foreground."""
+    """Find and bring a visible window whose title contains `title_substr` (and optional `process_hint`) to foreground."""
     if os.name != "nt" or not title_substr:
         return False, 0
     u32 = ctypes.windll.user32
@@ -394,8 +520,13 @@ def focus_window_by_title_substr(title_substr: str, *, process_hint: str = "") -
         buf = ctypes.create_unicode_buffer(ln + 1)
         u32.GetWindowTextW(hwnd, buf, ln + 1)
         title = (buf.value or "").lower()
-        if needle in title:
-            found_hwnds.append(int(hwnd))
+        if needle not in title:
+            return True
+        if process_hint:
+            pname = get_hwnd_process_name(int(hwnd))
+            if not _process_matches_hint(pname, process_hint):
+                return True
+        found_hwnds.append(int(hwnd))
         return True
 
     try:
@@ -427,6 +558,6 @@ def focus_window_by_title_substr(title_substr: str, *, process_hint: str = "") -
                 if attached2:
                     u32.AttachThreadInput(cur_tid, tgt_tid, False)
         time.sleep(0.08)
-        return int(u32.GetForegroundWindow() or 0) == hwnd, hwnd
+        return verify_foreground_hwnd(hwnd), hwnd
     except Exception:
         return False, hwnd

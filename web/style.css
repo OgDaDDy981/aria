@@ -1955,6 +1955,7 @@ input[type="search"]::-webkit-search-cancel-button {
 }
 .control-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); flex-shrink: 0; }
 .control-mode-tag { font-family: var(--font-mono); font-size: 10.5px; color: var(--accent); font-weight: 600; white-space: nowrap; }
+.control-mode-tag.is-physical { color: #f59e0b; padding: 1px 7px; border-radius: 99px; border: 1px solid rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.12); }
 .control-status-text { flex: 1; min-width: 0; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .control-status-actions { display: flex; gap: 5px; }
 .control-ghost-btn {

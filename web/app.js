@@ -1712,7 +1712,21 @@
             const dot = $("#control-status-dot");
             if (dot) dot.className = "control-dot";
             const mtag = $("#control-mode-tag");
-            if (mtag) mtag.textContent = evt.tool === "browser_control" ? "Isolated Cursor" : "Desktop UIA";
+            const ctrlMode = String(evt.control_mode || $("#set-control-mode")?.value || "isolated").toLowerCase();
+            if (mtag) {
+              const modeLabel = ctrlMode === "physical"
+                ? "Shared Physical Mouse"
+                : ctrlMode === "background"
+                  ? "Background (Headless)"
+                  : (evt.tool === "browser_control" ? "Isolated Virtual Cursor" : "Desktop UIA (Isolated)");
+              mtag.textContent = modeLabel;
+              mtag.classList.toggle("is-physical", ctrlMode === "physical");
+              mtag.title = ctrlMode === "physical"
+                ? "Moves the real Windows mouse pointer with HWND focus & click verification"
+                : ctrlMode === "background"
+                  ? "Runs headlessly without moving your real Windows mouse pointer"
+                  : "Uses ARIA's isolated virtual cursor (real Windows mouse pointer stays untouched)";
+            }
             const stxt = $("#control-status-text");
             if (stxt) stxt.textContent = tgtLbl ? `${actLbl} · ${tgtLbl}` : actLbl;
           }
@@ -1733,12 +1747,14 @@
         const ca = evt.cursor_action || {};
         if (ca.interaction_mode && $("#control-mode-tag")) {
           const modeMap = {
-            browser_dom_pointer: "Isolated Cursor",
+            browser_dom_pointer: "Isolated Virtual Cursor",
             semantic_dom: "Isolated DOM",
-            semantic_uia: "UIA Semantic",
-            physical_win32: "Shared Mouse",
+            semantic_uia: "UIA Semantic (Isolated)",
+            physical_win32: "Shared Physical Mouse",
           };
-          $("#control-mode-tag").textContent = modeMap[ca.interaction_mode] || ca.interaction_mode;
+          const mtagRes = $("#control-mode-tag");
+          mtagRes.textContent = modeMap[ca.interaction_mode] || ca.interaction_mode;
+          mtagRes.classList.toggle("is-physical", ca.interaction_mode === "physical_win32");
         }
         if (evt.perception_summary && $("#control-status-text") && !$("#control-status-bar")?.classList.contains("hidden")) {
           $("#control-status-text").textContent = evt.dead_click ? `No state change on ${evt.target_ref || "control"}` : String(evt.perception_summary).slice(0, 72);
@@ -3741,6 +3757,7 @@
         <div class="metric-box"><span>Memory &amp; Graphics</span><strong>${ramGb ? `${ramGb.toFixed(0)} GB RAM` : "Ready"}</strong><small>${esc(gpuLabel)}</small></div>
         ${engineHtml}
         <div class="metric-box"><span>Recommended Setup</span><strong>${esc(recModel)}</strong><small>Profile: ${esc((ob.recommended_profile || "balanced").replace(/^./, (c) => c.toUpperCase()))} · Private offline</small></div>
+        <div class="metric-box"><span>Browser &amp; Pointer Isolation</span><strong>Isolated by Default</strong><small>ARIA uses its own Playwright profile (no personal Chrome/Edge cookies or open tabs) and an <strong>Isolated Virtual Cursor</strong> that never moves your real mouse. Switch to <strong>Shared Physical Mouse</strong> or loopback-only CDP (<code>127.0.0.1:9222</code>) anytime in <em>Settings → Privacy &amp; Sandbox</em>.</small></div>
       `;
       const finBtn = $("#btn-onboard-finish");
       const laterBtn = $("#btn-onboard-later");

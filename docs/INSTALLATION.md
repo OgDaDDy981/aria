@@ -53,4 +53,4 @@ Windows SAPI neural/system TTS (`win32com.client` `SAPI.SpVoice`) and Windows mi
    ```cmd
    dist\ARIA\ARIA.exe --smoke-window
    ```
-3. To compile the end-user Windows installer (`installer\output\ARIA_Setup_v3.0.0.exe`), install Inno Setup 6 and run `installer\build_installer.bat` (or `"C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\ARIA_Setup.iss`).
+3. To compile the end-user Windows installer (`installer\output\ARIA_Setup_v7.1.0.exe`), install Inno Setup 6 and run `installer\build_installer.bat` (or `"C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\ARIA_Setup.iss`).
