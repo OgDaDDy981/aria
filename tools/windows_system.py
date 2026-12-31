@@ -585,3 +585,89 @@ def discover_appx_app(app_name: str) -> str | None:
     if best_name and best_score >= 55:
         return f"shell:AppsFolder\\{apps[best_name]}"
     return None
+
+
+def list_bluetooth_devices() -> dict[str, Any]:
+    """
+    Read-only inspection of Windows Bluetooth radio and paired/known Bluetooth devices
+    via PowerShell `Get-PnpDevice -Class Bluetooth` (no radio mutations, bounded timeout).
+    Clearly notes that un-paired nearby devices require live Windows Settings discovery.
+    """
+    if os.name != "nt":
+        return {"success": False, "error": "Bluetooth inspection is only supported on Windows."}
+    try:
+        ps_cmd = (
+            "Get-PnpDevice -Class Bluetooth -ErrorAction SilentlyContinue | "
+            "Select-Object Status, FriendlyName, InstanceId | ConvertTo-Json -Compress"
+        )
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=7.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            shell=False,
+        )
+        if proc.returncode != 0:
+            err_s = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:200]
+            return {"success": False, "error": f"Bluetooth device query failed: {err_s}"}
+        raw_out = (proc.stdout or "").strip()
+        if not raw_out:
+            return {
+                "success": True,
+                "adapters": [],
+                "devices": [],
+                "note": "No Bluetooth adapters or known devices reported by Windows PnP. Nearby unpaired devices require live discovery in Windows Settings -> Bluetooth & devices -> Add device.",
+            }
+        parsed = json.loads(raw_out)
+        items = [parsed] if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+        adapters: list[dict[str, str]] = []
+        devices: list[dict[str, str]] = []
+        infra_tokens = (
+            "generic attribute profile",
+            "generic attribute service",
+            "generic access profile",
+            "device identification service",
+            "device information service",
+            "microsoft bluetooth enumerator",
+            "microsoft bluetooth le enumerator",
+            "bluetooth device (rfcomm protocol tdi)",
+            "bluetooth device (personal area network)",
+            "service discovery service",
+            "avrcp transport",
+        )
+        seen_names: set[str] = set()
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            name = str(it.get("FriendlyName") or "").strip()
+            status = str(it.get("Status") or "Unknown").strip()
+            if not name:
+                continue
+            low_n = name.lower()
+            if any(tok in low_n for tok in infra_tokens):
+                continue
+            if "adapter" in low_n or ("bluetooth" in low_n and ("realtek" in low_n or "intel" in low_n or "mediatek" in low_n or "qualcomm" in low_n or "broadcom" in low_n or "radio" in low_n)):
+                adapters.append({"name": name, "status": status})
+                continue
+            if low_n in seen_names:
+                continue
+            seen_names.add(low_n)
+            devices.append({"name": name, "status": status})
+        return {
+            "success": True,
+            "adapters": adapters,
+            "devices": devices,
+            "count": len(devices),
+            "note": (
+                "Lists paired/known Windows PnP Bluetooth devices and adapter status only; "
+                "new unpaired nearby devices are NOT exposed here — use Windows Settings "
+                "(ms-settings:bluetooth -> Add device -> Bluetooth) to scan for unpaired devices."
+            ),
+        }
+    except subprocess.TimeoutExpired:
+        return {"success": False, "error": "Bluetooth device query timed out after 7s."}
+    except Exception as exc:
+        return {"success": False, "error": f"Bluetooth device query error: {exc}"}

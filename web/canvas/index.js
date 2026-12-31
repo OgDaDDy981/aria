@@ -214,7 +214,7 @@
         : (isWebCtx && srcDom ? `<span class="img-src-label">${esc(srcDom)}</span>` : "");
       return `<figure class="img-tile${isWebCtx ? " web-img-tile" : ""}">` +
         `<button type="button" class="img-zoom-btn" data-src="${esc(src)}" data-cap="${esc(cap)}" data-url="${esc(srcUrl)}" data-domain="${esc(srcDom)}" data-title="${esc(im.source_title || "")}" aria-label="View larger: ${esc(cap || im.name || "Image")}">` +
-        `<img src="${esc(src)}" alt="${esc(im.name || cap || "Image")}" class="${fitCls}" loading="lazy" decoding="async"${imgAttrs}/>` +
+        `<img src="${esc(src)}" alt="${esc(im.name || cap || "Image")}" class="${fitCls}" loading="${isWebCtx ? "lazy" : "eager"}" decoding="async"${imgAttrs}/>` +
         `</button>` +
         `${(capHtml || srcHtml) ? `<figcaption>${capHtml}${srcHtml}</figcaption>` : ""}` +
         `</figure>`;

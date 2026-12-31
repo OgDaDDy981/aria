@@ -1357,6 +1357,7 @@ class AriaDatabase:
             sql = """
                 SELECT c.*,
                     (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count,
+                    (SELECT COUNT(*) FROM tasks t WHERE t.conversation_id = c.id) AS task_count,
                     (SELECT content FROM messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) AS last_message,
                     (SELECT status FROM tasks t WHERE t.conversation_id = c.id ORDER BY t.created_at DESC LIMIT 1) AS latest_task_status,
                     (SELECT id FROM tasks t WHERE t.conversation_id = c.id ORDER BY t.created_at DESC LIMIT 1) AS latest_task_id,
@@ -1383,8 +1384,76 @@ class AriaDatabase:
             for r in rows:
                 d = self._row_to_conv(r)
                 d["is_running"] = bool(d.get("active_task_id")) or d.get("status") in _ACTIVE_DB_STATES
+                d["has_draft"] = bool(str(d.get("draft_text") or "").strip())
+                d["is_empty_reusable"] = (
+                    int(d.get("message_count") or 0) == 0
+                    and int(d.get("task_count") or 0) == 0
+                    and not d["is_running"]
+                    and not d["has_draft"]
+                    and not d.get("pinned")
+                    and not d.get("archived")
+                    and not bool(d.get("manual_title"))
+                    and str(d.get("title") or "").strip().lower() in ("", "new chat")
+                )
                 out.append(d)
             return out
+
+    def find_reusable_empty_conversation(self, project_id: str = "") -> dict[str, Any] | None:
+        """Return the most recent unused, draftless 'New Chat' conversation for reuse."""
+        pid = str(project_id or "").strip()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT c.*
+                FROM conversations c
+                WHERE COALESCE(c.archived, 0) = 0
+                  AND COALESCE(c.pinned, 0) = 0
+                  AND COALESCE(c.manual_title, 0) = 0
+                  AND COALESCE(c.project_id, '') = ?
+                  AND COALESCE(c.active_task_id, '') = ''
+                  AND COALESCE(TRIM(c.draft_text), '') = ''
+                  AND LOWER(TRIM(COALESCE(c.title, ''))) IN ('', 'new chat')
+                  AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id)
+                  AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.conversation_id = c.id)
+                ORDER BY c.last_activity_at DESC
+                LIMIT 1
+                """,
+                (pid,),
+            ).fetchone()
+            return self._row_to_conv(row) if row else None
+
+    def cleanup_empty_conversations(self, keep_conv_id: str = "", keep_one: bool = True) -> dict[str, Any]:
+        """Remove redundant empty, unpinned, unarchived, draftless 'New Chat' conversations safely."""
+        keep_id = str(keep_conv_id or "").strip()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT c.id, c.last_activity_at
+                FROM conversations c
+                WHERE COALESCE(c.archived, 0) = 0
+                  AND COALESCE(c.pinned, 0) = 0
+                  AND COALESCE(c.manual_title, 0) = 0
+                  AND COALESCE(c.active_task_id, '') = ''
+                  AND COALESCE(TRIM(c.draft_text), '') = ''
+                  AND LOWER(TRIM(COALESCE(c.title, ''))) IN ('', 'new chat')
+                  AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id)
+                  AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.conversation_id = c.id)
+                ORDER BY c.last_activity_at DESC
+                """
+            ).fetchall()
+            empty_ids = [str(r["id"]) for r in rows]
+            if not empty_ids:
+                return {"removed_count": 0, "removed_ids": [], "kept_id": ""}
+            kept_id = ""
+            if keep_id and keep_id in empty_ids:
+                kept_id = keep_id
+            elif keep_one:
+                kept_id = empty_ids[0]
+            remove_ids = [cid for cid in empty_ids if cid != kept_id]
+            if remove_ids:
+                placeholders = ",".join("?" for _ in remove_ids)
+                conn.execute(f"DELETE FROM conversations WHERE id IN ({placeholders})", remove_ids)
+            return {"removed_count": len(remove_ids), "removed_ids": remove_ids, "kept_id": kept_id}
 
     def branch_conversation(self, source_conv_id: str, before_message_id: int) -> dict[str, Any] | None:
         """Create a non-destructive branched conversation preserving original history intact."""

@@ -84,16 +84,16 @@
     });
     const styleEl = document.createElementNS("http://www.w3.org/2000/svg", "style");
     styleEl.textContent =
-      `svg{background:${v("--bg-surface", "#141614")};font-family:Inter,system-ui,sans-serif;}` +
-      `.chart-grid,.diag-grid{stroke:${v("--chart-grid", "rgba(255,255,255,0.08)")};stroke-width:1;}` +
-      `.chart-axis,.diag-axis{stroke:${v("--border-strong", "#4a4e48")};stroke-width:1.4;}` +
-      `.chart-zero-axis{stroke:${v("--text-secondary", "#9b978d")};stroke-width:1.1;stroke-dasharray:4 3;}` +
-      `.chart-tick{fill:${v("--text-secondary", "#9b978d")};font-size:11px;font-family:monospace;}` +
-      `.diag-box,.diag-node-circle{fill:${v("--bg-inset", "#1b1e1b")};stroke:${v("--border-strong", "#4a4e48")};stroke-width:1.6;}` +
-      `.diag-node-circle.root{stroke:${v("--sage", "#7e9a81")};stroke-width:2;}` +
-      `.diag-node-circle.active{stroke:${v("--accent", "#c8aa76")};fill:${v("--accent-soft", "rgba(200,170,118,0.16)")};stroke-width:2.3;}` +
-      `.diag-node-text{fill:${v("--text-primary", "#e9e5db")};font-size:13px;font-weight:600;font-family:monospace;}` +
-      `.diag-edge{stroke:${v("--text-secondary", "#9b978d")};stroke-width:1.7;}`;
+      `svg{background:${v("--bg-surface", "#151412")};font-family:"Segoe UI Variable Text",system-ui,sans-serif;}` +
+      `.chart-grid,.diag-grid{stroke:${v("--chart-grid", "rgba(240,234,224,0.08)")};stroke-width:1;}` +
+      `.chart-axis,.diag-axis{stroke:${v("--border-strong", "#454039")};stroke-width:1.4;}` +
+      `.chart-zero-axis{stroke:${v("--text-secondary", "#a7a095")};stroke-width:1.1;stroke-dasharray:4 3;}` +
+      `.chart-tick{fill:${v("--text-secondary", "#a7a095")};font-size:11px;font-family:monospace;}` +
+      `.diag-box,.diag-node-circle{fill:${v("--bg-inset", "#1d1b18")};stroke:${v("--border-strong", "#454039")};stroke-width:1.6;}` +
+      `.diag-node-circle.root{stroke:${v("--sage", "#86a873")};stroke-width:2;}` +
+      `.diag-node-circle.active{stroke:${v("--accent", "#e07a47")};fill:${v("--accent-soft", "rgba(224,122,71,0.14)")};stroke-width:2.3;}` +
+      `.diag-node-text{fill:${v("--text-primary", "#f0eae0")};font-size:13px;font-weight:600;font-family:monospace;}` +
+      `.diag-edge{stroke:${v("--text-secondary", "#a7a095")};stroke-width:1.7;}`;
     clone.insertBefore(styleEl, clone.firstChild);
     const xml = new XMLSerializer().serializeToString(clone);
     const svgBlob = new Blob([xml], { type: "image/svg+xml;charset=utf-8" });
@@ -116,7 +116,7 @@
       c.width = Math.round(vbW * scale);
       c.height = Math.round(vbH * scale);
       const ctx = c.getContext("2d");
-      ctx.fillStyle = v("--bg-surface", "#141614");
+      ctx.fillStyle = v("--bg-surface", "#151412");
       ctx.fillRect(0, 0, c.width, c.height);
       ctx.drawImage(img, 0, 0, c.width, c.height);
       c.toBlob((png) => {
@@ -462,7 +462,7 @@
     if (Math.abs(D) <= 1e-9) { rS = `x = ${fmtN(xv)} (double)`; roots.push(xv); }
     else if (D > 0) { const sD = Math.sqrt(D), r1 = (-b - sD) / (2 * a), r2 = (-b + sD) / (2 * a); roots.push(Math.min(r1, r2), Math.max(r1, r2)); rS = `x = ${fmtN(roots[0])}, ${fmtN(roots[1])}`; }
     let markers = xv >= xMin && xv <= xMax ? `<line x1="${toX(xv).toFixed(1)}" y1="${oyT}" x2="${toX(xv).toFixed(1)}" y2="${oyT + gh}" stroke="var(--sage)" stroke-dasharray="4 3"/>` + dot(toX(xv).toFixed(1), toY(yv).toFixed(1), "fe-vertex-dot", "var(--sage)", 4.5) : "";
-    roots.forEach((r) => { if (r >= xMin && r <= xMax) markers += dot(toX(r).toFixed(1), toY(0).toFixed(1), "fe-root-dot", "var(--series-3, #6DA6B8)", 3.8); });
+    roots.forEach((r) => { if (r >= xMin && r <= xMax) markers += dot(toX(r).toFixed(1), toY(0).toFixed(1), "fe-root-dot", "var(--series-3, #D4A94A)", 3.8); });
     return {
       eq: `y = ${eq || "0"}`,
       html: mBox("Vertex", "fe-t-vertex", `(${fmtN(xv)}, ${fmtN(yv)})`) + mBox("Axis of Symmetry", "fe-t-axis", `x = ${fmtN(xv)}`) + mBox("Opening", "fe-t-open", a > 0 ? "Upwards (a > 0)" : "Downwards (a < 0)") + mBox("Discriminant", "fe-t-disc", fmtN(D)) + mBox("Real Roots", "fe-t-roots", rS) + mBox("Y-Intercept", "fe-t-yint", `(0, ${fmtN(c)})`),
@@ -481,7 +481,7 @@
     const ctrls = cfg.params.map((p, i) => fld(`${esc(p.label)}${p.unit ? ` (${esc(p.unit)})` : ""}: <strong class="fe-pval" data-p="${esc(p.id)}">${fmtN(vals[p.id])}</strong>${p.unit ? ` <small>${esc(p.unit)}</small>` : ""}`, `<div class="fe-param-inputs">${rngIn(`fe-rng${legacyMode ? " w-s" + (i + 1) : ""}`, vals[p.id], p.min, p.max, p.step, `data-param="${esc(p.id)}"`)}${numIn("fe-num", vals[p.id], p.min, p.max, p.step, `data-param="${esc(p.id)}"`)}</div>`)).join("");
     const constChips = Object.entries(cfg.constants || {}).map(([k, info]) => `<span class="chip fe-const-chip">${esc(k)} = ${fmtN(info.value)}${info.unit ? ` ${esc(info.unit)}` : ""}</span>`).join("");
     const assumpHtml = (cfg.assumptions || []).length ? `<div class="fe-assumptions">${cfg.assumptions.map((a) => `<span>• ${esc(a)}</span>`).join(" ")}</div>` : "";
-    const cols = ["var(--accent)", "var(--sage)", "var(--series-3, #6DA6B8)", "var(--series-4, #D98A6C)"];
+    const cols = ["var(--accent)", "var(--sage)", "var(--series-3, #D4A94A)", "var(--series-4, #C46E85)"];
     const legendHtml = fns.length > 1 ? `<div class="chart-legend fe-legend">${fns.map((f, si) => `<span class="legend-item"><i style="background:${cols[si % cols.length]}"></i>${esc(f.label)}</span>`).join("")}</div>` : "";
     root.innerHTML = `<div class="widget-controls fe-controls">${ctrls}</div>${constChips ? `<div class="fe-constants" style="display:flex;flex-wrap:wrap;gap:6px;margin:6px 0">${constChips}</div>` : ""}${legendHtml}<div class="fe-svg-wrap"><svg class="aria-svg-chart fe-svg${legacyMode ? " wave-svg" : ""}" viewBox="0 0 640 256"></svg><div class="fe-hover-readout"></div></div><div class="fe-foot"><div class="widget-formula fe-eq"></div><button type="button" class="tiny-btn fe-reset-btn">Reset</button></div><div class="fe-telemetry"></div>${assumpHtml}`;
 
@@ -675,7 +675,7 @@
         sP.push(`${i === 0 ? "M" : "L"}${px},${toY(evalP(s.waveform, u, s.harmonics, s.amplitude)).toFixed(1)}`);
       }
       const piT = () => `<text x="${ox + 2}" y="236" class="chart-tick">-π</text><text x="${toX(0) - 4}" y="236" class="chart-tick">0</text><text x="${ox + gw - 14}" y="236" class="chart-tick">+π</text>`;
-      qEl(root, ".fourier-svg").innerHTML = svgAxesGrid(ox, oyT, gw, gh, xMin, xMax, -3, 3, toX, toY, piT) + (s.showTarget ? pth(tP, "var(--sage)", 1.8, ' stroke-dasharray="5 3" opacity=".9"') : "") + (s.showFundamental ? pth(fP, "var(--series-3, #6DA6B8)", 1.6, ' opacity=".8"') : "") + pth(sP, "var(--accent)", 2.5);
+      qEl(root, ".fourier-svg").innerHTML = svgAxesGrid(ox, oyT, gw, gh, xMin, xMax, -3, 3, toX, toY, piT) + (s.showTarget ? pth(tP, "var(--sage)", 1.8, ' stroke-dasharray="5 3" opacity=".9"') : "") + (s.showFundamental ? pth(fP, "var(--series-3, #D4A94A)", 1.6, ' opacity=".8"') : "") + pth(sP, "var(--accent)", 2.5);
       qEl(root, ".fe-eq").textContent = s.waveform === "sawtooth"
         ? `S_${s.harmonics}(x) = (2A/π) ∑ (-1)^(k-1) sin(k·${s.frequency.toFixed(1)}x)/k`
         : s.waveform === "triangle"

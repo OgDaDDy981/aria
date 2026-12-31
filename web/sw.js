@@ -1,5 +1,5 @@
 // ARIA Minimal PWA Service Worker — network-first shell cache, never buffers /api/* or one-scan /pair links
-const SHELL_CACHE = "aria-shell-v6";
+const SHELL_CACHE = "aria-shell-v9";
 const SHELL_URLS = [
   "/",
   "/index.html",

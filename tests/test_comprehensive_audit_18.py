@@ -632,7 +632,9 @@ class TestComprehensiveAudit18(unittest.TestCase):
                 page.wait_for_selector("#modal-preview", state="hidden")
                 page.fill("#artifact-search", "")
 
-                # Test Sidebar Conversation Switching (zero cross-contamination)
+                # Test Sidebar Conversation Switching (return to Command first since left rail auto-tucks on Artifacts)
+                page.click(".nav-tab[data-view='command']")
+                page.wait_for_selector("#view-command.active")
                 page.locator("#tasks-history-list .open-conv", has_text="15 * 10 + 5").first.click()
                 page.wait_for_selector("#view-command.active")
                 page.wait_for_timeout(200)

@@ -140,6 +140,7 @@ class _ExecutionContext:
     web_search_images: bool = True
     web_sources: list[dict[str, Any]] = field(default_factory=list)
     web_search_status: dict[str, Any] = field(default_factory=dict)
+    is_subgoal: bool = False
 
 
 def _friendly_error_summary(raw_error: str, doc_type: str = "document") -> str:

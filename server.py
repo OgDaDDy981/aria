@@ -1218,6 +1218,7 @@ def api_status():
         "active_task": active_task.to_dict() if active_task else None,
         "ollama_online": inf["online"],
         "current_model": inf["configured_model"],
+        "effective_model": inf.get("effective_model", inf["configured_model"]),
         "models": [m["name"] for m in installed] or [inf["configured_model"]],
         "models_detailed": installed,
         "profile": inf["configured_profile"],
@@ -1335,11 +1336,66 @@ def api_conversations():
         })
 
     data = _json_body()
-    title = str(data.get("title") or "New Chat").strip()
+    title = str(data.get("title") or "New Chat").strip() or "New Chat"
     project_id = str(data.get("project_id") or "").strip()
-    conv = db.create_conversation(title=title, project_id=project_id)
+    force_new = bool(data.get("force_new", False))
+    reused = False
+    conv = None
+    if not force_new and title.lower() in ("", "new chat"):
+        conv = db.find_reusable_empty_conversation(project_id=project_id)
+        if conv:
+            reused = True
+    if not conv:
+        conv = db.create_conversation(title=title, project_id=project_id)
     db.set_pref("active_conversation_id", conv["id"])
-    return jsonify({"success": True, "conversation": conv})
+    return jsonify({"success": True, "conversation": conv, "reused": reused})
+
+
+@app.route("/api/conversations/cleanup_empty", methods=["POST"])
+def api_conversations_cleanup_empty():
+    data = _json_body()
+    keep_conv_id = str(data.get("keep_conv_id") or db.get_pref("active_conversation_id", "") or "").strip()
+    keep_one = bool(data.get("keep_one", True))
+    res = db.cleanup_empty_conversations(keep_conv_id=keep_conv_id, keep_one=keep_one)
+    cur_active = db.get_pref("active_conversation_id", "")
+    if cur_active in res.get("removed_ids", []):
+        fallback_id = res.get("kept_id") or ""
+        if not fallback_id:
+            remaining = db.list_conversations(limit=1)
+            fallback_id = remaining[0]["id"] if remaining else ""
+        db.set_pref("active_conversation_id", fallback_id)
+        cur_active = fallback_id
+    return jsonify({"success": True, **res, "active_conversation_id": cur_active})
+
+
+@app.route("/api/conversations/<conv_id>/export", methods=["GET"])
+def api_conversation_export(conv_id: str):
+    conv = db.get_conversation(conv_id)
+    if not conv:
+        return jsonify({"success": False, "error": "Conversation not found"}), 404
+    fmt = str(request.args.get("format") or "md").strip().lower()
+    raw_title = str(conv.get("title") or "aria_conversation").strip()
+    safe_stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", raw_title).strip("._-")[:60] or "aria_conversation"
+    if fmt == "json":
+        payload = json.dumps(conv, indent=2, ensure_ascii=False, default=str)
+        return Response(
+            payload,
+            mimetype="application/json; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{safe_stem}.json"'},
+        )
+    lines = [f"# {raw_title}", ""]
+    for m in (conv.get("messages") or []):
+        role_lbl = "You" if m.get("role") == "user" else ("ARIA" if m.get("role") == "assistant" else str(m.get("role") or "Note").title())
+        lines.append(f"## {role_lbl}")
+        lines.append("")
+        lines.append(str(m.get("content") or "").strip())
+        lines.append("")
+    md_text = "\n".join(lines).rstrip() + "\n"
+    return Response(
+        md_text,
+        mimetype="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{safe_stem}.md"'},
+    )
 
 
 @app.route("/api/conversations/<conv_id>", methods=["GET", "PATCH", "DELETE"])
@@ -2130,10 +2186,13 @@ def api_tasks():
 
 @app.route("/api/reset", methods=["POST"])
 def api_reset():
-    """Start a fresh conversation cleanly WITHOUT deleting existing conversation history."""
-    conv = db.create_conversation(title="New Chat")
+    """Start or reuse a fresh empty conversation cleanly WITHOUT deleting existing conversation history."""
+    conv = db.find_reusable_empty_conversation()
+    reused = bool(conv)
+    if not conv:
+        conv = db.create_conversation(title="New Chat")
     db.set_pref("active_conversation_id", conv["id"])
-    return jsonify({"success": True, "conversation": conv, "message": "Started new conversation."})
+    return jsonify({"success": True, "conversation": conv, "reused": reused, "message": "Started new conversation."})
 
 
 # ── Attachments & Artifacts ───────────────────────────────────────────────────
@@ -3126,9 +3185,13 @@ def api_artifact_preview(artifact_id: str):
 def api_models():
     models = backend.inference.get_installed_models_detailed(force_refresh=True)
     _, active = backend.inference.get_preferred_info()
+    eff_profile, cfg, _ = backend.inference.get_profile_config()
+    eff_model = backend.inference.select_runtime_model(cfg)
     return jsonify({
         "online": backend.inference.is_online(force_refresh=True),
         "active_model": active,
+        "effective_model": eff_model,
+        "effective_profile": eff_profile,
         "models": [m["name"] for m in models],
         "models_detailed": models,
         "loaded_models": backend.inference.get_loaded_models(),
@@ -3271,7 +3334,17 @@ def api_update_settings():
 
     updated = db.update_prefs(data) if data else db.get_all_prefs()
     if data.get("model"):
-        backend.inference.set_preferred("ollama", str(data["model"]).strip())
+        target_model = str(data["model"]).strip()
+        _, prev_model = backend.inference.get_preferred_info()
+        changed_model = target_model != prev_model
+        backend.inference.set_preferred("ollama", target_model)
+        if changed_model and not backend.is_executing:
+            # Release previous resident model weights asynchronously so 4B <-> 9B switches stay VRAM-safe
+            threading.Thread(
+                target=lambda: backend.inference.unload_idle_models(),
+                daemon=True,
+                name="ARIA-Model-Switch-Unload",
+            ).start()
     if data.get("performance_profile") or "auto_adapt_profile" in data:
         backend.inference.set_profile(
             str(updated.get("performance_profile", "balanced")),

@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="obsidian">
+<html lang="en" data-theme="obsidian" data-engine-state="online">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#151411" />
+  <meta name="theme-color" content="#0E0D0C" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <title>ARIA — Autonomous Responsive Intelligent Agent</title>
   <link rel="manifest" href="/manifest.webmanifest" />
@@ -14,35 +14,39 @@
   <link rel="stylesheet" href="/atelier.css" />
 </head>
 <body>
-  <div id="app-shell" class="app-shell">
-    <!-- Top Compact Utility Header -->
+  <div id="app-shell" class="app-shell" data-view="command">
+    <!-- Minimal Kinetic Topbar -->
     <header class="topbar" role="banner">
       <div class="topbar-left">
-        <button id="btn-toggle-nav" class="icon-btn" title="Toggle Navigation Rail (Alt+N)" aria-label="Toggle navigation sidebar">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+        <button id="btn-toggle-nav" type="button" class="icon-btn" title="Toggle Navigation Rail (Alt+N)" aria-label="Toggle navigation sidebar">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
         </button>
-        <div class="brand-lockup">
-          <img src="/aria_logo.svg" alt="" class="brand-logo" width="22" height="22" />
+
+        <button id="btn-brand-home" type="button" class="brand-lockup brand-home-btn" title="Go to Home (Alt+1)" aria-label="ARIA — Go to Home">
+          <span class="brand-orb-wrap" aria-hidden="true">
+            <img src="/aria_logo.svg" alt="" class="brand-logo" width="24" height="24" />
+            <span class="brand-orbit-ring"></span>
+          </span>
           <span class="brand-name">ARIA</span>
-          <span class="brand-badge">ATELIER</span>
-        </div>
+        </button>
 
         <nav class="main-nav" role="tablist" aria-label="Primary views">
-          <button class="nav-tab active" data-view="command" role="tab" aria-selected="true" title="Workspace & Chat (Alt+1)">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+          <span class="nav-slider" aria-hidden="true"></span>
+          <button type="button" class="nav-tab active" data-view="command" role="tab" aria-selected="true" title="Home / Command Workspace (Alt+1)">
+            <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
             <span>Command</span>
           </button>
-          <button class="nav-tab" data-view="artifacts" role="tab" aria-selected="false" title="Artifacts Workspace (Alt+2)">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+          <button type="button" class="nav-tab" data-view="artifacts" role="tab" aria-selected="false" title="Artifacts Workspace (Alt+2)">
+            <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
             <span>Artifacts</span>
             <span id="badge-artifacts-count" class="count-pill hidden">0</span>
           </button>
-          <button class="nav-tab" data-view="memory" role="tab" aria-selected="false" title="Library: Memory, Bookmarks, Vault & Tasks (Alt+3)">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+          <button type="button" class="nav-tab" data-view="memory" role="tab" aria-selected="false" title="Personal Library (Alt+3)">
+            <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
             <span>Library</span>
           </button>
-          <button class="nav-tab" data-view="settings" role="tab" aria-selected="false" title="Settings & Diagnostics (Alt+4)">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <button type="button" class="nav-tab" data-view="settings" role="tab" aria-selected="false" title="Settings &amp; Diagnostics (Alt+4)">
+            <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
             <span>Settings</span>
           </button>
         </nav>
@@ -55,35 +59,33 @@
           </select>
         </div>
 
-        <button id="btn-quick-undo" class="btn-ghost host-only-btn" title="Undo Latest File Change" aria-label="Undo latest file change">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"/></svg>
-          <span>Undo</span>
+        <button id="btn-quick-undo" type="button" class="icon-btn host-only-btn topbar-cmd-only" title="Undo Latest File Change" aria-label="Undo latest file change">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"/></svg>
         </button>
 
-        <button id="btn-studio-toggle" class="btn-ghost" title="Toggle ARIA Studio Split Pane (Alt+S)" aria-pressed="false">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="12" y1="3" x2="12" y2="21"/></svg>
+        <button id="btn-studio-toggle" type="button" class="btn-ghost topbar-cmd-only" title="Toggle ARIA Studio Split Pane (Alt+S)" aria-pressed="false">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2.5"/><line x1="12" y1="3" x2="12" y2="21"/></svg>
           <span>Studio</span>
         </button>
 
-        <button id="btn-focus-mode" class="btn-ghost" title="Toggle Reading Focus Mode (Alt+F)" aria-pressed="false">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
-          <span>Focus</span>
+        <button id="btn-focus-mode" type="button" class="icon-btn topbar-cmd-only" title="Toggle Reading Focus Mode (Alt+F)" aria-label="Toggle focus mode" aria-pressed="false">
+          <svg width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
         </button>
 
         <div class="status-popover-wrap">
-          <button id="pill-status" class="status-pill" aria-expanded="false" aria-controls="hardware-popover" title="Local Engine &amp; Hardware Controls">
+          <button id="pill-status" type="button" class="status-pill" aria-expanded="false" aria-controls="hardware-popover" title="Local Engine &amp; Hardware Controls">
             <span id="status-dot" class="dot online"></span>
             <span id="status-model">Loading…</span>
-            <span class="sep">•</span>
+            <span class="sep">·</span>
             <span id="status-profile">Balanced</span>
-            <span class="sep">•</span>
+            <span class="sep">·</span>
             <span id="status-tps">—</span>
           </button>
 
           <div id="hardware-popover" class="hardware-popover hidden" role="dialog" aria-label="Local Hardware &amp; Performance">
             <div class="hw-pop-head">
               <strong>Local Runtime</strong>
-              <span class="muted">Offline Inference</span>
+              <span class="muted">Offline Engine</span>
             </div>
             <div class="mini-telemetry">
               <div class="tele-row">
@@ -99,41 +101,54 @@
                 <strong id="mini-cpu">—</strong>
               </div>
             </div>
+            <div class="pop-model-block">
+              <div class="pop-model-head">
+                <span class="pop-section-label">Active Model</span>
+                <button id="btn-quick-models" type="button" class="tiny-link">Manage…</button>
+              </div>
+              <div id="popover-model-pills" class="model-pill-switcher" role="group" aria-label="Quick switch AI model"></div>
+              <select id="popover-model-select" class="input-field pop-model-select host-only-btn" aria-label="Select active local AI model">
+                <option value="">Loading models…</option>
+              </select>
+              <small id="popover-model-note" class="pop-model-note hidden"></small>
+            </div>
             <div class="profile-switcher" role="group" aria-label="Performance Mode">
-              <button class="prof-btn" data-prof="eco" title="Minimum RAM/VRAM (lightweight)">Eco</button>
-              <button class="prof-btn active" data-prof="balanced" title="Balanced — Recommended (Auto-tuned)">Balanced</button>
-              <button class="prof-btn" data-prof="performance" title="Extended Context &amp; Reasoning">Perf</button>
+              <button type="button" class="prof-btn" data-prof="eco" title="Minimum RAM/VRAM (lightweight)">Eco</button>
+              <button type="button" class="prof-btn active" data-prof="balanced" title="Balanced — Recommended (Auto-tuned)">Balanced</button>
+              <button type="button" class="prof-btn" data-prof="performance" title="Extended Context &amp; Reasoning">Perf</button>
             </div>
             <div class="rail-quick-actions">
-              <button id="btn-unload-vram" class="tiny-link host-only-btn" title="Immediately release loaded AI model from GPU memory (Ollama VRAM)">Free GPU Memory</button>
-              <button id="btn-quick-storage" class="tiny-link" title="Inspect &amp; clean temporary files">Storage &amp; Models</button>
+              <button id="btn-unload-vram" type="button" class="tiny-link host-only-btn" title="Immediately release loaded AI model from GPU memory (Ollama VRAM)">Free GPU Memory</button>
+              <button id="btn-quick-storage" type="button" class="tiny-link" title="Inspect &amp; clean temporary files">Storage</button>
             </div>
           </div>
         </div>
 
-        <button id="btn-palette" class="btn-ghost" title="Command Palette (Ctrl+K)">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-          <span>Palette</span>
+        <button id="btn-palette" type="button" class="btn-ghost palette-trigger" title="Command Palette (Ctrl+K)" aria-label="Open command palette">
+          <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
           <kbd>Ctrl K</kbd>
         </button>
 
-        <button id="btn-theme" class="icon-btn" title="Switch Theme (Obsidian Ink / Warm Porcelain)" aria-label="Toggle color theme">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+        <button id="btn-theme" type="button" class="icon-btn theme-btn" title="Switch Theme (Carbon Matte / Warm Alabaster)" aria-label="Toggle color theme">
+          <svg class="icon-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4.5"/><line x1="12" y1="2" x2="12" y2="4"/><line x1="12" y1="20" x2="12" y2="22"/><line x1="4.93" y1="4.93" x2="6.34" y2="6.34"/><line x1="17.66" y1="17.66" x2="19.07" y2="19.07"/><line x1="2" y1="12" x2="4" y2="12"/><line x1="20" y1="12" x2="22" y2="12"/><line x1="4.93" y1="19.07" x2="6.34" y2="17.66"/><line x1="17.66" y1="6.34" x2="19.07" y2="4.93"/></svg>
+          <svg class="icon-moon" width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"/></svg>
         </button>
 
-        <button id="btn-companion-logout" class="btn-ghost danger btn-logout-pill hidden" title="Log out this phone session cleanly" aria-label="Log out mobile companion">
+        <button id="btn-companion-logout" type="button" class="btn-ghost danger btn-logout-pill hidden" title="Log out this phone session cleanly" aria-label="Log out mobile companion">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
           <span>Log Out</span>
         </button>
 
         <button id="btn-topbar-stop" type="button" class="btn-danger topbar-mobile-stop hidden" title="Emergency Stop" aria-label="Emergency Stop">Stop</button>
 
-        <button id="btn-toggle-inspector" class="icon-btn" title="Toggle Execution Inspector (Alt+I)" aria-label="Toggle execution inspector">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="15" y1="4" x2="15" y2="20"/></svg>
+        <button id="btn-toggle-inspector" type="button" class="icon-btn topbar-cmd-only" title="Toggle Execution Inspector (Alt+I)" aria-label="Toggle execution inspector">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="15" y1="4" x2="15" y2="20"/></svg>
         </button>
 
         <div class="mobile-more-wrap">
-          <button id="btn-mobile-more" type="button" class="icon-btn" title="More views &amp; tools" aria-label="More options" aria-expanded="false" aria-controls="mobile-more-menu">⋯</button>
+          <button id="btn-mobile-more" type="button" class="icon-btn" title="More views &amp; tools" aria-label="More options" aria-expanded="false" aria-controls="mobile-more-menu">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/></svg>
+          </button>
           <div id="mobile-more-menu" class="mobile-more-menu hidden" role="menu" aria-label="Mobile menu">
             <button type="button" class="menu-row-btn" role="menuitem" data-mobile-nav="command">Command Chat</button>
             <button type="button" class="menu-row-btn" role="menuitem" data-mobile-nav="artifacts">Artifacts</button>
@@ -150,32 +165,40 @@
       </div>
     </header>
 
-    <!-- Main 3-Region Workspace -->
+    <!-- Main Adaptive 3-Region Workspace -->
     <div id="workspace-grid" class="workspace-grid insp-collapsed">
       <div id="mobile-drawer-backdrop" class="mobile-drawer-backdrop hidden" aria-hidden="true"></div>
-      <!-- Left Navigation Rail -->
+
+      <!-- Left Navigation Rail (auto-tucked on secondary desktop views) -->
       <aside id="left-rail" class="left-rail" aria-label="Conversations, workspaces and workflows">
         <div class="rail-top-actions">
-          <button id="btn-new-session" class="btn-new-chat" title="Start a New Conversation (Ctrl+N)">
-            <span>+ New Conversation</span>
+          <button id="btn-new-session" type="button" class="btn-new-chat" title="Start a New Conversation (Ctrl+N)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            <span>New Conversation</span>
           </button>
           <div class="rail-project-row">
-            <select id="project-filter-select" class="input-field rail-proj-sel" title="Filter conversations by project" aria-label="Filter by workspace">
+            <select id="project-filter-select" class="input-field rail-proj-sel" title="Filter conversations by workspace" aria-label="Filter by workspace">
               <option value="">All Workspaces</option>
             </select>
-            <button id="btn-new-project" class="tiny-btn" title="Create or manage Project Workspaces">+ Proj</button>
+            <button id="btn-new-project" type="button" class="tiny-btn" title="Create or manage Project Workspaces" aria-label="Create or manage project workspaces">+ New</button>
           </div>
         </div>
 
         <div class="rail-section rail-grow">
           <div class="rail-header">
-            <span>CONVERSATIONS</span>
+            <span>HISTORY</span>
             <div class="rail-hdr-btns">
-              <button id="btn-toggle-archived" class="tiny-btn" title="Show archived conversations">Archived</button>
-              <button id="btn-refresh-tasks" class="tiny-btn" title="Refresh conversation history">↻</button>
+              <button id="btn-clean-empty-convs" type="button" class="tiny-btn danger hidden" title="Remove duplicate empty New Chat conversations">Clean</button>
+              <button id="btn-toggle-archived" type="button" class="tiny-btn" title="Show archived conversations">Archived</button>
+              <button id="btn-refresh-tasks" type="button" class="tiny-btn" title="Refresh conversation history" aria-label="Refresh history">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+              </button>
             </div>
           </div>
-          <input id="conv-search" type="search" class="input-field rail-search" placeholder="Filter chats…" aria-label="Search conversations" />
+          <div class="rail-search-wrap">
+            <svg class="rail-search-ico" width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input id="conv-search" type="search" class="input-field rail-search" placeholder="Search chats…" aria-label="Search conversations" />
+          </div>
           <div id="tasks-history-list" class="rail-list scrollable">
             <div class="empty-hint">No conversations yet.</div>
           </div>
@@ -184,11 +207,11 @@
         <!-- Collapsible Saved Workflows Drawer -->
         <div id="workflows-sec" class="rail-section rail-workflows collapsed">
           <div class="rail-header">
-            <button id="btn-workflows-toggle" class="rail-collapse-btn" aria-expanded="false">
-              <span>SAVED WORKFLOWS</span>
+            <button id="btn-workflows-toggle" type="button" class="rail-collapse-btn" aria-expanded="false">
+              <span>WORKFLOWS</span>
               <span class="wf-chevron">▾</span>
             </button>
-            <button id="btn-add-workflow" class="tiny-btn" title="Save New Workflow Template">+ Add</button>
+            <button id="btn-add-workflow" type="button" class="tiny-btn" title="Save New Workflow Template">+ Add</button>
           </div>
           <div id="workflows-list" class="rail-list">
             <div class="empty-hint">No workflows saved yet.</div>
@@ -204,14 +227,14 @@
             <span id="atb-dot" class="dot running"></span>
             <strong id="atb-title" class="atb-title">Active Task</strong>
             <span id="atb-state" class="state-badge running">EXECUTING</span>
-            <span id="atb-op" class="atb-op">Running...</span>
+            <span id="atb-op" class="atb-op">Running…</span>
           </div>
           <div class="atb-actions">
             <span id="atb-timer" class="mono-timer">0.0s</span>
             <button id="btn-atb-pause" type="button" class="tiny-btn">Pause</button>
             <button id="btn-atb-resume" type="button" class="tiny-btn hidden">Resume</button>
             <button id="btn-atb-stop" type="button" class="tiny-btn danger">Stop</button>
-            <button id="btn-atb-return" type="button" class="tiny-btn accent">Return to Chat</button>
+            <button id="btn-atb-return" type="button" class="tiny-btn accent">Return</button>
           </div>
         </div>
 
@@ -222,33 +245,61 @@
               <div class="chat-feed-stage">
                 <div id="chat-feed" class="chat-feed scrollable">
                   <div id="empty-welcome" class="empty-welcome">
-                    <div class="welcome-mark">
-                      <img src="/aria_logo.svg" alt="ARIA" width="44" height="44" />
+                    <!-- Signature Living ARIA Resonance Core -->
+                    <div class="resonance-core" aria-hidden="true">
+                      <span class="core-ring core-ring-outer"></span>
+                      <span class="core-ring core-ring-mid"></span>
+                      <span class="core-ring core-ring-inner"></span>
+                      <span class="core-center">
+                        <svg width="26" height="26" viewBox="0 0 64 64" fill="none">
+                          <path d="M32 10L51 50H42.2L32 27.6L21.8 50H13L32 10Z" fill="currentColor"/>
+                          <circle cx="32" cy="41.5" r="4.2" fill="var(--accent)"/>
+                        </svg>
+                      </span>
                     </div>
-                    <p class="welcome-kicker">ARIA ATELIER • PRIVATE LOCAL WORKBENCH</p>
+
+                    <p class="welcome-kicker">Local · Private · Autonomous</p>
                     <h1 id="welcome-heading">What are we working on today?</h1>
                     <p class="welcome-sub">Private local reasoning, mathematical &amp; data visualization, formatted documents, code building, and calm desktop orchestration.</p>
+
                     <div id="welcome-continue-slot" class="welcome-continue-slot hidden"></div>
+
                     <div class="starter-grid">
-                      <button class="starter-card" data-prompt="Explain normal distribution intuitively and plot a standard normal probability density curve.">
-                        <span class="starter-tag">Learn something</span>
-                        <strong>Visual Concept Mastery</strong>
-                        <span>Equations, bell curves, interactive widgets &amp; step-by-step clarity</span>
+                      <button type="button" class="starter-card" data-prompt="Explain normal distribution intuitively and plot a standard normal probability density curve.">
+                        <span class="starter-icon" aria-hidden="true">
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><path d="M2 18c3.5 0 5.5-11 10-11s6.5 11 10 11"/><line x1="2" y1="20" x2="22" y2="20"/></svg>
+                        </span>
+                        <span class="starter-copy">
+                          <strong>Visual Concept</strong>
+                          <span>Equations, plots &amp; interactive walkthroughs</span>
+                        </span>
                       </button>
-                      <button class="starter-card" data-prompt="Create a 6-slide PowerPoint presentation about Renewable Microgrids and verify the slide count.">
-                        <span class="starter-tag">Create something</span>
-                        <strong>Documents, Decks &amp; Code</strong>
-                        <span>Verified PowerPoint, Word, Excel formulas, or compiled code</span>
+                      <button type="button" class="starter-card" data-prompt="Create a 6-slide PowerPoint presentation about Renewable Microgrids and verify the slide count.">
+                        <span class="starter-icon" aria-hidden="true">
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><line x1="8" y1="20" x2="16" y2="20"/><line x1="12" y1="16" x2="12" y2="20"/></svg>
+                        </span>
+                        <span class="starter-copy">
+                          <strong>Decks &amp; Documents</strong>
+                          <span>Verified slides, Word reports &amp; Excel models</span>
+                        </span>
                       </button>
-                      <button class="starter-card" data-prompt="Preview organizing my Downloads folder cleanly by file category and show the proposed plan first.">
-                        <span class="starter-tag">Get things done</span>
-                        <strong>Safe Desktop Orchestration</strong>
-                        <span>Preview-first file cleanup, duplicate scan &amp; reversible moves</span>
+                      <button type="button" class="starter-card" data-prompt="Preview organizing my Downloads folder cleanly by file category and show the proposed plan first.">
+                        <span class="starter-icon" aria-hidden="true">
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                        </span>
+                        <span class="starter-copy">
+                          <strong>File Orchestration</strong>
+                          <span>Preview-first cleanup &amp; reversible moves</span>
+                        </span>
                       </button>
-                      <button class="starter-card" data-action="open-vault">
-                        <span class="starter-tag">Explore my files</span>
-                        <strong>Local Knowledge Vault</strong>
-                        <span>Search your indexed study PDFs, Markdown notes &amp; project code offline</span>
+                      <button type="button" class="starter-card" data-action="open-vault">
+                        <span class="starter-icon" aria-hidden="true">
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.5" y2="16.5"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+                        </span>
+                        <span class="starter-copy">
+                          <strong>Knowledge Vault</strong>
+                          <span>Search indexed PDFs, notes &amp; local code</span>
+                        </span>
                       </button>
                     </div>
                     <div id="welcome-recent-row" class="welcome-recent-row hidden"></div>
@@ -256,34 +307,39 @@
                   <div id="messages-list" class="messages-list"></div>
                 </div>
                 <nav id="conv-timeline" class="conv-timeline hidden" aria-label="Conversation outline"></nav>
-                <button id="btn-jump-latest" class="btn-jump-latest hidden" type="button" title="Scroll to newest message">↓ Latest</button>
+                <button id="btn-jump-latest" class="btn-jump-latest hidden" type="button" title="Scroll to newest message">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg>
+                  <span>Latest</span>
+                </button>
               </div>
 
               <!-- Native Drag & Drop Overlay -->
               <div id="drop-overlay" class="drop-overlay hidden">
                 <div class="drop-box">
-                  <strong>Drop files to attach to ARIA</strong>
+                  <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                  <strong>Drop files to attach</strong>
                   <span>PDF, DOCX, XLSX, code, CSV, images, or study notes</span>
                 </div>
               </div>
 
-              <!-- Unified Atelier Composer -->
+              <!-- Floating Minimal Composer -->
               <div class="composer-wrap">
                 <div class="composer-mode-bar">
                   <div class="mode-pills" role="group" aria-label="Response mode">
+                    <span class="mode-slider" aria-hidden="true"></span>
                     <button type="button" class="mode-pill active" data-mode="auto">Auto</button>
-                    <button type="button" class="mode-pill" data-mode="quick" title="Brief, direct answer">Quick answer</button>
+                    <button type="button" class="mode-pill" data-mode="quick" title="Brief, direct answer">Quick</button>
                     <button type="button" class="mode-pill" data-mode="explain" title="Deep editorial explanation + visuals">Explain</button>
                     <button type="button" class="mode-pill" data-mode="create" title="Generate docs, code, charts, or slides">Create</button>
                     <button type="button" class="mode-pill" data-mode="operate" title="File, app, or browser actions (approval-gated)">Operate</button>
                   </div>
                   <div class="composer-ctx-controls">
-                    <button type="button" id="btn-web-search" class="ctx-toggle web-toggle" aria-pressed="false" title="Search the web (keyless) &amp; display relevant website images for deeper answers">
-                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+                    <button type="button" id="btn-web-search" class="ctx-toggle web-toggle" aria-pressed="false" title="Search the web (keyless) &amp; display relevant website images">
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
                       <span>Web</span>
                     </button>
-                    <button type="button" id="btn-attach-project-ctx" class="ctx-toggle hidden" aria-pressed="false" title="Include active workspace notes in this turn">Project Context</button>
-                    <button type="button" id="btn-cite-vault" class="ctx-toggle" title="Search &amp; cite indexed local files">Cite Vault</button>
+                    <button type="button" id="btn-attach-project-ctx" class="ctx-toggle hidden" aria-pressed="false" title="Include active workspace notes in this turn">Context</button>
+                    <button type="button" id="btn-cite-vault" class="ctx-toggle" title="Search &amp; cite indexed local files">Vault</button>
                     <button type="button" id="btn-dry-run" class="ctx-toggle" aria-pressed="false" title="Preview tools, permissions &amp; plan before executing">Dry-Run</button>
                     <span id="composer-draft-status" class="draft-status"></span>
                   </div>
@@ -300,16 +356,18 @@
                   </div>
                 </div>
                 <div id="voice-live-banner" class="voice-live-banner hidden">
-                  <span class="rec-dot"></span>
+                  <span class="voice-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
                   <span id="voice-live-label">Listening locally on this device…</span>
-                  <button id="btn-voice-stop" class="tiny-btn danger">Stop &amp; Transcribe</button>
+                  <button id="btn-voice-stop" type="button" class="tiny-btn danger">Stop &amp; Transcribe</button>
                 </div>
 
                 <div class="composer-box">
                   <input id="file-picker-input" type="file" multiple class="hidden" />
                   <input id="file-camera-input" type="file" accept="image/*" capture="environment" class="hidden" />
                   <div class="composer-plus-wrap">
-                    <button id="btn-composer-plus" type="button" class="composer-icon-btn" title="Attachments, Clipboard &amp; Vault Tools" aria-label="Open composer tools menu" aria-expanded="false">+</button>
+                    <button id="btn-composer-plus" type="button" class="composer-icon-btn" title="Attachments, Clipboard &amp; Vault Tools" aria-label="Open composer tools menu" aria-expanded="false">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                    </button>
                     <div id="composer-tools-menu" class="composer-tools-menu hidden" role="menu">
                       <button type="button" id="btn-menu-attach" class="menu-row-btn" role="menuitem">Attach local file(s)…</button>
                       <button type="button" id="btn-menu-camera" class="menu-row-btn" role="menuitem">Camera Photo / Scan Drop…</button>
@@ -322,30 +380,30 @@
                       <button type="button" id="btn-menu-project" class="menu-row-btn" role="menuitem">Manage Project Workspaces…</button>
                     </div>
                   </div>
-                  <button id="btn-attach" class="composer-icon-btn" title="Attach local file(s)" aria-label="Attach local files">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                  <button id="btn-attach" type="button" class="composer-icon-btn" title="Attach local file(s)" aria-label="Attach local files">
+                    <svg width="15.5" height="15.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
                   </button>
-                  <button id="btn-camera-drop" class="composer-icon-btn" title="Snap Photo / Upload Handwritten Notes or Whiteboard" aria-label="Upload photo or scan">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+                  <button id="btn-camera-drop" type="button" class="composer-icon-btn" title="Snap Photo / Upload Notes or Whiteboard" aria-label="Upload photo or scan">
+                    <svg width="15.5" height="15.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
                   </button>
-                  <button id="btn-voice-mic" class="composer-icon-btn" title="Voice Dictation (Ctrl+Shift+Space)" aria-label="Toggle voice dictation">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+                  <button id="btn-voice-mic" type="button" class="composer-icon-btn" title="Voice Dictation (Ctrl+Shift+Space)" aria-label="Toggle voice dictation">
+                    <svg width="15.5" height="15.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
                   </button>
                   <textarea id="command-input" rows="1" placeholder="Ask ARIA anything…" aria-label="Command input"></textarea>
                   <div id="running-controls" class="running-controls hidden">
-                    <button id="btn-pause" class="btn-ctrl" title="Pause between steps">Pause</button>
-                    <button id="btn-resume" class="btn-ctrl hidden" title="Resume execution">Resume</button>
-                    <button id="btn-takeover" class="btn-ctrl" title="Pause so you can take manual control">Take Over</button>
-                    <button id="btn-stop" class="btn-danger" title="Emergency Stop (Esc)">Stop</button>
+                    <button id="btn-pause" type="button" class="btn-ctrl" title="Pause between steps">Pause</button>
+                    <button id="btn-resume" type="button" class="btn-ctrl hidden" title="Resume execution">Resume</button>
+                    <button id="btn-takeover" type="button" class="btn-ctrl" title="Pause so you can take manual control">Take Over</button>
+                    <button id="btn-stop" type="button" class="btn-danger" title="Emergency Stop (Esc)">Stop</button>
                   </div>
-                  <button id="btn-send" class="btn-primary" title="Execute Command (Enter)">
+                  <button id="btn-send" type="button" class="btn-primary btn-send-pill" title="Execute Command (Enter)" aria-label="Send message">
                     <span>Send</span>
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+                    <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
                   </button>
                 </div>
                 <div class="composer-hints">
-                  <span>Enter sends • Shift+Enter newline • Ctrl+K palette • Shift+Esc stops</span>
-                  <span id="tts-pill-status" class="tts-indicator">TTS Off</span>
+                  <span>Enter to send · Shift+Enter newline · Ctrl+K palette · Shift+Esc stop</span>
+                  <button id="tts-pill-status" type="button" class="tts-indicator" title="Toggle spoken replies (TTS)" aria-pressed="false">TTS Off</button>
                 </div>
               </div>
             </div>
@@ -359,16 +417,21 @@
                   <strong id="studio-title">Workspace Preview</strong>
                 </div>
                 <div class="studio-head-actions">
-                  <button type="button" id="btn-studio-revise" class="tiny-btn host-only-btn hidden" title="Revise highlighted text selection in place">Revise Selection</button>
-                  <button type="button" id="btn-studio-save" class="tiny-btn accent hidden">Save Changes</button>
+                  <button type="button" id="btn-studio-revise" class="tiny-btn host-only-btn hidden" title="Revise highlighted text selection in place">Revise</button>
+                  <button type="button" id="btn-studio-save" class="tiny-btn accent hidden">Save</button>
                   <button type="button" id="btn-studio-bookmark" class="tiny-btn hidden">Bookmark</button>
-                  <button type="button" id="btn-studio-close" class="tiny-btn" title="Close Studio (Esc)" aria-label="Close Studio">✕</button>
+                  <button type="button" id="btn-studio-close" class="icon-btn-sm" title="Close Studio (Esc)" aria-label="Close Studio">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                  </button>
                 </div>
               </div>
               <div id="studio-body" class="studio-body scrollable">
                 <div class="studio-empty">
-                  <strong>ARIA Studio</strong>
-                  <p class="muted">Open any code block, chart, diagram, formula, or editable artifact side-by-side without leaving your conversation.</p>
+                  <div class="empty-glyph" aria-hidden="true">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><line x1="12" y1="3" x2="12" y2="21"/><line x1="15" y1="8" x2="18.5" y2="8"/><line x1="15" y1="12" x2="18.5" y2="12"/></svg>
+                  </div>
+                  <strong>Side-by-Side Studio</strong>
+                  <p class="muted">Inspect or edit code, diagrams, math explorers, and generated documents next to your conversation.</p>
                 </div>
               </div>
             </aside>
@@ -377,616 +440,791 @@
 
         <!-- VIEW 2: ARTIFACT WORKSPACE -->
         <section id="view-artifacts" class="view-panel">
-          <div class="view-header">
-            <div>
-              <h2>Generated Artifacts</h2>
-              <p class="muted">Every document, workbook, presentation, PDF, and compiled program independently verified on disk.</p>
+          <div class="view-inner">
+            <div class="view-header">
+              <div class="view-title-block">
+                <button id="btn-artifacts-back-home" type="button" class="view-back-btn" title="Back to Home (Esc)">
+                  <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+                  <span>Back to Home</span>
+                </button>
+                <h2>Artifacts</h2>
+                <p class="muted">Generated documents, decks, workbooks, PDFs, and compiled code verified on disk.</p>
+              </div>
+              <div class="view-toolbar">
+                <div class="search-field-wrap">
+                  <svg class="search-field-ico" width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                  <input id="artifact-search" type="search" class="input-field" placeholder="Filter files…" aria-label="Filter artifacts" />
+                </div>
+                <div class="view-toggle-group" role="group" aria-label="Layout view">
+                  <button type="button" id="btn-art-view-grid" class="icon-btn-sm active" title="Grid view" aria-label="Grid view" aria-pressed="true">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+                  </button>
+                  <button type="button" id="btn-art-view-list" class="icon-btn-sm" title="List view" aria-label="List view" aria-pressed="false">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/></svg>
+                  </button>
+                </div>
+                <button id="btn-prune-artifacts" type="button" class="btn-ghost" title="Remove missing file entries">Clean Missing</button>
+                <button id="btn-refresh-artifacts" type="button" class="btn-ghost" title="Refresh list">Refresh</button>
+              </div>
             </div>
-            <div class="view-toolbar">
-              <input id="artifact-search" type="search" class="input-field" placeholder="Filter files…" aria-label="Filter artifacts" />
-              <button id="btn-prune-artifacts" class="btn-ghost" title="Remove missing file entries">Clean Missing</button>
-              <button id="btn-refresh-artifacts" class="btn-ghost">Refresh</button>
+            <div class="art-filter-bar" role="group" aria-label="Filter artifacts by type">
+              <button type="button" class="filter-chip active" data-art-filter="all">All</button>
+              <button type="button" class="filter-chip" data-art-filter="doc">Documents</button>
+              <button type="button" class="filter-chip" data-art-filter="slides">Slides</button>
+              <button type="button" class="filter-chip" data-art-filter="sheet">Spreadsheets</button>
+              <button type="button" class="filter-chip" data-art-filter="code">Code &amp; Text</button>
+              <button type="button" class="filter-chip" data-art-filter="missing">Missing</button>
             </div>
-          </div>
-          <div id="artifacts-grid" class="artifacts-grid scrollable">
-            <div class="empty-hint">No generated artifacts yet. Ask ARIA to build a document, spreadsheet, deck, or program.</div>
+            <div id="artifacts-grid" class="artifacts-grid scrollable">
+              <div class="empty-hint">No generated artifacts yet. Ask ARIA to build a document, spreadsheet, deck, or program.</div>
+            </div>
           </div>
         </section>
 
-        <!-- VIEW 3: ATELIER LIBRARY (MEMORY, BOOKMARKS, VAULT, TASKS, UNDO) -->
+        <!-- VIEW 3: PERSONAL KNOWLEDGE LIBRARY -->
         <section id="view-memory" class="view-panel">
-          <div class="view-header">
-            <div>
-              <h2>Personal Knowledge Library</h2>
-              <p class="muted">Saved notes, bookmarks, local files, tasks, and file undo history.</p>
-            </div>
-            <div class="lib-subtabs" role="tablist" aria-label="Library sections">
-              <button type="button" class="lib-tab active" role="tab" aria-selected="true" data-lib="memories">Memories</button>
-              <button type="button" class="lib-tab" role="tab" aria-selected="false" data-lib="bookmarks">Bookmarks</button>
-              <button type="button" class="lib-tab" role="tab" aria-selected="false" data-lib="vault">Knowledge Vault</button>
-              <button type="button" class="lib-tab" role="tab" aria-selected="false" data-lib="todos">Tasks</button>
-              <button type="button" class="lib-tab" role="tab" aria-selected="false" data-lib="undo">Undo Journal</button>
-            </div>
-          </div>
-
-          <div id="lib-panel-memories" class="lib-panel active scrollable" role="tabpanel">
-            <div class="lib-toolbar">
-              <input id="memory-search" type="search" class="input-field lib-search-wide" placeholder="Search memories…" aria-label="Search memories" />
-              <div class="row-actions">
-                <button id="btn-export-memory" class="btn-ghost">Export JSON</button>
-                <button id="btn-clear-memory" class="btn-danger-outline host-only-btn">Clear All</button>
+          <div class="view-inner">
+            <div class="view-header">
+              <div class="view-title-block">
+                <button id="btn-library-back-home" type="button" class="view-back-btn" title="Back to Home (Esc)">
+                  <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+                  <span>Back to Home</span>
+                </button>
+                <h2>Library</h2>
+                <p class="muted">Saved memories, bookmarked outputs, local vault documents, tasks, schedules, and undo history.</p>
+              </div>
+              <div class="lib-subtabs" role="tablist" aria-label="Library sections">
+                <span class="lib-slider" aria-hidden="true"></span>
+                <button type="button" class="lib-tab active" role="tab" aria-selected="true" data-lib="memories">Memories</button>
+                <button type="button" class="lib-tab" role="tab" aria-selected="false" data-lib="bookmarks">Bookmarks</button>
+                <button type="button" class="lib-tab" role="tab" aria-selected="false" data-lib="vault">Vault</button>
+                <button type="button" class="lib-tab" role="tab" aria-selected="false" data-lib="todos">Tasks</button>
+                <button type="button" class="lib-tab" role="tab" aria-selected="false" data-lib="schedules">Schedules</button>
+                <button type="button" class="lib-tab" role="tab" aria-selected="false" data-lib="undo">Undo</button>
               </div>
             </div>
-            <div class="panel-card">
-              <h3>Add Memory Fact</h3>
-              <form id="form-add-memory" class="inline-form">
-                <select id="mem-category" class="input-field" aria-label="Memory category">
-                  <option value="fact">Fact</option>
-                  <option value="preference">Preference</option>
-                  <option value="project">Project</option>
-                  <option value="contact">Contact</option>
-                  <option value="notes">Note</option>
-                </select>
-                <input id="mem-key" type="text" class="input-field mem-key-input" placeholder="Short key (e.g. exam_date)" aria-label="Memory key" required />
-                <input id="mem-content" type="text" class="input-field grow" placeholder="What ARIA should remember (e.g. coding style, exam date)…" aria-label="Memory details" required />
-                <button type="submit" class="btn-primary">Save</button>
-              </form>
-              <div id="memory-list" class="memory-list"></div>
-            </div>
-          </div>
 
-          <div id="lib-panel-bookmarks" class="lib-panel scrollable" role="tabpanel">
-            <div class="lib-toolbar">
-              <input id="bookmark-search" type="search" class="input-field lib-search-wide" placeholder="Search bookmarks…" aria-label="Search bookmarks" />
-              <select id="bookmark-kind-filter" class="input-field" aria-label="Filter bookmarks by kind">
-                <option value="">All Kinds</option>
-                <option value="answer">Answers</option>
-                <option value="visual">Visuals &amp; Diagrams</option>
-                <option value="code">Code Snippets</option>
-              </select>
-            </div>
-            <div id="bookmarks-list" class="library-cards-grid">
-              <div class="empty-hint">No bookmarks saved yet. Click Save on any answer or Studio view.</div>
-            </div>
-          </div>
-
-          <div id="lib-panel-vault" class="lib-panel scrollable" role="tabpanel">
-            <div class="lib-toolbar">
-              <input id="vault-search" type="search" class="input-field grow" placeholder="Search vault…" aria-label="Search local knowledge vault" />
-              <button id="btn-vault-add-folder" class="btn-primary host-only-btn">+ Add Local Folder</button>
-            </div>
-            <div class="vault-split">
-              <div class="panel-card">
-                <h3>Indexed Folders</h3>
-                <div id="vault-folders-list" class="vault-folders-list">
-                  <div class="empty-hint">No folders indexed yet. Add a study notes or project folder to search it locally offline.</div>
-                </div>
-              </div>
-              <div class="panel-card">
-                <h3>Search Results</h3>
-                <div id="vault-results-list" class="vault-results-list">
-                  <div class="empty-hint">Type keywords above to search your indexed documents offline.</div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div id="lib-panel-todos" class="lib-panel scrollable" role="tabpanel">
-            <div class="panel-card">
-              <h3>Local Tasks &amp; Reminders</h3>
-              <form id="form-add-todo" class="inline-form">
-                <input id="todo-title-input" type="text" class="input-field grow" placeholder="Add a study task or local reminder..." aria-label="New task title" required />
-                <button type="submit" class="btn-primary">Add Task</button>
-              </form>
-              <div id="todos-list" class="todos-list"></div>
-            </div>
-            <div id="queue-panel-card" class="panel-card">
-              <div class="lib-toolbar" style="margin-bottom:8px;">
-                <div>
-                  <h3 style="margin:0;">Queued Background Commands</h3>
-                  <small class="muted">Commands waiting to run sequentially after the active task finishes.</small>
-                </div>
-                <button id="btn-refresh-queue" type="button" class="tiny-btn">Refresh Queue</button>
-              </div>
-              <div id="queue-list" class="todos-list">
-                <div class="empty-hint">No queued commands right now.</div>
-              </div>
-            </div>
-          </div>
-
-          <div id="lib-panel-undo" class="lib-panel scrollable" role="tabpanel">
-            <div class="panel-card">
+            <div id="lib-panel-memories" class="lib-panel active scrollable" role="tabpanel">
               <div class="lib-toolbar">
-                <div>
-                  <h3>Scoped File Undo Journal</h3>
-                  <p class="muted">Reversible file moves, copies, renames, creations &amp; edits performed via ARIA's sandboxed File Manager or Studio. External OS or app actions cannot be undone automatically.</p>
+                <div class="search-field-wrap lib-search-wide">
+                  <svg class="search-field-ico" width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                  <input id="memory-search" type="search" class="input-field" placeholder="Search memories…" aria-label="Search memories" />
                 </div>
-                <button id="btn-refresh-undo" class="btn-ghost">Refresh</button>
+                <div class="row-actions">
+                  <button id="btn-export-memory" type="button" class="btn-ghost">Export JSON</button>
+                  <button id="btn-clear-memory" type="button" class="btn-danger-outline host-only-btn">Clear All</button>
+                </div>
               </div>
-              <div id="undo-list" class="undo-list"></div>
+              <div class="panel-card">
+                <h3>Add Memory Fact</h3>
+                <form id="form-add-memory" class="inline-form">
+                  <select id="mem-category" class="input-field" aria-label="Memory category">
+                    <option value="fact">Fact</option>
+                    <option value="preference">Preference</option>
+                    <option value="project">Project</option>
+                    <option value="contact">Contact</option>
+                    <option value="notes">Note</option>
+                  </select>
+                  <input id="mem-key" type="text" class="input-field mem-key-input" placeholder="Short key (e.g. exam_date)" aria-label="Memory key" required />
+                  <input id="mem-content" type="text" class="input-field grow" placeholder="What ARIA should remember across chats…" aria-label="Memory details" required />
+                  <button type="submit" class="btn-primary">Save</button>
+                </form>
+                <div id="memory-list" class="memory-list"></div>
+              </div>
+            </div>
+
+            <div id="lib-panel-bookmarks" class="lib-panel scrollable" role="tabpanel">
+              <div class="lib-toolbar">
+                <div class="search-field-wrap lib-search-wide">
+                  <svg class="search-field-ico" width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                  <input id="bookmark-search" type="search" class="input-field" placeholder="Search bookmarks…" aria-label="Search bookmarks" />
+                </div>
+                <select id="bookmark-kind-filter" class="input-field" aria-label="Filter bookmarks by kind">
+                  <option value="">All Kinds</option>
+                  <option value="answer">Answers</option>
+                  <option value="visual">Visuals &amp; Diagrams</option>
+                  <option value="code">Code Snippets</option>
+                </select>
+              </div>
+              <div id="bookmarks-list" class="library-cards-grid">
+                <div class="empty-hint">No bookmarks saved yet. Click Bookmark on any answer or Studio view.</div>
+              </div>
+            </div>
+
+            <div id="lib-panel-vault" class="lib-panel scrollable" role="tabpanel">
+              <div class="lib-toolbar">
+                <div class="search-field-wrap grow">
+                  <svg class="search-field-ico" width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                  <input id="vault-search" type="search" class="input-field" placeholder="Search indexed documents offline…" aria-label="Search local knowledge vault" />
+                </div>
+                <button id="btn-vault-add-folder" type="button" class="btn-primary host-only-btn">+ Add Folder</button>
+              </div>
+              <div class="vault-split">
+                <div class="panel-card">
+                  <h3>Indexed Folders</h3>
+                  <div id="vault-folders-list" class="vault-folders-list">
+                    <div class="empty-hint">No folders indexed yet. Add a study notes or project folder to search it offline.</div>
+                  </div>
+                </div>
+                <div class="panel-card">
+                  <h3>Search Results</h3>
+                  <div id="vault-results-list" class="vault-results-list">
+                    <div class="empty-hint">Type keywords above to search your indexed documents offline.</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div id="lib-panel-todos" class="lib-panel scrollable" role="tabpanel">
+              <div class="panel-card">
+                <h3>Local Tasks &amp; Reminders</h3>
+                <form id="form-add-todo" class="inline-form">
+                  <input id="todo-title-input" type="text" class="input-field grow" placeholder="Add a task or local reminder…" aria-label="New task title" required />
+                  <button type="submit" class="btn-primary">Add Task</button>
+                </form>
+                <div id="todos-list" class="todos-list"></div>
+              </div>
+              <div id="queue-panel-card" class="panel-card">
+                <div class="lib-toolbar panel-head-compact">
+                  <div>
+                    <h3>Queued Background Commands</h3>
+                    <small class="muted">Commands waiting to run sequentially after the active task finishes.</small>
+                  </div>
+                  <button id="btn-refresh-queue" type="button" class="tiny-btn">Refresh</button>
+                </div>
+                <div id="queue-list" class="todos-list">
+                  <div class="empty-hint">No queued commands right now.</div>
+                </div>
+              </div>
+            </div>
+
+            <div id="lib-panel-schedules" class="lib-panel scrollable" role="tabpanel">
+              <div class="panel-card">
+                <div class="lib-toolbar panel-head-compact">
+                  <div>
+                    <h3>Scheduled Routines</h3>
+                    <small class="muted">Automatically run saved workflows when idle and on AC power (approval-gated for side effects).</small>
+                  </div>
+                  <button id="btn-refresh-schedules" type="button" class="tiny-btn">Refresh</button>
+                </div>
+                <form id="form-add-schedule" class="inline-form">
+                  <select id="sched-workflow-select" class="input-field" style="flex:1 1 200px;min-width:170px" aria-label="Workflow routine" required>
+                    <option value="">Select a saved workflow…</option>
+                  </select>
+                  <input id="sched-name-input" type="text" class="input-field" style="flex:1 1 210px;min-width:190px" placeholder="Schedule name (optional)" aria-label="Schedule name" />
+                  <span class="range-wrap"><input id="sched-interval-input" type="number" min="1" max="10080" value="60" class="input-field compact" style="width:92px" aria-label="Interval in minutes" title="Interval in minutes" /><span class="muted" style="font-size:12px;">min</span></span>
+                  <label class="toggle" title="Allow running while on battery power"><input id="sched-battery" type="checkbox" /><span>Battery</span></label>
+                  <label class="toggle" title="Wait until user is idle before running"><input id="sched-idle" type="checkbox" checked /><span>Idle Only</span></label>
+                  <button type="submit" class="btn-primary host-only-btn">Schedule</button>
+                </form>
+                <div id="schedules-list" class="todos-list">
+                  <div class="empty-hint">No scheduled routines yet. Save a workflow first, then schedule it above.</div>
+                </div>
+              </div>
+            </div>
+
+            <div id="lib-panel-undo" class="lib-panel scrollable" role="tabpanel">
+              <div class="panel-card">
+                <div class="lib-toolbar panel-head-compact">
+                  <div>
+                    <h3>Scoped File Undo Journal</h3>
+                    <p class="muted">Reversible file moves, copies, renames, creations &amp; edits made via ARIA File Manager or Studio.</p>
+                  </div>
+                  <button id="btn-refresh-undo" type="button" class="btn-ghost">Refresh</button>
+                </div>
+                <div id="undo-list" class="undo-list"></div>
+              </div>
             </div>
           </div>
         </section>
 
-        <!-- VIEW 4: SETTINGS & DIAGNOSTICS (9 Functional Sections) -->
+        <!-- VIEW 4: SETTINGS & DIAGNOSTICS (Clean 2-Column Layout) -->
         <section id="view-settings" class="view-panel">
-          <div class="settings-layout">
+          <div id="settings-layout" class="settings-layout">
             <nav class="settings-subnav" role="tablist" aria-label="Settings categories">
-              <button class="subnav-btn active" role="tab" aria-selected="true" data-sec="sec-general">General &amp; Appearance</button>
-              <button class="subnav-btn" role="tab" aria-selected="false" data-sec="sec-models">Local AI Models</button>
-              <button class="subnav-btn" role="tab" aria-selected="false" data-sec="sec-performance">Performance &amp; Power</button>
-              <button class="subnav-btn" role="tab" aria-selected="false" data-sec="sec-privacy">Privacy &amp; Sandbox</button>
-              <button class="subnav-btn" role="tab" aria-selected="false" data-sec="sec-voice">Voice &amp; Audio Packs</button>
-              <button class="subnav-btn" role="tab" aria-selected="false" data-sec="sec-storage">Storage &amp; Cleanup</button>
-              <button class="subnav-btn" role="tab" aria-selected="false" data-sec="sec-diagnostics">Hardware Diagnostics</button>
-              <button class="subnav-btn" role="tab" aria-selected="false" data-sec="sec-audit">Security Audit Trail</button>
-              <button class="subnav-btn" role="tab" aria-selected="false" data-sec="sec-logs">Live System Logs</button>
+              <button id="btn-settings-back-home" type="button" class="settings-back-btn" title="Back to Home (Esc)">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+                <span>Back to Home</span>
+              </button>
+              <div class="settings-search-wrap">
+                <svg class="rail-search-ico" width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                <input id="settings-search" type="search" class="input-field settings-search-input" placeholder="Search settings…" aria-label="Search settings" />
+              </div>
+              <span class="settings-nav-label">Preferences</span>
+              <button type="button" class="subnav-btn active" role="tab" aria-selected="true" data-sec="sec-general">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+                <span>General &amp; Motion</span>
+              </button>
+              <button type="button" class="subnav-btn" role="tab" aria-selected="false" data-sec="sec-models">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg>
+                <span>Local AI Models</span>
+              </button>
+              <button type="button" class="subnav-btn" role="tab" aria-selected="false" data-sec="sec-performance">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                <span>Performance</span>
+              </button>
+              <button type="button" class="subnav-btn" role="tab" aria-selected="false" data-sec="sec-privacy">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                <span>Privacy &amp; Sandbox</span>
+              </button>
+              <button type="button" class="subnav-btn" role="tab" aria-selected="false" data-sec="sec-voice">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>
+                <span>Voice &amp; Audio</span>
+              </button>
+              <span class="settings-nav-label">System</span>
+              <button type="button" class="subnav-btn" role="tab" aria-selected="false" data-sec="sec-storage">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+                <span>Storage &amp; Cleanup</span>
+              </button>
+              <button type="button" class="subnav-btn" role="tab" aria-selected="false" data-sec="sec-diagnostics">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+                <span>Diagnostics</span>
+              </button>
+              <button type="button" class="subnav-btn" role="tab" aria-selected="false" data-sec="sec-audit">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+                <span>Audit Trail</span>
+              </button>
+              <button type="button" class="subnav-btn" role="tab" aria-selected="false" data-sec="sec-data">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                <span>Data &amp; Backup</span>
+              </button>
+              <button type="button" class="subnav-btn" role="tab" aria-selected="false" data-sec="sec-shortcuts">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><line x1="6" y1="8" x2="6" y2="8"/><line x1="10" y1="8" x2="10" y2="8"/><line x1="14" y1="8" x2="14" y2="8"/><line x1="18" y1="8" x2="18" y2="8"/><line x1="8" y1="16" x2="16" y2="16"/></svg>
+                <span>Shortcuts</span>
+              </button>
+              <button type="button" class="subnav-btn" role="tab" aria-selected="false" data-sec="sec-logs">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+                <span>Live Logs</span>
+              </button>
             </nav>
 
             <div class="settings-content scrollable">
-              <div id="remote-host-only-note" class="notice-banner remote-only-note hidden">Host-only — adjust laptop settings directly on your computer.</div>
-              <!-- 1. General -->
-              <div id="sec-general" class="setting-section active" role="tabpanel">
-                <h2>General &amp; Appearance</h2>
-                <div class="setting-group">
-                  <div class="setting-row">
-                    <div class="setting-info">
-                      <strong>Color Theme</strong>
-                      <p>Switch between matte Obsidian Ink dark and Warm Porcelain light.</p>
-                    </div>
-                    <select id="set-theme" class="input-field" aria-label="Color theme">
-                      <option value="obsidian">Obsidian Ink (Default)</option>
-                      <option value="ivory">Warm Porcelain Light</option>
-                    </select>
-                  </div>
-                  <div class="setting-row">
-                    <div class="setting-info">
-                      <strong>Interface Motion</strong>
-                      <p>Control transition and spring motion intensity across the workspace.</p>
-                    </div>
-                    <select id="set-motion" class="input-field" aria-label="Interface motion">
-                      <option value="full">Full (Smooth &amp; Expressive)</option>
-                      <option value="subtle">Subtle (Quiet Transitions)</option>
-                      <option value="reduced">Reduced (Instant)</option>
-                    </select>
-                  </div>
-                  <div class="setting-row">
-                    <div class="setting-info">
-                      <strong>Interactive First-Run Onboarding</strong>
-                      <p>Inspect hardware readiness, verify the local AI service, and test setup anytime.</p>
-                    </div>
-                    <button id="btn-launch-onboarding" class="btn-ghost host-only-btn">Open Setup Wizard</button>
-                  </div>
-                </div>
-              </div>
+              <div class="settings-content-inner">
+                <div id="remote-host-only-note" class="notice-banner remote-only-note hidden">Host-only — adjust laptop settings directly on your computer.</div>
+                <div id="settings-search-empty" class="empty-hint hidden">No settings match your search. Clear the filter to view all categories.</div>
 
-              <!-- 2. Local AI Models -->
-              <div id="sec-models" class="setting-section" role="tabpanel">
-                <h2>Local AI Models (Offline Engine)</h2>
-                <div class="setting-group">
-                  <div class="setting-row">
-                    <div class="setting-info">
-                      <strong>Active Primary Model</strong>
-                      <p>Used for planning, tool execution, Office documents, coding, and screenshot vision.</p>
-                    </div>
-                    <div class="row-actions">
-                      <select id="set-model" class="input-field" aria-label="Active primary model">
-                        <option value="">Loading local models…</option>
-                      </select>
-                      <button id="btn-test-model" class="btn-ghost">Test Response</button>
-                      <button id="btn-settings-unload" class="btn-ghost host-only-btn" title="Immediately release loaded AI model from GPU memory (Ollama VRAM)">Free GPU Memory</button>
-                    </div>
-                  </div>
-                  <div id="model-test-output" class="notice-banner hidden"></div>
-                  <div class="setting-row">
-                    <div class="setting-info">
-                      <strong>Pull Additional Local Model</strong>
-                      <p>Download another local model tag (for example, <code>qwen3.5:2b</code>) on demand.</p>
-                    </div>
-                    <div class="row-actions">
-                      <input id="input-pull-model" type="text" class="input-field" placeholder="model:tag" aria-label="Model tag to pull" />
-                      <button id="btn-pull-model" class="btn-primary host-only-btn">Pull Model</button>
-                    </div>
-                  </div>
-                  <h3>Installed Local Models</h3>
-                  <div id="installed-models-table" class="data-list"></div>
-                </div>
-              </div>
-
-              <!-- 3. Performance & Hardware Adaptation -->
-              <div id="sec-performance" class="setting-section" role="tabpanel">
-                <h2>Performance &amp; Multitasking Adaptation</h2>
-                <div class="setting-group">
-                  <div class="setting-row">
-                    <div class="setting-info">
-                      <strong>Active Inference Profile</strong>
-                      <p>Controls context window, idle GPU memory release timer, and low-memory fallback behavior.</p>
-                    </div>
-                    <select id="set-profile" class="input-field" aria-label="Performance profile">
-                      <option value="eco">Eco — Lightweight (Low memory)</option>
-                      <option value="balanced">Balanced — Recommended (Auto-tuned)</option>
-                      <option value="performance">Performance — Deep Context (Extended memory)</option>
-                    </select>
-                  </div>
-                  <div class="setting-row">
-                    <div>
-                      <strong>Automatic Load Adaptation</strong>
-                      <p>Automatically step down to Eco mode on battery power or when free RAM/VRAM becomes tight.</p>
-                    </div>
-                    <label class="toggle">
-                      <input id="set-auto-adapt" type="checkbox" checked />
-                      <span>Enabled</span>
-                    </label>
-                  </div>
-                  <div class="setting-row">
-                    <div>
-                      <strong>Smart Idle Unload Timeout</strong>
-                      <p>Keep the active model warm across turns, then unload automatically when idle to free VRAM.</p>
-                    </div>
-                    <select id="set-idle-unload-seconds" class="input-field compact">
-                      <option value="60">1 minute</option>
-                      <option value="180">3 minutes</option>
-                      <option value="300" selected>5 minutes (Default)</option>
-                      <option value="600">10 minutes</option>
-                      <option value="0">Never auto-unload</option>
-                    </select>
-                  </div>
-                  <div class="setting-row">
-                    <div>
-                      <strong>Automatic GPU Pressure Yield</strong>
-                      <p>Unload resident model weights automatically if free GPU VRAM drops below safe headroom.</p>
-                    </div>
-                    <label class="toggle">
-                      <input id="set-auto-gpu-yield" type="checkbox" checked />
-                      <span>Enabled</span>
-                    </label>
-                  </div>
-                  <div class="setting-row">
-                    <div>
-                      <strong>Automatically Start Required Dependencies</strong>
-                      <p>Start needed local services (Ollama, isolated browsers, search) on demand when a feature requires them, and reuse existing services when available.</p>
-                    </div>
-                    <label class="toggle">
-                      <input id="set-auto-start-deps" type="checkbox" checked />
-                      <span>Auto-Start</span>
-                    </label>
-                  </div>
-                  <div class="setting-row">
-                    <div>
-                      <strong>Stop ARIA-Owned Dependencies When ARIA Exits</strong>
-                      <p>Cleanly stop browsers, desktop drivers, workers, and services started by ARIA when closing. Never affects external user apps.</p>
-                    </div>
-                    <label class="toggle">
-                      <input id="set-stop-owned-on-exit" type="checkbox" checked />
-                      <span>Clean Exit</span>
-                    </label>
-                  </div>
-                  <div class="setting-row">
-                    <div>
-                      <strong>Manage Optional Background Services</strong>
-                      <p>Allow ARIA to manage optional background services (Everything search, local MCP servers, voice synthesis) cleanly on demand and on exit.</p>
-                    </div>
-                    <label class="toggle">
-                      <input id="set-manage-optional-services" type="checkbox" checked />
-                      <span>Managed</span>
-                    </label>
-                  </div>
-                  <div class="setting-row">
-                    <div>
-                      <strong>Auto-Reclaim Unused Resources While Running</strong>
-                      <p>Safely unload idle models and close unused background tools when no task requires them.</p>
-                    </div>
-                    <label class="toggle">
-                      <input id="set-auto-reclaim-idle" type="checkbox" checked />
-                      <span>Auto-Reclaim</span>
-                    </label>
-                  </div>
-                  <div class="setting-row">
-                    <div class="setting-info">
-                      <strong>Keep local AI server running after exit</strong>
-                      <p>ARIA always unloads model memory when closing. Turn ON only if you want an ARIA-started local AI server to stay running afterward (externally launched servers are never stopped).</p>
-                    </div>
-                    <label class="toggle">
-                      <input id="set-keep-ollama-running" type="checkbox" />
-                      <span>Keep Running</span>
-                    </label>
-                  </div>
-                  <div id="profile-adaptation-banner" class="notice-banner">Status loading...</div>
-                </div>
-              </div>
-
-              <!-- 4. Privacy, Sandbox & Approvals -->
-              <div id="sec-privacy" class="setting-section" role="tabpanel">
-                <h2>Privacy, Sandbox &amp; Approvals</h2>
-                <div class="setting-group">
-                  <div class="setting-row">
-                    <div>
-                      <strong>Workspace Folder Sandbox</strong>
-                      <p>Restrict file operations strictly to Workspace, Documents, Downloads, Desktop, Artifacts, and Temp.</p>
-                    </div>
-                    <label class="toggle">
-                      <input id="set-sandbox" type="checkbox" checked />
-                      <span>Enforced</span>
-                    </label>
-                  </div>
-                  <div class="setting-row">
-                    <div>
-                      <strong>Autonomy Level</strong>
-                      <p>Determines when ARIA pauses for Human-in-the-Loop confirmation (deletions &amp; external submits always ask).</p>
-                    </div>
-                    <select id="set-autonomy" class="input-field">
-                      <option value="low">Low — Confirm every write/launch</option>
-                      <option value="medium">Medium — Balanced (Recommended)</option>
-                      <option value="high">High — Auto-approve safe workspace writes</option>
-                    </select>
-                  </div>
-                  <div class="setting-row">
-                    <div>
-                      <strong>Agent Control Mode &amp; Cursor</strong>
-                      <p>Isolated mode gives ARIA its own minimal virtual cursor inside managed browsers and uses semantic UIA on desktop apps — leaving your real mouse free.</p>
-                    </div>
-                    <select id="set-control-mode" class="input-field">
-                      <option value="isolated">Isolated Virtual Cursor (Recommended)</option>
-                      <option value="physical">Shared Physical Mouse</option>
-                      <option value="background">Background (Headless Browser)</option>
-                    </select>
-                  </div>
-                  <div class="setting-row">
-                    <div>
-                      <strong>In-App Control Visuals &amp; Approval Popups</strong>
-                      <p>Show minimal frosted confirmation cards and status pills directly inside the app ARIA is working on, silently without stealing focus.</p>
-                    </div>
-                    <div class="row-actions">
-                      <label class="toggle"><input id="set-in-app-hud" type="checkbox" checked /><span>In-App Popups</span></label>
-                      <label class="toggle"><input id="set-desktop-hud" type="checkbox" checked /><span>Desktop Pill</span></label>
-                    </div>
-                  </div>
-                  <div class="setting-row">
-                    <div class="setting-info">
-                      <strong>Remote Companion Mode (Off by Default)</strong>
-                      <p>Safely pair and control ARIA from your phone over a <strong>Phone Hotspot</strong>, <strong>Home Wi-Fi</strong>, or <strong>Tailscale</strong> (4G/5G anywhere).</p>
-                    </div>
-                    <div class="row-actions">
-                      <label class="toggle"><input id="set-remote" type="checkbox" /><span>Enable Companion</span></label>
-                      <button id="btn-pair-mobile" class="btn-ghost host-only-btn">Pair Phone (QR / Code)</button>
-                      <button id="btn-refresh-companion" class="btn-ghost" title="Re-detect current Hotspot / Wi-Fi IP, Firewall, and Tailscale status">Refresh Network</button>
-                      <button id="btn-gen-token" class="btn-ghost host-only-btn" title="Generate a manual bearer access token (legacy API clients)">Access Token</button>
-                      <span id="remote-token-status" class="badge-pill ok hidden">Configured</span>
-                    </div>
-                  </div>
-                  <div class="setting-row">
-                    <div>
-                      <strong>Same-Network Access (Phone Hotspot / Home Wi-Fi)</strong>
-                      <p>Accept authenticated phone requests on your active Phone Hotspot or Wi-Fi IP (<code>0.0.0.0:5050</code>). Turn OFF for Tailscale-only loopback (<code>127.0.0.1:5050</code>).</p>
-                    </div>
-                    <div class="row-actions">
-                      <label class="toggle"><input id="set-companion-same-network" type="checkbox" checked /><span>Hotspot / Wi-Fi LAN</span></label>
-                    </div>
-                  </div>
-                  <div class="setting-row">
-                    <div>
-                      <strong>Opt-In On-Demand Remote Screen Peek</strong>
-                      <p>Allows paired phones to capture one single fresh laptop thumbnail inside approval prompts (no background polling).</p>
-                    </div>
-                    <div class="row-actions">
-                      <label class="toggle"><input id="set-screen-peek" type="checkbox" /><span>Allow Screen Peek</span></label>
-                    </div>
-                  </div>
-                  <div id="companion-tailscale-hint" class="notice-banner hidden"></div>
-                  <div id="companion-firewall-banner" class="companion-diag-card hidden">
-                    <div class="companion-diag-head">
-                      <strong id="companion-fw-title">Hotspot &amp; Firewall Check</strong>
-                      <span id="companion-fw-badge" class="badge-pill">Checking...</span>
-                    </div>
-                    <p id="companion-fw-summary" class="muted"></p>
-                    <div id="companion-fw-fix-row" class="companion-cmd-row hidden">
-                      <code id="companion-fw-cmd"></code>
-                      <button id="btn-copy-fw-fix" type="button" class="tiny-btn">Copy Firewall Fix</button>
-                    </div>
-                  </div>
-                  <div id="companion-tailscale-setup" class="companion-diag-card hidden">
-                    <div class="companion-diag-head">
-                      <strong>Tailscale Serve Status &amp; Quick Setup (Anywhere 4G/5G)</strong>
-                      <span id="companion-ts-badge" class="badge-pill">Checking...</span>
-                    </div>
-                    <p id="companion-ts-desc" class="muted"></p>
-                    <div class="companion-cmd-row">
-                      <code id="companion-ts-cmd">tailscale serve --bg 5050</code>
-                      <button id="btn-copy-tailscale-cmd" type="button" class="tiny-btn">Copy Command</button>
-                      <button id="btn-refresh-tailscale" type="button" class="tiny-btn accent">Refresh &amp; Switch QR</button>
-                    </div>
-                  </div>
-                  <div id="companion-qr-box" class="companion-qr-box hidden">
-                    <div id="companion-qr-svg" class="companion-qr-svg"></div>
-                    <div class="companion-qr-meta">
-                      <strong>One-Time Pairing Code: <code id="companion-pair-code"></code></strong>
-                      <p id="companion-pair-url" class="muted"></p>
-                      <p id="companion-transport-note" class="muted"></p>
-                      <div class="row-actions">
-                        <button id="btn-copy-pair-url" type="button" class="tiny-btn">Copy Link</button>
+                <!-- 1. General -->
+                <div id="sec-general" class="setting-section active" role="tabpanel">
+                  <h2>General &amp; Appearance</h2>
+                  <p class="section-lead">Tune visual surface tone, animation feel, and guided setup.</p>
+                  <div class="setting-group">
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Color Theme</strong>
+                        <p>Switch between Carbon Matte dark and Warm Alabaster light.</p>
                       </div>
-                      <small class="muted">Scan with your phone camera to connect automatically — stays signed in until you tap Log Out or Revoke. Manual code valid for 5 minutes.</small>
+                      <select id="set-theme" class="input-field" aria-label="Color theme">
+                        <option value="obsidian">Carbon Matte (Dark)</option>
+                        <option value="ivory">Warm Alabaster (Light)</option>
+                      </select>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Interface Motion</strong>
+                        <p>Control transition cadence, core pulses, and spring movement.</p>
+                      </div>
+                      <select id="set-motion" class="input-field" aria-label="Interface motion">
+                        <option value="full">Full (Animated &amp; Fluid)</option>
+                        <option value="subtle">Subtle (Quiet Transitions)</option>
+                        <option value="reduced">Reduced (Instant)</option>
+                      </select>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Setup Wizard</strong>
+                        <p>Inspect hardware readiness, verify Ollama, and re-run onboarding checks.</p>
+                      </div>
+                      <button id="btn-launch-onboarding" type="button" class="btn-ghost host-only-btn">Open Wizard</button>
                     </div>
                   </div>
-                  <div id="remote-token-banner" class="notice-banner hidden"></div>
-                  <div class="paired-devices-head">
-                    <strong>Paired Mobile Devices</strong>
-                    <button id="btn-revoke-all-devices" type="button" class="tiny-btn danger hidden">Revoke All Devices</button>
+                </div>
+
+                <!-- 2. Local AI Models -->
+                <div id="sec-models" class="setting-section" role="tabpanel">
+                  <h2>Local AI Models</h2>
+                  <p class="section-lead">Offline inference models hosted directly by Ollama on your computer.</p>
+                  <div class="setting-group">
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Active Primary Model</strong>
+                        <p>Used for planning, tool execution, Office documents, coding, and screenshot vision.</p>
+                      </div>
+                      <div class="row-actions wrap">
+                        <select id="set-model" class="input-field" aria-label="Active primary model">
+                          <option value="">Loading local models…</option>
+                        </select>
+                        <button id="btn-test-model" type="button" class="btn-ghost">Test</button>
+                        <button id="btn-settings-unload" type="button" class="btn-ghost host-only-btn" title="Immediately release loaded AI model from GPU memory">Free VRAM</button>
+                      </div>
+                    </div>
+                    <div id="model-test-output" class="notice-banner hidden"></div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Pull Additional Model</strong>
+                        <p>Download another model tag (for example <code>qwen3.5:2b</code>) on demand.</p>
+                      </div>
+                      <div class="row-actions">
+                        <input id="input-pull-model" type="text" class="input-field compact" placeholder="model:tag" aria-label="Model tag to pull" />
+                        <button id="btn-pull-model" type="button" class="btn-primary host-only-btn">Pull</button>
+                      </div>
+                    </div>
+                    <h3 class="sub-head">Installed Local Models</h3>
+                    <div id="installed-models-table" class="data-list"></div>
                   </div>
-                  <div id="paired-devices-list" class="paired-devices-list"></div>
-                  <div class="setting-row">
-                    <div>
-                      <strong>Global Quick-Command Hotkey (Alt+Space, Off by Default)</strong>
-                      <p>Opens ARIA Quick-Command over active apps without background keystroke logging or polling.</p>
+                </div>
+
+                <!-- 3. Performance -->
+                <div id="sec-performance" class="setting-section" role="tabpanel">
+                  <h2>Performance &amp; Power</h2>
+                  <p class="section-lead">Balance context depth, GPU VRAM headroom, and background process cleanup.</p>
+                  <div class="setting-group">
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Active Inference Profile</strong>
+                        <p>Controls context window, idle GPU release timer, and low-memory fallback.</p>
+                      </div>
+                      <select id="set-profile" class="input-field" aria-label="Performance profile">
+                        <option value="eco">Eco — Lightweight (Low memory)</option>
+                        <option value="balanced">Balanced — Recommended</option>
+                        <option value="performance">Performance — Deep Context</option>
+                      </select>
                     </div>
-                    <div class="row-actions">
-                      <label class="toggle"><input id="set-global-hotkey" type="checkbox" /><span>Enable Alt+Space</span></label>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Automatic Load Adaptation</strong>
+                        <p>Step down to Eco mode on battery or when free RAM/VRAM becomes tight.</p>
+                      </div>
+                      <label class="toggle">
+                        <input id="set-auto-adapt" type="checkbox" checked />
+                        <span>Enabled</span>
+                      </label>
                     </div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Smart Idle Unload Timeout</strong>
+                        <p>Keep the active model warm across turns, then unload automatically when idle.</p>
+                      </div>
+                      <select id="set-idle-unload-seconds" class="input-field compact" aria-label="Idle unload timeout">
+                        <option value="60">1 minute</option>
+                        <option value="180" selected>3 minutes (Default)</option>
+                        <option value="300">5 minutes</option>
+                        <option value="600">10 minutes</option>
+                        <option value="0">Never auto-unload</option>
+                      </select>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Automatic GPU Pressure Yield</strong>
+                        <p>Unload resident model weights if free GPU VRAM drops below safe headroom.</p>
+                      </div>
+                      <label class="toggle">
+                        <input id="set-auto-gpu-yield" type="checkbox" checked />
+                        <span>Enabled</span>
+                      </label>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Auto-Start Required Dependencies</strong>
+                        <p>Launch Ollama, isolated browsers, or search on demand and reuse existing services.</p>
+                      </div>
+                      <label class="toggle">
+                        <input id="set-auto-start-deps" type="checkbox" checked />
+                        <span>Auto-Start</span>
+                      </label>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Stop ARIA-Owned Dependencies on Exit</strong>
+                        <p>Cleanly stop browsers, drivers, and workers started by ARIA when closing.</p>
+                      </div>
+                      <label class="toggle">
+                        <input id="set-stop-owned-on-exit" type="checkbox" checked />
+                        <span>Clean Exit</span>
+                      </label>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Manage Optional Background Services</strong>
+                        <p>Manage Everything search, local MCP servers, and voice synthesis on demand.</p>
+                      </div>
+                      <label class="toggle">
+                        <input id="set-manage-optional-services" type="checkbox" checked />
+                        <span>Managed</span>
+                      </label>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Auto-Reclaim Unused Resources</strong>
+                        <p>Unload idle models and close unused background tools when no task requires them.</p>
+                      </div>
+                      <label class="toggle">
+                        <input id="set-auto-reclaim-idle" type="checkbox" checked />
+                        <span>Auto-Reclaim</span>
+                      </label>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Keep Local AI Server Running After Exit</strong>
+                        <p>Always unloads model memory on exit. Turn on only to keep an ARIA-started Ollama server alive.</p>
+                      </div>
+                      <label class="toggle">
+                        <input id="set-keep-ollama-running" type="checkbox" />
+                        <span>Keep Running</span>
+                      </label>
+                    </div>
+                    <div id="profile-adaptation-banner" class="notice-banner">Status loading…</div>
                   </div>
-                  <div class="setting-row">
-                    <div class="setting-info">
-                      <strong>Opt-In Local Tool Servers (MCP, Off by Default)</strong>
-                      <p>Connect external local tool servers behind ARIA's approval gates and safety limits.</p>
+                </div>
+
+                <!-- 4. Privacy & Sandbox -->
+                <div id="sec-privacy" class="setting-section" role="tabpanel">
+                  <h2>Privacy, Sandbox &amp; Approvals</h2>
+                  <p class="section-lead">Control filesystem boundaries, agent cursor behavior, companion pairing, and external tools.</p>
+                  <div class="setting-group">
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Workspace Folder Sandbox</strong>
+                        <p>Restrict file operations strictly to Workspace, Documents, Downloads, Desktop, Artifacts, and Temp.</p>
+                      </div>
+                      <label class="toggle">
+                        <input id="set-sandbox" type="checkbox" checked />
+                        <span>Enforced</span>
+                      </label>
                     </div>
-                    <div class="row-actions">
-                      <label class="toggle"><input id="set-mcp-enabled" type="checkbox" /><span>Enable MCP Client</span></label>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Autonomy Level</strong>
+                        <p>Controls when ARIA pauses for confirmation (deletions &amp; external submits always ask).</p>
+                      </div>
+                      <select id="set-autonomy" class="input-field" aria-label="Autonomy level">
+                        <option value="low">Low — Confirm every write/launch</option>
+                        <option value="medium">Medium — Balanced (Recommended)</option>
+                        <option value="high">High — Auto-approve safe writes</option>
+                      </select>
                     </div>
-                  </div>
-                  <div id="mcp-servers-card" class="companion-diag-card">
-                    <div class="companion-diag-head">
-                      <strong>Configured Local Tool Servers (MCP)</strong>
-                      <button id="btn-mcp-sync" type="button" class="tiny-btn host-only-btn">Sync Tools</button>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Agent Control Mode &amp; Cursor</strong>
+                        <p>Isolated mode runs a virtual cursor inside managed browsers and semantic UIA on desktop apps.</p>
+                      </div>
+                      <select id="set-control-mode" class="input-field" aria-label="Control mode">
+                        <option value="isolated">Isolated Virtual Cursor</option>
+                        <option value="physical">Shared Physical Mouse</option>
+                        <option value="background">Background (Headless)</option>
+                      </select>
                     </div>
-                    <div id="mcp-servers-list" class="data-list"></div>
-                    <form id="form-add-mcp" class="inline-form" style="margin-bottom:0;">
-                      <input id="mcp-name-input" type="text" class="input-field" placeholder="Server name" aria-label="MCP server name" required />
-                      <input id="mcp-cmd-input" type="text" class="input-field grow" placeholder="Command (e.g. npx or python)" aria-label="MCP server command" required />
-                      <input id="mcp-args-input" type="text" class="input-field grow" placeholder="Arguments (space-separated)" aria-label="MCP server arguments" />
-                      <button type="submit" class="btn-ghost host-only-btn">Add Server</button>
-                    </form>
-                  </div>
-                  <div class="setting-row">
-                    <div class="setting-info">
-                      <strong>Live Browser Session Handoff (Opt-In)</strong>
-                      <p>Connect to a Chrome or Edge remote-debugging session you launched so logged-in tabs work seamlessly behind ARIA approval gates.</p>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>In-App Control Visuals</strong>
+                        <p>Show minimal confirmation cards and status pills silently without stealing focus.</p>
+                      </div>
+                      <div class="row-actions wrap">
+                        <label class="toggle"><input id="set-in-app-hud" type="checkbox" checked /><span>In-App Popups</span></label>
+                        <label class="toggle"><input id="set-desktop-hud" type="checkbox" checked /><span>Desktop Pill</span></label>
+                      </div>
                     </div>
-                    <div class="row-actions wrap">
-                      <label class="toggle"><input id="set-browser-cdp-enabled" type="checkbox" /><span>Use Live Browser</span></label>
-                      <input id="set-browser-cdp-url" type="text" class="input-field compact" value="http://127.0.0.1:9222" placeholder="http://127.0.0.1:9222" aria-label="Browser debugging endpoint URL" />
+                    <div class="setting-row setting-row-stack">
+                      <div class="setting-row-top">
+                        <div class="setting-info">
+                          <strong>Remote Companion Mode</strong>
+                          <p>Pair and control ARIA from your phone over <strong>Phone Hotspot</strong>, <strong>Home Wi-Fi</strong>, or <strong>Tailscale</strong>.</p>
+                        </div>
+                        <label class="toggle"><input id="set-remote" type="checkbox" /><span>Enabled</span></label>
+                      </div>
+                      <div class="row-actions wrap">
+                        <button id="btn-pair-mobile" type="button" class="btn-primary host-only-btn">Pair Phone (QR)</button>
+                        <button id="btn-refresh-companion" type="button" class="btn-ghost" title="Re-detect current Hotspot / Wi-Fi IP, Firewall, and Tailscale status">Refresh Network</button>
+                        <button id="btn-gen-token" type="button" class="btn-ghost host-only-btn" title="Generate a manual bearer access token">Access Token</button>
+                        <span id="remote-token-status" class="badge-pill ok hidden">Configured</span>
+                      </div>
                     </div>
-                  </div>
-                  <div class="setting-row">
-                    <div class="setting-info">
-                      <strong>Manage Everything File Search with ARIA</strong>
-                      <p>Start Voidtools Everything only when ARIA searches files, and exit cleanly when ARIA closes to keep memory usage at zero.</p>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Same-Network Access (Hotspot / Wi-Fi)</strong>
+                        <p>Accept paired phone requests on your LAN IP (<code>0.0.0.0:5050</code>). Turn off for Tailscale-only loopback.</p>
+                      </div>
+                      <label class="toggle"><input id="set-companion-same-network" type="checkbox" checked /><span>LAN Access</span></label>
                     </div>
-                    <div class="row-actions wrap">
-                      <label class="toggle"><input id="set-manage-everything-lifecycle" type="checkbox" checked /><span>Auto-Manage</span></label>
-                      <label class="toggle"><input id="set-start-everything-with-aria" type="checkbox" /><span>Start on Launch</span></label>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>On-Demand Remote Screen Peek</strong>
+                        <p>Allows paired phones to capture a single fresh thumbnail inside approval prompts.</p>
+                      </div>
+                      <label class="toggle"><input id="set-screen-peek" type="checkbox" /><span>Allow Peek</span></label>
                     </div>
-                  </div>
-                  <div class="setting-row">
-                    <div class="setting-info">
-                      <strong>Web Search Grounding (Keyless)</strong>
-                      <p>No API keys required. When enabled, ARIA searches the web (DuckDuckGo + Wikipedia + readable page extraction) and ranks relevant excerpts for deeper local answers. Local AI inference remains 100% offline; only sanitized search queries leave your PC.</p>
+                    <div id="companion-tailscale-hint" class="notice-banner hidden"></div>
+                    <div id="companion-firewall-banner" class="companion-diag-card hidden">
+                      <div class="companion-diag-head">
+                        <strong id="companion-fw-title">Hotspot &amp; Firewall Check</strong>
+                        <span id="companion-fw-badge" class="badge-pill">Checking…</span>
+                      </div>
+                      <p id="companion-fw-summary" class="muted"></p>
+                      <div id="companion-fw-fix-row" class="companion-cmd-row hidden">
+                        <code id="companion-fw-cmd"></code>
+                        <button id="btn-copy-fw-fix" type="button" class="tiny-btn">Copy Fix</button>
+                      </div>
                     </div>
-                    <div class="row-actions wrap">
-                      <label class="toggle"><input id="set-web-search-enabled" type="checkbox" /><span>Enable Web</span></label>
-                      <label class="toggle"><input id="set-web-search-images" type="checkbox" checked /><span>Show Website Images</span></label>
+                    <div id="companion-tailscale-setup" class="companion-diag-card hidden">
+                      <div class="companion-diag-head">
+                        <strong>Tailscale Serve Setup</strong>
+                        <span id="companion-ts-badge" class="badge-pill">Checking…</span>
+                      </div>
+                      <p id="companion-ts-desc" class="muted"></p>
+                      <div class="companion-cmd-row">
+                        <code id="companion-ts-cmd">tailscale serve --bg 5050</code>
+                        <button id="btn-copy-tailscale-cmd" type="button" class="tiny-btn">Copy</button>
+                        <button id="btn-refresh-tailscale" type="button" class="tiny-btn accent">Refresh QR</button>
+                      </div>
                     </div>
-                  </div>
-                  <div class="setting-row">
-                    <div class="setting-info">
-                      <strong>Fast Local File Search (Everything)</strong>
-                      <p>Turn OFF to disable Everything completely and use built-in lightweight file scanning with zero background memory.</p>
+                    <div id="companion-qr-box" class="companion-qr-box hidden">
+                      <div id="companion-qr-svg" class="companion-qr-svg"></div>
+                      <div class="companion-qr-meta">
+                        <strong>Pairing Code: <code id="companion-pair-code"></code></strong>
+                        <p id="companion-pair-url" class="muted"></p>
+                        <p id="companion-transport-note" class="muted"></p>
+                        <div class="row-actions">
+                          <button id="btn-copy-pair-url" type="button" class="tiny-btn">Copy Link</button>
+                        </div>
+                        <small class="muted">Scan with your phone camera to connect automatically. Manual code valid for 5 minutes.</small>
+                      </div>
                     </div>
-                    <div class="row-actions">
+                    <div id="remote-token-banner" class="notice-banner hidden"></div>
+                    <div class="paired-devices-head">
+                      <strong>Paired Mobile Devices</strong>
+                      <button id="btn-revoke-all-devices" type="button" class="tiny-btn danger hidden">Revoke All</button>
+                    </div>
+                    <div id="paired-devices-list" class="paired-devices-list"></div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Global Quick-Command Hotkey (Alt+Space)</strong>
+                        <p>Opens ARIA Quick-Command over active apps without background keystroke polling.</p>
+                      </div>
+                      <label class="toggle"><input id="set-global-hotkey" type="checkbox" /><span>Enabled</span></label>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Local Tool Servers (MCP)</strong>
+                        <p>Opt-in external stdio tool servers behind ARIA approval gates.</p>
+                      </div>
+                      <label class="toggle"><input id="set-mcp-enabled" type="checkbox" /><span>Enabled</span></label>
+                    </div>
+                    <div id="mcp-servers-card" class="companion-diag-card">
+                      <div class="companion-diag-head">
+                        <strong>Configured MCP Servers</strong>
+                        <button id="btn-mcp-sync" type="button" class="tiny-btn host-only-btn">Sync Tools</button>
+                      </div>
+                      <div id="mcp-servers-list" class="data-list"></div>
+                      <form id="form-add-mcp" class="inline-form compact-form">
+                        <input id="mcp-name-input" type="text" class="input-field" placeholder="Name" aria-label="MCP server name" required />
+                        <input id="mcp-cmd-input" type="text" class="input-field grow" placeholder="Command (npx / python)" aria-label="MCP server command" required />
+                        <input id="mcp-args-input" type="text" class="input-field grow" placeholder="Arguments" aria-label="MCP server arguments" />
+                        <button type="submit" class="btn-ghost host-only-btn">Add</button>
+                      </form>
+                    </div>
+                    <div class="setting-row setting-row-stack">
+                      <div class="setting-row-top">
+                        <div class="setting-info">
+                          <strong>Live Browser Session Handoff</strong>
+                          <p>Connect to a Chrome or Edge remote-debugging session you launched.</p>
+                        </div>
+                        <label class="toggle"><input id="set-browser-cdp-enabled" type="checkbox" /><span>Enabled</span></label>
+                      </div>
+                      <input id="set-browser-cdp-url" type="text" class="input-field cdp-url-input" value="http://127.0.0.1:9222" placeholder="http://127.0.0.1:9222" aria-label="Browser debugging endpoint URL" />
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Manage Everything Search Lifecycle</strong>
+                        <p>Start Voidtools Everything only when searching and exit cleanly with ARIA.</p>
+                      </div>
+                      <div class="row-actions wrap">
+                        <label class="toggle"><input id="set-manage-everything-lifecycle" type="checkbox" checked /><span>Auto-Manage</span></label>
+                        <label class="toggle"><input id="set-start-everything-with-aria" type="checkbox" /><span>Start on Launch</span></label>
+                      </div>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Web Search Grounding (Keyless)</strong>
+                        <p>DuckDuckGo + Wikipedia + readable extraction. AI inference stays 100% local.</p>
+                      </div>
+                      <div class="row-actions wrap">
+                        <label class="toggle"><input id="set-web-search-enabled" type="checkbox" /><span>Web Search</span></label>
+                        <label class="toggle"><input id="set-web-search-images" type="checkbox" checked /><span>Images</span></label>
+                      </div>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Fast Local File Search (Everything)</strong>
+                        <p>Turn off to use built-in lightweight folder scanning with zero background memory.</p>
+                      </div>
                       <label class="toggle"><input id="set-everything-enabled" type="checkbox" checked /><span>Enabled</span></label>
                     </div>
                   </div>
                 </div>
-              </div>
 
-              <!-- 5. Voice & Audio -->
-              <div id="sec-voice" class="setting-section" role="tabpanel">
-                <h2>Local Voice &amp; Optional Audio Packs</h2>
-                <div class="setting-group">
-                  <div class="setting-row">
-                    <div class="setting-info">
-                      <strong>Automatic Spoken Replies (TTS)</strong>
-                      <p>Speak final responses aloud using Piper neural voice or Windows native voice.</p>
+                <!-- 5. Voice & Audio -->
+                <div id="sec-voice" class="setting-section" role="tabpanel">
+                  <h2>Voice &amp; Audio</h2>
+                  <p class="section-lead">Offline speech recognition and spoken replies with automatic idle unload.</p>
+                  <div class="setting-group">
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Automatic Spoken Replies (TTS)</strong>
+                        <p>Speak final responses aloud using Piper neural voice or Windows native voice.</p>
+                      </div>
+                      <div class="row-actions wrap">
+                        <label class="toggle"><input id="set-tts" type="checkbox" /><span>Read Replies</span></label>
+                        <button id="btn-test-tts" type="button" class="btn-ghost host-only-btn">Test</button>
+                        <button id="btn-stop-tts" type="button" class="btn-ghost">Stop</button>
+                      </div>
                     </div>
-                    <div class="row-actions">
-                      <label class="toggle"><input id="set-tts" type="checkbox" /><span>Read Replies</span></label>
-                      <button id="btn-test-tts" class="btn-ghost host-only-btn">Test Voice</button>
-                      <button id="btn-stop-tts" class="btn-ghost">Stop</button>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Dictation Language &amp; Speed</strong>
+                        <p>Private offline transcription releasing memory when idle.</p>
+                      </div>
+                      <div class="row-actions wrap">
+                        <select id="set-voice-lang" class="input-field" aria-label="Dictation language">
+                          <option value="auto">Auto (EN / HI)</option>
+                          <option value="en">English</option>
+                          <option value="hi">Hindi</option>
+                        </select>
+                        <div class="range-wrap">
+                          <input id="set-voice-rate" type="range" min="0.7" max="1.6" step="0.1" value="1.0" aria-label="Speech playback speed" />
+                          <span id="voice-rate-val" class="mono-timer">1.0x</span>
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                  <div class="setting-row">
-                    <div class="setting-info">
-                      <strong>Dictation Language &amp; Speed</strong>
-                      <p>Private offline speech recognition (automatically releases memory when idle).</p>
-                    </div>
-                    <div class="row-actions">
-                      <select id="set-voice-lang" class="input-field" aria-label="Dictation language">
-                        <option value="auto">Auto Detect (EN / HI)</option>
-                        <option value="en">English (en)</option>
-                        <option value="hi">Hindi (hi)</option>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Input Microphone</strong>
+                        <p>Detected local audio capture devices.</p>
+                      </div>
+                      <select id="set-mic-device" class="input-field" aria-label="Input microphone">
+                        <option value="">System Default Microphone</option>
                       </select>
-                      <input id="set-voice-rate" type="range" min="0.7" max="1.6" step="0.1" value="1.0" aria-label="Speech playback speed" />
-                      <span id="voice-rate-val">1.0x</span>
+                    </div>
+                    <h3 class="sub-head">Optional Modular Voice Packs</h3>
+                    <div id="packs-list" class="data-list"></div>
+                  </div>
+                </div>
+
+                <!-- 6. Storage & Cleanup -->
+                <div id="sec-storage" class="setting-section" role="tabpanel">
+                  <h2>Storage &amp; Cleanup</h2>
+                  <p class="section-lead">Inspect runtime disk usage and safely clear temporary caches without deleting user files.</p>
+                  <div class="setting-group">
+                    <div id="storage-breakdown-grid" class="metrics-grid">
+                      <div class="metric-box skeleton-box"><span>Storage</span><strong>&nbsp;</strong><small>Scanning disk usage…</small></div>
+                      <div class="metric-box skeleton-box"><span>AI Models</span><strong>&nbsp;</strong><small>Checking installed models…</small></div>
+                      <div class="metric-box skeleton-box"><span>Browser Cache</span><strong>&nbsp;</strong><small>Measuring cache size…</small></div>
+                      <div class="metric-box skeleton-box"><span>Temp &amp; Cache</span><strong>&nbsp;</strong><small>Measuring reclaimable files…</small></div>
+                    </div>
+                    <div class="row-actions wrap">
+                      <button id="btn-storage-dryrun" type="button" class="btn-ghost host-only-btn">Preview Reclaimable</button>
+                      <button id="btn-storage-clean" type="button" class="btn-primary host-only-btn">Clean Temp &amp; Cache</button>
+                    </div>
+                    <div id="storage-cleanup-result" class="notice-banner hidden"></div>
+                  </div>
+                </div>
+
+                <!-- 7. Diagnostics & ARIA Doctor -->
+                <div id="sec-diagnostics" class="setting-section" role="tabpanel">
+                  <h2>Hardware Diagnostics</h2>
+                  <p class="section-lead">Live device telemetry, accelerator engines, and ARIA-managed background processes.</p>
+                  <div class="setting-group">
+                    <div id="diagnostics-cards" class="metrics-grid">
+                      <div class="metric-box skeleton-box"><span>CPU</span><strong>&nbsp;</strong><small>Checking device health…</small></div>
+                      <div class="metric-box skeleton-box"><span>Memory</span><strong>&nbsp;</strong><small>Measuring RAM…</small></div>
+                      <div class="metric-box skeleton-box"><span>Graphics</span><strong>&nbsp;</strong><small>Inspecting GPU…</small></div>
+                      <div class="metric-box skeleton-box"><span>Runtime</span><strong>&nbsp;</strong><small>Checking local engine…</small></div>
+                    </div>
+                    <h3 class="sub-head">Accelerator Engines</h3>
+                    <div id="doctor-engines-list" class="data-list"></div>
+                    <h3 class="sub-head">ARIA-Managed Processes &amp; Resources</h3>
+                    <div id="doctor-lifecycle-list" class="data-list"></div>
+                    <div class="row-actions wrap">
+                      <button id="btn-refresh-diag" type="button" class="btn-ghost">Refresh Diagnostics</button>
+                      <button id="btn-reclaim-idle" type="button" class="btn-primary host-only-btn">Stop Background Tools</button>
                     </div>
                   </div>
-                  <div class="setting-row">
-                    <div class="setting-info">
-                      <strong>Input Microphone</strong>
-                      <p>Detected local capture devices.</p>
+                </div>
+
+                <!-- 8. Security Audit Trail -->
+                <div id="sec-audit" class="setting-section" role="tabpanel">
+                  <h2>Security Audit Trail</h2>
+                  <p class="section-lead">Recorded tool permissions, confirmations, and sensitive operations.</p>
+                  <div class="setting-group">
+                    <div class="row-actions">
+                      <button id="btn-refresh-audit" type="button" class="btn-ghost">Refresh Trail</button>
                     </div>
-                    <select id="set-mic-device" class="input-field" aria-label="Input microphone">
-                      <option value="">System Default Microphone</option>
-                    </select>
-                  </div>
-                  <h3>Optional Modular Voice Packs</h3>
-                  <div id="packs-list" class="data-list"></div>
-                </div>
-              </div>
-
-              <!-- 6. Storage & Cleanup -->
-              <div id="sec-storage" class="setting-section" role="tabpanel">
-                <h2>Storage Inventory &amp; Safe Cleanup</h2>
-                <div class="setting-group">
-                  <div id="storage-breakdown-grid" class="metrics-grid">
-                    <div class="metric-box skeleton-box"><span>Storage</span><strong>Loading…</strong><small>Scanning disk usage…</small></div>
-                    <div class="metric-box skeleton-box"><span>AI Models</span><strong>—</strong><small>Checking installed models…</small></div>
-                    <div class="metric-box skeleton-box"><span>Browser Cache</span><strong>—</strong><small>Measuring cache size…</small></div>
-                    <div class="metric-box skeleton-box"><span>Temp &amp; __pycache__</span><strong>—</strong><small>Measuring reclaimable files…</small></div>
-                  </div>
-                  <div class="row-actions">
-                    <button id="btn-storage-dryrun" class="btn-ghost host-only-btn">Preview Reclaimable Temp, Cache &amp; __pycache__</button>
-                    <button id="btn-storage-clean" class="btn-primary host-only-btn">Clean Temp, Browser Cache &amp; __pycache__</button>
-                  </div>
-                  <div id="storage-cleanup-result" class="notice-banner hidden"></div>
-                </div>
-              </div>
-
-              <!-- 7. Diagnostics & ARIA Doctor -->
-              <div id="sec-diagnostics" class="setting-section" role="tabpanel">
-                <h2>Live Hardware &amp; Toolchain Diagnostics (ARIA Doctor)</h2>
-                <div class="setting-group">
-                  <div id="diagnostics-cards" class="metrics-grid">
-                    <div class="metric-box skeleton-box"><span>Loading</span><strong>—</strong><small>Checking system health…</small></div>
-                    <div class="metric-box skeleton-box"><span>Memory</span><strong>—</strong><small>Measuring RAM…</small></div>
-                    <div class="metric-box skeleton-box"><span>Graphics</span><strong>—</strong><small>Inspecting GPU…</small></div>
-                    <div class="metric-box skeleton-box"><span>Runtime</span><strong>—</strong><small>Checking local engine…</small></div>
-                  </div>
-                  <div id="doctor-engines-list" class="data-list monospace-list"></div>
-                  <h3 style="margin-top:12px;font-size:0.9rem;">ARIA-Managed Active Processes &amp; Resources</h3>
-                  <div id="doctor-lifecycle-list" class="data-list monospace-list"></div>
-                  <div class="row-actions">
-                    <button id="btn-refresh-diag" class="btn-ghost">Refresh Diagnostics &amp; Doctor</button>
-                    <button id="btn-reclaim-idle" type="button" class="btn-primary host-only-btn">Stop All Background Tools Now</button>
+                    <div id="audit-table" class="data-list monospace-list"></div>
                   </div>
                 </div>
-              </div>
 
-              <!-- 8. Security Audit Trail -->
-              <div id="sec-audit" class="setting-section" role="tabpanel">
-                <h2>Security &amp; Permission Audit Log</h2>
-                <div class="setting-group">
-                  <button id="btn-refresh-audit" class="btn-ghost">Refresh Trail</button>
-                  <div id="audit-table" class="data-list monospace-list"></div>
-                </div>
-              </div>
-
-              <!-- 9. Live Logs -->
-              <div id="sec-logs" class="setting-section" role="tabpanel">
-                <h2>Real-Time System Logs</h2>
-                <div class="setting-group">
-                  <div class="row-actions">
-                    <button id="btn-copy-logs" type="button" class="btn-ghost">Copy Logs</button>
-                    <button id="btn-clear-logs" type="button" class="btn-ghost">Clear Display</button>
+                <!-- 9. Data & Backup -->
+                <div id="sec-data" class="setting-section" role="tabpanel">
+                  <h2>Data, Backup &amp; Hygiene</h2>
+                  <p class="section-lead">Export portable redacted backups of your local workspace and remove redundant empty chats.</p>
+                  <div class="setting-group">
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Export Full Workspace Backup (JSON)</strong>
+                        <p>Includes conversations, memories, projects, workflows, bookmarks, tasks, and schedules. Secrets &amp; tokens are automatically excluded.</p>
+                      </div>
+                      <button id="btn-export-workspace" type="button" class="btn-primary">Export Backup</button>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Export Memories Only (JSON)</strong>
+                        <p>Save a lightweight backup of personal memory facts and preferences.</p>
+                      </div>
+                      <button id="btn-settings-export-mem" type="button" class="btn-ghost">Export Memories</button>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <strong>Remove Duplicate Empty Conversations</strong>
+                        <p>Deletes extra blank, draftless, unpinned &ldquo;New Chat&rdquo; entries while preserving all real messages and keeping one fresh chat.</p>
+                      </div>
+                      <button id="btn-settings-clean-empty" type="button" class="btn-ghost">Clean Empty Chats</button>
+                    </div>
                   </div>
-                  <pre id="live-logs-box" class="logs-pre scrollable">Waiting for live system logs… Activity appears here in real time.</pre>
+                </div>
+
+                <!-- 10. Keyboard Shortcuts -->
+                <div id="sec-shortcuts" class="setting-section" role="tabpanel">
+                  <h2>Keyboard Shortcuts</h2>
+                  <p class="section-lead">Navigate ARIA, toggle panels, and control execution without leaving the keyboard.</p>
+                  <div class="setting-group">
+                    <div class="shortcut-grid">
+                      <div class="shortcut-row"><span>Command Palette</span><kbd>Ctrl + K</kbd></div>
+                      <div class="shortcut-row"><span>New Conversation</span><kbd>Ctrl + N</kbd></div>
+                      <div class="shortcut-row"><span>Home / Command View</span><kbd>Alt + 1</kbd></div>
+                      <div class="shortcut-row"><span>Artifacts View</span><kbd>Alt + 2</kbd></div>
+                      <div class="shortcut-row"><span>Library &amp; Schedules</span><kbd>Alt + 3</kbd></div>
+                      <div class="shortcut-row"><span>Settings &amp; Diagnostics</span><kbd>Alt + 4</kbd></div>
+                      <div class="shortcut-row"><span>Toggle Sidebar</span><kbd>Alt + N</kbd></div>
+                      <div class="shortcut-row"><span>Toggle Execution Inspector</span><kbd>Alt + I</kbd></div>
+                      <div class="shortcut-row"><span>Toggle Studio Split Pane</span><kbd>Alt + S</kbd></div>
+                      <div class="shortcut-row"><span>Toggle Focus Mode</span><kbd>Alt + F</kbd></div>
+                      <div class="shortcut-row"><span>Voice Dictation</span><kbd>Ctrl + Shift + Space</kbd></div>
+                      <div class="shortcut-row"><span>Back to Home / Close</span><kbd>Esc</kbd></div>
+                      <div class="shortcut-row"><span>Emergency Stop</span><kbd>Shift + Esc</kbd></div>
+                      <div class="shortcut-row"><span>Send / Newline</span><kbd>Enter / Shift+Enter</kbd></div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 11. Live Logs -->
+                <div id="sec-logs" class="setting-section" role="tabpanel">
+                  <h2>Live System Logs</h2>
+                  <p class="section-lead">Real-time backend stream with automatic secret redaction.</p>
+                  <div class="setting-group">
+                    <div class="row-actions">
+                      <button id="btn-copy-logs" type="button" class="btn-ghost">Copy Logs</button>
+                      <button id="btn-clear-logs" type="button" class="btn-ghost">Clear Display</button>
+                    </div>
+                    <pre id="live-logs-box" class="logs-pre scrollable">Waiting for live system logs… Activity appears here in real time.</pre>
+                  </div>
                 </div>
               </div>
             </div>
@@ -998,7 +1236,7 @@
       <aside id="right-inspector" class="right-inspector" aria-label="Execution inspector">
         <div class="inspector-header">
           <div class="insp-title">
-            <span>EXECUTION INSPECTOR</span>
+            <span>INSPECTOR</span>
             <span id="insp-state-badge" class="state-badge idle">IDLE</span>
           </div>
           <span id="insp-timer" class="mono-timer">0.0s</span>
@@ -1006,20 +1244,20 @@
         <div id="insp-context-label" class="insp-context-label hidden"></div>
 
         <div id="insp-plan-block" class="insp-block hidden">
-          <div class="block-label">EXECUTION PLAN &amp; SUB-GOALS</div>
+          <div class="block-label">PLAN &amp; SUB-GOALS</div>
           <ul id="insp-plan-list" class="plan-list"></ul>
           <div id="insp-task-graph" class="task-graph-list hidden"></div>
         </div>
 
         <div class="insp-block grow">
-          <div class="block-label">STEP TIMELINE &amp; VERIFICATION</div>
+          <div class="block-label">STEP TIMELINE</div>
           <div id="insp-steps-list" class="steps-timeline scrollable">
-            <div class="empty-hint">Live tool calls, safety checks, recovery attempts, and disk verification results appear here.</div>
+            <div class="empty-hint">Live tool calls, safety checks, recovery attempts, and disk verification appear here.</div>
           </div>
         </div>
 
         <div id="insp-verify-block" class="insp-verify-card hidden">
-          <div class="block-label">INDEPENDENT VERIFICATION</div>
+          <div class="block-label">VERIFICATION</div>
           <div id="insp-verify-summary" class="verify-summary"></div>
           <ul id="insp-verify-checks" class="verify-checks"></ul>
         </div>
@@ -1032,7 +1270,9 @@
     <div class="modal-card modal-wide">
       <div class="modal-head">
         <h3 id="proj-modal-title">Project Workspaces</h3>
-        <button id="btn-proj-modal-close" type="button" class="tiny-btn" aria-label="Close project workspaces modal">✕</button>
+        <button id="btn-proj-modal-close" type="button" class="icon-btn-sm" aria-label="Close project workspaces modal">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
       </div>
       <div class="proj-modal-grid">
         <div>
@@ -1041,15 +1281,15 @@
         <form id="form-project-create" class="modal-form">
           <label>Workspace Name <input id="proj-name-input" type="text" class="input-field" placeholder="e.g. Signals &amp; Systems Prep" required /></label>
           <label>Short Goal / Subject <input id="proj-desc-input" type="text" class="input-field" placeholder="e.g. Fourier, Laplace &amp; Exam notes" /></label>
-          <label>Pinned Workspace Note (optional context) <textarea id="proj-note-input" rows="3" class="input-field" placeholder="Background assumptions or notation preferences (only sent when Project Context is toggled on)..."></textarea></label>
-          <label>Linked Local Folder (optional)
+          <label>Pinned Workspace Note <textarea id="proj-note-input" rows="3" class="input-field" placeholder="Assumptions or preferences (sent only when Context is toggled on)…"></textarea></label>
+          <label>Linked Local Folder
             <div class="inline-form">
               <input id="proj-folder-input" type="text" class="input-field grow" placeholder="C:\Users\...\Notes" />
               <button type="button" id="btn-proj-pick-folder" class="btn-ghost">Browse…</button>
             </div>
           </label>
           <div class="modal-actions">
-            <button type="button" id="btn-proj-clear-active" class="btn-ghost">Clear Active Filter</button>
+            <button type="button" id="btn-proj-clear-active" class="btn-ghost">Clear Filter</button>
             <button type="submit" class="btn-primary">Create &amp; Activate</button>
           </div>
         </form>
@@ -1070,8 +1310,8 @@
       </div>
       <div class="modal-actions">
         <button id="btn-perm-peek" type="button" class="btn-ghost hidden" title="Capture one fresh screen thumbnail">Screen Peek</button>
-        <button id="btn-perm-deny" class="btn-danger-outline">Deny (Esc)</button>
-        <button id="btn-perm-approve" class="btn-primary">Approve Action</button>
+        <button id="btn-perm-deny" type="button" class="btn-danger-outline">Deny (Esc)</button>
+        <button id="btn-perm-approve" type="button" class="btn-primary">Approve Action</button>
       </div>
     </div>
   </div>
@@ -1081,12 +1321,14 @@
     <div class="modal-card modal-wide">
       <div class="modal-head">
         <h3 id="preview-title">Artifact Preview</h3>
-        <button id="btn-close-preview" class="tiny-btn" aria-label="Close preview">✕</button>
+        <button id="btn-close-preview" type="button" class="icon-btn-sm" aria-label="Close preview">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
       </div>
       <pre id="preview-content" class="preview-pre scrollable"></pre>
       <div class="modal-actions">
-        <button id="btn-preview-copy" class="btn-ghost">Copy Content</button>
-        <button id="btn-preview-open" class="btn-primary host-only-btn">Open in Default App</button>
+        <button id="btn-preview-copy" type="button" class="btn-ghost">Copy Content</button>
+        <button id="btn-preview-open" type="button" class="btn-primary host-only-btn">Open in Default App</button>
       </div>
     </div>
   </div>
@@ -1094,8 +1336,17 @@
   <!-- Ctrl+K Command Palette -->
   <div id="modal-palette" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Command Palette">
     <div class="modal-card modal-palette">
-      <input id="palette-input" type="search" class="palette-search" placeholder="Type an action, view, or workflow..." aria-label="Search command palette" />
+      <div class="palette-search-wrap">
+        <svg class="palette-search-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input id="palette-input" type="search" class="palette-search" placeholder="Jump to view, workflow, chat, or action…" aria-label="Search command palette" />
+        <kbd class="palette-esc-badge">ESC</kbd>
+      </div>
       <div id="palette-results" class="palette-list scrollable"></div>
+      <div class="palette-footer" aria-hidden="true">
+        <span><kbd>↑</kbd><kbd>↓</kbd> Navigate</span>
+        <span><kbd>↵</kbd> Execute</span>
+        <span><kbd>Esc</kbd> Close</span>
+      </div>
     </div>
   </div>
 
@@ -1104,12 +1355,14 @@
     <div class="modal-card">
       <div class="modal-head">
         <h3 id="wf-modal-title">Save Reusable Workflow</h3>
-        <button id="btn-close-wf" class="tiny-btn" aria-label="Close workflow dialog">✕</button>
+        <button id="btn-close-wf" type="button" class="icon-btn-sm" aria-label="Close workflow dialog">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
       </div>
       <form id="form-workflow" class="stack-form">
         <label>Name <input id="wf-name" type="text" class="input-field" placeholder="e.g. Clean Downloads Safely" required /></label>
         <label>Description <input id="wf-desc" type="text" class="input-field" placeholder="Short summary of what this runs" /></label>
-        <label>Command Template <textarea id="wf-cmd" rows="3" class="input-field" placeholder="Full instruction prompt..." required></textarea></label>
+        <label>Command Template <textarea id="wf-cmd" rows="3" class="input-field" placeholder="Full instruction prompt…" required></textarea></label>
         <div class="modal-actions">
           <button type="button" id="btn-cancel-wf" class="btn-ghost">Cancel</button>
           <button type="submit" class="btn-primary">Save Workflow</button>
@@ -1118,7 +1371,7 @@
     </div>
   </div>
 
-  <!-- Confirm Action Modal (replaces browser confirm()) -->
+  <!-- Confirm Action Modal -->
   <div id="modal-confirm" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
     <div class="modal-card">
       <div class="modal-head">
@@ -1126,8 +1379,8 @@
       </div>
       <p id="confirm-message" class="modal-body-text"></p>
       <div class="modal-actions">
-        <button id="btn-confirm-cancel" class="btn-ghost">Cancel</button>
-        <button id="btn-confirm-ok" class="btn-danger">Confirm</button>
+        <button id="btn-confirm-cancel" type="button" class="btn-ghost">Cancel</button>
+        <button id="btn-confirm-ok" type="button" class="btn-danger">Confirm</button>
       </div>
     </div>
   </div>
@@ -1138,14 +1391,16 @@
       <div class="modal-head">
         <div class="brand-lockup">
           <img src="/aria_logo.svg" alt="" width="24" height="24" />
-          <h3 id="onboard-title">Welcome to ARIA — Quick Setup</h3>
+          <h3 id="onboard-title">Welcome to ARIA</h3>
         </div>
-        <button id="btn-onboard-skip" class="tiny-btn" title="Close" aria-label="Close setup wizard">✕</button>
+        <button id="btn-onboard-skip" type="button" class="icon-btn-sm" title="Close" aria-label="Close setup wizard">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
       </div>
       <div id="onboard-body" class="onboard-grid"></div>
       <div class="modal-actions">
-        <button id="btn-onboard-later" class="btn-ghost">Skip for Now</button>
-        <button id="btn-onboard-finish" class="btn-primary">Finish Setup &amp; Start</button>
+        <button id="btn-onboard-later" type="button" class="btn-ghost">Skip for Now</button>
+        <button id="btn-onboard-finish" type="button" class="btn-primary">Finish Setup</button>
       </div>
     </div>
   </div>
@@ -1155,7 +1410,9 @@
     <div class="modal-card">
       <div class="modal-head">
         <h3 id="input-dlg-title">Edit</h3>
-        <button id="btn-input-dlg-close" type="button" class="tiny-btn" aria-label="Close dialog">✕</button>
+        <button id="btn-input-dlg-close" type="button" class="icon-btn-sm" aria-label="Close dialog">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
       </div>
       <form id="form-input-dlg" class="stack-form">
         <label id="input-dlg-label1">Title <input id="input-dlg-val1" type="text" class="input-field" /></label>
@@ -1168,14 +1425,14 @@
     </div>
   </div>
 
-  <!-- Mobile Companion Pairing Prompt (Remote Browsers) -->
+  <!-- Mobile Companion Pairing Prompt -->
   <div id="modal-pair" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pair-modal-title">
     <div class="modal-card">
       <div class="modal-head">
         <h3 id="pair-modal-title">Pair with ARIA Laptop</h3>
       </div>
       <div id="pair-error-banner" class="notice-banner hidden"></div>
-      <p class="modal-body-text">Scan the QR code in Laptop Settings → Privacy &amp; Sandbox, or enter the 8-character one-time code below. Once paired, this phone stays signed in until Log Out.</p>
+      <p class="modal-body-text">Scan the QR code in Laptop Settings → Privacy &amp; Sandbox, or enter the 8-character one-time code below. This device stays signed in until you tap Log Out.</p>
       <form id="form-pair-exchange" class="stack-form">
         <label>Pairing Code <input id="pair-code-input" type="text" class="input-field" placeholder="e.g. A7K9P2QX" required /></label>
         <label>Device Name <input id="pair-device-name" type="text" class="input-field" placeholder="My Phone" /></label>
@@ -1191,7 +1448,7 @@
     EMERGENCY STOP
   </button>
 
-  <!-- Subtle Toast Notification Region -->
+  <!-- Toast Notification Region -->
   <div id="toast-region" class="toast-region" aria-live="polite"></div>
 
   <!-- Local Offline Rich Rendering & ARIA Canvas Modules (Zero CDN) -->

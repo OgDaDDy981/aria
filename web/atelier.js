@@ -13,6 +13,25 @@
     operate: "Describe an action (approved first)…",
   };
 
+  function moveSlider(groupSel, activeSel, sliderSel) {
+    const group = $(groupSel);
+    const slider = group?.querySelector(sliderSel);
+    const active = group?.querySelector(activeSel);
+    if (!group || !slider || !active || active.offsetWidth === 0) return;
+    slider.style.width = `${Math.round(active.offsetWidth)}px`;
+    slider.style.transform = `translateX(${Math.round(active.offsetLeft)}px)`;
+    slider.style.opacity = "1";
+    group.classList.add("slider-ready");
+  }
+
+  function syncSliders() {
+    requestAnimationFrame(() => {
+      moveSlider(".main-nav", ".nav-tab.active", ".nav-slider");
+      moveSlider(".lib-subtabs", ".lib-tab.active", ".lib-slider");
+      moveSlider(".mode-pills", ".mode-pill.active", ".mode-slider");
+    });
+  }
+
   async function withBusy(btn, fn, busyLabel = "") {
     if (!btn || btn.disabled) return;
     const prevText = btn.textContent;
@@ -165,6 +184,7 @@
     $$(".mode-pill").forEach((b) => b.classList.toggle("active", b.dataset.mode === clean));
     const inp = $("#command-input");
     if (inp) inp.placeholder = MODE_PLACEHOLDERS[clean];
+    moveSlider(".mode-pills", ".mode-pill.active", ".mode-slider");
   }
 
   function syncProjectContextBtn() {
@@ -302,6 +322,7 @@
   }
 
   function openProjectModal() {
+    if (ctx?.state) ctx.state._lastFocusEl = document.activeElement;
     renderProjectsModalList();
     $("#modal-project")?.classList.remove("hidden");
     $("#proj-name-input")?.focus();
@@ -595,7 +616,7 @@
         const isRun = Boolean(c.is_running) || ctx.ACTIVE_STATES.has(st);
         const cls = isRun ? "running" : st === "COMPLETED" ? "ok" : st === "FAILED" ? "err" : "";
         const icon = isRun ? "●" : c.pinned ? "★" : st === "COMPLETED" ? "✓" : st === "FAILED" ? "✗" : "•";
-        const activeCls = c.id === activeId ? "active-conv" : "";
+        const activeCls = c.id === activeId ? "active active-conv" : "";
         const proj = c.project_id ? projById.get(c.project_id) : null;
         html.push(`
           <div class="rail-item ${activeCls}" data-id="${esc(c.id)}">
@@ -645,6 +666,8 @@
         ? `<button type="button" role="menuitem" class="menu-row-btn m-proj">${conv.project_id ? "Change workspace…" : "Assign to workspace…"}</button>`
         : "") +
       `<button type="button" role="menuitem" class="menu-row-btn m-arch">${conv.archived ? "Unarchive" : "Archive"}</button>` +
+      `<button type="button" role="menuitem" class="menu-row-btn m-exp-md">Export as Markdown (.md)</button>` +
+      `<button type="button" role="menuitem" class="menu-row-btn m-exp-json">Export as JSON (.json)</button>` +
       `<button type="button" role="menuitem" class="menu-row-btn danger m-del">Delete</button>`;
 
     menu.querySelector(".m-pin").onclick = async () => {
@@ -700,6 +723,24 @@
         ctx.loadConversations();
       } catch (e) { ctx.toast(e.message || "Could not archive conversation.", "err"); }
     };
+    menu.querySelector(".m-exp-md").onclick = () => {
+      closeFloatingMenus();
+      const a = document.createElement("a");
+      a.href = `/api/conversations/${encodeURIComponent(conv.id)}/export?format=md`;
+      a.download = "";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    };
+    menu.querySelector(".m-exp-json").onclick = () => {
+      closeFloatingMenus();
+      const a = document.createElement("a");
+      a.href = `/api/conversations/${encodeURIComponent(conv.id)}/export?format=json`;
+      a.download = "";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    };
     menu.querySelector(".m-del").onclick = async () => {
       closeFloatingMenus();
       const ok = await ctx.confirmDialog(
@@ -714,11 +755,15 @@
         if (ctx.state.activeConversationId === conv.id) {
           ctx.state.activeConversationId = delRes.active_conversation_id || "";
           localStorage.setItem("aria_active_conv_id", ctx.state.activeConversationId);
+          ctx.state.attachments = [];
+          ctx.state.citedVaultDocs = [];
+          ctx.renderAttachments?.();
           if (ctx.state.activeConversationId) {
             await ctx.selectConversation(ctx.state.activeConversationId, false);
           } else {
             $("#messages-list").innerHTML = "";
             $("#empty-welcome").classList.remove("hidden");
+            ctx.resetInspector?.("");
             refreshWelcome();
           }
         }
@@ -780,14 +825,14 @@
     const entries = [];
     cards.forEach((card, idx) => {
       if (card.classList.contains("user")) {
-        const txt = (card.querySelector(".msg-body")?.textContent || "").trim().slice(0, 28);
-        if (txt) entries.push({ el: card, label: `• ${txt}` });
+        const txt = (card.querySelector(".msg-body")?.textContent || "").trim().slice(0, 42);
+        if (txt) entries.push({ el: card, label: txt, isUser: true });
       } else {
         const h = card.querySelector(".msg-body h2, .msg-body h1, .canvas-card-head strong");
         if (h && h.textContent.trim()) {
-          entries.push({ el: card, label: `  ${h.textContent.trim().slice(0, 26)}` });
+          entries.push({ el: card, label: h.textContent.trim().slice(0, 38), isUser: false });
         } else if (idx === cards.length - 1) {
-          entries.push({ el: card, label: "  Response" });
+          entries.push({ el: card, label: "Latest reply", isUser: false });
         }
       }
     });
@@ -796,12 +841,11 @@
       tl.innerHTML = "";
       return;
     }
-    tl.classList.remove("hidden");
-    tl.innerHTML = entries
-      .slice(-14)
-      .map((e, i) => `<button type="button" class="tl-jump-btn" data-i="${i}" title="${esc(e.label)}">${esc(e.label)}</button>`)
-      .join("");
     const shown = entries.slice(-14);
+    tl.classList.remove("hidden");
+    tl.innerHTML = shown
+      .map((e, i) => `<button type="button" class="tl-jump-btn${e.isUser ? " is-user" : ""}" data-i="${i}" aria-label="${esc(e.label)}"><span class="tl-tip">${esc(e.label)}</span></button>`)
+      .join("");
     tl.querySelectorAll(".tl-jump-btn").forEach((b) => {
       b.onclick = () => {
         shown[Number(b.dataset.i)]?.el?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -836,10 +880,12 @@
   function updateJumpLatestBtn() {
     const feed = $("#chat-feed");
     const btn = $("#btn-jump-latest");
+    const welcome = $("#empty-welcome");
     if (!feed || !btn) return;
+    const welcomeVis = welcome && !welcome.classList.contains("hidden");
     const farUp = feed.scrollHeight - feed.scrollTop - feed.clientHeight > 240;
     const hasMsgs = Boolean($("#messages-list")?.children.length);
-    btn.classList.toggle("hidden", !(farUp && hasMsgs));
+    btn.classList.toggle("hidden", Boolean(welcomeVis || !farUp || !hasMsgs));
   }
 
   // ── Non-Destructive Edit & Branch on User Messages ─────────────────────────
@@ -1010,7 +1056,7 @@
       if (body) card.insertBefore(strip, body);
     }
 
-    // Collapsible Execution Trace Drawer (tool steps, timing, token speed, KV reuse, verification)
+    // Unified Collapsible Execution Trace Drawer (merges timing pills into activity accordion if present)
     const oldTrace = card.querySelector(".exec-trace-drawer");
     if (oldTrace) oldTrace.remove();
     const timings = (richOpts.timings && typeof richOpts.timings === "object") ? richOpts.timings : {};
@@ -1019,21 +1065,29 @@
     const tps = Number(timings.tokens_per_sec || 0);
     const kvReuse = Number(timings.prefix_reused_turns || 0);
     const routineName = String(timings.routine_replayed || "");
-    const hasTraceData = (actList.length > 0 && !card.querySelector(".activity-accordion")) || totalMs > 0 || tps > 0 || kvReuse > 0 || Boolean(routineName);
-    if (hasTraceData) {
-      const hasActAcc = Boolean(card.querySelector(".activity-accordion"));
-      const pills = [];
-      if (actList.length > 0 && !hasActAcc) pills.push(`${actList.length} step${actList.length > 1 ? "s" : ""}`);
-      if (totalMs > 0) pills.push(`${totalMs < 1000 ? `${totalMs} ms` : `${(totalMs / 1000).toFixed(2)} s`}`);
-      if (tps > 0) pills.push(`${tps.toFixed(1)} tok/s`);
-      if (kvReuse > 0) pills.push(`Cache ×${kvReuse}`);
-      if (routineName) pills.push(`Routine: ${routineName}`);
-      if (timings.resumed_from_takeover) pills.push("Resumed after takeover");
+    const existingActAcc = card.querySelector(".activity-accordion");
+    const pills = [];
+    if (actList.length > 0 && !existingActAcc) pills.push(`${actList.length} step${actList.length > 1 ? "s" : ""}`);
+    if (totalMs > 0) pills.push(`${totalMs < 1000 ? `${totalMs} ms` : `${(totalMs / 1000).toFixed(2)} s`}`);
+    if (tps > 0) pills.push(`${tps.toFixed(1)} tok/s`);
+    if (kvReuse > 0) pills.push(`Cache ×${kvReuse}`);
+    if (routineName) pills.push(`Routine: ${routineName}`);
+    if (timings.resumed_from_takeover) pills.push("Resumed");
 
+    if (existingActAcc && pills.length) {
+      const sum = existingActAcc.querySelector("summary");
+      if (sum) {
+        sum.querySelector(".trace-pills-row")?.remove();
+        const row = document.createElement("span");
+        row.className = "trace-pills-row";
+        row.innerHTML = pills.map((p) => `<span class="trace-pill">${esc(p)}</span>`).join("");
+        sum.appendChild(row);
+      }
+    } else if (!existingActAcc && (actList.length > 0 || pills.length > 0)) {
       const traceEl = document.createElement("details");
       traceEl.className = "exec-trace-drawer";
       const pillHtml = pills.map((p) => `<span class="trace-pill">${esc(p)}</span>`).join("");
-      const stepsHtml = hasActAcc ? "" : actList.map((a) => {
+      const stepsHtml = actList.map((a) => {
         const st = String(a?.status || "completed").toLowerCase();
         const mark = st === "failed" ? "✕" : (st === "running" ? "…" : "✓");
         const det = a?.detail ? ` — ${a.detail}` : "";
@@ -1041,7 +1095,7 @@
       }).join("");
       const verSummaryHtml = ver?.summary ? `<div class="trace-verdict"><strong>Verdict:</strong> ${esc(ver.summary)}</div>` : "";
       traceEl.innerHTML = `<summary><span>Execution Details</span><span class="trace-pills-row">${pillHtml}</span></summary>` +
-        `<div class="trace-body">${stepsHtml ? `<ul class="trace-step-list">${stepsHtml}</ul>` : ""}${verSummaryHtml || (hasActAcc ? `<div class="muted">Step details shown in Execution Activity above.</div>` : "")}</div>`;
+        `<div class="trace-body">${stepsHtml ? `<ul class="trace-step-list">${stepsHtml}</ul>` : ""}${verSummaryHtml}</div>`;
       const body = card.querySelector(".msg-body");
       if (body && body.nextSibling) card.insertBefore(traceEl, body.nextSibling);
       else card.appendChild(traceEl);
@@ -1379,7 +1433,7 @@
 
   // ── Personal Knowledge Library (Bookmarks, Vault, Todos, Undo) ─────────────
   function switchLibraryTab(tabName) {
-    const clean = ["memories", "bookmarks", "vault", "todos", "undo"].includes(tabName) ? tabName : "memories";
+    const clean = ["memories", "bookmarks", "vault", "todos", "schedules", "undo"].includes(tabName) ? tabName : "memories";
     if (ctx) ctx.state.libraryTab = clean;
     $$(".lib-tab").forEach((b) => {
       const on = b.dataset.lib === clean;
@@ -1387,6 +1441,7 @@
       b.setAttribute("aria-selected", String(on));
     });
     $$(".lib-panel").forEach((p) => p.classList.toggle("active", p.id === `lib-panel-${clean}`));
+    moveSlider(".lib-subtabs", ".lib-tab.active", ".lib-slider");
     if (clean === "memories") ctx?.loadMemories();
     else if (clean === "bookmarks") loadBookmarks();
     else if (clean === "vault") {
@@ -1395,6 +1450,8 @@
     } else if (clean === "todos") {
       loadTodos();
       loadQueue();
+    } else if (clean === "schedules") {
+      loadSchedules();
     } else if (clean === "undo") loadUndoJournal();
   }
 
@@ -1689,6 +1746,88 @@
     }
   }
 
+  async function loadSchedules() {
+    if (!ctx) return;
+    const box = $("#schedules-list");
+    const sel = $("#sched-workflow-select");
+    if (!box) return;
+    try {
+      const [schRes, wfRes] = await Promise.all([
+        ctx.api("/api/schedules"),
+        ctx.api("/api/workflows"),
+      ]);
+      const wfs = wfRes.workflows || [];
+      const wfById = new Map(wfs.map((w) => [w.id, w]));
+      if (sel) {
+        const curVal = sel.value;
+        sel.innerHTML = wfs.length
+          ? `<option value="">Select a saved workflow…</option>` +
+            wfs.map((w) => `<option value="${esc(w.id)}">${esc(w.name)}</option>`).join("")
+          : `<option value="">No saved workflows yet — add one in the sidebar</option>`;
+        if (curVal && wfById.has(curVal)) sel.value = curVal;
+      }
+      const list = schRes.schedules || [];
+      if (!list.length) {
+        box.innerHTML = `<div class="empty-hint">No scheduled routines yet. Save a workflow in the sidebar, then schedule it above.</div>`;
+        return;
+      }
+      box.innerHTML = list
+        .map((s) => {
+          const wfName = wfById.get(s.routine_id)?.name || s.routine_id || "Workflow";
+          const nextTxt = s.next_run_at ? new Date(Number(s.next_run_at) * 1000).toLocaleString() : "—";
+          const flags = [
+            `every ${Number(s.interval_minutes || 60)}m`,
+            s.require_idle ? "idle only" : "any time",
+            s.run_on_battery ? "battery ok" : "AC only",
+            s.last_status ? `last: ${s.last_status}` : "",
+          ].filter(Boolean).join(" • ");
+          return `
+            <div class="todo-row ${s.enabled ? "" : "done"}">
+              <label class="inline-form" style="flex:1;cursor:pointer;min-width:0;">
+                <input type="checkbox" class="todo-chk sched-toggle" data-id="${esc(s.id)}" ${s.enabled ? "checked" : ""} aria-label="Enable schedule ${esc(s.name)}" />
+                <div style="min-width:0;flex:1;">
+                  <strong class="todo-title-text" style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(s.name)}</strong>
+                  <div class="attach-meta-sub">${esc(wfName)} • ${esc(flags)} • next: ${esc(nextTxt)}</div>
+                </div>
+              </label>
+              <button type="button" class="tiny-btn danger sched-del" data-id="${esc(s.id)}" data-name="${esc(s.name)}">Delete</button>
+            </div>
+          `;
+        })
+        .join("");
+      box.querySelectorAll(".sched-toggle").forEach((c) => {
+        c.onchange = async () => {
+          try {
+            await ctx.api(`/api/schedules/${encodeURIComponent(c.dataset.id)}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ enabled: c.checked }),
+            });
+            loadSchedules();
+          } catch (e) {
+            c.checked = !c.checked;
+            ctx.toast(e.message || "Could not update schedule.", "err");
+          }
+        };
+      });
+      box.querySelectorAll(".sched-del").forEach((b) => {
+        b.onclick = async () => {
+          const ok = await ctx.confirmDialog("Delete Schedule?", `Remove scheduled routine '${b.dataset.name}'?`);
+          if (!ok) return;
+          try {
+            await ctx.api(`/api/schedules/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
+            loadSchedules();
+            ctx.toast("Schedule deleted.", "ok");
+          } catch (e) {
+            ctx.toast(e.message || "Could not delete schedule.", "err");
+          }
+        };
+      });
+    } catch (e) {
+      box.innerHTML = `<div class="empty-hint">${esc(e.message || "Could not load scheduled routines.")}</div>`;
+    }
+  }
+
   async function loadUndoJournal() {
     if (!ctx) return;
     const box = $("#undo-list");
@@ -1743,7 +1882,10 @@
       { label: "Open Bookmarks Library", hint: "Library", run: () => { ctx.switchView("memory"); switchLibraryTab("bookmarks"); } },
       { label: "Open Local Knowledge Vault", hint: "Vault", run: () => { ctx.switchView("memory"); switchLibraryTab("vault"); } },
       { label: "Open Local Tasks", hint: "Tasks", run: () => { ctx.switchView("memory"); switchLibraryTab("todos"); } },
+      { label: "Open Scheduled Routines", hint: "Schedules", run: () => { ctx.switchView("memory"); switchLibraryTab("schedules"); } },
       { label: "Open Undo Journal", hint: "Undo", run: () => { ctx.switchView("memory"); switchLibraryTab("undo"); } },
+      { label: "Data & Backup (Export Workspace)", hint: "Settings", run: () => ctx.switchView("settings", "sec-data") },
+      { label: "Keyboard Shortcuts", hint: "Settings", run: () => ctx.switchView("settings", "sec-shortcuts") },
     ];
     for (const p of ctx.state.projects || []) {
       out.push({ label: `Switch Workspace: ${p.name}`, hint: "Project", run: () => setActiveProject(p.id) });
@@ -2022,6 +2164,42 @@
     });
     $("#btn-refresh-undo")?.addEventListener("click", loadUndoJournal);
     $("#btn-refresh-queue")?.addEventListener("click", loadQueue);
+    $("#btn-refresh-schedules")?.addEventListener("click", loadSchedules);
+    $("#form-add-schedule")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const routineId = ($("#sched-workflow-select")?.value || "").trim();
+      if (!routineId) {
+        ctx.toast("Select a saved workflow first.", "warn");
+        return;
+      }
+      const wfLabel = $("#sched-workflow-select")?.selectedOptions?.[0]?.textContent || "Scheduled Routine";
+      const name = ($("#sched-name-input")?.value || "").trim() || wfLabel;
+      const intervalMinutes = Math.max(1, Number($("#sched-interval-input")?.value || 60));
+      const runOnBattery = Boolean($("#sched-battery")?.checked);
+      const requireIdle = Boolean($("#sched-idle")?.checked);
+      const btn = e.currentTarget.querySelector('button[type="submit"]');
+      return withBusy(btn, async () => {
+        try {
+          await ctx.api("/api/schedules", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              routine_id: routineId,
+              name,
+              interval_minutes: intervalMinutes,
+              run_on_battery: runOnBattery,
+              require_idle: requireIdle,
+              enabled: true,
+            }),
+          });
+          if ($("#sched-name-input")) $("#sched-name-input").value = "";
+          ctx.toast("Scheduled routine created.", "ok");
+          loadSchedules();
+        } catch (err) {
+          ctx.toast(err.message || "Could not create schedule.", "err");
+        }
+      });
+    });
     $("#set-motion")?.addEventListener("change", async (e) => {
       if (ctx) ctx.state._userSetMotion = Date.now();
       applyMotionMode(e.target.value);
@@ -2043,7 +2221,7 @@
       } else if (e.altKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
         toggleFocusMode(null, true);
-      } else if (e.ctrlKey && e.key.toLowerCase() === "n") {
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
         e.preventDefault();
         ctx?.createNewChat();
       }
@@ -2203,7 +2381,7 @@
         if (cc) cc.textContent = `${ta.value.length} chars • Unsaved`;
         $("#btn-studio-save")?.classList.remove("hidden");
         studioState.onApply?.(ta.value);
-        ctx.toast("Revised selected text — click Save Changes to write to disk.", "ok");
+        ctx.toast("Revised selected text — click Save to write to disk.", "ok");
       } else {
         studioDirty = true;
         if (cc) cc.textContent = `${ta.value.length} chars • Preview only`;
@@ -2215,7 +2393,7 @@
     } finally {
       if (btn) {
         btn.disabled = false;
-        btn.textContent = "Revise Selection";
+        btn.textContent = "Revise";
       }
     }
   }
@@ -2410,6 +2588,8 @@
     window.openPathInStudio = openPathInStudio;
     applyMotionMode(localStorage.getItem("aria_motion_mode") || "full");
     bindAtelierEvents();
+    syncSliders();
+    window.addEventListener("resize", syncSliders);
     loadProjects();
     loadBookmarks();
   }
@@ -2463,6 +2643,7 @@
     togglePalette,
     handleEscapeOverlay,
     setResponseMode,
+    syncSliders,
     loadProjects,
     refreshWelcome,
     renderGroupedConversations,

@@ -301,13 +301,19 @@ class InferenceManager:
                 db.set_pref("auto_adapt_profile", self._auto_adapt)
         logger.info(f"Performance profile set to '{name}' (auto_adapt={self._auto_adapt})", "INFERENCE")
 
-    def set_preferred(self, provider_or_model: str, model: str | None = None) -> None:
-        target = model or provider_or_model
-        if target:
-            with self._state_lock:
-                self._primary_model = target
-                db.set_pref("model", target)
-            logger.info(f"Active local model set to '{target}'", "INFERENCE")
+    def set_preferred(self, provider_or_model: str, model: str | None = None) -> bool:
+        target = str(model or provider_or_model or "").strip()
+        if not target:
+            return False
+        with self._state_lock:
+            changed = target != self._primary_model
+            self._primary_model = target
+            if changed:
+                self._session_ctx = None
+                self._last_prefix_hash = ""
+            db.set_pref("model", target)
+        logger.info(f"Active local model set to '{target}' (changed={changed})", "INFERENCE")
+        return changed
 
     def get_preferred_info(self) -> tuple[str, str]:
         return "ollama", self._primary_model
@@ -1171,6 +1177,7 @@ class InferenceManager:
         return {
             "online": self.is_online(),
             "configured_model": self._primary_model,
+            "effective_model": self.select_runtime_model(cfg),
             "fallback_model": self._fallback_model,
             "mai_ui_2b": {
                 "installed": bool(mai_ui_model),

@@ -2,7 +2,7 @@
 setlocal enabledelayedexpansion
 title ARIA Production Package ^& Installer Builder
 echo ========================================================
-echo  ARIA v3.0 — Building Production Desktop Package
+echo  ARIA v7.1.0 — Building Production Desktop Package
 echo ========================================================
 echo.
 

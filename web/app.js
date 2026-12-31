@@ -47,6 +47,12 @@
     workflows: [],
     conversations: [],
     artifacts: [],
+    modelsDetailed: [],
+    currentModel: "",
+    effectiveModel: "",
+    effectiveProfile: "balanced",
+    artifactFilter: "all",
+    artifactViewMode: localStorage.getItem("aria_art_view") || "grid",
     paletteActions: [],
     paletteIdx: 0,
     backendOnline: true,
@@ -321,12 +327,20 @@
   }
 
   function toast(msg, kind = "ok") {
+    const region = $("#toast-region");
+    if (!region) return;
+    const text = String(msg ?? "");
+    const existing = Array.from(region.querySelectorAll(".toast")).find((el) => el.textContent === text);
+    if (existing) existing.remove();
+    while (region.children.length >= 3) {
+      region.firstElementChild?.remove();
+    }
     const box = document.createElement("div");
     box.className = `toast ${kind}`;
     if (kind === "err") box.setAttribute("role", "alert");
-    box.textContent = msg;
-    $("#toast-region").appendChild(box);
-    setTimeout(() => box.remove(), 3600);
+    box.textContent = text;
+    region.appendChild(box);
+    setTimeout(() => box.remove(), 3400);
   }
   window.ariaToast = toast;
 
@@ -408,7 +422,7 @@
     state.theme = theme === "ivory" ? "ivory" : "obsidian";
     document.documentElement.setAttribute("data-theme", state.theme);
     const metaTheme = document.querySelector('meta[name="theme-color"]');
-    if (metaTheme) metaTheme.setAttribute("content", state.theme === "ivory" ? "#F7F4EE" : "#151411");
+    if (metaTheme) metaTheme.setAttribute("content", state.theme === "ivory" ? "#F7F5F0" : "#0E0D0C");
     const sel = $("#set-theme");
     if (sel) sel.value = state.theme;
     document.dispatchEvent(new CustomEvent("aria:theme-changed", { detail: { theme: state.theme } }));
@@ -459,6 +473,7 @@
     if (view !== "settings") closeLogsStream();
     const prevView = state.view;
     state.view = view;
+    $("#app-shell")?.setAttribute("data-view", view);
     const grid = $("#workspace-grid");
     if (grid && !isMobileViewport()) {
       if (prevView === "command" && view !== "command") {
@@ -480,6 +495,7 @@
       b.setAttribute("aria-selected", String(act));
     });
     $$(".view-panel").forEach((p) => p.classList.toggle("active", p.id === `view-${view}`));
+    window.AriaAtelier?.syncSliders?.();
     renderActiveTaskBanner();
     if (view === "command" && state.activeConversationId) {
       // Reconcile latest state when returning to Command
@@ -506,7 +522,70 @@
     }
   }
 
+  function syncTtsPillUI(enabled) {
+    const on = Boolean(enabled);
+    const pill = $("#tts-pill-status");
+    if (pill) {
+      pill.textContent = on ? "TTS On" : "TTS Off";
+      pill.classList.toggle("is-on", on);
+      pill.setAttribute("aria-pressed", String(on));
+    }
+    const cb = $("#set-tts");
+    if (cb) cb.checked = on;
+  }
+
+  function applySettingsSearch(rawQuery) {
+    const q = String(rawQuery || "").trim().toLowerCase();
+    const sections = $$("#view-settings .setting-section");
+    const subnavBtns = $$("#view-settings .subnav-btn");
+    const emptyEl = $("#settings-search-empty");
+    if (!q) {
+      sections.forEach((sec) => {
+        sec.classList.toggle("active", sec.id === state.settingsSec);
+        sec.querySelectorAll(".setting-row, .shortcut-row").forEach((r) => r.classList.remove("search-hidden"));
+      });
+      subnavBtns.forEach((b) => {
+        b.classList.remove("hidden");
+        const on = b.dataset.sec === state.settingsSec;
+        b.classList.toggle("active", on);
+        b.setAttribute("aria-selected", String(on));
+      });
+      emptyEl?.classList.add("hidden");
+      return;
+    }
+    let totalMatches = 0;
+    const matchedSecs = new Set();
+    sections.forEach((sec) => {
+      const headingTxt = (sec.querySelector("h2")?.textContent || "").toLowerCase() + " " + (sec.querySelector(".section-lead")?.textContent || "").toLowerCase();
+      const rows = Array.from(sec.querySelectorAll(".setting-row, .shortcut-row"));
+      let secMatches = 0;
+      if (rows.length) {
+        rows.forEach((row) => {
+          const hit = row.textContent.toLowerCase().includes(q) || headingTxt.includes(q);
+          row.classList.toggle("search-hidden", !hit);
+          if (hit) secMatches += 1;
+        });
+      } else if (headingTxt.includes(q) || sec.textContent.toLowerCase().includes(q)) {
+        secMatches = 1;
+      }
+      sec.classList.toggle("active", secMatches > 0);
+      if (secMatches > 0) {
+        matchedSecs.add(sec.id);
+        totalMatches += secMatches;
+      }
+    });
+    subnavBtns.forEach((b) => {
+      b.classList.toggle("hidden", !matchedSecs.has(b.dataset.sec));
+    });
+    emptyEl?.classList.toggle("hidden", totalMatches > 0);
+  }
+
   function switchSettingsSection(secId) {
+    const searchInp = $("#settings-search");
+    if (searchInp && searchInp.value.trim()) {
+      searchInp.value = "";
+      applySettingsSearch("");
+    }
     if (secId !== "sec-logs") closeLogsStream();
     state.settingsSec = secId;
     $$(".subnav-btn").forEach((b) => {
@@ -612,6 +691,7 @@
     try {
       const s = await api("/api/status");
       $("#status-dot").className = "dot " + (s.is_executing ? "running" : s.ollama_online ? "online" : "");
+      document.documentElement.dataset.engineState = s.is_executing ? "running" : s.ollama_online ? "online" : "offline";
       $("#status-model").textContent = s.current_model || "offline";
       $("#status-profile").textContent = (s.effective_profile || s.profile || "balanced").replace(/^./, (c) => c.toUpperCase());
       const tps = s.stats?.last_tokens_per_sec || s.stats?.avg_tokens_per_sec || 0;
@@ -622,6 +702,15 @@
       }
 
       const eff = s.effective_profile || s.profile || "balanced";
+      state.effectiveProfile = eff;
+      state.currentModel = s.current_model || "";
+      state.effectiveModel = s.effective_model || state.currentModel;
+      if (Array.isArray(s.models_detailed) && s.models_detailed.length) {
+        state.modelsDetailed = s.models_detailed;
+      } else if (Array.isArray(s.models) && s.models.length && !state.modelsDetailed.length) {
+        state.modelsDetailed = s.models.map((name) => ({ name }));
+      }
+      renderPopoverModelSwitcher();
       $$(".prof-btn").forEach((b) => b.classList.toggle("active", b.dataset.prof === eff));
       if (!state.isRemoteSession && s.theme && s.theme !== state.theme) applyTheme(s.theme);
 
@@ -641,6 +730,7 @@
       return s;
     } catch (_) {
       $("#status-dot").className = "dot";
+      document.documentElement.dataset.engineState = "offline";
       const tpsEl = $("#status-tps");
       if (tpsEl) {
         tpsEl.textContent = "Reconnecting…";
@@ -2173,14 +2263,24 @@
 
   // ── Conversations, Workflows & Artifacts ───────────────────────────────────
   async function loadConversations() {
+    const listReqSeq = (state._convListSeq = (state._convListSeq || 0) + 1);
     try {
       const q = ($("#conv-search")?.value || "").trim();
       const incArch = state.includeArchived ? "1" : "0";
       const pid = encodeURIComponent(state.activeProjectId || "");
       const data = await api(`/api/conversations?q=${encodeURIComponent(q)}&include_archived=${incArch}&project_id=${pid}`);
+      if (listReqSeq !== state._convListSeq) return;
       state.conversations = data.conversations || [];
       if (!state.activeConversationId && data.active_conversation_id) {
         state.activeConversationId = data.active_conversation_id;
+      }
+      const emptyCount = state.conversations.filter((c) => c.is_empty_reusable).length;
+      const cleanBtn = $("#btn-clean-empty-convs");
+      if (cleanBtn) {
+        const extra = Math.max(0, emptyCount - 1);
+        cleanBtn.classList.toggle("hidden", extra === 0);
+        cleanBtn.textContent = `Clean (${extra})`;
+        cleanBtn.title = `Remove ${extra} duplicate empty New Chat conversation${extra === 1 ? "" : "s"}`;
       }
       renderActiveTaskBanner();
 
@@ -2201,7 +2301,7 @@
         const isRun = Boolean(c.is_running) || ACTIVE_STATES.has(st);
         const icon = isRun ? "●" : st === "COMPLETED" ? "✓" : st === "FAILED" ? "✗" : st === "CANCELLED" || st === "INTERRUPTED" ? "⊘" : "•";
         const cls = isRun ? "running" : st === "COMPLETED" ? "ok" : (st === "FAILED" ? "err" : "");
-        const activeCls = c.id === state.activeConversationId ? "active-conv" : "";
+        const activeCls = c.id === state.activeConversationId ? "active active-conv" : "";
         return `
           <div class="rail-item ${activeCls}" data-id="${esc(c.id)}">
             <button type="button" class="conv-main open-conv" data-id="${esc(c.id)}" title="${esc(c.title)}">
@@ -2252,12 +2352,16 @@
             if (state.activeConversationId === btn.dataset.id) {
               state.activeConversationId = delRes.active_conversation_id || "";
               localStorage.setItem("aria_active_conv_id", state.activeConversationId);
+              state.attachments = [];
+              state.citedVaultDocs = [];
+              renderAttachments();
               if (state.activeConversationId) {
                 await selectConversation(state.activeConversationId, false);
               } else {
                 $("#messages-list").innerHTML = "";
                 $("#empty-welcome").classList.remove("hidden");
                 resetInspector("");
+                window.AriaAtelier?.refreshWelcome?.();
               }
             }
             loadConversations();
@@ -2413,6 +2517,35 @@
   }
 
   async function createNewChat() {
+    const activeConv = state.conversations.find((c) => c.id === state.activeConversationId);
+    const localDraft = ($("#command-input")?.value || "").trim();
+    const activeHasDomMsgs = Boolean($("#messages-list")?.children.length);
+    const activeHasLiveTask = Boolean(
+      state.activeTask &&
+      ACTIVE_STATES.has(String(state.activeTask.state || "").toUpperCase()) &&
+      state.activeTask.conversation_id === state.activeConversationId
+    );
+    if (
+      activeConv &&
+      activeConv.is_empty_reusable &&
+      !activeHasDomMsgs &&
+      !activeHasLiveTask &&
+      !localDraft
+    ) {
+      state.userNavigated = true;
+      state.attachments = [];
+      state.citedVaultDocs = [];
+      renderAttachments();
+      switchView("command");
+      $("#empty-welcome")?.classList.remove("hidden");
+      resetInspector("");
+      if (!state.isExecuting) setExecutionUI(false, "IDLE", "idle");
+      window.AriaAtelier?.refreshWelcome?.();
+      $("#command-input")?.focus();
+      toast("Already in an empty conversation.", "ok");
+      return;
+    }
+
     const reqSeq = ++state.convLoadSeq;
     state.userNavigated = true;
     window.AriaAtelier?.saveConvScroll?.(state.activeConversationId);
@@ -2442,8 +2575,38 @@
       renderActiveTaskBanner();
       loadConversations();
       $("#command-input").focus();
+      if (res.reused) {
+        toast("Switched to your existing empty conversation.", "ok");
+      }
     } catch (e) {
       toast(e.message, "err");
+    }
+  }
+
+  async function cleanEmptyConversations() {
+    const ok = await confirmDialog(
+      "Clean Duplicate Empty Chats?",
+      "Remove extra unused, draftless, unpinned 'New Chat' conversations? All real messages and one empty chat are preserved."
+    );
+    if (!ok) return;
+    try {
+      const res = await api("/api/conversations/cleanup_empty", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ keep_conv_id: state.activeConversationId || "", keep_one: true }),
+      });
+      const removed = Number(res.removed_count || 0);
+      if (res.active_conversation_id && res.active_conversation_id !== state.activeConversationId) {
+        state.activeConversationId = res.active_conversation_id;
+        localStorage.setItem("aria_active_conv_id", state.activeConversationId);
+      }
+      toast(removed > 0 ? `Removed ${removed} duplicate empty chat${removed === 1 ? "" : "s"}.` : "No duplicate empty chats found.", "ok");
+      await loadConversations();
+      if (state.activeConversationId) {
+        await selectConversation(state.activeConversationId, false);
+      }
+    } catch (e) {
+      toast(e.message || "Could not clean empty conversations.", "err");
     }
   }
 
@@ -2523,99 +2686,183 @@
     } catch (e) { toast(e.message, "err"); }
   }
 
+  function classifyArtifactKind(a) {
+    if (!a.exists) return "missing";
+    const t = String(a.artifact_type || (a.name || "").split(".").pop() || "").toLowerCase();
+    if (["pptx", "ppt", "key", "odp"].includes(t)) return "slides";
+    if (["xlsx", "xls", "csv", "ods"].includes(t)) return "sheet";
+    if (["docx", "doc", "pdf", "rtf", "odt", "tex"].includes(t)) return "doc";
+    return "code";
+  }
+
+  function renderArtifactsGrid() {
+    const grid = $("#artifacts-grid");
+    if (!grid) return;
+    const q = ($("#artifact-search")?.value || "").trim();
+    const filter = state.artifactFilter || "all";
+    grid.classList.toggle("list-view", state.artifactViewMode === "list");
+    $("#btn-art-view-grid")?.classList.toggle("active", state.artifactViewMode !== "list");
+    $("#btn-art-view-grid")?.setAttribute("aria-pressed", String(state.artifactViewMode !== "list"));
+    $("#btn-art-view-list")?.classList.toggle("active", state.artifactViewMode === "list");
+    $("#btn-art-view-list")?.setAttribute("aria-pressed", String(state.artifactViewMode === "list"));
+    $$(".filter-chip[data-art-filter]").forEach((c) => c.classList.toggle("active", c.dataset.artFilter === filter));
+
+    const all = state.artifacts || [];
+    const ql = q.toLowerCase();
+    const missingTotal = all.filter((a) => !a.exists).length;
+    const filtered = all.filter((a) => {
+      if (filter !== "all" && classifyArtifactKind(a) !== filter) return false;
+      if (ql && !`${a.name || ""} ${a.artifact_type || ""} ${a.verification_summary || ""}`.toLowerCase().includes(ql)) return false;
+      return true;
+    });
+
+    if (!filtered.length) {
+      grid.innerHTML = all.length
+        ? `<div class="empty-hint">No ${esc(filter === "all" ? "" : filter + " ")}artifacts match this filter.</div>`
+        : (q
+            ? `<div class="empty-hint">No artifacts match "${esc(q)}". Clear the filter to see all saved files.</div>`
+            : `<div class="empty-hint">No artifacts created yet. Ask ARIA to build a document, spreadsheet, presentation, or program.</div>`);
+      return;
+    }
+
+    const bannerHtml = (filter === "all" && missingTotal > 0)
+      ? `<div class="art-missing-banner"><span><strong>${missingTotal}</strong> missing or moved file ${missingTotal === 1 ? "entry" : "entries"} detected.</span><button type="button" class="tiny-btn danger" id="btn-art-clean-banner">Clean Missing</button></div>`
+      : "";
+
+    const cardsHtml = filtered.map((a, idx) => {
+      const kind = classifyArtifactKind(a);
+      const extRaw = String(a.artifact_type || (a.name || "").split(".").pop() || "file").toUpperCase();
+      const extShort = extRaw.slice(0, 4);
+      const sizeTxt = `${(Number(a.size_bytes || 0) / 1024).toFixed(1)} KB`;
+      const delay = Math.min(idx * 24, 240);
+      const verifiedTxt = a.exists
+        ? (a.verified ? `✓ ${esc(a.verification_summary || "Verified on disk")}` : "Present • Unverified")
+        : "Moved or deleted from disk";
+      const primaryBtn = a.exists
+        ? `<button type="button" class="tiny-btn accent studio-art" data-id="${esc(a.id)}" data-name="${esc(a.name)}" data-path="${esc(a.file_path)}">Studio</button>` +
+          `<button type="button" class="tiny-btn prev-art" data-id="${esc(a.id)}" data-name="${esc(a.name)}" data-path="${esc(a.file_path)}">Preview</button>`
+        : "";
+      const moreMenu = a.exists
+        ? `<div class="art-more-wrap">
+            <button type="button" class="icon-btn-sm art-more-toggle" aria-label="More actions for ${esc(a.name)}" aria-expanded="false">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/></svg>
+            </button>
+            <div class="art-overflow-menu hidden" role="menu">
+              <a class="menu-row-btn" role="menuitem" href="/api/artifacts/download/${encodeURIComponent(a.id)}" download="${esc(a.name || "artifact")}">Download</a>
+              <button type="button" class="menu-row-btn open-art" role="menuitem" data-path="${esc(a.file_path)}">Open Default App</button>
+              <button type="button" class="menu-row-btn reveal-art" role="menuitem" data-path="${esc(a.file_path)}">Show in Folder</button>
+              <button type="button" class="menu-row-btn copy-art" role="menuitem" data-path="${esc(a.file_path)}">Copy Path</button>
+              <button type="button" class="menu-row-btn ren-art" role="menuitem" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Rename</button>
+              <button type="button" class="menu-row-btn attach-art" role="menuitem" data-name="${esc(a.name)}" data-path="${esc(a.file_path)}">Attach to Chat</button>
+              <button type="button" class="menu-row-btn danger del-art" role="menuitem" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Remove Entry</button>
+            </div>
+          </div>`
+        : `<button type="button" class="tiny-btn danger del-art" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Remove</button>`;
+
+      return `<div class="artifact-card${a.exists ? "" : " is-missing"}" style="animation-delay:${delay}ms">
+        <div class="art-top">
+          <div class="art-id-wrap">
+            <span class="art-type-glyph is-${esc(kind)}" aria-hidden="true">${esc(extShort)}</span>
+            <div class="art-meta-col">
+              <strong title="${esc(a.name)}">${esc(a.name)}</strong>
+              <div class="mem-val">${sizeTxt} · ${a.exists ? "On disk" : "Missing"}</div>
+            </div>
+          </div>
+          <span class="art-ext">${esc(extRaw)}</span>
+        </div>
+        <div class="art-verified" title="${esc(a.verification_summary || "")}">${verifiedTxt}</div>
+        <div class="art-actions">${primaryBtn}${moreMenu}</div>
+      </div>`;
+    }).join("");
+
+    grid.innerHTML = bannerHtml + cardsHtml;
+    const cleanBtn = grid.querySelector("#btn-art-clean-banner");
+    if (cleanBtn) {
+      cleanBtn.onclick = async () => {
+        try {
+          const r = await api("/api/artifacts/prune", { method: "POST" });
+          toast(`Removed ${r.removed || 0} missing artifact record(s).`);
+          loadArtifacts();
+          loadArtifactsCount();
+        } catch (e) { toast(e.message, "err"); }
+      };
+    }
+
+    grid.querySelectorAll(".art-more-toggle").forEach((btn) => {
+      btn.onclick = (ev) => {
+        ev.stopPropagation();
+        const menu = btn.nextElementSibling;
+        const wasOpen = menu && !menu.classList.contains("hidden");
+        grid.querySelectorAll(".art-overflow-menu").forEach((m) => m.classList.add("hidden"));
+        grid.querySelectorAll(".art-more-toggle").forEach((b) => b.setAttribute("aria-expanded", "false"));
+        if (menu && !wasOpen) {
+          menu.classList.remove("hidden");
+          btn.setAttribute("aria-expanded", "true");
+        }
+      };
+    });
+
+    grid.querySelectorAll(".studio-art").forEach((b) => {
+      b.onclick = () => window.AriaAtelier?.openArtifactInStudio?.({ id: b.dataset.id, name: b.dataset.name, file_path: b.dataset.path });
+    });
+    grid.querySelectorAll(".open-art").forEach((b) => (b.onclick = () => openArtifactOnDisk(b.dataset.path)));
+    grid.querySelectorAll(".reveal-art").forEach((b) => (b.onclick = () => revealArtifactOnDisk(b.dataset.path)));
+    grid.querySelectorAll(".copy-art").forEach((b) => (b.onclick = () => copyTextSafe(b.dataset.path || "", "Copied artifact path.")));
+    applyRemoteCompanionControls();
+    grid.querySelectorAll(".ren-art").forEach((b) => {
+      b.onclick = async () => {
+        const dlg = await promptInputDialog({ title: "Rename Artifact", label1: "Filename", val1: b.dataset.name });
+        if (!dlg || !dlg.val1?.trim() || dlg.val1.trim() === b.dataset.name) return;
+        try {
+          await api(`/api/artifacts/${encodeURIComponent(b.dataset.id)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ name: dlg.val1.trim() }),
+          });
+          toast("Artifact renamed.");
+          loadArtifacts();
+        } catch (e) { toast(e.message, "err"); }
+      };
+    });
+    grid.querySelectorAll(".attach-art").forEach((b) => {
+      b.onclick = () => {
+        if (!state.attachments.some((x) => x.path === b.dataset.path)) {
+          state.attachments.push({ name: b.dataset.name, path: b.dataset.path });
+        }
+        renderAttachments();
+        switchView("command");
+        $("#command-input").focus();
+      };
+    });
+    grid.querySelectorAll(".prev-art").forEach((b) => {
+      b.onclick = async () => {
+        try {
+          const p = await api(`/api/artifacts/preview/${encodeURIComponent(b.dataset.id)}`);
+          state.previewPath = b.dataset.path;
+          $("#preview-title").textContent = b.dataset.name;
+          $("#preview-content").textContent = p.content || "(Empty preview)";
+          $("#modal-preview").classList.remove("hidden");
+        } catch (e) { toast(e.message, "err"); }
+      };
+    });
+    grid.querySelectorAll(".del-art").forEach((b) => {
+      b.onclick = async () => {
+        if (!(await confirmDialog("Remove Artifact Entry", `Remove '${b.dataset.name}' from the ARIA Artifacts list? (The file on disk is not deleted.)`))) return;
+        try {
+          await api(`/api/artifacts/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
+          loadArtifacts();
+          loadArtifactsCount();
+        } catch (e) { toast(e.message, "err"); }
+      };
+    });
+  }
+
   async function loadArtifacts() {
     const q = ($("#artifact-search")?.value || "").trim();
     try {
       const d = await api(`/api/artifacts?q=${encodeURIComponent(q)}`);
       state.artifacts = d.artifacts || [];
-      const grid = $("#artifacts-grid");
-      if (!state.artifacts.length) {
-        grid.innerHTML = q
-          ? `<div class="empty-hint">No artifacts match "${esc(q)}". Clear the filter to see all saved files.</div>`
-          : `<div class="empty-hint">No artifacts created yet. Ask ARIA to build a document, spreadsheet, presentation, or program.</div>`;
-        return;
-      }
-      grid.innerHTML = state.artifacts
-        .map((a) => `
-          <div class="artifact-card">
-            <div class="art-top">
-              <div>
-                <strong>${esc(a.name)}</strong>
-                <div class="mem-val">${(Number(a.size_bytes || 0) / 1024).toFixed(1)} KB • ${a.exists ? "Present on disk" : "Moved/Deleted"}</div>
-              </div>
-              <span class="art-ext">${esc(a.artifact_type || "file")}</span>
-            </div>
-            <div class="art-verified">${a.verified ? "✓ " + esc(a.verification_summary || "Verified") : "Unverified"}</div>
-            <div class="art-actions">
-              ${a.exists ? `<button type="button" class="tiny-btn accent studio-art" data-id="${esc(a.id)}" data-name="${esc(a.name)}" data-path="${esc(a.file_path)}">Studio</button>
-              <a class="tiny-btn" href="/api/artifacts/download/${encodeURIComponent(a.id)}" download="${esc(a.name || "artifact")}">Download</a>
-              <button type="button" class="tiny-btn prev-art" data-id="${esc(a.id)}" data-name="${esc(a.name)}" data-path="${esc(a.file_path)}">Preview</button>
-              <button type="button" class="tiny-btn open-art" data-path="${esc(a.file_path)}">Open</button>
-              <button type="button" class="tiny-btn reveal-art" data-path="${esc(a.file_path)}">Folder</button>
-              <button type="button" class="tiny-btn copy-art" data-path="${esc(a.file_path)}">Copy Path</button>
-              <button type="button" class="tiny-btn ren-art" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Rename</button>
-              <button type="button" class="tiny-btn attach-art" data-name="${esc(a.name)}" data-path="${esc(a.file_path)}">Follow Up</button>` : ""}
-              <button type="button" class="tiny-btn danger del-art" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Remove</button>
-            </div>
-          </div>
-        `).join("");
-
-      grid.querySelectorAll(".studio-art").forEach((b) => {
-        b.onclick = () => window.AriaAtelier?.openArtifactInStudio?.({ id: b.dataset.id, name: b.dataset.name, file_path: b.dataset.path });
-      });
-
-      grid.querySelectorAll(".open-art").forEach((b) => (b.onclick = () => openArtifactOnDisk(b.dataset.path)));
-      grid.querySelectorAll(".reveal-art").forEach((b) => (b.onclick = () => revealArtifactOnDisk(b.dataset.path)));
-      grid.querySelectorAll(".copy-art").forEach((b) => {
-        b.onclick = () => copyTextSafe(b.dataset.path || "", "Copied artifact path.");
-      });
-      applyRemoteCompanionControls();
-      grid.querySelectorAll(".ren-art").forEach((b) => {
-        b.onclick = async () => {
-          const dlg = await promptInputDialog({ title: "Rename Artifact", label1: "Filename", val1: b.dataset.name });
-          if (!dlg || !dlg.val1?.trim() || dlg.val1.trim() === b.dataset.name) return;
-          try {
-            await api(`/api/artifacts/${encodeURIComponent(b.dataset.id)}`, {
-              method: "PATCH",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ name: dlg.val1.trim() }),
-            });
-            toast("Artifact renamed.");
-            loadArtifacts();
-          } catch (e) { toast(e.message, "err"); }
-        };
-      });
-      grid.querySelectorAll(".attach-art").forEach((b) => {
-        b.onclick = () => {
-          if (!state.attachments.some((a) => a.path === b.dataset.path)) {
-            state.attachments.push({ name: b.dataset.name, path: b.dataset.path });
-          }
-          renderAttachments();
-          switchView("command");
-          $("#command-input").focus();
-        };
-      });
-      grid.querySelectorAll(".prev-art").forEach((b) => {
-        b.onclick = async () => {
-          try {
-            const p = await api(`/api/artifacts/preview/${encodeURIComponent(b.dataset.id)}`);
-            state.previewPath = b.dataset.path;
-            $("#preview-title").textContent = b.dataset.name;
-            $("#preview-content").textContent = p.content || "(Empty preview)";
-            $("#modal-preview").classList.remove("hidden");
-          } catch (e) { toast(e.message, "err"); }
-        };
-      });
-      grid.querySelectorAll(".del-art").forEach((b) => {
-        b.onclick = async () => {
-          if (!(await confirmDialog("Remove Artifact Entry", `Remove '${b.dataset.name}' from the ARIA Artifacts list? (The file on disk is not deleted.)`))) return;
-          try {
-            await api(`/api/artifacts/${encodeURIComponent(b.dataset.id)}`, { method: "DELETE" });
-            loadArtifacts();
-            loadArtifactsCount();
-          } catch (e) { toast(e.message, "err"); }
-        };
-      });
+      renderArtifactsGrid();
     } catch (e) { toast(e.message, "err"); }
   }
 
@@ -2695,6 +2942,9 @@
       "#set-motion",
       "#btn-pull-model",
       ".del-model",
+      ".use-model",
+      ".pop-model-btn",
+      "#popover-model-select",
       "#btn-unload-vram",
       "#btn-settings-unload",
       "#btn-test-tts",
@@ -2737,7 +2987,7 @@
     });
     if (remote) {
       $("#view-settings")?.querySelectorAll("input, select, button.host-only-btn").forEach((el) => {
-        if (el.id === "btn-refresh-companion" || el.id === "btn-refresh-diag" || el.id === "btn-refresh-audit") return;
+        if (el.id === "btn-refresh-companion" || el.id === "btn-refresh-diag" || el.id === "btn-refresh-audit" || el.id === "settings-search") return;
         el.disabled = true;
       });
     } else {
@@ -2802,7 +3052,7 @@
       $("#set-voice-lang").value = s.voice_language || "auto";
       $("#set-voice-rate").value = s.voice_rate || 1.0;
       $("#voice-rate-val").textContent = `${Number(s.voice_rate || 1.0).toFixed(1)}x`;
-      $("#tts-pill-status").textContent = s.voice_tts_enabled ? "TTS On" : "TTS Off";
+      syncTtsPillUI(Boolean(s.voice_tts_enabled));
       const micSel = $("#set-mic-device");
       if (micSel && s.voice_mic_device !== undefined) {
         micSel.dataset.saved = String(s.voice_mic_device || "");
@@ -2870,14 +3120,125 @@
     }
   }
 
+  function formatQuickModelLabel(name, md = null) {
+    const raw = String(name || "");
+    const param = String(md?.parameter_size || "").trim().toUpperCase();
+    if (param && /^\d+(?:\.\d+)?[BM]$/.test(param)) return param.replace(/\.0([BM])$/, "$1");
+    const m = raw.match(/:(\d+(?:\.\d+)?[bBmM])(?:-|$)/);
+    if (m) return m[1].toUpperCase();
+    return raw.split(":")[0].slice(0, 10) || raw;
+  }
+
+  function isHelperOrEmbedModel(name) {
+    const low = String(name || "").toLowerCase();
+    return /embed|mai-ui/.test(low);
+  }
+
+  function renderPopoverModelSwitcher() {
+    const pillsEl = $("#popover-model-pills");
+    const selEl = $("#popover-model-select");
+    const noteEl = $("#popover-model-note");
+    if (!pillsEl || !selEl) return;
+
+    const detailed = Array.isArray(state.modelsDetailed) ? state.modelsDetailed : [];
+    const active = state.currentModel || "";
+    const effective = state.effectiveModel || active;
+
+    if (!detailed.length) {
+      pillsEl.innerHTML = "";
+      selEl.innerHTML = `<option value="">${active ? esc(active) : "No local models installed"}</option>`;
+      selEl.disabled = true;
+      if (noteEl) noteEl.classList.add("hidden");
+      return;
+    }
+
+    const chatModels = detailed.filter((md) => !isHelperOrEmbedModel(md.name));
+    const paramSortVal = (md) => {
+      const m = String(md.parameter_size || md.name || "").match(/(\d+(?:\.\d+)?)\s*([bBmM])/);
+      if (!m) return Number(md.size_gb || 999);
+      return Number(m[1]) * (m[2].toLowerCase() === "m" ? 0.001 : 1);
+    };
+    const quickList = (chatModels.length ? chatModels : detailed)
+      .slice()
+      .sort((a, b) => paramSortVal(a) - paramSortVal(b))
+      .slice(0, 4);
+    const seenLabels = new Set();
+    pillsEl.innerHTML = quickList.map((md) => {
+      let lbl = formatQuickModelLabel(md.name, md);
+      if (seenLabels.has(lbl)) lbl = String(md.name).split(":")[1] || String(md.name).slice(0, 10);
+      seenLabels.add(lbl);
+      const isAct = md.name === active;
+      const tipParts = [md.name];
+      if (md.size_gb != null) tipParts.push(`${md.size_gb} GB`);
+      if (/-text\b/i.test(md.name)) tipParts.push("text-only");
+      return `<button type="button" class="pop-model-btn${isAct ? " active" : ""}" data-model="${esc(md.name)}" title="${esc(tipParts.join(" · "))}" aria-pressed="${isAct}"${state.isRemoteSession ? " disabled" : ""}>${esc(lbl)}</button>`;
+    }).join("");
+    pillsEl.querySelectorAll(".pop-model-btn").forEach((b) => {
+      b.onclick = () => switchActiveModel(b.dataset.model);
+    });
+
+    selEl.innerHTML = detailed.map((md) => {
+      const bits = [md.name];
+      if (md.size_gb != null) bits.push(`${md.size_gb} GB`);
+      if (/-text\b/i.test(md.name)) bits.push("text-only");
+      else if (/mai-ui/i.test(md.name)) bits.push("vision helper");
+      return `<option value="${esc(md.name)}">${esc(bits.join(" · "))}</option>`;
+    }).join("");
+    selEl.value = detailed.some((md) => md.name === active) ? active : detailed[0].name;
+    selEl.disabled = Boolean(state.isRemoteSession);
+
+    if (noteEl) {
+      const notes = [];
+      if (state.effectiveProfile === "eco" && effective && active && effective !== active) {
+        notes.push(`Eco mode uses ${effective} fallback — pick Balanced or Perf to run ${active}.`);
+      } else if (/-text\b/i.test(active)) {
+        notes.push("Text-only model (uses vision helper for screenshots). Previous model unloads automatically on switch.");
+      }
+      if (notes.length) {
+        noteEl.textContent = notes.join(" ");
+        noteEl.classList.remove("hidden");
+      } else {
+        noteEl.textContent = "";
+        noteEl.classList.add("hidden");
+      }
+    }
+  }
+
+  async function switchActiveModel(modelName) {
+    const target = String(modelName || "").trim();
+    if (!target || state.isRemoteSession) return;
+    if (target === state.currentModel) return;
+    const res = await saveSettingsPatch({ model: target });
+    if (!res) return;
+    state.currentModel = target;
+    const setSel = $("#set-model");
+    if (setSel) setSel.value = target;
+    const extraNotes = [];
+    if (state.effectiveProfile === "eco") extraNotes.push("Eco mode falls back to 2B — switch to Balanced or Perf to run it");
+    if (/-text\b/i.test(target)) extraNotes.push("text-only");
+    toast(`Switched model to ${target}${extraNotes.length ? ` (${extraNotes.join("; ")})` : ""}.`, "ok");
+    if (state.view === "settings" && state.settingsSec === "sec-models") {
+      await loadModelsSection();
+    }
+    await refreshStatus();
+  }
+
   async function loadModelsSection() {
     try {
       const m = await api("/api/models");
       const sel = $("#set-model");
       const detailed = Array.isArray(m.models_detailed) ? m.models_detailed : [];
+      state.modelsDetailed = detailed;
+      state.currentModel = m.active_model || "";
+      state.effectiveModel = m.effective_model || state.currentModel;
+      state.effectiveProfile = m.effective_profile || state.effectiveProfile;
       if (detailed.length) {
         sel.innerHTML = detailed.map((md) => {
-          const desc = [md.size_gb != null ? `${md.size_gb} GB` : "", md.parameter_size || ""].filter(Boolean).join(" · ");
+          const desc = [
+            md.size_gb != null ? `${md.size_gb} GB` : "",
+            md.parameter_size || "",
+            /-text\b/i.test(md.name) ? "text-only" : (/mai-ui/i.test(md.name) ? "vision helper" : ""),
+          ].filter(Boolean).join(" · ");
           return `<option value="${esc(md.name)}">${esc(md.name)}${desc ? ` — ${esc(desc)}` : ""}</option>`;
         }).join("");
         sel.value = m.active_model || detailed[0].name || "";
@@ -2891,17 +3252,28 @@
       if (testBtn) testBtn.disabled = !sel.value;
 
       const tbl = $("#installed-models-table");
-      tbl.innerHTML = detailed.map((md) => `
+      tbl.innerHTML = detailed.map((md) => {
+        const isAct = md.name === m.active_model;
+        const roleTag = /-text\b/i.test(md.name)
+          ? " • Text-only"
+          : (/mai-ui/i.test(md.name) ? " • Vision helper" : "");
+        return `
         <div class="data-row">
           <div class="mem-meta">
-            <span class="mem-key">${esc(md.name)} ${md.name === m.active_model ? "• ACTIVE" : ""}</span>
-            <span class="mem-val">${esc(md.parameter_size || "Local model")} • ${md.size_gb} GB${md.quantization ? ` • ${esc(md.quantization)} compression` : ""}</span>
+            <span class="mem-key">${esc(md.name)}${isAct ? " • ACTIVE" : ""}</span>
+            <span class="mem-val">${esc(md.parameter_size || "Local model")} • ${md.size_gb} GB${md.quantization ? ` • ${esc(md.quantization)} compression` : ""}${roleTag}</span>
           </div>
           <div class="row-actions">
-            ${md.name !== m.active_model ? `<button type="button" class="tiny-btn del-model" data-model="${esc(md.name)}">Remove</button>` : `<span class="art-verified">Primary</span>`}
+            ${isAct
+              ? `<span class="badge-pill ok">Active</span>`
+              : `<button type="button" class="tiny-btn accent use-model host-only-btn" data-model="${esc(md.name)}">Use</button><button type="button" class="tiny-btn del-model host-only-btn" data-model="${esc(md.name)}">Remove</button>`}
           </div>
         </div>
-      `).join("") || `<div class="empty-hint">No local AI models installed yet. Install Ollama and pull <code>qwen3.5:4b</code> (balanced default) above.</div>`;
+      `;
+      }).join("") || `<div class="empty-hint">No local AI models installed yet. Install Ollama and pull <code>qwen3.5:4b</code> (balanced default) above.</div>`;
+      tbl.querySelectorAll(".use-model").forEach((b) => {
+        b.onclick = () => withBusy(b, () => switchActiveModel(b.dataset.model), "Switching…");
+      });
       tbl.querySelectorAll(".del-model").forEach((b) => {
         b.onclick = () => withBusy(b, async () => {
           const ok = await confirmDialog("Remove Local Model", `Delete Ollama model '${b.dataset.model}' from disk?`);
@@ -2914,6 +3286,7 @@
           } catch (e) { toast(e.message, "err"); }
         });
       });
+      renderPopoverModelSwitcher();
       applyRemoteCompanionControls();
     } catch (e) { toast(e.message, "err"); }
   }
@@ -2995,11 +3368,44 @@
     }
   }
 
+  function formatEngineDetail(raw) {
+    const str = String(raw || "").trim();
+    if (!str) return "";
+    if (str.startsWith("{") || str.startsWith("[")) {
+      try {
+        const obj = JSON.parse(str);
+        const chips = [];
+        if (obj.version) chips.push(`v${obj.version}`);
+        if (obj.data?.permissions && typeof obj.data.permissions === "object") {
+          Object.entries(obj.data.permissions).forEach(([k, v]) => {
+            const st = typeof v === "object" ? (v?.state || "") : String(v ?? "");
+            if (st) chips.push(`${k.replace(/_/g, " ")}: ${st.replace(/_/g, " ")}`);
+          });
+        } else if (typeof obj === "object" && !Array.isArray(obj)) {
+          Object.entries(obj).slice(0, 5).forEach(([k, v]) => {
+            if (typeof v !== "object") chips.push(`${k}: ${v}`);
+          });
+        }
+        if (chips.length) {
+          return `<div class="doctor-kv-list">${chips.map((c) => `<span class="doctor-kv-chip">${esc(c)}</span>`).join("")}</div>`;
+        }
+      } catch (_) {}
+      // Handle truncated JSON cleanly instead of dumping braces
+      const verMatch = str.match(/"version"\s*:\s*"([^"]+)"/);
+      const statePairs = [...str.matchAll(/"([a-z_]+)"\s*:\s*\{\s*"state"\s*:\s*"([^"]+)"/g)].map((m) => `${m[1].replace(/_/g, " ")}: ${m[2].replace(/_/g, " ")}`);
+      const chips = [...(verMatch ? [`v${verMatch[1]}`] : []), ...statePairs];
+      if (chips.length) {
+        return `<div class="doctor-kv-list">${chips.map((c) => `<span class="doctor-kv-chip">${esc(c)}</span>`).join("")}</div>`;
+      }
+    }
+    return `<small>${esc(str)}</small>`;
+  }
+
   async function loadDiagnostics() {
     const cardsEl = $("#diagnostics-cards");
     if (cardsEl && !cardsEl.querySelector(".metric-box:not(.skeleton-box)")) {
       cardsEl.innerHTML = ["System", "Memory", "Graphics", "Runtime"]
-        .map((lbl) => `<div class="metric-box skeleton-box"><span>${lbl}</span><strong>Loading…</strong><small>Inspecting device health…</small></div>`)
+        .map((lbl) => `<div class="metric-box skeleton-box"><span>${lbl}</span><strong>&nbsp;</strong><small>Inspecting device health…</small></div>`)
         .join("");
     }
     try {
@@ -3013,17 +3419,25 @@
       const officeList = ["word", "excel", "powerpoint"].filter((k) => office[k]).map((k) => k[0].toUpperCase() + k.slice(1)).join("/") || "python-docx/pptx";
       const kv = d.inference?.kv_cache || {};
       const infStats = d.inference?.stats || {};
+      const cpuPct = Math.max(0, Math.min(100, Number(live.cpu_percent || 0)));
+      const ramTot = Number(live.ram_total_gb || hw.ram_total_gb || 0);
+      const ramFree = Number(live.ram_free_gb || 0);
+      const ramUsedPct = ramTot > 0 ? Math.max(0, Math.min(100, ((ramTot - ramFree) / ramTot) * 100)) : 0;
+      const vramPct = gpu.available && gpu.vram_total_mb > 0 ? Math.max(0, Math.min(100, ((gpu.vram_used_mb || 0) / gpu.vram_total_mb) * 100)) : null;
+      const meterTone = (p) => (p >= 85 ? "err" : p >= 65 ? "warn" : "ok");
+      const meterBar = (pct) => pct === null ? "" : `<div class="metric-meter"><div class="metric-meter-fill ${meterTone(pct)}" style="--meter-pct:${(pct / 100).toFixed(3)}"></div></div>`;
+
       const cards = [
-        ["CPU Load", `${Math.round(live.cpu_percent || 0)}%`, `${hw.cpu_name || "CPU"} (${hw.cpu_cores || "?"}C/${hw.cpu_threads || "?"}T)`],
-        ["RAM Available", `${Number(live.ram_free_gb || 0).toFixed(1)} / ${Number(live.ram_total_gb || hw.ram_total_gb || 0).toFixed(1)} GB`, `ARIA Process: ${live.aria_rss_mb || 0} MB`],
-        ["NVIDIA GPU VRAM", gpu.available ? `${gpu.vram_used_mb} / ${gpu.vram_total_mb} MiB` : "Unavailable", `${gpu.name || "GPU"} • Free ${gpu.vram_free_mb || 0} MiB • Util ${gpu.gpu_util_pct || 0}%`],
-        ["KV Cache & Context", `${kv.kv_cache_type || "q8_0"} • ${d.inference?.num_ctx || 4096} ctx`, `FlashAttn: ${kv.flash_attention ? "ON" : "OFF"} • Prefix Reuse: ${kv.prefix_reuse_rate_pct ?? 0}% • Res: ${d.inference?.gpu_resident_pct ?? 0}%`],
-        ["Power & Battery", live.on_battery ? `Battery ${live.battery_percent ?? "?"}%` : "AC Power", `${hw.os || "Windows 11"} • Host: ${hw.hostname || "PC"}`],
-        ["Toolchain", `${compilers.gcc ? "GCC Ready" : "No GCC"} • ${browsers.edge ? "Edge" : browsers.chrome ? "Chrome" : "Browser"}`, `Office: ${officeList} • WebView2 ${hw.webview2_version || ""}`],
-        ["Ollama Runtime", d.inference?.online ? "Online" : "Offline", `Loaded: ${(d.inference?.loaded_models || []).map((m) => m.name).join(", ") || "None (VRAM Idle)"} • Calls: ${infStats.total_calls || 0}`],
+        ["CPU Load", `${Math.round(cpuPct)}%`, `${hw.cpu_name || "CPU"} (${hw.cpu_cores || "?"}C/${hw.cpu_threads || "?"}T)`, cpuPct],
+        ["RAM Available", `${ramFree.toFixed(1)} / ${ramTot.toFixed(1)} GB`, `ARIA Process: ${live.aria_rss_mb || 0} MB`, ramUsedPct],
+        ["NVIDIA GPU VRAM", gpu.available ? `${gpu.vram_used_mb} / ${gpu.vram_total_mb} MiB` : "Unavailable", `${gpu.name || "GPU"} • Free ${gpu.vram_free_mb || 0} MiB • Util ${gpu.gpu_util_pct || 0}%`, vramPct],
+        ["KV Cache & Context", `${kv.kv_cache_type || "q8_0"} · ${d.inference?.num_ctx || 4096}`, `FlashAttn: ${kv.flash_attention ? "ON" : "OFF"} · Reuse: ${kv.prefix_reuse_rate_pct ?? 0}%`, null],
+        ["Power & Battery", live.on_battery ? `Battery ${live.battery_percent ?? "?"}%` : "AC Power", `${hw.os || "Windows 11"} · ${hw.hostname || "PC"}`, live.on_battery && live.battery_percent != null ? Number(live.battery_percent) : null],
+        ["Toolchain", `${compilers.gcc ? "GCC Ready" : "No GCC"} · ${browsers.edge ? "Edge" : browsers.chrome ? "Chrome" : "Browser"}`, `Office: ${officeList} · WebView2 ${hw.webview2_version || ""}`, null],
+        ["Ollama Runtime", d.inference?.online ? "Online" : "Offline", `Loaded: ${(d.inference?.loaded_models || []).map((m) => m.name).join(", ") || "None (VRAM Idle)"} · Calls: ${infStats.total_calls || 0}`, null],
       ];
       $("#diagnostics-cards").innerHTML = cards
-        .map(([lbl, val, sub]) => `<div class="metric-box"><span>${lbl}</span><strong>${esc(val)}</strong><small>${esc(sub)}</small></div>`)
+        .map(([lbl, val, sub, pct]) => `<div class="metric-box"><span>${lbl}</span><strong>${esc(val)}</strong><small>${esc(sub)}</small>${meterBar(pct)}</div>`)
         .join("");
 
       const doctorBox = $("#doctor-engines-list");
@@ -3034,9 +3448,10 @@
               const copyBtn = !e.active && e.install_cmd
                 ? `<button type="button" class="btn-ghost doctor-copy-btn" data-cmd="${esc(e.install_cmd)}">Copy Install</button>`
                 : "";
+              const pillCls = e.active ? "ok" : "idle";
               return `<div class="data-row">
-                <div><strong>${esc(e.name)}</strong> • <span>${esc(e.status_label)}</span><br/><small>${esc(e.detail || "")}</small></div>
-                <div class="row-actions">${copyBtn}</div>
+                <div><strong>${esc(e.name)}</strong><span class="doctor-status-pill ${pillCls}">${esc(e.status_label)}</span><div>${formatEngineDetail(e.detail)}</div></div>
+                ${copyBtn ? `<div class="row-actions">${copyBtn}</div>` : ""}
               </div>`;
             }).join("")
           : `<div class="empty-hint">No accelerator checks returned.</div>`;
@@ -3155,7 +3570,12 @@
       { label: "Open Artifacts Workspace", hint: "Alt+2", run: () => switchView("artifacts") },
       { label: "Open Library (Memory, Bookmarks & Vault)", hint: "Alt+3", run: () => switchView("memory") },
       { label: "Open Settings & Hardware Diagnostics", hint: "Alt+4", run: () => switchView("settings") },
-      { label: "Toggle Theme (Obsidian Ink / Warm Porcelain)", hint: "Theme", run: () => saveSettingsPatch({ theme: state.theme === "obsidian" ? "ivory" : "obsidian" }) },
+      { label: "Toggle Theme (Carbon Matte / Warm Alabaster)", hint: "Theme", run: () => saveSettingsPatch({ theme: state.theme === "obsidian" ? "ivory" : "obsidian" }) },
+      ...(state.isRemoteSession ? [] : (state.modelsDetailed || []).map((md) => ({
+        label: `Switch Model: ${md.name}`,
+        hint: md.name === state.currentModel ? "Active" : (md.size_gb != null ? `${md.size_gb} GB` : "Model"),
+        run: () => switchActiveModel(md.name),
+      }))),
       ...(state.isRemoteSession ? [] : [{ label: "Free GPU Memory (Unload AI Model)", hint: "VRAM", run: () => api("/api/models/unload", { method: "POST" }).then(() => { toast("GPU memory released."); refreshMiniTelemetry(); }).catch((e) => toast(e.message, "err")) }]),
       { label: "Clean Temporary Files & Cache", hint: "Storage", run: () => { switchView("settings", "sec-storage"); } },
       ...state.workflows.map((w) => ({ label: `Run Workflow: ${w.name}`, hint: "Workflow", run: () => runWorkflowPrompted(w.name, w.command_template) })),
@@ -3167,6 +3587,10 @@
     if (state.paletteIdx >= actions.length) state.paletteIdx = 0;
 
     const container = $("#palette-results");
+    if (!actions.length) {
+      container.innerHTML = `<div class="palette-empty">No matching commands, workflows, or conversations.</div>`;
+      return;
+    }
     container.innerHTML = actions.map((a, idx) => `<button type="button" class="palette-item ${idx === state.paletteIdx ? "selected" : ""}" data-idx="${idx}"><span>${esc(a.label)}</span><span class="rail-item-meta">${esc(a.hint)}</span></button>`).join("");
     container.querySelectorAll(".palette-item").forEach((el) => {
       el.onclick = () => {
@@ -3466,6 +3890,11 @@
   function bindEvents() {
     $$(".nav-tab").forEach((b) => (b.onclick = () => switchView(b.dataset.view)));
     $$(".subnav-btn").forEach((b) => (b.onclick = () => switchSettingsSection(b.dataset.sec)));
+    $("#btn-brand-home")?.addEventListener("click", () => switchView("command"));
+    $("#btn-settings-back-home")?.addEventListener("click", () => switchView("command"));
+    $("#btn-artifacts-back-home")?.addEventListener("click", () => switchView("command"));
+    $("#btn-library-back-home")?.addEventListener("click", () => switchView("command"));
+    $("#settings-search")?.addEventListener("input", (e) => applySettingsSearch(e.target.value));
     $$(".starter-card").forEach((b) => {
       b.onclick = () => {
         if (b.dataset.action === "open-vault") {
@@ -3478,6 +3907,10 @@
     });
 
     $("#btn-toggle-nav").onclick = () => {
+      if (state.view === "settings" && !isMobileViewport()) {
+        $("#settings-layout")?.classList.toggle("settings-nav-collapsed");
+        return;
+      }
       const grid = $("#workspace-grid");
       if (!grid) return;
       const opening = grid.classList.contains("nav-collapsed");
@@ -3522,6 +3955,8 @@
     $("#btn-mobile-palette")?.addEventListener("click", () => { closeMobileDrawers(); $("#btn-palette")?.click(); });
     $("#btn-mobile-logout")?.addEventListener("click", () => { closeMobileDrawers(); $("#btn-companion-logout")?.click(); });
     $("#btn-quick-storage").onclick = () => { switchView("settings", "sec-storage"); };
+    $("#btn-quick-models")?.addEventListener("click", () => { $("#hardware-popover")?.classList.add("hidden"); $("#pill-status")?.setAttribute("aria-expanded", "false"); switchView("settings", "sec-models"); });
+    $("#popover-model-select")?.addEventListener("change", (e) => switchActiveModel(e.target.value));
     $("#btn-palette").onclick = openPalette;
 
     $("#btn-theme").onclick = () => {
@@ -3534,8 +3969,14 @@
       }
     };
 
+    let _convSearchTimer = null;
     $("#btn-new-session").onclick = createNewChat;
-    $("#conv-search").addEventListener("input", loadConversations);
+    $("#btn-clean-empty-convs")?.addEventListener("click", cleanEmptyConversations);
+    $("#btn-settings-clean-empty")?.addEventListener("click", cleanEmptyConversations);
+    $("#conv-search").addEventListener("input", () => {
+      clearTimeout(_convSearchTimer);
+      _convSearchTimer = setTimeout(loadConversations, 150);
+    });
 
     $$(".prof-btn").forEach((b) => {
       b.onclick = async () => {
@@ -3765,13 +4206,25 @@
       closeInputDialog({ val1: $("#input-dlg-val1").value, val2: $("#input-dlg-val2").value });
     };
 
-    $("#btn-close-preview").onclick = () => $("#modal-preview").classList.add("hidden");
+    $("#btn-close-preview").onclick = () => { $("#modal-preview").classList.add("hidden"); restoreModalFocus(); };
     $("#btn-preview-copy").onclick = () => copyTextSafe($("#preview-content").textContent, "Copied preview text.");
     $("#btn-preview-open").onclick = () => state.previewPath && openArtifactOnDisk(state.previewPath);
 
-    $("#btn-add-workflow").onclick = () => $("#modal-workflow").classList.remove("hidden");
-    $("#btn-close-wf").onclick = () => $("#modal-workflow").classList.add("hidden");
-    $("#btn-cancel-wf").onclick = () => $("#modal-workflow").classList.add("hidden");
+    $("#btn-add-workflow").onclick = () => { state._lastFocusEl = document.activeElement; $("#modal-workflow").classList.remove("hidden"); $("#wf-name")?.focus(); };
+    $("#btn-close-wf").onclick = () => { $("#modal-workflow").classList.add("hidden"); restoreModalFocus(); };
+    $("#btn-cancel-wf").onclick = () => { $("#modal-workflow").classList.add("hidden"); restoreModalFocus(); };
+    [
+      ["#modal-palette", () => { $("#modal-palette").classList.add("hidden"); restoreModalFocus(); }],
+      ["#modal-preview", () => { $("#modal-preview").classList.add("hidden"); restoreModalFocus(); }],
+      ["#modal-workflow", () => { $("#modal-workflow").classList.add("hidden"); restoreModalFocus(); }],
+      ["#modal-project", () => { $("#modal-project").classList.add("hidden"); restoreModalFocus(); }],
+      ["#modal-confirm", () => resolveConfirm(false)],
+      ["#modal-input-dialog", () => closeInputDialog(null)],
+    ].forEach(([sel, closeFn]) => {
+      $(sel)?.addEventListener("click", (ev) => {
+        if (ev.target === ev.currentTarget) closeFn();
+      });
+    });
     $("#form-workflow").onsubmit = (e) => {
       e.preventDefault();
       const btn = e.currentTarget.querySelector('button[type="submit"]');
@@ -3792,8 +4245,28 @@
     };
 
     // Artifacts & Memory
-    $("#artifact-search").addEventListener("input", loadArtifacts);
+    $("#artifact-search").addEventListener("input", renderArtifactsGrid);
     $("#btn-refresh-artifacts").onclick = loadArtifacts;
+    $$(".filter-chip[data-art-filter]").forEach((c) => {
+      c.onclick = () => {
+        state.artifactFilter = c.dataset.artFilter || "all";
+        renderArtifactsGrid();
+      };
+    });
+    $("#btn-art-view-grid")?.addEventListener("click", () => {
+      state.artifactViewMode = "grid";
+      localStorage.setItem("aria_art_view", "grid");
+      renderArtifactsGrid();
+    });
+    $("#btn-art-view-list")?.addEventListener("click", () => {
+      state.artifactViewMode = "list";
+      localStorage.setItem("aria_art_view", "list");
+      renderArtifactsGrid();
+    });
+    document.addEventListener("click", () => {
+      $$("#artifacts-grid .art-overflow-menu").forEach((m) => m.classList.add("hidden"));
+      $$("#artifacts-grid .art-more-toggle").forEach((b) => b.setAttribute("aria-expanded", "false"));
+    });
     $("#btn-prune-artifacts").onclick = async () => {
       try {
         const r = await api("/api/artifacts/prune", { method: "POST" });
@@ -3802,7 +4275,11 @@
         loadArtifactsCount();
       } catch (e) { toast(e.message, "err"); }
     };
-    $("#memory-search").addEventListener("input", loadMemories);
+    let _memSearchTimer = null;
+    $("#memory-search").addEventListener("input", () => {
+      clearTimeout(_memSearchTimer);
+      _memSearchTimer = setTimeout(loadMemories, 150);
+    });
     $("#form-add-memory").onsubmit = (e) => {
       e.preventDefault();
       const btn = e.currentTarget.querySelector('button[type="submit"]');
@@ -4019,12 +4496,33 @@
         } catch (err) { toast(err.message || "Pairing failed", "err"); }
       }, "Connecting…");
     });
-    $("#set-tts").onchange = (e) => { saveSettingsPatch({ voice_tts_enabled: e.target.checked }); $("#tts-pill-status").textContent = e.target.checked ? "TTS On" : "TTS Off"; };
+    $("#btn-settings-export-mem")?.addEventListener("click", () => $("#btn-export-memory")?.click());
+    $("#btn-export-workspace")?.addEventListener("click", (ev) => withBusy(ev.currentTarget, async () => {
+      try {
+        const bundle = await api("/api/workspace/export");
+        const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `aria_workspace_backup_${new Date().toISOString().slice(0, 10)}.json`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 2000);
+        toast("Full workspace backup exported (secrets excluded).", "ok");
+      } catch (e) { toast(e.message || "Backup export failed.", "err"); }
+    }, "Exporting…"));
+    $("#set-tts").onchange = (e) => { saveSettingsPatch({ voice_tts_enabled: e.target.checked }); syncTtsPillUI(e.target.checked); };
+    $("#tts-pill-status")?.addEventListener("click", () => {
+      if (state.isRemoteSession) return;
+      const next = !$("#set-tts")?.checked;
+      syncTtsPillUI(next);
+      saveSettingsPatch({ voice_tts_enabled: next });
+      toast(next ? "Spoken replies (TTS) enabled." : "Spoken replies (TTS) muted.", "ok");
+    });
     $("#set-voice-lang").onchange = (e) => saveSettingsPatch({ voice_language: e.target.value });
     $("#set-voice-rate").oninput = (e) => ($("#voice-rate-val").textContent = `${Number(e.target.value).toFixed(1)}x`);
     $("#set-voice-rate").onchange = (e) => saveSettingsPatch({ voice_rate: Number(e.target.value) });
     $("#set-mic-device").onchange = (e) => saveSettingsPatch({ voice_mic_device: e.target.value });
-    $("#set-model").onchange = (e) => saveSettingsPatch({ model: e.target.value }).then(loadModelsSection);
+    $("#set-model").onchange = (e) => switchActiveModel(e.target.value);
 
     $("#btn-gen-token").onclick = async () => {
       const r = await saveSettingsPatch({ generate_remote_token: true });
@@ -4072,7 +4570,7 @@
         toast(res.message);
         loadModelsSection();
       } catch (e) { toast(e.message, "err"); }
-      finally { btn.disabled = false; btn.textContent = "Pull Model"; }
+      finally { btn.disabled = false; btn.textContent = "Pull"; }
     };
     $("#btn-test-tts").onclick = () => api("/api/voice/speak", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: "ARIA local voice output is ready." }) }).catch((e) => toast(e.message, "err"));
     $("#btn-stop-tts").onclick = () => api("/api/voice/stop_speak", { method: "POST" }).catch((e) => toast(e.message, "err"));
@@ -4190,12 +4688,12 @@
       } else if (e.ctrlKey && e.shiftKey && e.code === "Space") {
         e.preventDefault();
         toggleVoiceRecording();
-      } else if (e.altKey && e.key === "1") { switchView("command"); }
-      else if (e.altKey && e.key === "2") { switchView("artifacts"); }
-      else if (e.altKey && e.key === "3") { switchView("memory"); }
-      else if (e.altKey && e.key === "4") { switchView("settings"); }
-      else if (e.altKey && e.key.toLowerCase() === "n") { $("#btn-toggle-nav").click(); }
-      else if (e.altKey && e.key.toLowerCase() === "i") { $("#btn-toggle-inspector").click(); }
+      } else if (e.altKey && e.key === "1") { e.preventDefault(); switchView("command"); }
+      else if (e.altKey && e.key === "2") { e.preventDefault(); switchView("artifacts"); }
+      else if (e.altKey && e.key === "3") { e.preventDefault(); switchView("memory"); }
+      else if (e.altKey && e.key === "4") { e.preventDefault(); switchView("settings"); }
+      else if (e.altKey && e.key.toLowerCase() === "n") { e.preventDefault(); $("#btn-toggle-nav").click(); }
+      else if (e.altKey && e.key.toLowerCase() === "i") { e.preventDefault(); $("#btn-toggle-inspector").click(); }
       else if (e.key === "Escape") {
         const lb = document.querySelector(".img-lightbox-overlay, .chart-expand-overlay");
         if (lb) {
@@ -4224,6 +4722,8 @@
           confirmDialog("Stop Running Task?", "Stop the active ARIA task right now? (Tip: Shift+Esc stops immediately.)").then((ok) => {
             if (ok) $("#btn-stop").click();
           });
+        } else if (state.view !== "command") {
+          switchView("command");
         }
       }
     });
@@ -4381,10 +4881,16 @@
           if (lt) applyTheme(lt);
         } catch (_) {}
       }
+      let wasMobile = isMobileViewport();
       window.addEventListener("resize", () => {
-        if (isTabletViewport() && !isMobileViewport() && !state.inspectorPinned) {
+        const nowMobile = isMobileViewport();
+        if (nowMobile && !wasMobile) {
+          $("#workspace-grid")?.classList.add("nav-collapsed", "insp-collapsed");
+          state.inspectorPinned = false;
+        } else if (isTabletViewport() && !nowMobile && !state.inspectorPinned) {
           $("#workspace-grid")?.classList.add("insp-collapsed");
         }
+        wasMobile = nowMobile;
         syncMobileDrawers();
       });
       bindEvents();
@@ -4400,6 +4906,8 @@
         loadConversations,
         selectConversation,
         createNewChat,
+        resetInspector,
+        renderAttachments,
         executeCommand,
         runCodeSnippet: runCodeSnippetInAria,
         loadMemories,

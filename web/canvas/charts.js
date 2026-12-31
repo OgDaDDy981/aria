@@ -2,8 +2,8 @@
 "use strict";
 
 (() => {
-  const DARK_PALETTE = ["#D2B48C", "#88B094", "#CC836A", "#7AA6C2", "#B59C7A", "#689B78", "#C8736B", "#9A9185"];
-  const LIGHT_PALETTE = ["#8C6D3F", "#3B6E52", "#B44E3A", "#2E5E82", "#78573B", "#2F7A52", "#A33E4A", "#5B5449"];
+  const DARK_PALETTE = ["#E07A47", "#86A873", "#D4A94A", "#C46E85", "#B39C82", "#729963", "#D96666", "#9E958A"];
+  const LIGHT_PALETTE = ["#B84D1E", "#3D6630", "#8E6514", "#9A3D58", "#6E5840", "#4A773C", "#AD2E2E", "#5B554C"];
   const activePalette = () => (document.documentElement.dataset.theme === "ivory" ? LIGHT_PALETTE : DARK_PALETTE);
   const esc = (s) => (window.AriaMarkdown?.escapeHtml ? window.AriaMarkdown.escapeHtml(s) : String(s ?? ""));
 
@@ -77,13 +77,13 @@
     resolveSvgVars(clone, cs);
     const styleEl = document.createElementNS("http://www.w3.org/2000/svg", "style");
     styleEl.textContent =
-      `svg{background:${v("--bg-surface", "#141614")};font-family:Inter,system-ui,sans-serif;}` +
-      `.chart-grid,.diag-grid{stroke:${v("--chart-grid", "rgba(255,255,255,0.08)")};stroke-width:1;}` +
-      `.chart-axis,.diag-axis{stroke:${v("--border-strong", "#4a4e48")};stroke-width:1.4;}` +
-      `.chart-zero-axis{stroke:${v("--text-secondary", "#9b978d")};stroke-width:1.1;stroke-dasharray:4 3;}` +
-      `.chart-tick,.chart-axis-lbl,.chart-val-lbl{fill:${v("--text-secondary", "#9b978d")};font-size:11px;font-family:monospace;}` +
-      `.chart-axis-lbl{fill:${v("--text-primary", "#e9e5db")};font-weight:600;}` +
-      `.chart-title{fill:${v("--text-primary", "#e9e5db")};font-size:16px;font-weight:650;font-family:monospace;}`;
+      `svg{background:${v("--bg-surface", "#151412")};font-family:"Segoe UI Variable Text",system-ui,sans-serif;}` +
+      `.chart-grid,.diag-grid{stroke:${v("--chart-grid", "rgba(240,234,224,0.08)")};stroke-width:1;}` +
+      `.chart-axis,.diag-axis{stroke:${v("--border-strong", "#454039")};stroke-width:1.4;}` +
+      `.chart-zero-axis{stroke:${v("--text-secondary", "#a7a095")};stroke-width:1.1;stroke-dasharray:4 3;}` +
+      `.chart-tick,.chart-axis-lbl,.chart-val-lbl{fill:${v("--text-secondary", "#a7a095")};font-size:11px;font-family:monospace;}` +
+      `.chart-axis-lbl{fill:${v("--text-primary", "#f0eae0")};font-weight:600;}` +
+      `.chart-title{fill:${v("--text-primary", "#f0eae0")};font-size:16px;font-weight:650;font-family:monospace;}`;
     clone.insertBefore(styleEl, clone.firstChild);
     return new XMLSerializer().serializeToString(clone);
   }
@@ -102,7 +102,7 @@
       c.width = Math.round(vbW * scale);
       c.height = Math.round(vbH * scale);
       const ctx = c.getContext("2d");
-      const bg = getComputedStyle(document.documentElement).getPropertyValue("--bg-surface").trim() || "#1A1D1A";
+      const bg = getComputedStyle(document.documentElement).getPropertyValue("--bg-surface").trim() || "#151412";
       ctx.fillStyle = bg;
       ctx.fillRect(0, 0, c.width, c.height);
       ctx.drawImage(img, 0, 0, c.width, c.height);

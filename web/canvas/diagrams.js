@@ -99,16 +99,16 @@
     cl.setAttribute("xmlns", "http://www.w3.org/2000/svg");
     const cs = getComputedStyle(document.documentElement);
     const v = (name, fb) => (cs.getPropertyValue(name).trim() || fb);
-    const bgSurface = v("--bg-surface", "#1A1D1A");
-    const bgInset = v("--bg-inset", "#141614");
-    const bgElev = v("--bg-elevated", "#222622");
-    const txtPrim = v("--text-primary", "#E9E5DB");
-    const txtSec = v("--text-secondary", "#A6A398");
-    const accent = v("--accent", "#C8AA76");
-    const accentSoft = v("--accent-soft", "rgba(200,170,118,0.16)");
-    const border = v("--border", "#313530");
-    const borderStr = v("--border-strong", "#494F48");
-    const sage = v("--sage", "#8DA18D");
+    const bgSurface = v("--bg-surface", "#151412");
+    const bgInset = v("--bg-inset", "#0E0D0C");
+    const bgElev = v("--bg-elevated", "#1D1B18");
+    const txtPrim = v("--text-primary", "#F0EAE0");
+    const txtSec = v("--text-secondary", "#A7A095");
+    const accent = v("--accent", "#E07A47");
+    const accentSoft = v("--accent-soft", "rgba(224,122,71,0.14)");
+    const border = v("--border", "#2E2A25");
+    const borderStr = v("--border-strong", "#454039");
+    const sage = v("--sage", "#86A873");
     const chartGrid = v("--chart-grid", "rgba(255,255,255,0.08)");
     const mono = v("--font-mono", "ui-monospace, monospace");
 
@@ -185,7 +185,7 @@
         c.width = Math.round(origW * scale);
         c.height = Math.round(origH * scale);
         const ctx = c.getContext("2d");
-        const bg = getComputedStyle(document.documentElement).getPropertyValue("--bg-surface").trim() || "#141614";
+        const bg = getComputedStyle(document.documentElement).getPropertyValue("--bg-surface").trim() || "#151412";
         ctx.fillStyle = bg;
         ctx.fillRect(0, 0, c.width, c.height);
         ctx.drawImage(img, 0, 0, c.width, c.height);

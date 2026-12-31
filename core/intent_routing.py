@@ -72,9 +72,9 @@ _SIMPLE_APP_OPEN_RE = re.compile(
 _KNOWN_SIMPLE_APPS = {
     "calculator", "calc", "notepad", "wordpad", "paint", "mspaint",
     "file explorer", "explorer", "task manager", "terminal", "windows terminal",
-    "control panel", "control", "settings", "windows settings", "system settings",
+    "control panel", "control", "setting", "settings", "windows setting", "windows settings", "system setting", "system settings",
     "personalization", "personalizer", "wallpaper settings", "display settings",
-    "wifi settings", "bluetooth settings", "sound settings",
+    "wifi setting", "wifi settings", "bluetooth setting", "bluetooth settings", "sound setting", "sound settings",
     "windows security", "defender", "store", "microsoft store", "photos",
     "clock", "alarms", "timer", "camera", "snipping tool", "device manager",
     "recycle bin", "sticky notes", "onenote", "outlook", "teams", "zoom",
@@ -221,7 +221,7 @@ def _extract_clause_exclusions(clause_low: str) -> list[str]:
     ):
         excl.append("submit_form")
     if re.search(
-        rf"{_EXCL_NEG_PREFIX}[^,;\n]{{0,35}}\b(?:overwrite|replace\s+existing)\b",
+        rf"{_EXCL_NEG_PREFIX}[^,;\n]{{0,35}}\b(?:overwrit(?:e|ing|ten)|replace\s+existing)\b",
         clause_low,
     ):
         excl.append("do_not_overwrite")
@@ -251,6 +251,8 @@ _TYPO_NORMALIZATIONS = [
     (r"\bqueston\b|\bquestin\b", "question"),
     (r"\btutrial\b|\btutorail\b", "tutorial"),
     (r"\bformual\b|\bformla\b", "formula"),
+    (r"\bheaphones\b|\bheadphons\b|\bheadfones\b", "headphones"),
+    (r"\bheaphone\b|\bheadphon\b|\bheadfone\b", "headphone"),
     (r"\bmsg\b", "message"),
     (r"\bmsgs\b", "messages"),
     (r"\bms\s+word\b", "microsoft word"),
@@ -491,7 +493,20 @@ def analyze_command_semantics(command: str, has_attachments: bool = False) -> di
             "",
             scan_low,
         ).strip() or scan_low
-        cl_excl = _extract_clause_exclusions(scan_neg_low)
+        # Mask conditional fallback branches ("if not seen", "if not found", "if it doesn't exist", "if no ...")
+        # so conditional branches never misclassify an executable command as negated/explanatory.
+        scan_neg_cond_low = re.sub(
+            r"\b(?:if|when|unless|in\s+case)\s+(?:it(?:'s|\s+is|\s+are)?\s+|they(?:'re|\s+are)?\s+|there(?:'s|\s+is|\s+are)?\s+|the\s+\w+\s+(?:is|are)\s+)?"
+            r"(?:not\s+(?:found|seen|present|available|visible|there|connected|paired|open|running|installed|already|supported|working|ready|enabled|showing|listed|detected|returned)|"
+            r"no\s+[a-z0-9_\-]+(?:\s+(?:is|are|was|were|found|seen|present|available|connected|paired|listed))?|"
+            r"doesn'?t\s+(?:exist|show|appear|work|connect|open|match)|isn'?t\s+(?:found|seen|present|available|connected|paired|open|running|installed|visible|there)|"
+            r"aren'?t\s+(?:found|seen|present|available|connected|paired|visible|there)|cannot\s+(?:find|be\s+found|see|connect|pair))\b",
+            " ",
+            scan_neg_low,
+            flags=re.IGNORECASE,
+        )
+        scan_neg_cond_low = re.sub(r"\s+", " ", scan_neg_cond_low).strip()
+        cl_excl = _extract_clause_exclusions(scan_neg_cond_low)
         for ex in cl_excl:
             if ex == "open_browser":
                 if is_contrastive:
@@ -502,10 +517,10 @@ def analyze_command_semantics(command: str, has_attachments: bool = False) -> di
                 exclusions.append(ex)
 
         is_neg = is_contrastive or bool(cl_excl) or bool(
-            _NEGATION_LEAD_RE.search(scan_neg_low)
+            _NEGATION_LEAD_RE.search(scan_neg_cond_low)
             and re.search(
                 r"\b(?:create|make|open|launch|run|execute|compile|save|export|write|delete|remove|build|generate|send|submit|post|publish|overwrite|replace)\b",
-                scan_neg_low,
+                scan_neg_cond_low,
             )
         )
         has_explicit_exec_suffix = bool(
@@ -676,7 +691,14 @@ def _assess_routing_signals(
         and (not _is_pure_web_url_flow or bool(re.search(r"\b(?:close|kill|minimize|maximize|focus|arrange)\s+(?:the\s+)?window\b", scan_low)))
     )
     has_setting_op = bool(scan_aff) and (not _is_pure_web_url_flow) and bool(
-        re.search(r"\b(?:turn\s+(?:on|off)|enable|disable|switch\s+\w+\s+(?:on|off)|change\s+(?:the\s+)?(?:setting|theme|mode|preference|volume|brightness))\b", scan_low)
+        re.search(
+            r"\b(?:turn\s+(?:on|off|up|down)|enable|disable|toggle|switch\s+\w+\s+(?:on|off)|"
+            r"(?:change|set|adjust|increase|decrease|raise|lower)\s+(?:the\s+|my\s+)?(?:settings?|theme|mode|preference|volume|sound|audio|brightness|wallpaper|background|display|resolution|bluetooth|wi[\-\s]?fi|hotspot|night\s+light|airplane\s+mode)|"
+            r"(?:open|launch|go\s+to|show|check|inspect)\s+(?:the\s+|my\s+|windows\s+|system\s+)?(?:settings?|control\s+panel|device\s+manager|bluetooth|wi[\-\s]?fi|recycle\s+bin)|"
+            r"(?:pair|unpair|scan\s+for|look\s+for|check(?:\s+(?:if|for))?|connect(?:\s+to)?|disconnect(?:\s+from)?|list|show)\b[^.!?\n]{0,45}\b(?:bluetooth|headphones?|earbuds?|headsets?|airpods?|speakers?|audio\s+devices?|wi[\-\s]?fi|hotspot|network)|"
+            r"empty\s+(?:the\s+)?recycle\s+bin)\b",
+            scan_low,
+        )
     )
     has_visual = False
     if scan_aff:
@@ -994,13 +1016,24 @@ def classify_intent(command: str, has_attachments: bool = False) -> IntentDecisi
                 kind="deterministic_desktop_action",
                 payload={"action": "volume", "mode": "toggle_mute", "route_confidence": RouteConfidence.HIGH_DETERMINISTIC},
             )
-        m_vol = re.fullmatch(r"(?:turn\s+)?(?P<dir>increase|raise|turn\s+up|volume\s+up|louder|decrease|lower|turn\s+down|volume\s+down|quieter)(?:\s+(?:the\s+)?(?:system\s+|pc\s+|laptop\s+)?(?:volume|sound|audio))?", aff_low)
+        m_vol = re.fullmatch(
+            r"(?:turn\s+)?(?P<dir>increase|raise|turn\s+up|volume\s+up|louder|decrease|lower|turn\s+down|volume\s+down|quieter)"
+            r"(?:\s+(?:the\s+)?(?:system\s+|pc\s+|laptop\s+)?(?:volume|sound|audio))?"
+            r"(?:\s+by\s+(?P<amt>\d{1,3})\s*(?:%|percent|steps?|points?)?)?",
+            aff_low,
+        )
         if m_vol:
             dir_tok = m_vol.group("dir")
             v_mode = "up" if any(w in dir_tok for w in ("increase", "raise", "up", "louder")) else "down"
+            raw_amt = m_vol.group("amt")
+            if raw_amt:
+                amt_int = int(raw_amt)
+                steps_v = max(1, min(25, round(amt_int / 2))) if ("%" in aff_low or "percent" in aff_low) else max(1, min(25, amt_int))
+            else:
+                steps_v = 5
             return IntentDecision(
                 kind="deterministic_desktop_action",
-                payload={"action": "volume", "mode": v_mode, "amount": 5, "route_confidence": RouteConfidence.HIGH_DETERMINISTIC},
+                payload={"action": "volume", "mode": v_mode, "amount": steps_v, "route_confidence": RouteConfidence.HIGH_DETERMINISTIC},
             )
 
         # Open Windows Settings deep links (e.g. "open wifi settings", "open bluetooth settings", "open personalization")
@@ -1365,17 +1398,27 @@ def detect_document_request(command: str, has_attachments: bool = False) -> Docu
     ):
         return None
 
-    create_or_edit_verb = bool(re.search(
-        r"\b(?:create|make|build|prepare|generate|draft|write|export|save|produce|convert|render|compile|typeset|add|edit|append|update|insert|format|open)\b",
+    strict_create_verb = bool(re.search(
+        r"\b(?:create|make|build|prepare|generate|draft|write|export|save|produce|convert|render|compile|typeset|add|edit|append|update|insert|format)\b",
         cmd_l,
     ))
+    create_or_edit_verb = strict_create_verb or bool(re.search(r"\bopen\b", cmd_l))
+    is_existing_file_lookup = bool(
+        re.search(
+            r"\b(?:check|find|search(?:\s+for)?|locate|look\s+for|list|exists?|doesn'?t\s+exist|if\s+missing|if\s+not\s+found)\b",
+            cmd_l,
+        )
+        and not strict_create_verb
+    )
+    if is_existing_file_lookup:
+        return None
     wants_ppt = (
         "create_pptx" not in exclusions
         and "create_document" not in exclusions
         and bool(
             (
                 re.search(r"\b(?:powerpoint|presentation|pptx?|slide\s*deck|pitch\s*deck|slides)\b|\.(?:pptx?|ppt)\b", cmd_l)
-                and (create_or_edit_verb or re.search(r"\b(?:\d+\s*[-\s]?\s*slides?|pptx?)\b|\.(?:pptx?|ppt)\b", cmd_l))
+                and (strict_create_verb or re.search(r"\b(?:\d+\s*[-\s]?\s*slides?|pptx?)\b", cmd_l))
             )
         )
     )
@@ -1389,7 +1432,7 @@ def detect_document_request(command: str, has_attachments: bool = False) -> Docu
                 r"(?:create|make|build|generate|prepare|draft|write|produce|render|compile|typeset)\s+(?:me\s+)?(?:a\s+|an\s+|the\s+)?(?:[\w\-]+\s+){0,4}pdf)\b",
                 cmd_l,
             )
-            or (".pdf" in cmd_l and create_or_edit_verb)
+            or (".pdf" in cmd_l and strict_create_verb)
         )
     )
     wants_word = (

@@ -23,22 +23,55 @@ from core.lifecycle import lifecycle_manager
 from memory.logger import logger
 from server import app, backend, find_available_port, register_server_controller, resolve_desired_bind_host
 
+APP_USER_MODEL_ID = "ARIA.LocalIntelligence.Desktop.7"
+_ACTIVATE_EVENT_NAME = "Local\\ARIA_Desktop_Activate_Event"
+
+
+def _ensure_windowless_stdio() -> None:
+    """Prevent third-party stdout/stderr writes from crashing under pythonw.exe or console=False builds."""
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8", errors="ignore")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8", errors="ignore")
+
+
+def _resolve_icon_path() -> Path | None:
+    """Resolve the bundled multi-size Windows icon (.ico) for window, taskbar, and tray."""
+    for candidate in (WEB_DIR / "aria_icon.ico", PROJECT_DIR / "web" / "aria_icon.ico"):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _set_windows_app_id() -> None:
+    """Assign an explicit AppUserModelID so Windows gives ARIA its own taskbar icon and grouping."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        shell32.SetCurrentProcessExplicitAppUserModelID.argtypes = [ctypes.c_wchar_p]
+        shell32.SetCurrentProcessExplicitAppUserModelID.restype = ctypes.c_long
+        shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+    except Exception as exc:
+        logger.debug(f"Could not set Windows AppUserModelID: {exc}", "MAIN")
+
 
 def _create_tray_image() -> Image.Image:
     """Create crisp ARIA obsidian/champagne geometric emblem icon in memory."""
-    ico_path = WEB_DIR / "aria_icon.ico"
-    if not ico_path.exists():
-        ico_path = PROJECT_DIR / "web" / "aria_icon.ico"
-    if ico_path.exists():
+    ico_path = _resolve_icon_path()
+    if ico_path is not None:
         try:
-            return Image.open(ico_path)
+            with Image.open(ico_path) as im:
+                return im.convert("RGBA").copy()
         except Exception:
             pass
-    img = Image.new("RGBA", (64, 64), (21, 20, 17, 255))
+    img = Image.new("RGBA", (64, 64), (14, 13, 12, 255))
     draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle([4, 4, 60, 60], radius=14, outline=(210, 180, 140, 255), width=3)
-    draw.polygon([(32, 14), (48, 48), (40, 48), (32, 30), (24, 48), (16, 48)], fill=(241, 235, 223, 255))
-    draw.rectangle([26, 38, 38, 42], fill=(210, 180, 140, 255))
+    draw.rounded_rectangle([3, 3, 60, 60], radius=16, outline=(224, 122, 71, 200), width=2)
+    draw.polygon([(32, 14), (47, 46), (40, 46), (32, 28), (24, 46), (17, 46)], fill=(240, 234, 224, 255))
+    draw.ellipse([28, 36, 36, 44], fill=(224, 122, 71, 255))
     return img
 
 
@@ -222,7 +255,36 @@ def _start_embedded_server(port: int) -> Any:
     return ctrl
 
 
-def _run_desktop_shell(port: int, smoke_window: bool = False) -> None:
+def _bring_window_to_front(window: Any) -> None:
+    """Restore and focus the native ARIA window from tray, minimized, or background state."""
+    try:
+        window.show()
+    except Exception:
+        pass
+    try:
+        window.restore()
+    except Exception:
+        pass
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            native_form = getattr(window, "native", None)
+            raw_hwnd = None
+            if native_form is not None and hasattr(native_form, "Handle"):
+                try:
+                    raw_hwnd = int(native_form.Handle.ToInt64())
+                except Exception:
+                    raw_hwnd = None
+            if raw_hwnd:
+                user32.ShowWindow(ctypes.c_void_p(raw_hwnd), 9)  # SW_RESTORE
+                user32.SetForegroundWindow(ctypes.c_void_p(raw_hwnd))
+        except Exception:
+            pass
+
+
+def _run_desktop_shell(port: int, smoke_window: bool = False, activate_event: Any = None) -> None:
     import webview
     from webview.dom import DOMEventHandler
 
@@ -230,6 +292,7 @@ def _run_desktop_shell(port: int, smoke_window: bool = False) -> None:
     window_ref: dict = {}
     bridge = DesktopBridge(window_ref)
     tray_icon = None
+    icon_path = _resolve_icon_path()
 
     window = webview.create_window(
         title=APP_NAME,
@@ -237,7 +300,7 @@ def _run_desktop_shell(port: int, smoke_window: bool = False) -> None:
         width=WINDOW_WIDTH,
         height=WINDOW_HEIGHT,
         min_size=(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
-        background_color="#141614",
+        background_color="#0E0D0C",
         js_api=bridge,
         text_select=True,
     )
@@ -337,10 +400,27 @@ def _run_desktop_shell(port: int, smoke_window: bool = False) -> None:
 
     _start_tray()
 
+    stop_activate_listener = threading.Event()
+    if os.name == "nt" and activate_event and activate_event is not True:
+        def _watch_activate_event() -> None:
+            try:
+                import ctypes
+
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+                kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+                while not stop_activate_listener.is_set() and not closing_guard["started"] and not lifecycle_manager.is_shutting_down:
+                    wait_res = kernel32.WaitForSingleObject(activate_event, 350)
+                    if wait_res == 0:  # WAIT_OBJECT_0
+                        _bring_window_to_front(window)
+            except Exception as exc:
+                logger.debug(f"Activate event watcher stopped: {exc}", "DESKTOP")
+
+        threading.Thread(target=_watch_activate_event, daemon=True, name="ARIA-ActivateWatcher").start()
+
     def _raise_quick_overlay():
         try:
-            window.show()
-            window.restore()
+            _bring_window_to_front(window)
             window.evaluate_js("document.getElementById('command-input')?.focus(); window.AriaAtelier?.togglePalette?.(true);")
         except Exception:
             pass
@@ -388,9 +468,15 @@ def _run_desktop_shell(port: int, smoke_window: bool = False) -> None:
         pass
 
     try:
-        webview.start(on_loaded, window, gui="edgechromium")
+        webview.start(
+            on_loaded,
+            window,
+            gui="edgechromium",
+            icon=str(icon_path) if icon_path is not None else None,
+        )
     finally:
         closing_guard["started"] = True
+        stop_activate_listener.set()
         _register_aria_webview_children()
         if tray_icon:
             try:
@@ -406,6 +492,77 @@ def _run_desktop_shell(port: int, smoke_window: bool = False) -> None:
 
 
 _SINGLE_INSTANCE_MUTEX_NAME = "Local\\ARIA_Desktop_SingleInstance_Mutex"
+
+
+def _create_activate_event(name: str = _ACTIVATE_EVENT_NAME) -> Any:
+    """Create auto-reset Win32 event so re-launching the icon focuses the running ARIA window."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_bool, ctypes.c_wchar_p]
+        kernel32.CreateEventW.restype = ctypes.c_void_p
+        return kernel32.CreateEventW(None, False, False, name) or None
+    except Exception as exc:
+        logger.debug(f"Could not create activate event: {exc}", "MAIN")
+        return None
+
+
+def _signal_existing_instance(name: str = _ACTIVATE_EVENT_NAME) -> bool:
+    """Ask the already-running ARIA instance to restore and focus its window."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.AllowSetForegroundWindow.argtypes = [ctypes.c_uint32]
+        user32.AllowSetForegroundWindow(0xFFFFFFFF)  # ASFW_ANY
+    except Exception:
+        pass
+    try:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenEventW.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_wchar_p]
+        kernel32.OpenEventW.restype = ctypes.c_void_p
+        kernel32.SetEvent.argtypes = [ctypes.c_void_p]
+        kernel32.SetEvent.restype = ctypes.c_bool
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = kernel32.OpenEventW(0x0002, False, name)  # EVENT_MODIFY_STATE
+        if not handle:
+            return False
+        try:
+            return bool(kernel32.SetEvent(handle))
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception as exc:
+        logger.debug(f"Could not signal existing instance: {exc}", "MAIN")
+        return False
+
+
+def _close_win32_handle(handle: Any) -> None:
+    if os.name == "nt" and handle and handle is not True:
+        try:
+            import ctypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle(handle)
+        except Exception as exc:
+            logger.debug(f"Failed closing Win32 handle: {exc}", "MAIN")
+
+
+def _show_error_dialog(message: str) -> None:
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(0, message, APP_NAME, 0x10)  # MB_ICONERROR
+        except Exception:
+            pass
 
 
 def _acquire_single_instance_mutex() -> Any:
@@ -444,6 +601,7 @@ def _release_single_instance_mutex(handle: Any) -> None:
 
 
 def main() -> None:
+    _ensure_windowless_stdio()
     parser = argparse.ArgumentParser(description="ARIA Local Autonomous Intelligence")
     parser.add_argument("--server-only", action="store_true", help="Run headless HTTP/SSE backend only")
     parser.add_argument("--smoke-window", action="store_true", help="Open native WebView2 window, verify DOM, and close")
@@ -454,10 +612,17 @@ def main() -> None:
     if args.port != 0 and not (1 <= args.port <= 65535):
         parser.error("--port must be between 1 and 65535 (or 0 to auto-select).")
 
+    if not args.server_only:
+        _set_windows_app_id()
+
     mutex_handle: Any = None
+    activate_event: Any = None
     if not args.server_only and not args.allow_multiple:
         mutex_handle = _acquire_single_instance_mutex()
         if mutex_handle is None:
+            if _signal_existing_instance():
+                logger.info("ARIA is already running; signaled existing window to focus.", "MAIN")
+                return
             msg = "ARIA is already running on this computer. Switch to the existing ARIA window or system tray icon."
             logger.warning(msg, "MAIN")
             if os.name == "nt":
@@ -467,6 +632,7 @@ def main() -> None:
                 except Exception:
                     pass
             return
+        activate_event = _create_activate_event()
 
     port = args.port or find_available_port()
     srv = _start_embedded_server(port)
@@ -488,12 +654,32 @@ def main() -> None:
         return
 
     try:
-        _run_desktop_shell(port, smoke_window=args.smoke_window)
+        _run_desktop_shell(port, smoke_window=args.smoke_window, activate_event=activate_event)
     finally:
         backend.shutdown(reason="main_exit")
         srv.shutdown()
+        _close_win32_handle(activate_event)
         _release_single_instance_mutex(mutex_handle)
 
 
 if __name__ == "__main__":
-    main()
+    _ensure_windowless_stdio()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as _exc:
+        import traceback
+
+        _tb = traceback.format_exc()
+        try:
+            logger.error(f"Fatal startup error: {_exc}\n{_tb}", "MAIN")
+        except Exception:
+            pass
+        if "--server-only" not in sys.argv:
+            from config import LOGS_DIR
+
+            _show_error_dialog(
+                f"ARIA could not start.\n\n{_exc}\n\nDetails were logged to:\n{LOGS_DIR / 'aria.log'}"
+            )
+        raise

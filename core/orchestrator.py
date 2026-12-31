@@ -35,6 +35,7 @@ from core.contracts import (
     DeliverableType,
     FailureCategory,
     IntentCategory,
+    OutcomeRequirement,
     OutcomeStatus,
     ResponseMode,
     RouteConfidence,
@@ -1156,12 +1157,25 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                         return replay_res
 
             # ── Multi-Goal Task Graph Decomposition & Checkpointed Execution ──
-            from core.task_graph import decompose_compound_command
-            subgoals = decompose_compound_command(
-                effective_command,
-                has_attachments=bool(effective_attachments),
-                inference=self.inference if len(effective_command.split()) >= 22 else None,
+            # Keep single-session live OS/browser/media/communication workflows unified in one loop
+            # so active op_context, element refs, and tool-steering invariants never fragment across sub-goals.
+            is_single_session_live_op = (
+                not effective_attachments
+                and contract.intent in (
+                    IntentCategory.DESKTOP_OPERATION,
+                    IntentCategory.BROWSER_OPERATION,
+                    IntentCategory.MEDIA_PLAYBACK,
+                    IntentCategory.COMMUNICATION,
+                )
             )
+            subgoals = []
+            if not is_single_session_live_op:
+                from core.task_graph import decompose_compound_command
+                subgoals = decompose_compound_command(
+                    effective_command,
+                    has_attachments=bool(effective_attachments),
+                    inference=self.inference if len(effective_command.split()) >= 22 else None,
+                )
             if len(subgoals) >= 2:
                 return self._execute_task_graph(
                     command=effective_command,
@@ -1327,7 +1341,21 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             and tool_inst.has_live_element_ref(pre_ref_id) is False
         ):
             stale_err = f"Unknown ref: {pre_ref_id} (stale ref no longer present in live DOM; inspect latest elements and pick a visible ref)."
-            return tool_name, ToolResult(success=False, error=stale_err, data={"stale_ref": True, "state_changed": False, "changed": False}), "locator_or_target_missing", validated_args, 0
+            stale_data: dict[str, Any] = {"stale_ref": True, "state_changed": False, "changed": False}
+            stale_out = stale_err
+            # Immediately re-observe fresh live DOM refs so the next turn recovers instead of looping on stale refs.
+            if hasattr(tool_inst, "has_active_page") and tool_inst.has_active_page():
+                try:
+                    t_obs_s = self._build_trusted_meta(ctx)
+                    obs_s = self.tools.execute("browser_control", {"action": "get_state"}, trusted_meta=t_obs_s)
+                    self._update_op_context(ctx, "browser_control", {"action": "get_state"}, obs_s)
+                    if obs_s.output:
+                        stale_data.update({k: v for k, v in (obs_s.data or {}).items() if k not in ("stale_ref",)})
+                        stale_data["reobserved"] = True
+                        stale_out = f"{stale_err}\nLive DOM refreshed:\n{obs_s.output}"
+                except Exception:
+                    pass
+            return tool_name, ToolResult(success=False, error=stale_err, output=stale_out, data=stale_data), "reobserve_required" if stale_data.get("reobserved") else "locator_or_target_missing", validated_args, 0
 
         # Security / effect-boundary validation before emission of approval or execution
         sec = self.security.validate_tool_call(
@@ -1403,6 +1431,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             emit({"type": "tool_result", "step": step_num, "tool": tool_name, "success": False, "error": err_msg})
             return tool_name, ToolResult(success=False, error=err_msg), "security_blocked", validated_args, 0
 
+        hitl_approved = False
         if sec.permission == PermissionLevel.ASK:
             emit({"type": "task_stage", "stage": "awaiting_approval", "message": sec.reason})
             approved = False
@@ -1416,6 +1445,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             if not approved:
                 emit({"type": "tool_result", "step": step_num, "tool": tool_name, "success": False, "error": "Denied by user"})
                 return tool_name, ToolResult(success=False, error="Denied by user"), "permission_denied", validated_args, 0
+            hitl_approved = True
             if getattr(sec, "effect_fingerprint", ""):
                 ctx.auth_ledger.record_grant(
                     sec.effect_fingerprint,
@@ -1430,6 +1460,8 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
 
         # Build trusted runtime metadata ONLY from orchestrator/context (never model params)
         trusted_meta = self._build_trusted_meta(ctx)
+        if hitl_approved:
+            trusted_meta["user_approved"] = True
 
         st = time.perf_counter()
         t_res = self._exec_tool_isolated(tool_name, validated_args, ctx=ctx, emit=emit, iteration=iteration, trusted_meta=trusted_meta)
@@ -1513,6 +1545,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                 if not sec2.allowed:
                     db.log_audit("SECURITY", alt_tool, sec2.risk_level, "BLOCKED", sec2.reason)
                     return tool_name, ToolResult(success=False, error=f"{t_res.error} | Recovery blocked: {sec2.reason}"), "failed", validated_args, dur_ms
+                rec_trusted_meta = dict(trusted_meta)
                 if sec2.permission == PermissionLevel.ASK:
                     emit({"type": "task_stage", "stage": "awaiting_approval", "message": sec2.reason})
                     approved2 = bool(
@@ -1526,6 +1559,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     db.log_audit("HITL", alt_tool, sec2.risk_level, "APPROVED" if approved2 else "DENIED", sec2.reason)
                     if not approved2:
                         return tool_name, ToolResult(success=False, error="Denied by user"), "permission_denied", alt_clean, dur_ms
+                    rec_trusted_meta["user_approved"] = True
                     if getattr(sec2, "effect_fingerprint", ""):
                         ctx.auth_ledger.record_grant(
                             sec2.effect_fingerprint,
@@ -1536,7 +1570,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                         )
 
                 emit({"type": "recovery_attempt", "step": step_num, "tool": alt_tool, "note": note})
-                rec_res = self._exec_tool_isolated(alt_tool, alt_clean, ctx=ctx, emit=emit, iteration=iteration, trusted_meta=trusted_meta)
+                rec_res = self._exec_tool_isolated(alt_tool, alt_clean, ctx=ctx, emit=emit, iteration=iteration, trusted_meta=rec_trusted_meta)
                 dur_ms = int((time.perf_counter() - st) * 1000)
                 self._update_op_context(ctx, alt_tool, alt_clean, rec_res)
                 if rec_res.success and ledger_key:
@@ -2449,7 +2483,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
 
                 if not t_res.success and t_res.error:
                     err_low_sig = t_res.error.lower()
-                    if any(m in err_low_sig for m in ("winerror 2", "cannot find the file", "unsupported", "no wallpaper matching", "invalid", "does not exist", "not found")):
+                    if any(m in err_low_sig for m in ("winerror 2", "cannot find the file", "unsupported", "no wallpaper matching", "invalid", "does not exist", "not found", "unknown ref", "stale ref")):
                         failed_call_sigs[sig] = t_res.error[:240]
                         last_cb_error = t_res.error[:240]
                 obs = redact_secrets(t_res.output if t_res.success else f"ERROR: {t_res.error}")
@@ -2746,7 +2780,7 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                             db.save_env_hint("preferred_folder", fp_p.parent.name.lower(), f"Verified saving into {fp_p.parent}", metadata={"dir": str(fp_p.parent)})
             except Exception:
                 pass
-        if ctx.conversation_id and hasattr(db, "update_conversation_rolling_state"):
+        if not ctx.is_subgoal and ctx.conversation_id and hasattr(db, "update_conversation_rolling_state"):
             try:
                 roll_update: dict[str, Any] = {
                     "last_task_id": ctx.task_id,
@@ -2874,7 +2908,21 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             emit({"type": "task_graph_update", "task_id": ctx.task_id, "subgoals": ctx.task_graph})
 
         _sync_graph()
-        emit({"type": "plan_ready", "steps": [{"step": sg.index, "title": sg.title, "tool": (sg.tools[0] if sg.tools else "orchestrator")} for sg in subgoals]})
+        emit({
+            "type": "plan_ready",
+            "steps": [
+                {
+                    "step": sg.index,
+                    "title": sg.title,
+                    "tool": (sg.tools[0] if (sg.tools and sg.domain != "general") else sg.domain),
+                }
+                for sg in subgoals
+            ],
+        })
+
+        parent_req_mode = str(((contract.constraints or {}).get("requested_mode")) or "auto").strip().lower()
+        parent_is_exec = str(getattr(contract, "action_mode", "") or "").lower() in ("executable", "preparation")
+        parent_forbidden = set(getattr(contract, "forbidden_tools", []) or [])
 
         all_steps: list[dict[str, Any]] = []
         collected_outputs: list[str] = []
@@ -2902,14 +2950,33 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     if fp and Path(fp).is_file() and not any(a.get("path") == fp for a in upstream_atts):
                         upstream_atts.append({"name": Path(fp).name, "path": fp})
 
+            sg_req_mode = parent_req_mode
+            if sg_req_mode == "auto" and parent_is_exec and sg.domain in ("desktop_os", "browser_web", "file_manage", "code_exec"):
+                sg_req_mode = "operate"
+
             sub_contract = build_task_contract(
                 sg.objective,
                 context_text=sub_ctx_snippet,
                 attachments=upstream_atts,
                 inference_manager=self.inference,
+                requested_mode=sg_req_mode,
             )
-            # Enforce <= 8 relevant tools per sub-goal cleanly
-            if sg.tools and sub_contract.allowed_tools:
+            # Never allow an operational sub-goal inside an executable task graph to downgrade into tool-free chat.
+            sg_allowed_pool = [t for t in (sg.tools or []) if t not in parent_forbidden]
+            if sg_allowed_pool and not sub_contract.allowed_tools and (
+                sg.domain in ("desktop_os", "browser_web", "file_manage", "code_exec", "document_create", "visualize", "math_solve")
+                or (parent_is_exec and sg_req_mode == "operate")
+            ):
+                sub_contract.allowed_tools = list(sg_allowed_pool[:8])
+                sub_contract.forbidden_tools = [t for t in (sub_contract.forbidden_tools or []) if t not in set(sub_contract.allowed_tools)]
+                sub_contract.tool_budget = min(8, len(sub_contract.allowed_tools))
+                if sub_contract.action_mode not in ("executable", "preparation", "creative"):
+                    sub_contract.action_mode = "executable"
+                if sub_contract.response_mode in (ResponseMode.SHORT_ANSWER, ResponseMode.DETAILED_EXPLANATION, ResponseMode.CLARIFICATION):
+                    sub_contract.response_mode = ResponseMode.ACTION_RESULT
+                if not any(o.key not in ("answer_streamed", "explanation_delivered", "clarification_requested") for o in (sub_contract.required_outcomes or [])):
+                    sub_contract.required_outcomes = [OutcomeRequirement("operation_verified", f"Sub-goal '{sg.title}' executed and verified")]
+            elif sg.tools and sub_contract.allowed_tools:
                 merged_tools = list(dict.fromkeys([t for t in sg.tools if t in sub_contract.allowed_tools] + list(sub_contract.allowed_tools)))[:8]
                 sub_contract.allowed_tools = merged_tools
                 sub_contract.tool_budget = min(8, len(merged_tools) or 8)
@@ -2922,7 +2989,11 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                 contract=sub_contract,
                 task_demand=ctx.task_demand,
                 locked_num_ctx=ctx.locked_num_ctx,
+                browser_headless=ctx.browser_headless,
+                web_search_enabled=ctx.web_search_enabled,
+                web_search_images=ctx.web_search_images,
                 auth_ledger=ctx.auth_ledger,
+                is_subgoal=True,
             )
             doc_sp = sub_contract.fast_path.get("spec") if sub_contract.fast_path.get("kind") == "direct_document" else None
             st_sg = time.perf_counter()
@@ -2936,14 +3007,19 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
                     contract=sub_contract, history_messages=history_messages,
                 )
             sg.duration_ms = int((time.perf_counter() - st_sg) * 1000)
-            ctx.inference_calls += sub_ctx.inference_calls
-            ctx.total_tokens += sub_ctx.total_tokens
-            ctx.prompt_tokens += sub_ctx.prompt_tokens
-            ctx.completion_tokens += sub_ctx.completion_tokens
-            ctx.prompt_eval_ms += sub_ctx.prompt_eval_ms
+            st_tim = sub_res.timings if isinstance(sub_res.timings, dict) else {}
+            ctx.inference_calls += sub_ctx.inference_calls or int(st_tim.get("inference_calls", 0) or 0)
+            ctx.total_tokens += sub_ctx.total_tokens or int(st_tim.get("tokens_used", 0) or 0)
+            ctx.prompt_tokens += sub_ctx.prompt_tokens or int(st_tim.get("prompt_tokens", 0) or 0)
+            ctx.completion_tokens += sub_ctx.completion_tokens or int(st_tim.get("completion_tokens", 0) or 0)
+            ctx.prompt_eval_ms += sub_ctx.prompt_eval_ms or int(st_tim.get("prompt_eval_ms", 0) or 0)
+            ctx.load_ms += sub_ctx.load_ms or int(st_tim.get("load_ms", 0) or 0)
+            ctx.eval_ms += sub_ctx.eval_ms or int(st_tim.get("eval_ms", 0) or 0)
+            ctx.ttft_ms_sum += sub_ctx.ttft_ms_sum or int(st_tim.get("ttft_ms_sum", 0) or 0)
             ctx.prefix_reused_turns += sub_ctx.prefix_reused_turns
-            if sub_ctx.last_tps > 0:
-                ctx.last_tps = sub_ctx.last_tps
+            eff_tps = sub_ctx.last_tps or float(st_tim.get("tokens_per_sec", 0.0) or 0.0)
+            if eff_tps > 0:
+                ctx.last_tps = eff_tps
             ctx.components.extend(sub_res.components or [])
             for sr in (sub_res.steps or []):
                 sr_copy = dict(sr)
@@ -3050,11 +3126,13 @@ class Orchestrator(OrchestratorContextMixin, OrchestratorVisualsMixin, Orchestra
             except Exception:
                 pass
         # Verify against the retried sub-goal objective (not the full unretried compound command)
+        retry_req_mode = "operate" if target.domain in ("desktop_os", "browser_web", "file_manage", "code_exec") else "auto"
         retry_contract = build_task_contract(
             target.objective,
             context_text=retry_ctx_snippet,
             attachments=atts,
             inference_manager=self.inference,
+            requested_mode=retry_req_mode,
             cancel_event=cancel_ev,
         )
         ctx = _ExecutionContext(

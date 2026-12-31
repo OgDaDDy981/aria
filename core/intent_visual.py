@@ -559,10 +559,13 @@ def classify_deliverables(
             )
         ))
     )
+    is_os_calculator_launch = bool(
+        re.search(r"\b(?:open|launch|start|close|quit|focus|maximize|minimize|restore)\s+(?:the\s+|my\s+)?(?:windows\s+)?calculator(?:\s+app)?\b", low)
+    )
     is_interactive = bool(
         (
             explicit_widget_cues
-            or (re.search(r"\bcalculator\b", low) and not code_requested)
+            or (re.search(r"\bcalculator\b", low) and not code_requested and not is_os_calculator_launch)
         )
         and explicit_chart_type not in ("flowchart", "bar_chart", "line_chart", "pie_chart", "donut_chart", "scatter_plot", "histogram")
         and not (code_requested and not re.search(r"\b(?:interactive(?:ly)?|sliders?|widget|explorer)\b", low))

@@ -205,7 +205,7 @@ def classify_action_effect(
     if tool_name == "office_suite":
         return SideEffectCategory.FILE_WRITE
     if tool_name in ("app_launcher", "desktop_automation"):
-        if act in ("list_windows", "list_wallpapers", "inspect_controls", "capture_and_read", "som_inspect"):
+        if act in ("list_windows", "list_wallpapers", "list_bluetooth_devices", "inspect_controls", "capture_and_read", "som_inspect"):
             return SideEffectCategory.READ_ONLY
         if act in ("open_app", "open_settings", "focus_window", "arrange_window"):
             return SideEffectCategory.NAVIGATION
@@ -1449,8 +1449,9 @@ class SecurityEngine:
                 return ValidationResult(True, PermissionLevel.AUTO, "Stage draft without sending", risk_level="low", effect_type="prepare", effect_category=SideEffectCategory.UI_INPUT)
             if action in ("close_app", "kill_app"):
                 return _finalize_ask(f"Close running application '{app}'", "medium", "close_app", app, app, effect_category=SideEffectCategory.PROCESS_CONTROL)
-            if action in ("set_wallpaper", "list_wallpapers", "open_settings", "set_theme", "volume"):
-                return ValidationResult(True, PermissionLevel.AUTO, f"Reversible Windows personalization/settings action '{action}'", risk_level="low", effect_type="os_setting", effect_category=SideEffectCategory.UI_INPUT)
+            if action in ("set_wallpaper", "list_wallpapers", "list_bluetooth_devices", "open_settings", "set_theme", "volume"):
+                eff_c = SideEffectCategory.READ_ONLY if action in ("list_wallpapers", "list_bluetooth_devices") else SideEffectCategory.UI_INPUT
+                return ValidationResult(True, PermissionLevel.AUTO, f"Reversible Windows personalization/settings action '{action}'", risk_level="low", effect_type="os_setting", effect_category=eff_c)
             if action == "open_app":
                 vr = self.validate_app_launch(app)
                 vr.effect_category = SideEffectCategory.NAVIGATION

@@ -133,9 +133,21 @@ def _infer_clause_domain(clause: str, has_attachments: bool = False) -> str:
         return "code_exec"
     if re.search(r"\b(?:organize|move|copy|rename|delete|list\s+files|folder|directory|zip|archive)\b", low):
         return "file_manage"
-    if re.search(r"\b(?:open|close|launch|window|focus|screenshot|settings|ms-settings)\b", low):
+    if re.search(
+        r"\b(?:open|close|launch|window|focus|screenshot|settings?|ms-settings|control\s+panel|device\s+manager|"
+        r"bluetooth|headphone|heaphone|earbud|headset|airpods?|pair(?:ing)?|unpair|"
+        r"wi[\-\s]?fi|hotspot|volume|brightness|mute|unmute|dark\s+mode|light\s+mode|windows\s+theme|wallpaper|"
+        r"night\s+light|airplane\s+mode|recycle\s+bin|connect\s+(?:it|to)|disconnect(?:\s+from)?)\b",
+        low,
+    ):
         return "desktop_os"
     return "document_extract" if has_attachments else "general"
+
+
+_REPORTING_TAIL_RE = re.compile(
+    r"^(?:tell|say|let\s+(?:me|us)\s+know|report|inform|notify|reply|respond|answer|show\s+(?:me\s+)?(?:the\s+)?(?:result|status|outcome))\b",
+    re.IGNORECASE,
+)
 
 
 def decompose_compound_command(
@@ -153,9 +165,11 @@ def decompose_compound_command(
     if not raw:
         return []
 
-    # Do NOT fragment single-document specs containing clauses like "for 3 speakers and save to Desktop"
+    # Do NOT fragment single-document creation specs containing clauses like "for 3 speakers and save to Desktop"
+    # (never misclassify file search/open/delete prompts mentioning ".pdf"/"pdf" as document_create).
     single_doc_with_save = bool(
-        re.search(r"\b(?:powerpoint|presentation|pptx|word\s+doc|docx|pdf)\b", raw, re.I)
+        re.search(r"\b(?:create|make|build|generate|prepare|draft|write|export|render|compile|typeset)\b", raw, re.I)
+        and re.search(r"\b(?:powerpoint|presentation|pptx|word\s+doc|docx|pdf)\b", raw, re.I)
         and not re.search(r"\b(?:read\s+(?:the\s+)?pdf|solve\s+|plot\s+|then\s+run|after\s+that|Step\s*2)\b", raw, re.I)
     )
     if single_doc_with_save:
@@ -163,16 +177,33 @@ def decompose_compound_command(
         return [SubGoal(id="sg_1", index=1, title=raw[:64], objective=raw, domain=dom, tools=list(_DOMAIN_TOOL_SLICES[dom][:8]))]
 
     # Split sequentially on strong workflow separators (", then ", "; ", " then ", " after that ", and action-verb comma chains)
+    # while NEVER splitting conditional branches ("if not seen then tell not present", "if present then connect it").
     parts: list[str] = []
     if re.search(r"(?:;\s*|\b(?:and\s+then|then|after\s+that)\b|,\s*(?=(?:read|extract|solve|answer|compute|plot|graph|chart|put|insert|export|save|convert|run|organize|send|open)\b))", raw, re.I):
-        chunks = re.split(
+        raw_chunks = re.split(
             r"\s*(?:;\s*|\b(?:and\s+then|then|after\s+that)\b|,\s*(?=(?:read|extract|solve|answer|compute|plot|graph|chart|put|insert|export|save|convert|run|organize|send|open)\b))\s*",
             raw,
             flags=re.I,
         )
-        parts = [c.strip(" ,.") for c in chunks if len(c.strip(" ,.")) >= 4]
+        cleaned_chunks = [c.strip(" ,.") for c in raw_chunks if len(c.strip(" ,.")) >= 4]
+        # Re-join conditional "if ... then <consequence>" and pure reporting tails ("tell not present")
+        # back into their preceding operational clause so live OS/browser context stays unified.
+        rejoined: list[str] = []
+        for ch in cleaned_chunks:
+            if rejoined and (
+                re.search(r"\bif\b[^.;!]{0,80}$", rejoined[-1], re.I)
+                or (
+                    _REPORTING_TAIL_RE.match(ch)
+                    and not re.search(r"\b(?:word|docx|pptx?|powerpoint|excel|xlsx|pdf|file|folder|email|whatsapp)\b", ch, re.I)
+                )
+            ):
+                rejoined[-1] = f"{rejoined[-1]} then {ch}"
+            else:
+                rejoined.append(ch)
+        parts = rejoined
 
-    # Keep single-origin web UI workflows unified without burning 13-24s on LLM task-graph JSON decomposition
+    # Keep single-origin web UI workflows and single-session desktop/device commands unified
+    # without burning 13-24s on LLM task-graph JSON decomposition.
     single_web_session = bool(
         not has_attachments
         and re.search(r"https?://|\b(?:127\.0\.0\.1|localhost)\b", raw, re.I)
@@ -180,6 +211,15 @@ def decompose_compound_command(
     )
     if single_web_session:
         dom = "browser_web"
+        return [SubGoal(id="sg_1", index=1, title=raw[:64], objective=raw, domain=dom, tools=list(_DOMAIN_TOOL_SLICES[dom][:8]))]
+
+    single_desktop_session = bool(
+        not has_attachments
+        and _infer_clause_domain(raw, has_attachments=False) == "desktop_os"
+        and not re.search(r"\b(?:word|docx|pptx?|powerpoint|excel|xlsx|pdf|python|c\+\+|powershell|script|organize|rename\s+files|zip|archive|save\s+to\s+(?:desktop|documents|downloads)|plot|graph|chart|diagram)\b", raw, re.I)
+    )
+    if single_desktop_session:
+        dom = "desktop_os"
         return [SubGoal(id="sg_1", index=1, title=raw[:64], objective=raw, domain=dom, tools=list(_DOMAIN_TOOL_SLICES[dom][:8]))]
 
     # Optional structured-output JSON-Schema planning on dense multi-stage commands when inference is available
@@ -283,6 +323,7 @@ def decompose_compound_command(
         tools = list(dict.fromkeys([t for sg in subgoals for t in sg.tools]))[:8]
         return [SubGoal(id="sg_1", index=1, title=raw[:64], objective=raw, domain=dom, tools=tools)]
 
+    # Do not invoke LLM task-graph JSON decomposition on a single-session conditional OS/device command
     return subgoals
 
 

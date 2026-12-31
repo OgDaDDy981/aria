@@ -1342,6 +1342,16 @@ class OrchestratorVisualsMixin:
             emit({"type": "answer_delta", "message_id": msg_id, "delta": "".join(buf)})
             buf.clear()
 
+        ctx.total_tokens += int(getattr(resp, "tokens_used", 0) or 0)
+        ctx.prompt_tokens += int(getattr(resp, "prompt_tokens", 0) or 0)
+        ctx.completion_tokens += int(getattr(resp, "completion_tokens", 0) or getattr(resp, "tokens_used", 0) or 0)
+        ctx.prompt_eval_ms += int(getattr(resp, "prompt_eval_ms", 0) or 0)
+        ctx.load_ms += int(getattr(resp, "load_ms", 0) or 0)
+        ctx.eval_ms += int(getattr(resp, "eval_ms", 0) or 0)
+        ctx.ttft_ms_sum += int(getattr(resp, "ttft_ms", 0) or 0)
+        if getattr(resp, "tokens_per_sec", 0):
+            ctx.last_tps = float(resp.tokens_per_sec)
+
         dur = int((time.perf_counter() - t0) * 1000)
         if resp.user_cancelled or ctx.cancel_event.is_set():
             partial_txt = sanitize_model_output(resp.text)
@@ -1899,6 +1909,16 @@ class OrchestratorVisualsMixin:
             emit({"type": "answer_delta", "message_id": msg_id, "delta": "".join(buf)})
             buf.clear()
 
+        ctx.total_tokens += int(getattr(resp, "tokens_used", 0) or 0)
+        ctx.prompt_tokens += int(getattr(resp, "prompt_tokens", 0) or 0)
+        ctx.completion_tokens += int(getattr(resp, "completion_tokens", 0) or getattr(resp, "tokens_used", 0) or 0)
+        ctx.prompt_eval_ms += int(getattr(resp, "prompt_eval_ms", 0) or 0)
+        ctx.load_ms += int(getattr(resp, "load_ms", 0) or 0)
+        ctx.eval_ms += int(getattr(resp, "eval_ms", 0) or 0)
+        ctx.ttft_ms_sum += int(getattr(resp, "ttft_ms", 0) or 0)
+        if getattr(resp, "tokens_per_sec", 0):
+            ctx.last_tps = float(resp.tokens_per_sec)
+
         dur = int((time.perf_counter() - t0) * 1000)
         if resp.user_cancelled or ctx.cancel_event.is_set():
             partial_txt = (resp.text or "").strip()
@@ -2033,7 +2053,7 @@ class OrchestratorVisualsMixin:
             "trace_id": ctx.task_id,
         }
         emit({"type": "verification_result", **v_dict})
-        if ok_final and ctx.conversation_id and hasattr(db, "update_conversation_rolling_state"):
+        if ok_final and not ctx.is_subgoal and ctx.conversation_id and hasattr(db, "update_conversation_rolling_state"):
             try:
                 db.update_conversation_rolling_state(ctx.conversation_id, {
                     "active_topic": contract.topic or contract.subject or "",

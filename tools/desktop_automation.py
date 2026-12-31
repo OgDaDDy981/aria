@@ -36,8 +36,8 @@ APP_CACHE_FILE = CACHE_DIR / "app_paths.json"
 
 
 class DesktopAutomationTool:
-    DESCRIPTION = "Windows 11 apps, UIA, OS settings (set_wallpaper, list_wallpapers, open_settings, set_theme, volume)."
-    CAPABILITIES = ["open_app", "close_app", "window_management", "os_settings", "wallpaper", "uia_controls", "som_visual_grounding", "keyboard_mouse_fallback"]
+    DESCRIPTION = "Windows 11 apps, UIA, OS settings (set_wallpaper, list_wallpapers, open_settings, list_bluetooth_devices, set_theme, volume)."
+    CAPABILITIES = ["open_app", "close_app", "window_management", "os_settings", "wallpaper", "bluetooth_devices", "uia_controls", "som_visual_grounding", "keyboard_mouse_fallback"]
     SIDE_EFFECTS = "desktop_ui_and_process_control"
     VERIFICATION_CAPABILITIES = ["window_title_match", "process_active", "uia_tree_inspection", "som_visual_grounding"]
     SAFE_TO_RETRY = False
@@ -63,6 +63,7 @@ class DesktopAutomationTool:
         "whatsapp_message": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "permission_level": "ask", "risk_level": "high", "safe_to_retry": False, "idempotent": False, "required_params": ["recipient", "message"]},
         "set_wallpaper": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "safe_to_retry": True, "idempotent": True, "required_params": ["wallpaper"]},
         "list_wallpapers": {"read_only": True, "effect_category": SideEffectCategory.READ_ONLY, "safe_to_retry": True, "idempotent": True},
+        "list_bluetooth_devices": {"read_only": True, "effect_category": SideEffectCategory.READ_ONLY, "safe_to_retry": True, "idempotent": True},
         "open_settings": {"read_only": False, "effect_category": SideEffectCategory.NAVIGATION, "safe_to_retry": True, "idempotent": True},
         "set_theme": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "safe_to_retry": True, "idempotent": True, "required_params": ["mode"]},
         "volume": {"read_only": False, "effect_category": SideEffectCategory.UI_INPUT, "safe_to_retry": False, "idempotent": False, "required_params": ["mode"]},
@@ -80,7 +81,7 @@ class DesktopAutomationTool:
                     "som_inspect", "som_click",
                     "type_text", "type_and_submit", "shortcut", "dismiss_dialog",
                     "capture_and_read", "whatsapp_message",
-                    "set_wallpaper", "list_wallpapers", "open_settings", "set_theme", "volume",
+                    "set_wallpaper", "list_wallpapers", "list_bluetooth_devices", "open_settings", "set_theme", "volume",
                 ],
                 "description": "Desktop/OS action.",
             },
@@ -218,6 +219,7 @@ class DesktopAutomationTool:
             "whatsapp_message": self._whatsapp_message,
             "set_wallpaper": self._set_wallpaper,
             "list_wallpapers": self._list_wallpapers,
+            "list_bluetooth_devices": self._list_bluetooth_devices,
             "open_settings": self._open_settings,
             "set_theme": self._set_theme,
             "volume": self._volume,
@@ -388,11 +390,53 @@ class DesktopAutomationTool:
             verification_summary=f"Found {len(items)} wallpapers/themes.",
         )
 
+    def _list_bluetooth_devices(self, params: dict[str, Any]) -> ToolResult:
+        from tools.windows_system import list_bluetooth_devices
+        res = list_bluetooth_devices()
+        if not res.get("success"):
+            return ToolResult(success=False, error=str(res.get("error") or "Bluetooth query failed."), data=res)
+        adapters = list(res.get("adapters") or [])
+        devices = list(res.get("devices") or [])
+        lines = []
+        if adapters:
+            lines.append("Bluetooth adapter(s): " + ", ".join(f"{a['name']} ({a['status']})" for a in adapters))
+        else:
+            lines.append("Bluetooth adapter(s): none reported")
+        if devices:
+            lines.append("Paired/known devices: " + ", ".join(f"{d['name']} ({d['status']})" for d in devices))
+        else:
+            lines.append("Paired/known devices: none")
+        if res.get("note"):
+            lines.append(f"Note: {res['note']}")
+        return ToolResult(
+            success=True,
+            output="\n".join(lines),
+            data={**res, "evidence_level": "observed"},
+            verified=True,
+            verification_summary=f"Found {len(devices)} known Bluetooth device(s) and {len(adapters)} adapter(s).",
+        )
+
     def _open_settings(self, params: dict[str, Any]) -> ToolResult:
         from tools.windows_system import resolve_settings_uri
         page = str(params.get("app_name") or params.get("content") or params.get("mode") or "settings").strip()
         uri = resolve_settings_uri(page)
-        return self._open_app({**params, "app_name": uri})
+        res = self._open_app({**params, "app_name": uri})
+        if res.success and uri.startswith("ms-settings:"):
+            try:
+                time.sleep(0.45)
+                insp = self._inspect_controls({"app_name": "Settings", "auto_som": False, "backend": params.get("backend")})
+                if insp.success and insp.output:
+                    res.output = f"{res.output}\n{insp.output}"
+                    d_insp = insp.data if isinstance(insp.data, dict) else {}
+                    res.data = {
+                        **(res.data or {}),
+                        "controls": d_insp.get("controls", []),
+                        "elements": d_insp.get("elements", []),
+                        "labeled_control_count": d_insp.get("labeled_control_count", 0),
+                    }
+            except Exception:
+                pass
+        return res
 
     def _set_theme(self, params: dict[str, Any]) -> ToolResult:
         from tools.windows_system import set_windows_theme
