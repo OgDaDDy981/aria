@@ -1,0 +1,751 @@
+<!doctype html>
+<html lang="en" data-theme="obsidian" data-motion="full">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark light" />
+  <meta name="theme-color" content="#0D0C0A" />
+  <title>ARIA v7.1.0 — Interactive Platform Architecture &amp; Technology Showcase</title>
+  <meta name="description" content="Interactive engineering showcase exploring ARIA v7.1.0: local-first Windows 11 autonomous intelligence, tech stack rationale, live Safe-AST demos, real hardware benchmarks, and security sandbox." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Crect x='3' y='3' width='58' height='58' rx='16' fill='%230E0D0C' stroke='%23DE7642' stroke-opacity='.45' stroke-width='2'/%3E%3Ccircle cx='32' cy='32' r='20' stroke='%23DE7642' stroke-width='2' stroke-opacity='.45' stroke-dasharray='9 6' stroke-linecap='round'/%3E%3Cpath d='M32 15L47 46H40.2L32 28.4L23.8 46H17L32 15Z' fill='%23F3EDE2'/%3E%3Ccircle cx='32' cy='39.5' r='3.6' fill='%23DE7642'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <a href="#main-content" class="skip-link">Skip to content</a>
+
+  <!-- Persistent Warm Grain Overlay (fixed pseudo layer via div) -->
+  <div class="grain-layer" aria-hidden="true"></div>
+
+  <!-- Top Navigation Chrome -->
+  <header class="topbar" id="topbar">
+    <div class="scroll-progress" id="scroll-progress" aria-hidden="true"></div>
+    <div class="topbar-inner">
+      <a href="#top" class="brand" aria-label="ARIA v7.1.0 Showcase Home">
+        <svg class="brand-mark" viewBox="0 0 64 64" width="30" height="30" fill="none" aria-hidden="true">
+          <rect x="3" y="3" width="58" height="58" rx="16" fill="var(--bg-inset)" stroke="var(--border-strong)" stroke-width="1.8" />
+          <circle class="brand-ring" cx="32" cy="32" r="20" stroke="var(--accent)" stroke-width="1.8" stroke-opacity="0.55" stroke-dasharray="9 6" stroke-linecap="round" />
+          <path d="M32 15L47 46H40.2L32 28.4L23.8 46H17L32 15Z" fill="var(--text-primary)" />
+          <circle cx="32" cy="39.5" r="3.4" fill="var(--accent)" />
+        </svg>
+        <span class="brand-text">
+          <span class="brand-name">ARIA</span>
+          <span class="brand-ver">v7.1.0</span>
+        </span>
+      </a>
+
+      <nav class="primary-nav" aria-label="Section navigation">
+        <a href="#architecture" class="nav-link" data-section="architecture">Architecture</a>
+        <a href="#pipeline" class="nav-link" data-section="pipeline">Pipeline</a>
+        <a href="#playground" class="nav-link" data-section="playground">Canvas Lab</a>
+        <a href="#stack" class="nav-link" data-section="stack">Tech Stack</a>
+        <a href="#benchmarks" class="nav-link" data-section="benchmarks">Benchmarks</a>
+        <a href="#security" class="nav-link" data-section="security">Security</a>
+        <a href="#decisions" class="nav-link" data-section="decisions">Why</a>
+      </nav>
+
+      <div class="topbar-actions">
+        <button type="button" class="icon-btn palette-trigger" id="btn-palette" aria-label="Open command palette (Ctrl+K)" title="Command Palette (Ctrl+K)">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="7" />
+            <path d="M20 20l-3.5-3.5" />
+          </svg>
+          <span class="palette-label">Search</span>
+          <kbd>Ctrl K</kbd>
+        </button>
+
+        <button type="button" class="icon-btn" id="btn-motion" aria-label="Toggle motion intensity" aria-pressed="false" title="Toggle Motion (Full / Calm)">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true">
+            <path d="M2 12c2.5-5 5.5-5 8 0s5.5 5 8 0 3.2-3.5 4-2" />
+          </svg>
+          <span class="sr-only-sm" id="motion-label">Motion</span>
+        </button>
+
+        <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" aria-pressed="false" title="Switch Theme (T)">
+          <svg class="icon-sun" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5a8.5 8.5 0 1 0 10.7 10.7Z" />
+          </svg>
+        </button>
+
+        <button type="button" class="icon-btn menu-toggle" id="btn-mobile-menu" aria-label="Open navigation menu" aria-expanded="false" aria-controls="mobile-drawer">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16" />
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Mobile Navigation Drawer -->
+  <div class="mobile-scrim" id="mobile-scrim" hidden></div>
+  <aside class="mobile-drawer" id="mobile-drawer" aria-label="Mobile navigation" hidden>
+    <div class="mobile-drawer-head">
+      <span class="eyebrow">Navigation</span>
+      <button type="button" class="icon-btn" id="btn-mobile-close" aria-label="Close navigation menu">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+          <path d="M6 6l12 12M18 6L6 18" />
+        </svg>
+      </button>
+    </div>
+    <nav class="mobile-nav">
+      <a href="#architecture">01 · Architecture Blueprint</a>
+      <a href="#pipeline">02 · Live Pipeline Simulator</a>
+      <a href="#playground">03 · Interactive Canvas Lab</a>
+      <a href="#stack">04 · Tech Stack Matrix</a>
+      <a href="#benchmarks">05 · Benchmarks &amp; Profiles</a>
+      <a href="#security">06 · Security Sandbox</a>
+      <a href="#decisions">07 · Engineering Rationale</a>
+      <a href="#anatomy">08 · Codebase &amp; Evolution</a>
+    </nav>
+  </aside>
+
+  <main id="main-content">
+    <!-- ================================================================
+         HERO — Kinetic Instrument Stage (Asymmetric Split)
+         ================================================================ -->
+    <section class="hero" id="top">
+      <div class="hero-ambient" aria-hidden="true"></div>
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <div class="status-capsule reveal-hero">
+            <span class="pulse-dot" aria-hidden="true"></span>
+            <span>Local-First Windows 11 Desktop Agent</span>
+            <span class="capsule-sep" aria-hidden="true">·</span>
+            <span class="mono">OLLAMA_NO_CLOUD=1</span>
+          </div>
+
+          <h1 class="hero-title reveal-hero">
+            Autonomous
+            <span class="title-serif">intelligence,</span>
+            <span class="hero-inline-glyph" aria-hidden="true">
+              <svg viewBox="0 0 44 24" width="44" height="24" fill="none">
+                <rect x="1" y="1" width="42" height="22" rx="11" stroke="var(--accent)" stroke-width="1.4" stroke-opacity="0.6" />
+                <circle class="inline-orb-1" cx="13" cy="12" r="4" fill="var(--accent)" />
+                <circle class="inline-orb-2" cx="22" cy="12" r="2.2" fill="var(--brass)" />
+                <circle class="inline-orb-3" cx="31" cy="12" r="3.2" fill="var(--text-primary)" fill-opacity="0.85" />
+              </svg>
+            </span>
+            forged for laptop silicon.
+          </h1>
+
+          <p class="hero-sub reveal-hero">
+            Explore the exact architecture, verified technology stack, safety contracts, and offline rendering engine powering <strong>ARIA v7.1.0</strong> — engineered to run 100% locally inside 6 GB VRAM with zero paid API keys and zero external CDNs.
+          </p>
+
+          <div class="hero-cta-row reveal-hero">
+            <a href="#architecture" class="btn-primary magnetic">
+              <span>Explore the Engine</span>
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 12h14M13 6l6 6-6 6" />
+              </svg>
+            </a>
+            <a href="#playground" class="btn-ghost">
+              <span>Open Canvas Lab</span>
+            </a>
+          </div>
+
+          <dl class="hero-metrics reveal-hero" aria-label="Verified repository specifications">
+            <div class="metric-cell">
+              <dt>Handwritten LOC</dt>
+              <dd class="mono" data-countup="98445">98,445</dd>
+            </div>
+            <div class="metric-cell">
+              <dt>API / SSE Routes</dt>
+              <dd class="mono" data-countup="111">111</dd>
+            </div>
+            <div class="metric-cell">
+              <dt>Automated Tests</dt>
+              <dd class="mono" data-countup="409">409</dd>
+            </div>
+            <div class="metric-cell">
+              <dt>Paid APIs / CDNs</dt>
+              <dd class="mono accent-num">0</dd>
+            </div>
+          </dl>
+        </div>
+
+        <!-- Interactive ARIA Resonance Core Instrument -->
+        <div class="hero-instrument reveal-hero" id="hero-instrument" data-core-state="online">
+          <div class="instrument-frame">
+            <div class="instrument-header">
+              <span class="mono instrument-title">RESONANCE CORE</span>
+              <span class="instrument-status" id="core-status-text">GPU RESIDENT · 4B</span>
+            </div>
+
+            <div class="core-stage" id="core-stage">
+              <canvas id="core-particles" class="core-particles" aria-hidden="true"></canvas>
+              <svg class="core-svg" viewBox="0 0 360 360" fill="none" role="img" aria-label="Interactive ARIA Resonance Core illustrating live engine states">
+                <defs>
+                  <radialGradient id="coreGlow" cx="50%" cy="50%" r="50%">
+                    <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.28" />
+                    <stop offset="52%" stop-color="var(--brass)" stop-opacity="0.08" />
+                    <stop offset="100%" stop-color="var(--accent)" stop-opacity="0" />
+                  </radialGradient>
+                </defs>
+                <circle cx="180" cy="180" r="158" fill="url(#coreGlow)" class="core-aura" />
+
+                <!-- Outer dial tick marks -->
+                <g class="core-dial" id="core-dial" stroke="var(--text-muted)" stroke-opacity="0.32" stroke-width="1.2"></g>
+
+                <!-- Orbit rings -->
+                <circle class="core-ring core-ring-outer" cx="180" cy="180" r="136" stroke="var(--border-strong)" stroke-width="1" stroke-dasharray="3 7" />
+                <circle class="core-ring core-ring-mid" cx="180" cy="180" r="108" stroke="var(--brass)" stroke-opacity="0.45" stroke-width="1.5" stroke-dasharray="28 18 8 18" stroke-linecap="round" />
+                <circle class="core-ring core-ring-inner" cx="180" cy="180" r="78" stroke="var(--accent)" stroke-opacity="0.72" stroke-width="2" stroke-dasharray="52 24" stroke-linecap="round" />
+
+                <!-- Orbiting satellites -->
+                <g class="core-sat-a">
+                  <circle cx="180" cy="44" r="4.5" fill="var(--brass)" />
+                </g>
+                <g class="core-sat-b">
+                  <circle cx="288" cy="180" r="5" fill="var(--accent)" />
+                </g>
+
+                <!-- Inner Architectural Mark -->
+                <circle cx="180" cy="180" r="52" fill="var(--bg-elevated)" stroke="var(--border-strong)" stroke-width="1.4" />
+                <path d="M180 151L204 201H193L180 173L167 201H156L180 151Z" fill="var(--text-primary)" class="core-glyph" />
+                <circle cx="180" cy="191.5" r="5" fill="var(--accent)" class="core-heart" />
+              </svg>
+            </div>
+
+            <div class="core-state-strip">
+              <div class="segmented core-state-tabs" role="tablist" aria-label="Resonance core state">
+                <span class="seg-thumb" aria-hidden="true"></span>
+                <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-state="online">Online</button>
+                <button type="button" class="seg-btn" role="tab" aria-selected="false" data-state="routing">Routing</button>
+                <button type="button" class="seg-btn" role="tab" aria-selected="false" data-state="running">Executing</button>
+                <button type="button" class="seg-btn" role="tab" aria-selected="false" data-state="approval">Approval</button>
+                <button type="button" class="seg-btn" role="tab" aria-selected="false" data-state="verified">Verified</button>
+              </div>
+              <p class="core-caption" id="core-caption">
+                Single-model VRAM lock holding <code>qwen3.5:4b</code> resident at 37.76 tok/s on 6 GB RTX 3050.
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         01 — INTERACTIVE SYSTEM ARCHITECTURE BLUEPRINT
+         ================================================================ -->
+    <section class="section" id="architecture">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="chapter-num serif">01</span>
+          <div class="section-head-body">
+            <span class="eyebrow">System Topology</span>
+            <h2 class="section-title">Seven tightly contracted layers, <span class="serif-em">zero</span> loose magic.</h2>
+            <p class="section-desc">
+              Click any architectural layer to inspect the exact source modules, operational mechanism, and engineering rationale — or trace a live request packet end-to-end across all seven layers.
+            </p>
+          </div>
+          <div class="section-head-action">
+            <button type="button" class="btn-secondary" id="btn-trace-arch">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polygon points="6 4 20 12 6 20 6 4" />
+              </svg>
+              <span id="trace-arch-label">Trace Request Flow</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="arch-layout reveal">
+          <div class="arch-stack-wrap">
+            <svg class="arch-bus-svg" id="arch-bus-svg" viewBox="0 0 60 620" preserveAspectRatio="none" aria-hidden="true">
+              <path d="M30 24 L30 596" stroke="var(--border-strong)" stroke-width="1.5" stroke-dasharray="4 6" />
+              <path class="arch-bus-beam" id="arch-bus-beam" d="M30 24 L30 596" stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round" />
+              <circle class="arch-bus-packet" id="arch-bus-packet" cx="30" cy="40" r="5" fill="var(--accent)" />
+            </svg>
+            <div class="arch-layers" id="arch-layers" role="tablist" aria-label="Architecture layers"></div>
+          </div>
+
+          <aside class="arch-inspector tilt-card" id="arch-inspector" aria-live="polite">
+            <!-- Populated dynamically by demos.js -->
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         02 — LIVE REQUEST PIPELINE SIMULATOR
+         ================================================================ -->
+    <section class="section section-alt" id="pipeline">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="chapter-num serif">02</span>
+          <div class="section-head-body">
+            <span class="eyebrow">Execution Choreography</span>
+            <h2 class="section-title">Watch how every prompt is <span class="serif-em">contracted,</span> routed, and verified.</h2>
+            <p class="section-desc">
+              Pick a realistic user request and step through the actual 6-stage lifecycle inside <code>core/orchestrator.py</code> — including how unsafe OS commands stop cold before touching a single tool.
+            </p>
+          </div>
+        </div>
+
+        <div class="pipeline-shell reveal">
+          <div class="pipeline-controls">
+            <div class="segmented scenario-tabs" id="scenario-tabs" role="tablist" aria-label="Pipeline scenarios">
+              <span class="seg-thumb" aria-hidden="true"></span>
+            </div>
+            <div class="pipeline-playback">
+              <button type="button" class="btn-secondary btn-sm" id="btn-pipe-play">Replay</button>
+              <button type="button" class="btn-ghost btn-sm" id="btn-pipe-step">Step</button>
+            </div>
+          </div>
+
+          <div class="pipeline-prompt-bar">
+            <span class="prompt-tag mono">USER INPUT</span>
+            <p class="prompt-text" id="pipe-prompt"></p>
+            <span class="outcome-badge mono" id="pipe-outcome"></span>
+          </div>
+
+          <div class="pipeline-track" aria-hidden="true">
+            <div class="pipeline-track-fill" id="pipe-track-fill"></div>
+          </div>
+
+          <ol class="pipeline-steps" id="pipe-steps" aria-live="polite"></ol>
+
+          <div class="pipeline-sse-well">
+            <div class="sse-head">
+              <span class="mono">LOOPBACK SSE EVENT TRACE</span>
+              <span class="mono sse-meta" id="pipe-meta"></span>
+            </div>
+            <pre class="sse-log mono" id="pipe-sse-log"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         03 — INTERACTIVE ARIA CANVAS LAB (Zero-LLM Live Demos)
+         ================================================================ -->
+    <section class="section" id="playground">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="chapter-num serif">03</span>
+          <div class="section-head-body">
+            <span class="eyebrow">ARIA Canvas Engine</span>
+            <h2 class="section-title">Live math, harmonic synthesis &amp; <span class="serif-em">zero-eval</span> rendering.</h2>
+            <p class="section-desc">
+              Instead of dumping static PNGs or burning LLM tokens on every slider drag, ARIA compiles expressions through a safe recursive-descent AST evaluator right inside the browser. Try it live below.
+            </p>
+          </div>
+        </div>
+
+        <div class="lab-shell reveal">
+          <div class="lab-topbar">
+            <div class="segmented lab-tabs" id="lab-tabs" role="tablist" aria-label="Canvas Lab demos">
+              <span class="seg-thumb" aria-hidden="true"></span>
+              <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-lab="function">Function Explorer</button>
+              <button type="button" class="seg-btn" role="tab" aria-selected="false" data-lab="fourier">Fourier Synthesizer</button>
+              <button type="button" class="seg-btn" role="tab" aria-selected="false" data-lab="registry">Component Registry (24)</button>
+            </div>
+            <span class="mono lab-badge">ZERO eval() · 0 LLM CALLS</span>
+          </div>
+
+          <!-- Panel A: Parameterized Safe-AST Function Explorer -->
+          <div class="lab-panel active" id="lab-panel-function" role="tabpanel">
+            <div class="lab-grid">
+              <div class="lab-controls">
+                <div class="control-block">
+                  <label class="control-label" for="fn-preset">Preset Formula</label>
+                  <div class="preset-chips" id="fn-presets">
+                    <button type="button" class="chip active" data-preset="parabola">Parabola</button>
+                    <button type="button" class="chip" data-preset="damped">Damped Wave</button>
+                    <button type="button" class="chip" data-preset="gaussian">Gaussian</button>
+                    <button type="button" class="chip" data-preset="cubic">Cubic</button>
+                  </div>
+                </div>
+
+                <div class="control-block">
+                  <label class="control-label" for="fn-expr-input">Safe AST Expression <span class="muted">(variables: x, a, b, c)</span></label>
+                  <input type="text" id="fn-expr-input" class="field-input mono" value="a*x^2 + b*x + c" spellcheck="false" autocomplete="off" />
+                  <p class="field-error" id="fn-expr-error" hidden></p>
+                </div>
+
+                <div class="slider-group" id="fn-sliders"></div>
+
+                <div class="control-row">
+                  <label class="switch-row">
+                    <input type="checkbox" id="fn-lock-y" checked />
+                    <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                    <span>Fixed reference Y-ruler</span>
+                  </label>
+                  <button type="button" class="btn-ghost btn-sm" id="fn-reset">Reset</button>
+                </div>
+              </div>
+
+              <div class="lab-viewport">
+                <div class="plot-header">
+                  <span class="mono" id="fn-live-eq">y = 1.0x² + 0.0x + 0.0</span>
+                  <span class="mono plot-readout" id="fn-hover-readout">Hover curve to inspect (x, y)</span>
+                </div>
+                <svg class="plot-svg" id="fn-svg" viewBox="0 0 640 340" role="img" aria-label="Interactive parameterized function plot"></svg>
+                <div class="telemetry-grid" id="fn-telemetry"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Panel B: Fourier Series Convergence Synthesizer -->
+          <div class="lab-panel" id="lab-panel-fourier" role="tabpanel" hidden>
+            <div class="lab-grid">
+              <div class="lab-controls">
+                <div class="control-block">
+                  <span class="control-label">Periodic Target Waveform</span>
+                  <div class="preset-chips" id="four-waveforms">
+                    <button type="button" class="chip active" data-wave="square">Square</button>
+                    <button type="button" class="chip" data-wave="sawtooth">Sawtooth</button>
+                    <button type="button" class="chip" data-wave="triangle">Triangle</button>
+                    <button type="button" class="chip" data-wave="pulse">Pulse (25%)</button>
+                  </div>
+                </div>
+
+                <div class="slider-item">
+                  <div class="slider-head">
+                    <label for="four-n">Harmonics (N)</label>
+                    <span class="mono slider-val" id="four-n-val">5</span>
+                  </div>
+                  <input type="range" id="four-n" min="1" max="15" step="1" value="5" />
+                </div>
+
+                <div class="slider-item">
+                  <div class="slider-head">
+                    <label for="four-freq">Frequency (f)</label>
+                    <span class="mono slider-val" id="four-freq-val">1.0 Hz</span>
+                  </div>
+                  <input type="range" id="four-freq" min="0.5" max="2.5" step="0.25" value="1" />
+                </div>
+
+                <div class="slider-item">
+                  <div class="slider-head">
+                    <label for="four-amp">Amplitude (A)</label>
+                    <span class="mono slider-val" id="four-amp-val">1.0</span>
+                  </div>
+                  <input type="range" id="four-amp" min="0.4" max="1.6" step="0.1" value="1" />
+                </div>
+
+                <div class="control-stack">
+                  <label class="switch-row">
+                    <input type="checkbox" id="four-show-target" checked />
+                    <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                    <span>Show ideal target curve</span>
+                  </label>
+                  <label class="switch-row">
+                    <input type="checkbox" id="four-show-fund" checked />
+                    <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                    <span>Show fundamental harmonic</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="lab-viewport">
+                <div class="plot-header">
+                  <span class="mono" id="four-eq">Partial Sum · Square · N = 5</span>
+                  <div class="legend-inline">
+                    <span><i class="leg-dot leg-copper"></i>Partial Sum</span>
+                    <span><i class="leg-dot leg-brass"></i>Target</span>
+                    <span><i class="leg-dot leg-sage"></i>Fundamental</span>
+                  </div>
+                </div>
+                <svg class="plot-svg" id="four-svg" viewBox="0 0 640 340" role="img" aria-label="Interactive Fourier series partial sum synthesizer"></svg>
+                <div class="telemetry-grid" id="four-telemetry"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Panel C: Authoritative 24-Block Component Registry -->
+          <div class="lab-panel" id="lab-panel-registry" role="tabpanel" hidden>
+            <div class="registry-layout">
+              <div class="registry-main">
+                <div class="registry-filters" id="reg-filters" aria-label="Filter component registry"></div>
+                <div class="registry-grid" id="reg-grid"></div>
+              </div>
+              <div class="registry-preview">
+                <div class="preview-head">
+                  <span class="mono">SAMPLE BLOCK · donut_chart</span>
+                  <span class="mono muted">schema v1</span>
+                </div>
+                <svg class="donut-svg" id="reg-donut-svg" viewBox="0 0 260 220" role="img" aria-label="Sample zero-blue SVG donut chart showing repository distribution"></svg>
+                <div class="donut-legend" id="reg-donut-legend"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         04 — INTERACTIVE TECH STACK MATRIX (What, How & Why)
+         ================================================================ -->
+    <section class="section section-alt" id="stack">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="chapter-num serif">04</span>
+          <div class="section-head-body">
+            <span class="eyebrow">Verified Stack Inventory</span>
+            <h2 class="section-title">Every dependency earns its <span class="serif-em">bytes</span> in VRAM &amp; disk.</h2>
+            <p class="section-desc">
+              Exact versions read directly from <code>requirements.txt</code> and the active virtual environment. Select any card to inspect where it lives, how it runs, and what heavier alternative it replaced.
+            </p>
+          </div>
+        </div>
+
+        <div class="stack-toolbar reveal">
+          <div class="segmented stack-filter-tabs" id="stack-filters" role="tablist" aria-label="Filter tech stack by layer">
+            <span class="seg-thumb" aria-hidden="true"></span>
+          </div>
+          <div class="search-wrap">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7" />
+              <path d="M20 20l-3.5-3.5" />
+            </svg>
+            <input type="search" id="stack-search" class="field-input search-input" placeholder="Search library, version, or file..." aria-label="Search tech stack" />
+          </div>
+        </div>
+
+        <div class="stack-layout reveal">
+          <div class="stack-grid" id="stack-grid" role="list"></div>
+          <aside class="stack-detail tilt-card" id="stack-detail" aria-live="polite"></aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         05 — REAL HARDWARE BENCHMARKS & ADAPTIVE PROFILE TUNER
+         ================================================================ -->
+    <section class="section" id="benchmarks">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="chapter-num serif">05</span>
+          <div class="section-head-body">
+            <span class="eyebrow">Empirical Measurements</span>
+            <h2 class="section-title">Real laptop telemetry. <span class="serif-em">Zero</span> fabricated slides.</h2>
+            <p class="section-desc">
+              Plotted verbatim from <code>tests/benchmark_results_latest.json</code> (recorded 2026-12-31 21:26:18 on a 6,144 MB RTX 3050). Cold load latency is disclosed openly beside decode throughput.
+            </p>
+          </div>
+        </div>
+
+        <div class="bench-layout reveal">
+          <div class="bench-card">
+            <div class="card-head">
+              <div>
+                <span class="eyebrow">Head-to-Head · 6 GB VRAM</span>
+                <h3>qwen3.5:4b vs qwen3.5:9b-text</h3>
+              </div>
+              <span class="mono muted-tag">4,096 ctx</span>
+            </div>
+
+            <div class="bench-bars" id="bench-bars"></div>
+
+            <table class="bench-table">
+              <caption class="sr-only">Model capability and latency benchmark comparison</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Check</th>
+                  <th scope="col">qwen3.5:4b</th>
+                  <th scope="col">qwen3.5:9b-text</th>
+                </tr>
+              </thead>
+              <tbody id="bench-tbody"></tbody>
+            </table>
+
+            <p class="bench-footnote">
+              <strong>Disclosure:</strong> Reported cold TTFT includes model weight load (<code>11,317 ms</code> for 4B, <code>13,255 ms</code> for 9B) before first token decode. Steady-state decode speeds above come directly from the recorded run.
+            </p>
+          </div>
+
+          <div class="profile-card">
+            <div class="card-head">
+              <div>
+                <span class="eyebrow">Adaptive Hardware Manager</span>
+                <h3>Performance Profile Tuner</h3>
+              </div>
+              <span class="mono muted-tag">config.py</span>
+            </div>
+
+            <div class="segmented profile-tabs" id="profile-tabs" role="tablist" aria-label="Hardware performance profiles">
+              <span class="seg-thumb" aria-hidden="true"></span>
+              <button type="button" class="seg-btn" role="tab" aria-selected="false" data-profile="eco">Eco</button>
+              <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-profile="balanced">Balanced</button>
+              <button type="button" class="seg-btn" role="tab" aria-selected="false" data-profile="performance">Performance</button>
+            </div>
+
+            <p class="profile-desc" id="profile-desc"></p>
+
+            <div class="profile-gauges" id="profile-gauges"></div>
+
+            <div class="env-strip">
+              <span class="mono env-label">ENFORCED OLLAMA RUNTIME</span>
+              <div class="env-pills">
+                <code>NO_CLOUD=1</code>
+                <code>FLASH_ATTN=1</code>
+                <code>KV_CACHE=q8_0</code>
+                <code>NUM_PARALLEL=1</code>
+                <code>MAX_LOADED=1</code>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         06 — SECURITY, SANDBOX & ZERO-TRUST GATEKEEPER
+         ================================================================ -->
+    <section class="section section-alt" id="security">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="chapter-num serif">06</span>
+          <div class="section-head-body">
+            <span class="eyebrow">Fail-Closed Defense</span>
+            <h2 class="section-title">Safety enforced in <span class="serif-em">code,</span> never begged in prompts.</h2>
+            <p class="section-desc">
+              Test ARIA's real path and command rules from <code>config.py</code> below. Every destructive operation, credential path, or traversal attempt is intercepted deterministically before execution.
+            </p>
+          </div>
+        </div>
+
+        <div class="security-grid reveal">
+          <div class="sandbox-card">
+            <div class="card-head">
+              <div>
+                <span class="eyebrow">Interactive Policy Evaluator</span>
+                <h3>Try a path, command, or URI</h3>
+              </div>
+              <span class="outcome-badge mono" id="sec-verdict-badge">READY</span>
+            </div>
+
+            <div class="sandbox-input-row">
+              <input type="text" id="sec-input" class="field-input mono" value="workspace/Solid_State_Batteries.docx" aria-label="Enter command, path, or URI to evaluate" spellcheck="false" />
+              <button type="button" class="btn-primary btn-sm" id="sec-eval-btn">Evaluate</button>
+            </div>
+
+            <div class="preset-chips sec-presets" id="sec-presets"></div>
+
+            <div class="sec-result" id="sec-result" aria-live="polite"></div>
+          </div>
+
+          <div class="pillars-bento">
+            <article class="pillar-card pillar-wide tilt-card">
+              <span class="mono pillar-idx">P01</span>
+              <h4>Ownership-Tracked VRAM Reaper</h4>
+              <p>Tracks <code>_aria_loaded_models</code> so idle unloading, GPU pressure yielding, and shutdown never interrupt Ollama models loaded by other apps.</p>
+            </article>
+            <article class="pillar-card tilt-card">
+              <span class="mono pillar-idx">P02</span>
+              <h4>ISO/IEC 18004 QR Companion Auth</h4>
+              <p>Single-use pairing codes exchange for HMAC-signed, DPAPI-encrypted persistent sessions with zero IP binding across Wi-Fi/5G switches.</p>
+            </article>
+            <article class="pillar-card tilt-card">
+              <span class="mono pillar-idx">P03</span>
+              <h4>Pre-Overwrite Undo Vault</h4>
+              <p>Captures rollback snapshots (25 MB/file, 128 MB cap) plus Zip-Slip &amp; zip-bomb rejection before two-phase file moves run.</p>
+            </article>
+            <article class="pillar-card pillar-wide tilt-card">
+              <span class="mono pillar-idx">P04</span>
+              <h4>Isolated Virtual Cursor &amp; HWND Verification</h4>
+              <p>Browser automation defaults to a virtual cursor without moving your real Windows pointer; shared physical mode checks foreground HWND and Stop/Pause events at every step.</p>
+            </article>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         07 — ARCHITECTURE DECISION DECK (Why It Was Built This Way)
+         ================================================================ -->
+    <section class="section" id="decisions">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="chapter-num serif">07</span>
+          <div class="section-head-body">
+            <span class="eyebrow">Engineering Rationale</span>
+            <h2 class="section-title">The <span class="serif-em">why</span> behind every major trade-off.</h2>
+            <p class="section-desc">
+              Clean software engineering is knowing what you intentionally refused to build. Expand any Architecture Decision Record below to compare the chosen design against rejected alternatives.
+            </p>
+          </div>
+        </div>
+
+        <div class="adr-list reveal" id="adr-list"></div>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         08 — CODEBASE ANATOMY & EVOLUTION TIMELINE
+         ================================================================ -->
+    <section class="section section-alt" id="anatomy">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="chapter-num serif">08</span>
+          <div class="section-head-body">
+            <span class="eyebrow">Scale &amp; Heritage</span>
+            <h2 class="section-title">98,445 lines shaped from <span class="serif-em">v3.0</span> to v7.1.0.</h2>
+            <p class="section-desc">
+              Exact handwritten line counts excluding vendored libraries and bytecode caches, paired with key milestones from <code>CHANGELOG.md</code>.
+            </p>
+          </div>
+        </div>
+
+        <div class="sloc-bar-wrap reveal">
+          <div class="sloc-bar" id="sloc-bar" aria-label="Proportional codebase size by directory"></div>
+          <div class="sloc-grid" id="sloc-grid"></div>
+        </div>
+
+        <div class="timeline-wrap reveal">
+          <div class="timeline-line" aria-hidden="true">
+            <div class="timeline-line-fill" id="timeline-line-fill"></div>
+          </div>
+          <ol class="evo-timeline" id="evo-timeline"></ol>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <svg viewBox="0 0 64 64" width="28" height="28" fill="none" aria-hidden="true">
+          <rect x="3" y="3" width="58" height="58" rx="16" fill="var(--bg-inset)" stroke="var(--border-strong)" stroke-width="1.8" />
+          <circle cx="32" cy="32" r="20" stroke="var(--accent)" stroke-width="1.8" stroke-opacity="0.5" stroke-dasharray="9 6" stroke-linecap="round" />
+          <path d="M32 15L47 46H40.2L32 28.4L23.8 46H17L32 15Z" fill="var(--text-primary)" />
+          <circle cx="32" cy="39.5" r="3.4" fill="var(--accent)" />
+        </svg>
+        <div>
+          <p class="footer-title">ARIA — Autonomous Responsive Intelligent Agent</p>
+          <p class="footer-meta">v7.1.0 · Offline-first Windows 11 showcase · Zero external CDNs · Zero blue palette</p>
+        </div>
+      </div>
+
+      <div class="footer-keys mono" aria-label="Keyboard shortcuts">
+        <span><kbd>Ctrl K</kbd> Palette</span>
+        <span><kbd>T</kbd> Theme</span>
+        <span><kbd>1</kbd>–<kbd>8</kbd> Sections</span>
+        <span><kbd>Esc</kbd> Close</span>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Command Palette Modal (Ctrl+K) -->
+  <div class="modal-backdrop" id="palette-backdrop" hidden>
+    <div class="palette-modal" role="dialog" aria-modal="true" aria-labelledby="palette-title">
+      <h2 id="palette-title" class="sr-only">Command Palette</h2>
+      <div class="palette-search-row">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="7" />
+          <path d="M20 20l-3.5-3.5" />
+        </svg>
+        <input type="text" id="palette-input" class="palette-input" placeholder="Jump to section, library, benchmark, or action..." autocomplete="off" spellcheck="false" />
+        <kbd>Esc</kbd>
+      </div>
+      <div class="palette-results" id="palette-results" role="listbox"></div>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
