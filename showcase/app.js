@@ -19,11 +19,12 @@ const MOTION_KEY = "aria-showcase-motion";
 
 const VIEWS = [
   { id: "overview", label: "00 / OVERVIEW" },
-  { id: "architecture", label: "01 / ARCHITECTURE" },
-  { id: "canvas", label: "02 / CANVAS LAB" },
-  { id: "stack", label: "03 / TECH STACK" },
-  { id: "telemetry", label: "04 / BENCH & SAFETY" },
-  { id: "rationale", label: "05 / WHY & CODE" },
+  { id: "why", label: "01 / WHY BUILT" },
+  { id: "architecture", label: "02 / ARCHITECTURE" },
+  { id: "canvas", label: "03 / CANVAS LAB" },
+  { id: "stack", label: "04 / TECH STACK" },
+  { id: "telemetry", label: "05 / BENCH & SAFETY" },
+  { id: "codebase", label: "06 / CODE & GIT" },
 ];
 
 function applyTheme(theme) {
@@ -232,7 +233,7 @@ function boot() {
     if (e.key === "Escape" && drawer && !drawer.hidden) { closeDrawer(); return; }
     if (tag === "input" || tag === "textarea" || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key.toLowerCase() === "t") toggleTheme();
-    else if (e.key >= "1" && e.key <= "6") navigateTo(VIEWS[Number(e.key) - 1].id);
+    else if (e.key >= "1" && e.key <= "7") navigateTo(VIEWS[Number(e.key) - 1].id);
     else if (e.key === "[") {
       const idx = VIEWS.findIndex((v) => v.id === currentView);
       navigateTo(VIEWS[(idx - 1 + VIEWS.length) % VIEWS.length].id);

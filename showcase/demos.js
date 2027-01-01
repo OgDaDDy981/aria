@@ -8,15 +8,18 @@ import {
   ADR_DECISIONS,
   ARCHITECTURE_LAYERS,
   BENCHMARK_DATA,
+  CHATBOT_VS_ARIA,
   COMPONENT_REGISTRY_LIST,
   EVOLUTION_TIMELINE,
   GITHUB_INFO,
+  HOW_TO_RUN_STEPS,
   PERFORMANCE_PROFILES,
   PIPELINE_SCENARIOS,
   REMOVED_BLOAT,
   REPO_MODULES,
   SECURITY_PRESETS,
   TECH_STACK,
+  WHY_BUILT_PILLARS,
   ghBlob,
   ghTree,
 } from "./data.js";
@@ -202,11 +205,26 @@ export function initResonanceCore() {
 
 /* ── 2. Overview Interactive Mini Bento Portals ───────────────────────────── */
 export function initOverviewMinis({ navigateTo }) {
-  // Mini topology SVG (clickable nodes jump directly to Architecture Studio!)
+  // Populate Why Built 3-pillar cards (both Overview and Why Built view!)
+  const pillarHtml = WHY_BUILT_PILLARS.map((p) => `
+    <article class="why-card tone-${escapeHtml(p.tone)} spot-card">
+      <span class="eyebrow">${escapeHtml(p.tag)}</span>
+      <p class="why-problem"><strong>Problem:</strong> ${escapeHtml(p.problem)}</p>
+      <h3>${escapeHtml(p.solution)}</h3>
+      <p class="why-detail">${escapeHtml(p.detail)}</p>
+      <div class="why-proof">✓ ${escapeHtml(p.proof)}</div>
+    </article>
+  `).join("");
+  const ovWhy = document.getElementById("overview-why-pillars");
+  if (ovWhy) ovWhy.innerHTML = pillarHtml;
+  const fullWhy = document.getElementById("why-pillars-full");
+  if (fullWhy) fullWhy.innerHTML = pillarHtml;
+
+  // Mini topology SVG (spacious 680x230, zero clipping)
   const miniArch = document.getElementById("mini-arch-svg");
   if (miniArch) {
-    const scaleX = 640 / 760;
-    const scaleY = 190 / 470;
+    const scaleX = 680 / 820;
+    const scaleY = 230 / 500;
     const byId = Object.fromEntries(ARCHITECTURE_LAYERS.map((l) => [l.id, l]));
     miniArch.innerHTML = "";
 
@@ -220,22 +238,22 @@ export function initOverviewMinis({ navigateTo }) {
         const y2 = dst.y * scaleY;
         const cx = (x1 + x2) / 2;
         const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${cx.toFixed(1)} ${y1.toFixed(1)}, ${cx.toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
-        miniArch.appendChild(svgEl("path", { d, fill: "none", stroke: "var(--border-strong)", "stroke-width": 1.3 }));
+        miniArch.appendChild(svgEl("path", { d, fill: "none", stroke: "var(--border-strong)", "stroke-width": 1.4 }));
         miniArch.appendChild(svgEl("path", { d, class: "ng-pulse" }));
       });
     });
 
+    const shortMap = { shell: "01 Shell", canvas: "02 Canvas", api: "03 API/SSE", intelligence: "04 Core", inference: "05 Ollama", tools: "06 Tools", safety: "07 Safety" };
     ARCHITECTURE_LAYERS.forEach((l) => {
       const gx = l.x * scaleX;
       const gy = l.y * scaleY;
       const g = svgEl("g", { class: "mini-node", role: "button", tabindex: "0", "aria-label": `Inspect ${l.name}` });
       g.appendChild(svgEl("rect", {
-        x: gx - 48, y: gy - 15, width: 96, height: 30, rx: 10,
-        fill: "var(--bg-elevated)", stroke: l.id === "intelligence" ? "var(--accent)" : "var(--border-strong)", "stroke-width": l.id === "intelligence" ? 1.8 : 1.2,
+        x: gx - 58, y: gy - 18, width: 116, height: 36, rx: 11,
+        fill: "var(--bg-elevated)", stroke: l.id === "intelligence" ? "var(--accent)" : "var(--border-strong)", "stroke-width": l.id === "intelligence" ? 2 : 1.3,
       }));
-      const txt = svgEl("text", { x: gx, y: gy + 3.5, "text-anchor": "middle", fill: "var(--text-primary)", "font-size": 9.5, "font-family": "var(--font-mono)", "font-weight": 600 });
-      const shortLabel = { shell: "01 Shell", canvas: "02 Canvas", api: "03 API/SSE", intelligence: "04 Core", inference: "05 Ollama", tools: "06 Tools", safety: "07 Safety" }[l.id] || l.shortName;
-      txt.textContent = shortLabel;
+      const txt = svgEl("text", { x: gx, y: gy + 4.5, "text-anchor": "middle", fill: "var(--text-primary)", "font-size": 11.5, "font-family": "var(--font-mono)", "font-weight": 600 });
+      txt.textContent = shortMap[l.id] || l.shortName;
       g.appendChild(txt);
       const go = () => navigateTo("architecture", { archMode: "graph", nodeId: l.id });
       g.addEventListener("click", go);
@@ -244,7 +262,7 @@ export function initOverviewMinis({ navigateTo }) {
     });
   }
 
-  // Mini live Safe-AST parabola preview inside Overview
+  // Mini live Safe-AST parabola preview inside Overview (clean clipping, zero flat tails)
   const miniSvg = document.getElementById("mini-math-svg");
   const miniSlider = document.getElementById("mini-a");
   const miniVal = document.getElementById("mini-a-val");
@@ -254,22 +272,26 @@ export function initOverviewMinis({ navigateTo }) {
       const a = Number(miniSlider.value);
       miniVal.textContent = a.toFixed(1);
       miniSvg.innerHTML = "";
-      const W = 380, H = 140, pad = 16;
-      miniSvg.appendChild(svgEl("line", { x1: pad, y1: H / 2, x2: W - pad, y2: H / 2, stroke: "var(--border-strong)", "stroke-width": 1 }));
-      miniSvg.appendChild(svgEl("line", { x1: W / 2, y1: pad, x2: W / 2, y2: H - pad, stroke: "var(--border-strong)", "stroke-width": 1 }));
+      const W = 380, H = 150, pad = 16;
+      const defs = svgEl("defs");
+      const clip = svgEl("clipPath", { id: "miniClip" });
+      clip.appendChild(svgEl("rect", { x: pad, y: pad, width: W - pad * 2, height: H - pad * 2 }));
+      defs.appendChild(clip);
+      miniSvg.appendChild(defs);
+      miniSvg.appendChild(svgEl("line", { x1: pad, y1: H / 2, x2: W - pad, y2: H / 2, stroke: "var(--border-strong)", "stroke-width": 1.2 }));
+      miniSvg.appendChild(svgEl("line", { x1: W / 2, y1: pad, x2: W / 2, y2: H - pad, stroke: "var(--border-strong)", "stroke-width": 1.2 }));
       let d = "";
-      let pen = false;
       for (let i = 0; i <= 140; i++) {
         const x = -4 + (8 * i) / 140;
         const y = expr.evaluate({ x, a });
         const px = pad + ((x + 4) / 8) * (W - pad * 2);
         const py = H / 2 - (y / 14) * (H / 2 - pad);
-        if (py < pad - 2 || py > H - pad + 2 || !Number.isFinite(py)) { pen = false; continue; }
-        d += pen ? ` L${px.toFixed(1)} ${py.toFixed(1)}` : `M${px.toFixed(1)} ${py.toFixed(1)}`;
-        pen = true;
+        d += i === 0 ? `M${px.toFixed(1)} ${py.toFixed(1)}` : ` L${px.toFixed(1)} ${py.toFixed(1)}`;
       }
-      miniSvg.appendChild(svgEl("path", { d, fill: "none", stroke: "var(--accent)", "stroke-width": 2.4, "stroke-linecap": "round" }));
-      miniSvg.appendChild(svgEl("circle", { cx: W / 2, cy: H / 2, r: 3.5, fill: "var(--brass)" }));
+      const cg = svgEl("g", { "clip-path": "url(#miniClip)" });
+      cg.appendChild(svgEl("path", { d, fill: "none", stroke: "var(--accent)", "stroke-width": 2.6, "stroke-linecap": "round" }));
+      miniSvg.appendChild(cg);
+      miniSvg.appendChild(svgEl("circle", { cx: W / 2, cy: H / 2, r: 4, fill: "var(--brass)" }));
     };
     miniSlider.addEventListener("input", drawMini);
     drawMini();
@@ -359,14 +381,14 @@ export function initArchitectureStudio({ navigateTo }) {
       const isAct = l.id === activeId;
       const connected = isConnected(focus, l.id);
       const g = svgEl("g", { class: `ng-node ${isAct ? "active" : ""} ${connected ? "" : "dim"}`, role: "button", tabindex: "0", "aria-label": `${l.name}` });
-      const w = 152, h = 62;
+      const w = 186, h = 74;
       g.appendChild(svgEl("rect", { x: l.x - w / 2, y: l.y - h / 2, width: w, height: h, rx: 14, class: "node-box" }));
-      g.appendChild(svgEl("circle", { cx: l.x - w / 2 + 16, cy: l.y - 10, r: 4, fill: l.accent, class: isAct ? "ng-node-pulse" : "" }));
-      const idx = svgEl("text", { x: l.x - w / 2 + 28, y: l.y - 6.5, fill: "var(--brass)", "font-family": "var(--font-mono)", "font-size": 10, "font-weight": 600 });
+      g.appendChild(svgEl("circle", { cx: l.x - w / 2 + 16, cy: l.y - 16, r: 4.5, fill: l.accent, class: isAct ? "ng-node-pulse" : "" }));
+      const idx = svgEl("text", { x: l.x - w / 2 + 28, y: l.y - 12, fill: "var(--brass)", "font-family": "var(--font-mono)", "font-size": 10.5, "font-weight": 700 });
       idx.textContent = `${l.index} · ${l.badge}`;
-      const name = svgEl("text", { x: l.x - w / 2 + 14, y: l.y + 11, fill: "var(--text-primary)", "font-family": "var(--font-display)", "font-size": 12.8, "font-weight": 700 });
+      const name = svgEl("text", { x: l.x - w / 2 + 14, y: l.y + 8, fill: "var(--text-primary)", "font-family": "var(--font-display)", "font-size": 14, "font-weight": 700 });
       name.textContent = l.shortName;
-      const stat = svgEl("text", { x: l.x - w / 2 + 14, y: l.y + 24, fill: "var(--text-muted)", "font-family": "var(--font-mono)", "font-size": 9.3 });
+      const stat = svgEl("text", { x: l.x - w / 2 + 14, y: l.y + 25, fill: "var(--text-muted)", "font-family": "var(--font-mono)", "font-size": 10.5 });
       stat.textContent = l.stat;
       g.append(idx, name, stat);
 
@@ -1264,6 +1286,17 @@ export function initTelemetryStudio() {
 
 /* ── 7. Why & Code: ADR Cards + SLOC Bar + Interactive Version Scrubber ──── */
 export function initRationaleStudio() {
+  const cmpEl = document.getElementById("compare-tbody");
+  if (cmpEl) {
+    cmpEl.innerHTML = CHATBOT_VS_ARIA.map((row) => `
+      <tr>
+        <td>${escapeHtml(row.aspect)}</td>
+        <td>${escapeHtml(row.normal)}</td>
+        <td>✓ ${escapeHtml(row.aria)}</td>
+      </tr>
+    `).join("");
+  }
+
   const adrEl = document.getElementById("adr-list");
   if (adrEl) {
     adrEl.innerHTML = ADR_DECISIONS.map((d) => `
@@ -1280,6 +1313,20 @@ export function initRationaleStudio() {
     `).join("");
   }
 
+  const howEl = document.getElementById("howto-list");
+  if (howEl) {
+    howEl.innerHTML = HOW_TO_RUN_STEPS.map((st) => `
+      <div class="howto-item">
+        <div class="howto-head"><span class="howto-num">STEP ${escapeHtml(st.step)}</span><h3>${escapeHtml(st.title)}</h3></div>
+        <div class="copy-cmd-box" style="margin-bottom:0">
+          <code class="mono">${escapeHtml(st.cmd)}</code>
+          <button type="button" class="copy-btn" data-copy="${escapeHtml(st.cmd)}">Copy</button>
+        </div>
+        <p class="howto-note">${escapeHtml(st.note)}</p>
+      </div>
+    `).join("");
+  }
+
   const barEl = document.getElementById("sloc-bar");
   const gridEl = document.getElementById("sloc-grid");
   if (barEl && gridEl) {
@@ -1288,6 +1335,7 @@ export function initRationaleStudio() {
     gridEl.innerHTML = REPO_MODULES.map((m) => `
       <a class="sloc-card" data-mod="${escapeHtml(m.id)}" href="${escapeHtml(m.ghPath.includes(".") ? ghBlob(m.ghPath) : ghTree(m.ghPath))}" target="_blank" rel="noopener noreferrer">
         <div class="sloc-head"><span><i class="sloc-swatch" style="background:${m.color}"></i>${escapeHtml(m.label)}</span><span class="sloc-count">${m.lines.toLocaleString()}</span></div>
+        <p class="sloc-role">${escapeHtml(m.role)}</p>
         <div class="sloc-meta">${m.files} files · ${((m.lines / total) * 100).toFixed(1)}% ↗</div>
       </a>
     `).join("");
@@ -1339,16 +1387,17 @@ export function initCommandPalette({ navigateTo, toggleTheme, toggleMotion }) {
   if (!backdrop || !input || !resultsEl) return;
 
   const actions = [
-    { title: "Overview — Spatial Bento Exhibition", group: "View", run: () => navigateTo("overview") },
-    { title: "Architecture — Interactive Node Graph", group: "View", run: () => navigateTo("architecture", { archMode: "graph" }) },
-    { title: "Architecture — 6-Stage Pipeline Trace", group: "View", run: () => navigateTo("architecture", { archMode: "pipeline" }) },
-    { title: "Canvas Lab — Live Fourier Epicycles", group: "Demo", run: () => navigateTo("canvas", { lab: "fourier" }) },
-    { title: "Canvas Lab — Safe-AST Function Explorer", group: "Demo", run: () => navigateTo("canvas", { lab: "function" }) },
-    { title: "Canvas Lab — 24-Block Schema Registry", group: "Demo", run: () => navigateTo("canvas", { lab: "registry" }) },
-    { title: "Tech Stack — Verified Libraries (20)", group: "View", run: () => navigateTo("stack") },
-    { title: "Benchmarks — RTX 3050 4B vs 9B", group: "View", run: () => navigateTo("telemetry", { telTab: "bench" }) },
-    { title: "Security — Zero-Trust Policy Sandbox", group: "Demo", run: () => navigateTo("telemetry", { telTab: "security" }) },
-    { title: "Why & Code — ADRs, SLOC & Releases", group: "View", run: () => navigateTo("rationale") },
+    { title: "00 · Overview & Story", group: "View", run: () => navigateTo("overview") },
+    { title: "01 · Why Built, Chatbot vs ARIA & ADRs", group: "View", run: () => navigateTo("why") },
+    { title: "02 · Architecture — Interactive Node Graph", group: "View", run: () => navigateTo("architecture", { archMode: "graph" }) },
+    { title: "02 · Architecture — 6-Stage Pipeline Trace", group: "View", run: () => navigateTo("architecture", { archMode: "pipeline" }) },
+    { title: "03 · Canvas Lab — Live Fourier Epicycles", group: "Demo", run: () => navigateTo("canvas", { lab: "fourier" }) },
+    { title: "03 · Canvas Lab — Safe-AST Function Explorer", group: "Demo", run: () => navigateTo("canvas", { lab: "function" }) },
+    { title: "03 · Canvas Lab — 24-Block Schema Registry", group: "Demo", run: () => navigateTo("canvas", { lab: "registry" }) },
+    { title: "04 · Tech Stack — Active 20 & Removed Bloat", group: "View", run: () => navigateTo("stack") },
+    { title: "05 · Benchmarks — RTX 3050 4B vs 9B", group: "View", run: () => navigateTo("telemetry", { telTab: "bench" }) },
+    { title: "05 · Security — Zero-Trust Policy Sandbox", group: "Demo", run: () => navigateTo("telemetry", { telTab: "security" }) },
+    { title: "06 · Codebase, Releases & 4-Step Setup", group: "View", run: () => navigateTo("codebase") },
     { title: "Open GitHub Repository (OgDaDDy981/aria)", group: "GitHub", run: () => window.open(GITHUB_INFO.url, "_blank", "noopener,noreferrer") },
     { title: "Toggle Theme (Obsidian / Ivory)", group: "Action", run: toggleTheme },
     { title: "Toggle Motion Intensity (Full / Calm)", group: "Action", run: toggleMotion },
