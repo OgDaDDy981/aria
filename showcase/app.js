@@ -58,7 +58,7 @@ function showToast(message) {
   showToast._t = setTimeout(() => { el.hidden = true; }, 1900);
 }
 
-/* Pointer-tracking warm copper spotlight sheen on cards */
+/* Pointer-tracking warm copper spotlight sheen on cards + magnetic CTA pull */
 function initSpotlightCards() {
   document.addEventListener("pointermove", (e) => {
     if (document.documentElement.dataset.motion === "reduced") return;
@@ -68,6 +68,19 @@ function initSpotlightCards() {
     card.style.setProperty("--mx", `${(e.clientX - r.left).toFixed(1)}px`);
     card.style.setProperty("--my", `${(e.clientY - r.top).toFixed(1)}px`);
   }, { passive: true });
+
+  document.querySelectorAll(".magnetic").forEach((btn) => {
+    btn.addEventListener("pointermove", (e) => {
+      if (document.documentElement.dataset.motion === "reduced") return;
+      const r = btn.getBoundingClientRect();
+      const dx = (e.clientX - (r.left + r.width / 2)) * 0.18;
+      const dy = (e.clientY - (r.top + r.height / 2)) * 0.22;
+      btn.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)`;
+    });
+    btn.addEventListener("pointerleave", () => {
+      btn.style.transform = "";
+    });
+  });
 }
 
 /* Copy-to-clipboard buttons */
@@ -147,6 +160,7 @@ function boot() {
     if ((opts.lab || opts.subtab) && apis.canvas) apis.canvas.setLabTab(opts.lab || opts.subtab);
     if (opts.stackCat && apis.stack) apis.stack.setCategory(opts.stackCat);
     if (opts.telTab && apis.telemetry) apis.telemetry.setTelTab(opts.telTab);
+    if (viewId === "telemetry" && apis.telemetry?.animateGauges) setTimeout(() => apis.telemetry.animateGauges(), 60);
     if (opts.adrId && apis.rationale) setTimeout(() => apis.rationale.focusAdr(opts.adrId), 60);
 
     window.scrollTo({ top: 0, behavior: "instant" });

@@ -126,6 +126,7 @@ export function initResonanceCore() {
   const tabsWrap = instrument?.querySelector(".core-state-tabs");
   let speed = CORE_STATES.online.speed;
 
+  const sonar = document.getElementById("sonar-ring");
   tabsWrap?.addEventListener("click", (e) => {
     const btn = e.target.closest(".seg-btn");
     if (!btn) return;
@@ -139,6 +140,11 @@ export function initResonanceCore() {
     statusEl.textContent = info.status;
     captionEl.innerHTML = info.caption;
     speed = info.speed;
+    if (sonar) {
+      sonar.classList.remove("ping");
+      void sonar.offsetWidth;
+      sonar.classList.add("ping");
+    }
     syncSegThumb(tabsWrap);
   });
   requestAnimationFrame(() => syncSegThumb(tabsWrap));
@@ -205,14 +211,27 @@ export function initResonanceCore() {
 
 /* ── 2. Overview Interactive Mini Bento Portals ───────────────────────────── */
 export function initOverviewMinis({ navigateTo }) {
-  // Populate Why Built 3-pillar cards (both Overview and Why Built view!)
-  const pillarHtml = WHY_BUILT_PILLARS.map((p) => `
-    <article class="why-card tone-${escapeHtml(p.tone)} spot-card">
-      <span class="eyebrow">${escapeHtml(p.tag)}</span>
-      <p class="why-problem"><strong>Problem:</strong> ${escapeHtml(p.problem)}</p>
+  // Seamless dual-track kinetic tech marquee
+  const mqTrack = document.getElementById("marquee-track");
+  if (mqTrack) {
+    const labels = [
+      "Ollama qwen3.5:4b", "Edge WebView2", "Flask 3.1.3 Loopback", "Playwright 1.63",
+      "SQLite WAL + FTS5", "Windows DPAPI", "Safe-AST (Zero eval)", "Vendored KaTeX",
+      "python-docx / xlsx / pptx", "ReportLab + pypdf", "faster-whisper INT8", "Piper TTS",
+      "ddgs + trafilatura", "ISO/IEC 18004 QR Auth", "Isolated Virtual Cursor",
+    ];
+    const items = labels.map((l) => `<span class="mq-item"><i class="mq-dot"></i>${escapeHtml(l)}</span>`).join("");
+    mqTrack.innerHTML = items + items;
+  }
+
+  // Quiet-luxury editorial 3-column thesis (no loud red boxes)
+  const pillarHtml = WHY_BUILT_PILLARS.map((p, idx) => `
+    <article class="why-card">
+      <span class="why-num">0${idx + 1}</span>
+      <p class="why-problem"><strong>Problem</strong>${escapeHtml(p.problem)}</p>
       <h3>${escapeHtml(p.solution)}</h3>
       <p class="why-detail">${escapeHtml(p.detail)}</p>
-      <div class="why-proof">✓ ${escapeHtml(p.proof)}</div>
+      <div class="why-proof">${escapeHtml(p.proof)}</div>
     </article>
   `).join("");
   const ovWhy = document.getElementById("overview-why-pillars");
@@ -359,7 +378,7 @@ export function initArchitectureStudio({ navigateTo }) {
     const ring = svgEl("ellipse", { cx: 405, cy: 235, rx: 280, ry: 170, fill: "none", stroke: "var(--border)", "stroke-dasharray": "4 8" });
     graphSvg.appendChild(ring);
 
-    // Curved cubic Bezier edges
+    // Curved cubic Bezier edges + live SVG animateMotion signal orbs
     ARCHITECTURE_LAYERS.forEach((src) => {
       src.edges.forEach((tid) => {
         const dst = byId[tid];
@@ -371,8 +390,19 @@ export function initArchitectureStudio({ navigateTo }) {
         const cy2 = dst.y;
         const d = `M ${src.x} ${src.y} C ${cx1.toFixed(1)} ${cy1.toFixed(1)}, ${cx2.toFixed(1)} ${cy2.toFixed(1)}, ${dst.x} ${dst.y}`;
         const hot = src.id === focus || dst.id === focus;
-        graphSvg.appendChild(svgEl("path", { d, class: `ng-edge ${hot ? "active" : "dim"}` }));
-        if (hot) graphSvg.appendChild(svgEl("path", { d, class: "ng-pulse" }));
+        const pathId = `ng-path-${src.id}-${tid}`;
+        graphSvg.appendChild(svgEl("path", { id: pathId, d, class: `ng-edge ${hot ? "active" : "dim"}` }));
+        if (hot) {
+          graphSvg.appendChild(svgEl("path", { d, class: "ng-pulse" }));
+          if (document.documentElement.dataset.motion !== "reduced") {
+            const orb = svgEl("circle", { r: 3.6, fill: "var(--accent)" });
+            const anim = svgEl("animateMotion", { dur: "2.4s", repeatCount: "indefinite", rotate: "auto" });
+            const mpath = svgEl("mpath", { href: `#${pathId}` });
+            anim.appendChild(mpath);
+            orb.appendChild(anim);
+            graphSvg.appendChild(orb);
+          }
+        }
       });
     });
 
@@ -1188,18 +1218,18 @@ export function initTelemetryStudio() {
     if (b) setTelTab(b.dataset.telTab);
   });
 
-  // Radial SVG Offload Gauges
+  // Radial SVG Offload Gauges with smooth sweep-in animation
   const radEl = document.getElementById("radial-gauges");
   const [m4, m9] = BENCHMARK_DATA.models;
+  const r = 29, c = 2 * Math.PI * r;
   if (radEl) {
-    const r = 29, c = 2 * Math.PI * r;
     radEl.innerHTML = [m4, m9].map((m) => `
       <div class="radial-card">
         <svg class="radial-svg" viewBox="0 0 76 76" aria-hidden="true">
-          <circle cx="38" cy="38" r="${r}" fill="none" stroke="var(--bg-surface)" stroke-width="7" />
-          <circle cx="38" cy="38" r="${r}" fill="none" stroke="${m.color}" stroke-width="7" stroke-linecap="round"
-            stroke-dasharray="${((m.gpuOffloadPct / 100) * c).toFixed(2)} ${c.toFixed(2)}" transform="rotate(-90 38 38)" />
-          <text x="38" y="42" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="12" font-weight="700">${m.gpuOffloadPct.toFixed(0)}%</text>
+          <circle cx="38" cy="38" r="${r}" fill="none" stroke="var(--bg-surface)" stroke-width="6" />
+          <circle class="radial-progress" data-target="${((1 - m.gpuOffloadPct / 100) * c).toFixed(2)}" cx="38" cy="38" r="${r}" fill="none" stroke="${m.color}" stroke-width="6" stroke-linecap="round"
+            stroke-dasharray="${c.toFixed(2)}" stroke-dashoffset="${((1 - m.gpuOffloadPct / 100) * c).toFixed(2)}" transform="rotate(-90 38 38)" />
+          <text x="38" y="42" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11.5" font-weight="600">${m.gpuOffloadPct.toFixed(0)}%</text>
         </svg>
         <div class="radial-meta">
           <strong>${escapeHtml(m.name)}</strong>
@@ -1209,6 +1239,18 @@ export function initTelemetryStudio() {
       </div>
     `).join("");
   }
+
+  const animateGauges = () => {
+    if (!radEl || document.documentElement.dataset.motion === "reduced") return;
+    radEl.querySelectorAll(".radial-progress").forEach((el) => {
+      const target = el.dataset.target;
+      el.style.transition = "none";
+      el.style.strokeDashoffset = c.toFixed(2);
+      void el.getBoundingClientRect();
+      el.style.transition = "";
+      el.style.strokeDashoffset = target;
+    });
+  };
 
   const barsEl = document.getElementById("bench-bars");
   const tbodyEl = document.getElementById("bench-tbody");
@@ -1281,7 +1323,7 @@ export function initTelemetryStudio() {
     run();
   }
 
-  return { setTelTab };
+  return { setTelTab, animateGauges };
 }
 
 /* ── 7. Why & Code: ADR Cards + SLOC Bar + Interactive Version Scrubber ──── */

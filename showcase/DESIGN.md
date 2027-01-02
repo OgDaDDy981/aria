@@ -1,22 +1,23 @@
-# ARIA Showcase v3 — Design System Spec (Catchy Editorial Instrument)
+# ARIA Showcase v4 — Quiet Luxury Editorial Design System
 
-## 1. Visual Theme & Zero-Blue Mandate
-Warm, bold, high-contrast **Carbon, Brushed Brass & Burnished Copper** dark canvas with a crisp **Alabaster Ivory** light theme toggle.
-- **Strict Zero-Blue Mandate:** Zero blue, navy, cobalt, indigo, cyan, teal, sky, azure, steel-blue, or cool blue-slate hues anywhere in CSS, SVG, canvas, favicons, or highlights.
+## 1. Aesthetic Direction: Warm Architectural Instrument
+Inspired by Aesop, Stripe Press, Linear, and Teenage Engineering.
+- **90% calm warm monochrome** (obsidian espresso / alabaster ivory) + **1 disciplined signature accent** (burnished copper-bronze `#D9824B`) + subtle brushed champagne gold metadata (`#C4A773`).
+- **Zero Rainbow Highlighter Clutter:** Headlines remain pure alabaster ink with at most ONE italic `Instrument Serif` copper word. Semantic sage/ochre/crimson tones appear strictly inside status verdicts, charts, and comparisons — never sprayed across prose.
+- **Strict Zero-Blue Mandate:** Zero blue, navy, cobalt, indigo, cyan, teal, sky, azure, steel-blue, or cool blue-slate hues anywhere.
 
-## 2. Catchy Typography & Readability Floor
-- **Display & UI Headings:** `Sora` (fallback `'Segoe UI Variable Display', 'Segoe UI', system-ui, sans-serif`) — bold, wide, geometric, modern personality (replaces narrow `Bahnschrift`).
-- **Editorial Italic Accents:** `Fraunces` (fallback `'Sitka Display', serif`) — warm optical serif italics for signature contrast words.
-- **Body Prose:** `Plus Jakarta Sans` (fallback `'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif`) — crisp, open `16px` base size with `1.65` leading.
-- **Mono & Specs:** `JetBrains Mono` (fallback `'Cascadia Code', 'Consolas', monospace`) — `12.5px` minimum floor (no tiny `9.5px–11px` labels!).
+## 2. Upmarket Typography Pairing
+- **Editorial Display (`--font-serif`):** `Instrument Serif` (normal & italic, fallback `'Sitka Display', serif`) — tall, sharp, couture display contrast for hero headlines and oversized index numerals.
+- **Swiss Architectural Sans (`--font-sans`):** `Geist` (weights 400–700, fallback `'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif`) — ultra-clean modern grotesque with crisp negative tracking (`-0.02em`) and zero chunky blob feel.
+- **Technical Monospace (`--font-mono`):** `Geist Mono` (fallback `'Cascadia Code', 'Consolas', monospace`) — precision telemetry, code, routes, and versions with `tabular-nums`.
 
-## 3. Strategic Font Highlight Palette (Warm, Accessible, Zero Blue)
-- **Copper (`--accent`):** `#F08248` (dark) / `#B84514` (light) — headline breakthroughs, core innovations, primary metrics.
-- **Champagne Brass (`--brass`):** `#E2BA68` (dark) / `#876015` (light) — stack technologies, contracts, module labels.
-- **Botanical Sage (`--success`):** `#91BD78` (dark) / `#346227` (light) — verified proofs, savings, offline privacy guarantees.
-- **Harvest Ochre (`--warning`):** `#EDB84D` (dark) / `#8A5B06` (light) — hardware boundaries, HITL approval, trade-offs.
-- **Rose Crimson (`--danger`):** `#E47171` (dark) / `#A82828` (light) — cloud pitfalls, rejected bloat, blocked threats.
-
-## 4. Zero-Overlap Layout Contract
-- Zero `position: fixed` floating bottom bars covering text — navigation dock lives in clean normal document flow at the bottom of the canvas.
-- Strict `min-width: 0` on all grid/flex children, `overflow-wrap: anywhere` on paths/commands, generous SVG viewBox node boxes verified via Playwright `getBBox()` and DOM overlap detection.
+## 3. Kinetic Animation Choreography (60 FPS GPU-Only)
+1. Masked hero headline line reveal + copper hairline draw (`scaleX`).
+2. Ambient warm atmospheric aurora drift behind the hero (zero blue).
+3. Cursor-reactive 1px copper rim-border spotlight (`mask-composite: exclude`).
+4. Seamless dual-track kinetic tech marquee (pauses gently on hover).
+5. Harmonic expanding sonar rings on Resonance Core state transitions.
+6. Animated glowing signal orbs riding cubic Bezier curves via SVG `<animateMotion>`.
+7. Sweeping radial GPU offload gauges (`stroke-dashoffset` ease-out on view entry).
+8. Magnetic tactile pull on primary CTAs + staggered waterfall card entrances on view switch.
+9. Smooth View Transitions API + full `prefers-reduced-motion` / `Motion` toggle support.
