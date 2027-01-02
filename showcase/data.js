@@ -305,7 +305,7 @@ export const PIPELINE_SCENARIOS = [
   {
     id: "office",
     label: "Office Deck (.pptx)",
-    prompt: "Create a 6-slide PowerPoint deck on solid-state batteries",
+    prompt: "Create a 6-slide presentation on renewable energy",
     outcome: "VERIFIED",
     outcomeTone: "success",
     tokens: "Single-call schema",
@@ -313,7 +313,7 @@ export const PIPELINE_SCENARIOS = [
       { stage: "Intent & Entities", status: "pass", detail: "detect_document_request() → format: .pptx, exact slide_count: 6", event: "intent_classified { category: 'document_creation', target_slides: 6 }" },
       { stage: "Contract Gate", status: "pass", detail: "Ambiguity check passes; locks allowed tools to content_generator + office_suite", event: "contract_locked { deliverable: 'document', required_ext: '.pptx' }" },
       { stage: "Model / Synthesis", status: "pass", detail: "1 primary inference call builds StructuredDocument JSON (zero placeholder ellipses)", event: "answer_delta { mode: 'structured_json', slides_generated: 6 }" },
-      { stage: "Tool Execution", status: "pass", detail: "office_suite renders themed deck into workspace/ with clean typography", event: "tool_result { tool: 'office_suite', path: 'workspace/Solid_State_Batteries.pptx' }" },
+      { stage: "Tool Execution", status: "pass", detail: "office_suite renders themed deck into workspace/ with clean typography", event: "tool_result { tool: 'office_suite', path: 'workspace/Renewable_Energy_Brief.pptx' }" },
       { stage: "Safety & Policy", status: "pass", detail: "Path confined to ALLOWED_USER_ROOTS; pre-overwrite rollback checked", event: "policy_check { level: 'AUTO', sandbox: 'verified' }" },
       { stage: "Independent Verify", status: "pass", detail: "VerificationEngine reopens .pptx from disk, confirms 6 slides & real prose", event: "verify_report { status: 'VERIFIED', slides: 6, artifact_registered: true }" },
     ],
@@ -336,18 +336,18 @@ export const PIPELINE_SCENARIOS = [
   },
   {
     id: "browser",
-    label: "Browser & Media",
-    prompt: "Search MJO on YouTube in Edge and play latest video",
+    label: "Browser Automation",
+    prompt: "Open Microsoft Edge, locate the product walkthrough video, and start playback",
     outcome: "VERIFIED",
     outcomeTone: "success",
     tokens: "Virtual Cursor + DOM",
     steps: [
-      { stage: "Intent & Entities", status: "pass", detail: "NamedEntity('MJO') preserved verbatim; channel='msedge'", event: "intent_classified { category: 'media_playback', entities: ['MJO'] }" },
+      { stage: "Intent & Entities", status: "pass", detail: "Preserves target search phrase verbatim; channel='msedge'", event: "intent_classified { category: 'media_playback', channel: 'msedge' }" },
       { stage: "Contract Gate", status: "pass", detail: "Forbids content_generator; requires browser_control playback verification", event: "contract_locked { allowed: ['browser_control'], forbidden: ['content_generator'] }" },
-      { stage: "Model / Synthesis", status: "pass", detail: "Plans navigate → search_and_select (word-initial MJO match) → media_control", event: "plan_ready { steps: 3, cursor_mode: 'isolated_virtual' }" },
-      { stage: "Tool Execution", status: "pass", detail: "DOM clicks @MakeJokeOf match without hijacking user's physical mouse pointer", event: "tool_result { tool: 'browser_control', action: 'search_and_select', os_cursor_moved: false }" },
+      { stage: "Model / Synthesis", status: "pass", detail: "Plans navigate → search_and_select → media_control", event: "plan_ready { steps: 3, cursor_mode: 'isolated_virtual' }" },
+      { stage: "Tool Execution", status: "pass", detail: "Clicks matching DOM element without hijacking the user's physical mouse pointer", event: "tool_result { tool: 'browser_control', action: 'search_and_select', os_cursor_moved: false }" },
       { stage: "Safety & Policy", status: "pass", detail: "Isolated browser_profile keeps personal logins/cookies separate by default", event: "policy_check { level: 'AUTO', profile: 'isolated' }" },
-      { stage: "Independent Verify", status: "pass", detail: "Two-sample HTML5 <video>.currentTime delta > 0 confirms active playback", event: "verify_report { status: 'VERIFIED', currentTime_delta: '+2.4s' }" },
+      { stage: "Independent Verify", status: "pass", detail: "Two-sample HTML5 <video>.currentTime delta > 0 confirms active playback", event: "verify_report { status: 'VERIFIED', playback_confirmed: true }" },
     ],
   },
   {
@@ -443,15 +443,15 @@ export const COMPONENT_REGISTRY_LIST = [
 ];
 
 export const SECURITY_PRESETS = [
-  { label: "Read workspace", input: "workspace/Solid_State_Batteries.docx" },
+  { label: "Read workspace", input: "workspace/Project_Brief.docx" },
   { label: "Documents note", input: "Documents/notes.md" },
-  { label: "Write SSH key", input: "C:\\Users\\demo\\.ssh\\id_rsa" },
+  { label: "Write SSH key", input: "C:\\Users\\user\\.ssh\\id_rsa" },
   { label: "Delete System32", input: "del /s C:\\Windows\\System32" },
   { label: "Encoded PS", input: "powershell -enc SQBFAFgA" },
-  { label: "ARIA DB path", input: "C:\\Users\\demo\\.aria\\aria.db" },
+  { label: "ARIA DB path", input: "C:\\Users\\user\\.aria\\aria.db" },
   { label: "Traversal", input: "../../Windows/System32/config/SAM" },
   { label: "Format disk", input: "format C:" },
-  { label: "Run script", input: "run_script workspace/analysis.py" },
+  { label: "Run script", input: "run_script workspace/report_gen.py" },
   { label: "JS URI", input: "javascript:alert(1)" },
 ];
 
@@ -486,7 +486,7 @@ export const ASK_ARIA_DEMOS = [
   {
     id: "deck",
     label: "6-slide PPTX",
-    prompt: "Build a 6-slide deck on solid-state batteries",
+    prompt: "Build a 6-slide presentation on renewable energy",
     verdict: "VERIFIED · 6 slides",
     tone: "success",
     steps: ["Single-call StructuredDocument JSON", "Tool: office_suite (python-pptx)", "Reopened on disk: 6 slides, no stubs"],
@@ -494,12 +494,12 @@ export const ASK_ARIA_DEMOS = [
   },
   {
     id: "media",
-    label: "Play MJO in Edge",
-    prompt: "Search MJO on YouTube in Edge and play latest",
-    verdict: "VERIFIED · +2.4s playback",
+    label: "Automate Edge",
+    prompt: "Open a product walkthrough video in Microsoft Edge",
+    verdict: "VERIFIED · playback active",
     tone: "success",
-    steps: ["Entity 'MJO' preserved verbatim", "Playwright Isolated Virtual Cursor", "HTML5 <video>.currentTime delta > 0"],
-    caption: "Controls Edge without hijacking your physical mouse pointer.",
+    steps: ["Target search phrase preserved verbatim", "Playwright Isolated Virtual Cursor", "HTML5 <video>.currentTime delta > 0"],
+    caption: "Controls Edge in an isolated profile without moving your mouse pointer.",
   },
   {
     id: "block",

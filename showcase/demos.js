@@ -237,11 +237,11 @@ function pillarDiagramSvg(kind) {
     </svg>`;
   }
   return `<svg viewBox="0 0 260 72" fill="none" aria-hidden="true">
-    <text x="16" y="23" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="9">RTX 3050 · 6,144 MB VRAM</text>
+    <text x="16" y="23" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="9.5">RTX 3050 · 6,144 MB VRAM</text>
     <rect x="16" y="30" width="228" height="16" rx="8" fill="var(--bg-elevated)" stroke="var(--border-strong)"/>
     <rect x="18" y="32" width="108" height="12" rx="6" fill="var(--accent)"/>
-    <text x="16" y="61" fill="var(--accent)" font-family="var(--font-mono)" font-size="8.5" font-weight="600">2,934 MB · 100% GPU</text>
-    <text x="244" y="61" text-anchor="end" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="8.5">2,323 MB free</text>
+    <text x="16" y="62" fill="var(--accent)" font-family="var(--font-mono)" font-size="9.2" font-weight="600">2,934 MB · 100% GPU</text>
+    <text x="244" y="62" text-anchor="end" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="9.2">2,323 MB free</text>
   </svg>`;
 }
 
@@ -261,15 +261,15 @@ function askVisualHtml(demo) {
     return `<div class="mini-deck">${["01", "02", "03", "04", "05", "06"].map((n) => `<div class="mini-slide"><span>${n}</span><i></i></div>`).join("")}</div>`;
   }
   if (demo.id === "media") {
-    return `<svg class="ask-visual-svg" viewBox="0 0 280 120" fill="none" aria-hidden="true">
-      <rect x="20" y="16" width="240" height="88" rx="10" fill="var(--bg-elevated)" stroke="var(--border-strong)"/>
-      <circle cx="34" cy="28" r="3" fill="var(--text-muted)"/>
-      <circle cx="44" cy="28" r="3" fill="var(--text-muted)"/>
-      <rect x="58" y="24" width="120" height="8" rx="4" fill="var(--bg-inset)"/>
-      <rect x="34" y="44" width="136" height="46" rx="7" fill="var(--bg-inset)" stroke="var(--accent)"/>
-      <polygon points="94,58 94,76 112,67" fill="var(--accent)"/>
-      <text x="182" y="62" fill="var(--brass)" font-family="var(--font-mono)" font-size="9">MJO MATCH</text>
-      <text x="182" y="77" fill="var(--success)" font-family="var(--font-mono)" font-size="9">t +2.4s ✓</text>
+    return `<svg class="ask-visual-svg" viewBox="0 0 280 124" fill="none" aria-hidden="true">
+      <rect x="14" y="16" width="252" height="92" rx="10" fill="var(--bg-elevated)" stroke="var(--border-strong)"/>
+      <circle cx="29" cy="29" r="3" fill="var(--text-muted)"/>
+      <circle cx="39" cy="29" r="3" fill="var(--text-muted)"/>
+      <rect x="52" y="24" width="126" height="10" rx="5" fill="var(--bg-inset)"/>
+      <rect x="28" y="46" width="132" height="48" rx="7" fill="var(--bg-inset)" stroke="var(--accent)"/>
+      <polygon points="86,61 86,79 104,70" fill="var(--accent)"/>
+      <text x="172" y="65" fill="var(--brass)" font-family="var(--font-mono)" font-size="9.2" font-weight="600">VIRTUAL CURSOR</text>
+      <text x="172" y="82" fill="var(--success)" font-family="var(--font-mono)" font-size="9.2" font-weight="600">t &gt; 0 s ✓</text>
     </svg>`;
   }
   return `<div class="block-shield">
@@ -1255,9 +1255,9 @@ export function initTechStackStudio({ navigateTo }) {
         <span class="mono" style="color:var(--accent);font-size:12px">${escapeHtml(item.version)}</span>
         <p class="insp-summary" style="margin-top:10px">${escapeHtml(item.role)}</p>
         <div class="insp-block"><p class="insp-label">Source File</p><code>${escapeHtml(item.usedIn)}</code></div>
-        <div class="insp-block"><p class="insp-label">How It Is Used</p><p style="margin:0;font-size:13px;color:var(--text-secondary)">${escapeHtml(item.how)}</p></div>
+        <div class="insp-block"><p class="insp-label">How It Is Used</p><p style="margin:0;font-size:14px;line-height:1.62;color:var(--text-secondary)">${escapeHtml(item.how)}</p></div>
         <div class="insp-block"><p class="insp-label">Why Chosen</p><p class="insp-why">${escapeHtml(item.why)}</p></div>
-        <div class="insp-block"><p class="insp-label">Avoided Alternative</p><p style="margin:0;font-size:12.5px;color:var(--text-muted)">${escapeHtml(item.alt)}</p></div>
+        <div class="insp-block"><p class="insp-label">Avoided Alternative</p><p style="margin:0;font-size:13.5px;color:var(--text-muted)">${escapeHtml(item.alt)}</p></div>
         <div class="insp-actions">
           <a href="${escapeHtml(ghBlob(item.ghPath))}" target="_blank" rel="noopener noreferrer" class="btn-secondary btn-sm">View Source ↗</a>
           ${item.jump ? `<button type="button" class="btn-primary btn-sm" id="stack-jump-btn">${escapeHtml(item.jump.label)} ↗</button>` : ""}
