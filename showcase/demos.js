@@ -7,6 +7,7 @@
 import {
   ADR_DECISIONS,
   ARCHITECTURE_LAYERS,
+  ASK_ARIA_DEMOS,
   BENCHMARK_DATA,
   CHATBOT_VS_ARIA,
   COMPONENT_REGISTRY_LIST,
@@ -96,7 +97,7 @@ function evaluatePolicy(rawInput) {
 
 /* ── 1. Resonance Core & Warm Orbital Particles ───────────────────────────── */
 const CORE_STATES = {
-  online: { status: "GPU RESIDENT · 4B", caption: "Single-model VRAM lock holding <code>qwen3.5:4b</code> resident at 37.76 tok/s on 6 GB RTX 3050.", speed: 0.36 },
+  online: { status: "GPU RESIDENT · 4B", caption: "Single-model VRAM lock keeping <code>qwen3.5:4b</code> resident at 37.76 tok/s.", speed: 0.36 },
   routing: { status: "INTENT ROUTER · 0 TOK", caption: "Hybrid router classifies <code>IntentCategory</code>, locks entities, and resolves fast-paths.", speed: 0.92 },
   running: { status: "TOOL EXECUTING", caption: "Constrained ReAct loop invoking sandboxed Office, Playwright, Win32, or visualizer tools.", speed: 1.6 },
   approval: { status: "HITL GATE · PAUSED", caption: "Suspended on <code>threading.Event</code> awaiting explicit user confirmation.", speed: 0.16 },
@@ -210,7 +211,112 @@ export function initResonanceCore() {
 }
 
 /* ── 2. Overview Interactive Mini Bento Portals ───────────────────────────── */
+function pillarDiagramSvg(kind) {
+  if (kind === "chip") {
+    return `<svg viewBox="0 0 260 72" fill="none" aria-hidden="true">
+      <rect x="18" y="20" width="52" height="32" rx="7" stroke="var(--text-muted)" stroke-dasharray="3 3"/>
+      <text x="44" y="40" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9">CLOUD</text>
+      <line x1="78" y1="36" x2="108" y2="36" stroke="var(--danger)" stroke-width="1.5"/>
+      <path d="M90 30l6 12M96 30l-6 12" stroke="var(--danger)" stroke-width="1.8" stroke-linecap="round"/>
+      <rect x="116" y="13" width="124" height="46" rx="10" fill="var(--bg-elevated)" stroke="var(--accent)" stroke-width="1.6"/>
+      <circle cx="138" cy="36" r="6" fill="var(--success)"/>
+      <text x="152" y="33" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="9.5" font-weight="600">LOCAL PC</text>
+      <text x="152" y="46" fill="var(--brass)" font-family="var(--font-mono)" font-size="8">127.0.0.1:11434</text>
+    </svg>`;
+  }
+  if (kind === "verify") {
+    return `<svg viewBox="0 0 260 72" fill="none" aria-hidden="true">
+      <rect x="12" y="19" width="64" height="34" rx="8" fill="var(--bg-elevated)" stroke="var(--border-strong)"/>
+      <text x="44" y="39" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="9">WRITE</text>
+      <path d="M80 36h18m-5-4l5 4-5 4" stroke="var(--brass)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="102" y="19" width="64" height="34" rx="8" fill="var(--bg-elevated)" stroke="var(--brass)"/>
+      <text x="134" y="39" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="9">REOPEN</text>
+      <path d="M170 36h18m-5-4l5 4-5 4" stroke="var(--accent)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="192" y="19" width="56" height="34" rx="8" fill="var(--success-soft)" stroke="var(--success)"/>
+      <path d="M212 36l6 6 11-12" stroke="var(--success)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>`;
+  }
+  return `<svg viewBox="0 0 260 72" fill="none" aria-hidden="true">
+    <text x="16" y="23" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="9">RTX 3050 · 6,144 MB VRAM</text>
+    <rect x="16" y="30" width="228" height="16" rx="8" fill="var(--bg-elevated)" stroke="var(--border-strong)"/>
+    <rect x="18" y="32" width="108" height="12" rx="6" fill="var(--accent)"/>
+    <text x="16" y="61" fill="var(--accent)" font-family="var(--font-mono)" font-size="8.5" font-weight="600">2,934 MB · 100% GPU</text>
+    <text x="244" y="61" text-anchor="end" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="8.5">2,323 MB free</text>
+  </svg>`;
+}
+
+function askVisualHtml(demo) {
+  if (demo.id === "parabola") {
+    return `<svg class="ask-visual-svg" viewBox="0 0 280 124" fill="none" aria-hidden="true">
+      <rect x="6" y="10" width="94" height="20" rx="10" fill="var(--success-soft)" stroke="var(--success)" stroke-opacity="0.45"/>
+      <text x="53" y="23" text-anchor="middle" fill="var(--success)" font-family="var(--font-mono)" font-size="8.5" font-weight="600">render_ack: ok</text>
+      <line x1="108" y1="90" x2="264" y2="90" stroke="var(--border-strong)"/>
+      <line x1="186" y1="14" x2="186" y2="96" stroke="var(--border-strong)"/>
+      <path d="M126 18 Q186 162 246 18" stroke="var(--accent)" stroke-width="2.6" stroke-linecap="round"/>
+      <circle cx="186" cy="90" r="4.5" fill="var(--brass)"/>
+      <text x="186" y="113" text-anchor="middle" fill="var(--brass)" font-family="var(--font-mono)" font-size="9">vertex (0, 0)</text>
+    </svg>`;
+  }
+  if (demo.id === "deck") {
+    return `<div class="mini-deck">${["01", "02", "03", "04", "05", "06"].map((n) => `<div class="mini-slide"><span>${n}</span><i></i></div>`).join("")}</div>`;
+  }
+  if (demo.id === "media") {
+    return `<svg class="ask-visual-svg" viewBox="0 0 280 120" fill="none" aria-hidden="true">
+      <rect x="20" y="16" width="240" height="88" rx="10" fill="var(--bg-elevated)" stroke="var(--border-strong)"/>
+      <circle cx="34" cy="28" r="3" fill="var(--text-muted)"/>
+      <circle cx="44" cy="28" r="3" fill="var(--text-muted)"/>
+      <rect x="58" y="24" width="120" height="8" rx="4" fill="var(--bg-inset)"/>
+      <rect x="34" y="44" width="136" height="46" rx="7" fill="var(--bg-inset)" stroke="var(--accent)"/>
+      <polygon points="94,58 94,76 112,67" fill="var(--accent)"/>
+      <text x="182" y="62" fill="var(--brass)" font-family="var(--font-mono)" font-size="9">MJO MATCH</text>
+      <text x="182" y="77" fill="var(--success)" font-family="var(--font-mono)" font-size="9">t +2.4s ✓</text>
+    </svg>`;
+  }
+  return `<div class="block-shield">
+    <svg viewBox="0 0 40 40" width="38" height="38" fill="none" aria-hidden="true">
+      <path d="M20 4L6 10v10c0 9.4 6 15.6 14 18 8-2.4 14-8.6 14-18V10L20 4Z" fill="var(--danger-soft)" stroke="var(--danger)" stroke-width="1.8"/>
+      <path d="M14 14l12 12M26 14L14 26" stroke="var(--danger)" stroke-width="2" stroke-linecap="round"/>
+    </svg>
+    <strong>POLICY BLOCKED</strong>
+    <span>0 tools executed · audit logged</span>
+  </div>`;
+}
+
 export function initOverviewMinis({ navigateTo }) {
+  // Interactive "Ask ARIA" Simulated Command Preview
+  const askChips = document.getElementById("ask-chips");
+  const askStage = document.getElementById("ask-stage");
+  if (askChips && askStage) {
+    let activeDemo = ASK_ARIA_DEMOS[0];
+    const renderAsk = () => {
+      askChips.innerHTML = ASK_ARIA_DEMOS.map((d) => `
+        <button type="button" role="tab" aria-selected="${d.id === activeDemo.id}" class="ask-chip ${d.id === activeDemo.id ? "active" : ""}" data-demo="${escapeHtml(d.id)}">
+          <span>${escapeHtml(d.label)}</span>
+        </button>
+      `).join("");
+      askStage.innerHTML = `
+        <div class="ask-left">
+          <div class="ask-prompt-line">
+            <span class="outcome-badge mono tone-${escapeHtml(activeDemo.tone)}">${escapeHtml(activeDemo.verdict)}</span>
+          </div>
+          <p class="ask-prompt-text">“${escapeHtml(activeDemo.prompt)}”</p>
+          <ul class="ask-steps">
+            ${activeDemo.steps.map((s) => `<li class="ask-step tone-${escapeHtml(activeDemo.tone)}"><i class="ask-step-dot"></i><span>${escapeHtml(s)}</span></li>`).join("")}
+          </ul>
+          <p class="ask-cap">${escapeHtml(activeDemo.caption)}</p>
+        </div>
+        <div class="ask-visual-box">${askVisualHtml(activeDemo)}</div>
+      `;
+    };
+    askChips.addEventListener("click", (e) => {
+      const btn = e.target.closest(".ask-chip");
+      if (!btn) return;
+      const found = ASK_ARIA_DEMOS.find((d) => d.id === btn.dataset.demo);
+      if (found) { activeDemo = found; renderAsk(); }
+    });
+    renderAsk();
+  }
+
   // Seamless dual-track kinetic tech marquee
   const mqTrack = document.getElementById("marquee-track");
   if (mqTrack) {
@@ -224,20 +330,34 @@ export function initOverviewMinis({ navigateTo }) {
     mqTrack.innerHTML = items + items;
   }
 
-  // Quiet-luxury editorial 3-column thesis (no loud red boxes)
-  const pillarHtml = WHY_BUILT_PILLARS.map((p, idx) => `
-    <article class="why-card">
-      <span class="why-num">0${idx + 1}</span>
-      <p class="why-problem"><strong>Problem</strong>${escapeHtml(p.problem)}</p>
-      <h3>${escapeHtml(p.solution)}</h3>
-      <p class="why-detail">${escapeHtml(p.detail)}</p>
-      <div class="why-proof">${escapeHtml(p.proof)}</div>
-    </article>
-  `).join("");
-  const ovWhy = document.getElementById("overview-why-pillars");
-  if (ovWhy) ovWhy.innerHTML = pillarHtml;
-  const fullWhy = document.getElementById("why-pillars-full");
-  if (fullWhy) fullWhy.innerHTML = pillarHtml;
+  // Visual Why-Built Cards (SVG diagram + hero metric + 1 tagline + expandable proof!)
+  const renderPillarsInto = (container) => {
+    if (!container) return;
+    container.innerHTML = WHY_BUILT_PILLARS.map((p) => `
+      <article class="wv-card spot-card" data-open="false">
+        <div class="wv-art">${pillarDiagramSvg(p.svgKind)}</div>
+        <span class="wv-stat">${escapeHtml(p.metric)}</span>
+        <h3 class="wv-title">${escapeHtml(p.title)}</h3>
+        <p class="wv-tagline">${escapeHtml(p.tagline)}</p>
+        <div class="wv-detail-wrap"><div class="wv-detail-inner"><p>${escapeHtml(p.detail)}</p></div></div>
+        <div class="wv-footer">
+          <span class="wv-proof">${escapeHtml(p.proof)}</span>
+          <button type="button" class="wv-toggle" aria-expanded="false">Details ↓</button>
+        </div>
+      </article>
+    `).join("");
+    container.addEventListener("click", (e) => {
+      const btn = e.target.closest(".wv-toggle");
+      if (!btn) return;
+      const card = btn.closest(".wv-card");
+      const open = card.dataset.open === "true";
+      card.dataset.open = String(!open);
+      btn.setAttribute("aria-expanded", String(!open));
+      btn.textContent = open ? "Details ↓" : "Hide ↑";
+    });
+  };
+  renderPillarsInto(document.getElementById("overview-why-pillars"));
+  renderPillarsInto(document.getElementById("why-pillars-full"));
 
   // Mini topology SVG (spacious 680x230, zero clipping)
   const miniArch = document.getElementById("mini-arch-svg");
@@ -1147,9 +1267,23 @@ export function initTechStackStudio({ navigateTo }) {
     detailEl.querySelector("#stack-jump-btn")?.addEventListener("click", () => navigateTo(item.jump.view, item.jump));
   };
 
+  const catIcon = (cat) => {
+    const paths = {
+      "AI & Runtime": '<circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/>',
+      "Desktop & Web": '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/>',
+      "Documents": '<path d="M7 3h7l5 5v13H7z"/><path d="M14 3v5h5"/>',
+      "Automation": '<rect x="3" y="3" width="18" height="18" rx="4"/><path d="M8.5 8.5l8 3.6-3.4 1.1-1.1 3.4-3.5-8.1z"/>',
+      "Data & Memory": '<ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/>',
+      "Voice & Research": '<path d="M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3Z"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
+    };
+    return `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[cat] || paths["AI & Runtime"]}</svg>`;
+  };
+
+  const countEl = document.getElementById("stack-count");
   const renderGrid = () => {
     const q = query.trim().toLowerCase();
     const list = TECH_STACK.filter((t) => (activeCat === "All" || t.category === activeCat) && (!q || `${t.name} ${t.version} ${t.role} ${t.usedIn} ${t.category}`.toLowerCase().includes(q)));
+    if (countEl) countEl.textContent = `${list.length} of ${TECH_STACK.length}`;
     if (!list.length) {
       gridEl.innerHTML = `<div class="stack-empty"><p style="margin:0 0 10px">No matches for <code>${escapeHtml(query)}</code>.</p><button type="button" class="btn-secondary btn-sm" id="stack-reset-btn">Reset Filters</button></div>`;
       document.getElementById("stack-reset-btn")?.addEventListener("click", () => {
@@ -1163,7 +1297,13 @@ export function initTechStackStudio({ navigateTo }) {
     if (!list.some((t) => t.id === selectedId)) { selectedId = list[0].id; renderDetail(); }
     gridEl.innerHTML = list.map((t) => `
       <button type="button" class="stack-card ${t.id === selectedId ? "active" : ""}" data-id="${escapeHtml(t.id)}" role="listitem">
-        <span class="stack-card-top"><span class="stack-name">${escapeHtml(t.name)}</span><span class="stack-ver">${escapeHtml(t.version)}</span></span>
+        <span class="stack-card-top">
+          <span class="stack-icon-row">
+            <span class="stack-ico">${catIcon(t.category)}</span>
+            <span class="stack-name">${escapeHtml(t.name)}</span>
+          </span>
+          <span class="stack-ver">${escapeHtml(t.version)}</span>
+        </span>
         <span class="stack-role">${escapeHtml(t.role)}</span>
         <span class="stack-cat">${escapeHtml(t.category)}</span>
       </button>
@@ -1367,6 +1507,11 @@ export function initRationaleStudio() {
         <p class="howto-note">${escapeHtml(st.note)}</p>
       </div>
     `).join("");
+  }
+  const copyAllBtn = document.getElementById("copy-all-setup");
+  if (copyAllBtn) {
+    copyAllBtn.dataset.copy = HOW_TO_RUN_STEPS.map((st) => st.cmd).join("\n");
+    copyAllBtn.dataset.copyLabel = `${HOW_TO_RUN_STEPS.length} setup commands`;
   }
 
   const barEl = document.getElementById("sloc-bar");

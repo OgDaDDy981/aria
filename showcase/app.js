@@ -101,7 +101,8 @@ function initCopyButtons() {
     }
     const prev = btn.textContent;
     btn.textContent = "Copied ✓";
-    showToast(`Copied: ${text}`);
+    const summary = btn.dataset.copyLabel || (text.length > 54 ? `${text.slice(0, 51)}…` : text);
+    showToast(`Copied: ${summary}`);
     setTimeout(() => { btn.textContent = prev; }, 1400);
   });
 }
@@ -150,9 +151,20 @@ function boot() {
     document.querySelectorAll(".mobile-nav-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.nav === viewId);
     });
-    const meta = VIEWS.find((v) => v.id === viewId);
+    const idx = VIEWS.findIndex((v) => v.id === viewId);
+    const meta = VIEWS[idx];
+    const prevMeta = VIEWS[(idx - 1 + VIEWS.length) % VIEWS.length];
+    const nextMeta = VIEWS[(idx + 1) % VIEWS.length];
     const label = document.getElementById("dock-current-label");
     if (label && meta) label.textContent = meta.label;
+    const prevBtn = document.getElementById("dock-prev");
+    const nextBtn = document.getElementById("dock-next");
+    if (prevBtn && prevMeta) prevBtn.textContent = `← ${prevMeta.label.split(" / ")[1]}`;
+    if (nextBtn && nextMeta) nextBtn.textContent = `${nextMeta.label.split(" / ")[1]} →`;
+    const dotsEl = document.getElementById("dock-dots");
+    if (dotsEl) {
+      dotsEl.innerHTML = VIEWS.map((v, i) => `<button type="button" class="dock-dot ${i === idx ? "active" : ""}" data-nav="${v.id}" aria-label="Go to ${v.label}"></button>`).join("");
+    }
 
     if (opts.archMode && apis.arch) apis.arch.setMode(opts.archMode);
     if (opts.nodeId && apis.arch) apis.arch.selectNode(opts.nodeId);

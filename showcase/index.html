@@ -124,23 +124,23 @@
             <div class="hero-rule" aria-hidden="true"></div>
 
             <p class="hero-sub">
-              <strong>ARIA v7.1.0</strong> (Autonomous Responsive Intelligent Agent) runs entirely inside <strong>6 GB VRAM</strong> with zero cloud API keys, zero external CDNs, and fail-closed verification — authoring real Office files, compiling C/Python code, driving Edge/Chrome safely, and plotting live interactive mathematics.
+              <strong>ARIA v7.1.0</strong> runs locally inside <strong>6 GB VRAM</strong> — authoring Office files, compiling C/Python, controlling Edge/Chrome, and plotting live math with <strong>no paid AI keys</strong>.
             </p>
 
             <div class="hero-cta-row">
-              <button type="button" class="btn-primary magnetic shimmer-btn" data-nav="why">
-                <span>Why It Was Built</span>
+              <button type="button" class="btn-primary magnetic shimmer-btn" data-nav="architecture">
+                <span>Explore Architecture</span>
                 <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6" /></svg>
               </button>
-              <button type="button" class="btn-secondary magnetic" data-nav="architecture">Open Node Graph</button>
-              <button type="button" class="btn-ghost" data-nav="canvas" data-subtab="fourier">Live Epicycles</button>
+              <button type="button" class="btn-secondary magnetic" data-nav="canvas" data-subtab="fourier">Watch Epicycles</button>
+              <button type="button" class="btn-ghost" data-nav="why">Why Built</button>
             </div>
 
             <dl class="hero-metrics">
               <div class="metric-cell"><dt>Handwritten LOC</dt><dd class="mono" data-countup="98445">98,445</dd></div>
               <div class="metric-cell"><dt>API / SSE Routes</dt><dd class="mono" data-countup="111">111</dd></div>
-              <div class="metric-cell"><dt>Automated Tests</dt><dd class="mono" data-countup="409">409</dd></div>
-              <div class="metric-cell"><dt>Paid APIs / CDNs</dt><dd class="mono accent-num">0</dd></div>
+              <div class="metric-cell"><dt>Test Functions</dt><dd class="mono" data-countup="409">409</dd></div>
+              <div class="metric-cell" title="ARIA's desktop web/ app bundles KaTeX, Marked, and Prism locally with 0 external CDNs. This showcase webpage loads Google Fonts."><dt>CDNs in App</dt><dd class="mono accent-num">0</dd></div>
             </dl>
           </article>
 
@@ -182,8 +182,21 @@
                 <button type="button" class="seg-btn" role="tab" aria-selected="false" data-state="approval">Gate</button>
                 <button type="button" class="seg-btn" role="tab" aria-selected="false" data-state="verified">OK</button>
               </div>
-              <p class="core-caption" id="core-caption">Single-model VRAM lock holding <code>qwen3.5:4b</code> resident at 37.76 tok/s on RTX 3050.</p>
+              <p class="core-caption" id="core-caption">Single-model VRAM lock keeping <code>qwen3.5:4b</code> resident at 37.76 tok/s.</p>
             </div>
+          </article>
+
+          <!-- Eye-Catching Interactive "Try Ask ARIA" Visual Simulator -->
+          <article class="bento-tile spot-card tile-ask-demo" aria-label="Interactive simulated command demo">
+            <div class="ask-head">
+              <div>
+                <span class="tile-eyebrow">See It In Action</span>
+                <h2 class="tile-title">Tap a command to preview how ARIA responds</h2>
+              </div>
+              <span class="sim-badge mono" title="Client-side replay of documented ARIA pipelines — no live LLM call in browser">SIMULATED REPLAY</span>
+            </div>
+            <div class="ask-chips" id="ask-chips" role="tablist" aria-label="Sample commands"></div>
+            <div class="ask-stage" id="ask-stage" aria-live="polite"></div>
           </article>
 
           <!-- Seamless Kinetic Stack Marquee -->
@@ -191,13 +204,13 @@
             <div class="marquee-track" id="marquee-track"></div>
           </div>
 
-          <!-- Editorial Why-Built Three Columns (Hairline gallery, zero loud neon boxes!) -->
+          <!-- Editorial Why-Built Visual Cards (Diagrams + Big Metric + Expandable Detail) -->
           <section class="story-strip" aria-label="Why ARIA was built">
             <div class="story-head">
-              <span class="eyebrow">01 · The Thesis</span>
+              <span class="eyebrow">01 · Why Built</span>
               <h2 class="story-title">Three compromises ARIA <span class="serif-em">refuses</span> to accept.</h2>
             </div>
-            <div class="why-pillars-grid" id="overview-why-pillars"></div>
+            <div class="why-visual-grid" id="overview-why-pillars"></div>
           </section>
 
           <!-- Mini Topology Portal -->
@@ -246,8 +259,8 @@
             </div>
             <p class="tile-desc">100% GPU resident with native vision, compared against 14.4 tok/s (CPU spill) on text-only 9B.</p>
             <div class="mini-bars">
-              <div class="mini-bar-row"><span>4B</span><div class="mini-track"><i style="width:92%;background:var(--accent)"></i></div><span class="mono">100%</span></div>
-              <div class="mini-bar-row"><span>9B</span><div class="mini-track"><i style="width:36%;background:var(--brass)"></i></div><span class="mono">77%</span></div>
+              <div class="mini-bar-row"><span>4B</span><div class="mini-track"><i style="width:92%;background:var(--accent)"></i></div><span class="mono">37.8</span></div>
+              <div class="mini-bar-row"><span>9B</span><div class="mini-track"><i style="width:35%;background:var(--brass)"></i></div><span class="mono">14.4</span></div>
             </div>
           </article>
 
@@ -325,7 +338,16 @@
           <a href="https://github.com/OgDaDDy981/aria/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noopener noreferrer" class="btn-secondary btn-sm">ARCHITECTURE.md ↗</a>
         </div>
 
-        <div class="why-pillars-grid" id="why-pillars-full"></div>
+        <div class="why-visual-grid" id="why-pillars-full"></div>
+
+        <!-- Visual 3-Step Execution Contract Loop -->
+        <div class="lifecycle-strip">
+          <div class="lc-node"><span class="mono lc-idx">01</span><strong>Contract &amp; Route</strong><span>19 IntentCategories lock allowed tools</span></div>
+          <span class="lc-arrow" aria-hidden="true">→</span>
+          <div class="lc-node"><span class="mono lc-idx">02</span><strong>Sandboxed Execution</strong><span>Policy gate checks every path &amp; command</span></div>
+          <span class="lc-arrow" aria-hidden="true">→</span>
+          <div class="lc-node"><span class="mono lc-idx">03</span><strong>Independent Verify</strong><span>Disk reopen, stdout check, or render_ack</span></div>
+        </div>
 
         <div class="panel-card spot-card cascade-item" style="margin-top:22px">
           <div class="card-head">
@@ -362,7 +384,7 @@
           <div class="segmented" id="arch-mode-tabs" role="tablist" aria-label="Architecture mode">
             <span class="seg-thumb" aria-hidden="true"></span>
             <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-arch-mode="graph">Node Graph</button>
-            <button type="button" class="seg-btn" role="tab" aria-selected="false" data-arch-mode="pipeline">Pipeline Trace (6)</button>
+            <button type="button" class="seg-btn" role="tab" aria-selected="false" data-arch-mode="pipeline">6-Stage Trace</button>
           </div>
         </div>
 
@@ -538,9 +560,12 @@
         <div id="stack-active-panel">
           <div class="stack-toolbar">
             <div class="segmented stack-filter-tabs" id="stack-filters" role="tablist" aria-label="Filter stack"><span class="seg-thumb" aria-hidden="true"></span></div>
-            <div class="search-wrap">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="M20 20l-3.5-3.5" /></svg>
-              <input type="search" id="stack-search" class="field-input search-input" placeholder="Search library, version, or file..." aria-label="Search tech stack" />
+            <div class="stack-search-meta">
+              <span class="mono stack-count" id="stack-count">20 of 20</span>
+              <div class="search-wrap">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="M20 20l-3.5-3.5" /></svg>
+                <input type="search" id="stack-search" class="field-input search-input" placeholder="Search library, version, or file..." aria-label="Search tech stack" />
+              </div>
             </div>
           </div>
           <div class="stack-layout">
@@ -680,7 +705,10 @@
           <div class="panel-card spot-card">
             <div class="card-head">
               <div><span class="eyebrow">Run Locally</span><h2>4-Step Quick Start</h2></div>
-              <a href="https://github.com/OgDaDDy981/aria/blob/main/docs/INSTALLATION.md" target="_blank" rel="noopener noreferrer" class="link-subtle mono">Guide ↗</a>
+              <div style="display:flex;gap:10px;align-items:center">
+                <button type="button" class="copy-btn" id="copy-all-setup">Copy All</button>
+                <a href="https://github.com/OgDaDDy981/aria/blob/main/docs/INSTALLATION.md" target="_blank" rel="noopener noreferrer" class="link-subtle mono">Guide ↗</a>
+              </div>
             </div>
             <div class="howto-list" id="howto-list"></div>
           </div>
@@ -689,18 +717,19 @@
     </section>
   </main>
 
-  <!-- Normal-Flow Minimal Footer Dock -->
+  <!-- Normal-Flow Contextual Footer Dock -->
   <footer class="footer-dock" aria-label="Navigation footer">
     <div class="container footer-dock-inner">
-      <button type="button" class="dock-arrow" id="dock-prev">← Prev</button>
+      <button type="button" class="dock-arrow" id="dock-prev">← Code &amp; Git</button>
       <div class="dock-center">
+        <div class="dock-dots" id="dock-dots" aria-hidden="true"></div>
         <span class="mono dock-current" id="dock-current-label">00 / OVERVIEW</span>
         <span class="dock-sep">·</span>
-        <a href="https://github.com/OgDaDDy981/aria" target="_blank" rel="noopener noreferrer" class="dock-git mono">github.com/OgDaDDy981/aria ↗</a>
+        <a href="https://github.com/OgDaDDy981/aria" target="_blank" rel="noopener noreferrer" class="dock-git mono">OgDaDDy981/aria ↗</a>
         <span class="dock-sep dock-hide-sm">·</span>
         <span class="dock-keys mono dock-hide-sm"><kbd>1</kbd>–<kbd>7</kbd> · <kbd>T</kbd> theme · <kbd>Ctrl K</kbd></span>
       </div>
-      <button type="button" class="dock-arrow" id="dock-next">Next →</button>
+      <button type="button" class="dock-arrow" id="dock-next">Why Built →</button>
     </div>
   </footer>
 
