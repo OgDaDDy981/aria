@@ -1585,7 +1585,7 @@ export function initCommandPalette({ navigateTo, toggleTheme, toggleMotion }) {
     { title: "05 · Benchmarks — RTX 3050 4B vs 9B", group: "View", run: () => navigateTo("telemetry", { telTab: "bench" }) },
     { title: "05 · Security — Zero-Trust Policy Sandbox", group: "Demo", run: () => navigateTo("telemetry", { telTab: "security" }) },
     { title: "06 · Codebase, Releases & 4-Step Setup", group: "View", run: () => navigateTo("codebase") },
-    { title: "Open GitHub Repository (OgDaDDy981/aria)", group: "GitHub", run: () => window.open(GITHUB_INFO.url, "_blank", "noopener,noreferrer") },
+    { title: "Open GitHub Repository (shashankshukla981/aria)", group: "GitHub", run: () => window.open(GITHUB_INFO.url, "_blank", "noopener,noreferrer") },
     { title: "Toggle Theme (Obsidian / Ivory)", group: "Action", run: toggleTheme },
     { title: "Toggle Motion Intensity (Full / Calm)", group: "Action", run: toggleMotion },
     ...TECH_STACK.slice(0, 10).map((t) => ({

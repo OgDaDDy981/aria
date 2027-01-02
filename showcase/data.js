@@ -5,13 +5,13 @@
    ========================================================================== */
 
 export const GITHUB_INFO = {
-  repo: "OgDaDDy981/aria",
-  url: "https://github.com/OgDaDDy981/aria",
-  liveUrl: "https://ogdaddy981.github.io/aria/",
-  issuesUrl: "https://github.com/OgDaDDy981/aria/issues",
-  commitsUrl: "https://github.com/OgDaDDy981/aria/commits/main",
-  zipUrl: "https://github.com/OgDaDDy981/aria/archive/refs/heads/main.zip",
-  cloneCmd: "git clone https://github.com/OgDaDDy981/aria.git",
+  repo: "shashankshukla981/aria",
+  url: "https://github.com/shashankshukla981/aria",
+  liveUrl: "https://shashankshukla981.github.io/aria/",
+  issuesUrl: "https://github.com/shashankshukla981/aria/issues",
+  commitsUrl: "https://github.com/shashankshukla981/aria/commits/main",
+  zipUrl: "https://github.com/shashankshukla981/aria/archive/refs/heads/main.zip",
+  cloneCmd: "git clone https://github.com/shashankshukla981/aria.git",
   ollamaCmd: "ollama pull qwen3.5:4b",
   runCmd: ".venv\\Scripts\\python.exe main.py",
   branch: "main",
@@ -104,7 +104,7 @@ export const CHATBOT_VS_ARIA = [
 ];
 
 export const HOW_TO_RUN_STEPS = [
-  { step: "01", title: "Clone the Repository", cmd: "git clone https://github.com/OgDaDDy981/aria.git", note: "Public Python repo on branch main." },
+  { step: "01", title: "Clone the Repository", cmd: "git clone https://github.com/shashankshukla981/aria.git", note: "Public Python repo on branch main." },
   { step: "02", title: "Pull the Primary Local Model", cmd: "ollama pull qwen3.5:4b", note: "Optional: qwen3.5:2b for Eco battery mode." },
   { step: "03", title: "Install Minimal Python Stack", cmd: "pip install -r requirements.txt", note: "Zero paid AI SDKs, zero duplicate browser binaries." },
   { step: "04", title: "Launch Native Desktop Shell", cmd: ".venv\\Scripts\\python.exe main.py", note: "Or double-click run.bat — opens Edge WebView2 + tray." },

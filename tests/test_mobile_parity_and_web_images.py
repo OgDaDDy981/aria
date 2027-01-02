@@ -275,7 +275,7 @@ class TestMobileParityAndWebImages(unittest.TestCase):
     def test_4_web_image_fetcher_and_quality_gate(self) -> None:
         # 1. Wikimedia User-Agent compliance
         ua = _HEADERS.get("User-Agent", "")
-        self.assertIn("https://github.com/OgDaDDy981/aria", ua)
+        self.assertIn("https://github.com/shashankshukla981/aria", ua)
 
         # 2. Watermarked stock domain blocker
         self.assertTrue(is_watermarked_or_blocked_url("https://image.shutterstock.com/solar.jpg"))

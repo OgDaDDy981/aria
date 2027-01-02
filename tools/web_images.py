@@ -96,7 +96,7 @@ _VECTOR_DIAGRAM_CUE_RE = re.compile(
 )
 
 _HEADERS = {
-    "User-Agent": "ARIA-Desktop-Assistant/1.0 (https://github.com/OgDaDDy981/aria; local-desktop-agent)"
+    "User-Agent": "ARIA-Desktop-Assistant/1.0 (https://github.com/shashankshukla981/aria; local-desktop-agent)"
 }
 
 
